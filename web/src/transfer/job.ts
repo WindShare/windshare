@@ -13,6 +13,7 @@ import {
 } from './discovery'
 import type { ActiveFileWrite } from './active-file-write'
 import { FilePipeline } from './file-pipeline'
+import { SenderCapacityWait } from './sender-capacity'
 import type { CheckpointScopes } from './recovery-scope'
 import {
   FaultScope, FileDestinationConflictError, TransferFaultError, catalogCapacityReason,
@@ -111,6 +112,7 @@ export class TransferJob {
   readonly #options: TransferJobOptions
   readonly #abort = new AbortController()
   readonly #pipeline: FilePipeline
+  readonly #capacity = new SenderCapacityWait(() => this.#tracker.observeCapacityChange())
   readonly #tracker: TransferProgressTracker
   #interruptedOutput: InterruptedOutput | undefined
   #exit: TransferExit | undefined
@@ -151,11 +153,12 @@ export class TransferJob {
     this.#tracker = new TransferProgressTracker(
       this.transferJobId,
       progress => options.onProgress?.(progress),
+      this.#capacity,
       options.output.sessionId,
     )
     this.#pipeline = new FilePipeline(options.output.capabilities, {
       signal: this.#abort.signal, reader: options.revisions,
-      onCapacityWait: (delta, ms, attempt) => this.#tracker.observeCapacityWait(delta, ms, attempt),
+      capacity: this.#capacity,
     })
   }
 
@@ -461,7 +464,10 @@ export class TransferJob {
       ...(this.#options.output.capabilities.resumable ? { trackWrite } : {}),
       onInitialCoverage: bytes => this.#tracker.observeInitialCoverage(bytes),
       onObjectBytes: this.#onObjectBytes,
-      onWriteCoverageChange: delta => this.#tracker.observeWriteCoverageChange(delta),
+      onWriteCoverageChange: delta => {
+        if (delta > 0n) this.#capacity.recordProgress()
+        this.#tracker.observeWriteCoverageChange(delta)
+      },
       remainingWork: this.#remainingWork,
     }
     try {

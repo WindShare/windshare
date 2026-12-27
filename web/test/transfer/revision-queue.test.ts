@@ -134,14 +134,41 @@ describe('revision admission under contention', () => {
 
   it('ends an incomplete retry interval at the wait budget without leaving timers or opening early', async () => {
     const open = vi.fn(async () => { throw refusal('capacity', 23_000) })
-    const onCapacityWait = vi.fn()
-    const queue = new RevisionQueue(1, 0, { reader: { open }, signal: new AbortController().signal, onCapacityWait })
+    const queue = new RevisionQueue(1, 0, { reader: { open }, signal: new AbortController().signal })
     const result = expect(queue.open(id(10))).rejects.toBeInstanceOf(RevisionCapacityBusyError)
     await vi.advanceTimersByTimeAsync(60_000)
     await result
     expect(open).toHaveBeenCalledTimes(3)
-    expect(onCapacityWait.mock.calls.slice(-2)).toEqual([[1, 14_000, 1], [-1, 0, 0]])
+    expect(queue.capacity.progress).toEqual({
+      capacityWaitingFiles: 0, capacityWaitVisible: false, capacityWaitAttempts: 2,
+      capacityAccumulatedWaitMilliseconds: 60_000,
+    })
     expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('retires a late lease if the response runs before the overdue timeout callback', async () => {
+    const fixture = makeShareFixture([{ seed: 10, name: 'late', bytes: new Uint8Array(4) }])
+    const release = vi.fn(async () => undefined)
+    const clock = vi.spyOn(performance, 'now')
+    try {
+      const queue = new RevisionQueue(1, 0, {
+        signal: new AbortController().signal,
+        reader: { open: async fileId => {
+          if (Date.now() === 0) throw refusal('capacity')
+          clock.mockReturnValue(60_001)
+          return { ...await fixture.revisions.open(fileId), release }
+        } },
+      })
+      const outcome = expect(queue.open(id(10))).rejects.toBeInstanceOf(RevisionCapacityBusyError)
+      await vi.advanceTimersByTimeAsync(RETRY_AFTER_MS)
+      await outcome
+      expect(queue.stats.capacityTimeouts).toBe(1)
+      expect(queue.capacity.progress.capacityAccumulatedWaitMilliseconds).toBe(60_000)
+      expect(release).toHaveBeenCalledOnce()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      clock.mockRestore()
+    }
   })
 
   it.each([900, Infinity])('yields after an early busy check and bounds final confirmation (locked until %s)', async until => {

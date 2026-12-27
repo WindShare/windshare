@@ -98,6 +98,11 @@ export class FileAdmission {
     this.#retirement = this.#reservation?.retire().then(() => this.yieldWindow())
   }
 
+  committed(): void {
+    // Empty files and fully checkpointed files may commit without a new write.
+    this.#resources.revisions.capacity.recordProgress()
+  }
+
   async finishAttempt(): Promise<void> {
     // A shared read may still own the lease after local output is settled.
     this.#releaseWriter?.()
@@ -162,7 +167,7 @@ export class FilePipeline {
     return {
       revisionWindow: window.limit, writerLimit: writers.limit,
       peakWriters: writers.peak, windowWaits: window.waits, writerWaits: writers.waits,
-      checkpointContinuations, ...revisions.stats,
+      checkpointContinuations, ...revisions.stats, ...revisions.capacity.progress,
     }
   }
 }

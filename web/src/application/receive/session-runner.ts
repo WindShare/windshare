@@ -148,6 +148,8 @@ export class ReceiveSessionRunner {
           window_waits: stats.windowWaits, writer_waits: stats.writerWaits,
           lookahead_opens: stats.lookaheadOpens, capacity_deferrals: stats.capacityDeferrals,
           demand_refusals: stats.demandRefusals,
+          capacity_wait_ms: stats.capacityAccumulatedWaitMilliseconds,
+          capacity_wait_probes: stats.capacityWaitAttempts, capacity_timeouts: stats.capacityTimeouts,
           retry_promotions: stats.retryPromotions, source_busy_yields: stats.sourceBusyYields,
           lookahead_suspensions: stats.lookaheadSuspensions, lookahead_increases: stats.lookaheadIncreases,
           source_busy_deferrals: stats.sourceBusyDeferrals, unavailable_deferrals: stats.unavailableDeferrals,

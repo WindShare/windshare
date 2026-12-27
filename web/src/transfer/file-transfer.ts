@@ -162,6 +162,7 @@ async function attemptSingleFileTransfer(
       if (!(error instanceof RetryableFilePublishError) || initialBytes !== 0n) throw error
       return retryDiscardedPublication(ctx, active.coverage, desc, state, error)
     }
+    admission.committed()
     return { kind: 'completed', size: desc.exactSize }
   } catch (error) {
     await active?.finishWrites()

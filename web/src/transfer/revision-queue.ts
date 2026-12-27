@@ -1,8 +1,8 @@
 import { isRemoteRevisionUnavailableError, isSourceBusyError } from '../content/remote-errors'
 import { RevisionCapacityBusyError, type OpenedRevision, type RevisionReader } from '../content/session-services'
+import { SenderCapacityWait } from './sender-capacity'
 
 const MIN_CAPACITY_RETRY_MS = 100
-const MAX_CAPACITY_WAIT_MS = 60_000
 const MAX_PROBE_BACKOFF_MS = 2_000
 
 interface OpenWindow {
@@ -15,15 +15,13 @@ interface OpenPermit {
   readonly kind: 'lookahead' | 'demand' | 'early-busy-check'
   readonly window: OpenWindow
   readonly depth: number
-  readonly waitedMs: number
+  readonly probe: CapacityRetry | undefined
 }
 
 interface CapacityRetry {
   readonly kind: 'capacity'
   readonly error: RevisionCapacityBusyError
   readonly retryAt: number
-  waitedMs: number
-  wait?: { readonly timer: ReturnType<typeof setTimeout>; readonly exceedsBudget: boolean }
 }
 
 type Retry =
@@ -43,7 +41,7 @@ function selectOpen(pending: readonly PendingOpen[], now: number) {
   let hasFresh = false
   for (let index = 0; index < pending.length; index++) {
     const { retry } = pending[index]!
-    if (retry?.kind === 'capacity' && (retry.retryAt > now || retry.wait?.exceedsBudget)) continue
+    if (retry?.kind === 'capacity' && retry.retryAt > now) continue
     if (retry && retry.kind !== 'after-peers') return { index, promoted: hasFresh }
     if (!retry) hasFresh = true
     ordinary ??= index
@@ -60,7 +58,7 @@ export interface RevisionReservation {
 export interface RevisionQueueOptions {
   readonly reader: RevisionReader
   readonly signal: AbortSignal
-  readonly onCapacityWait?: (deltaWaiting: number, addedWaitMs: number, addedAttempt: number) => void
+  readonly capacity?: SenderCapacityWait
 }
 
 /**
@@ -71,15 +69,18 @@ export interface RevisionQueueOptions {
 export class RevisionQueue {
   readonly #writers: number
   readonly #maxDepth: number
-  readonly #options: RevisionQueueOptions
+  readonly #reader: RevisionReader
+  readonly #lifetime = new AbortController()
+  readonly capacity: SenderCapacityWait
   readonly #pending: PendingOpen[] = []
+  readonly #probes = new Set<CapacityRetry>()
   #covered = 0
   #opening = 0
   #window: OpenWindow
-  #demandWake: ReturnType<typeof setTimeout> | undefined
+  #wake: ReturnType<typeof setTimeout> | undefined
   readonly stats = {
     peakOpening: 0, lookaheadOpens: 0, capacityDeferrals: 0, demandRefusals: 0, sourceBusyDeferrals: 0,
-    retryPromotions: 0, sourceBusyYields: 0,
+    retryPromotions: 0, sourceBusyYields: 0, capacityTimeouts: 0,
     unavailableDeferrals: 0, timeoutDeferrals: 0, lookaheadSuspensions: 0, lookaheadIncreases: 0,
   }
 
@@ -88,15 +89,19 @@ export class RevisionQueue {
     this.#maxDepth = writers + maxExtra
     // One probe avoids synchronizing a whole batch on the sender's first refusal.
     this.#window = { limit: Math.min(writers + 1, this.#maxDepth), probeAfter: 0, backoffMs: 0 }
-    this.#options = options
+    this.#reader = options.reader
+    this.capacity = options.capacity ?? new SenderCapacityWait()
     const { signal } = options
-    signal.addEventListener('abort', () => {
-      clearTimeout(this.#demandWake)
-      for (const pending of this.#pending.splice(0)) {
-        this.#endWait(pending.retry)
-        pending.cancel(signal.reason)
-      }
-    }, { once: true })
+    if (signal.aborted) this.#close(signal.reason)
+    else signal.addEventListener('abort', () => this.#close(signal.reason), { once: true })
+  }
+
+  #close(reason: unknown): void {
+    if (this.#lifetime.signal.aborted) return
+    clearTimeout(this.#wake)
+    this.#lifetime.abort(reason)
+    this.capacity.observeBlockedFiles(0, performance.now())
+    for (const pending of this.#pending.splice(0)) pending.cancel(reason)
   }
 
   async open(fileId: Uint8Array): Promise<RevisionReservation> {
@@ -110,8 +115,14 @@ export class RevisionQueue {
         admission = this.#reserve({ error, permit })
         continue
       }
+      const reservation = this.#reservation(revision)
+      if (permit.probe) this.#dispatch()
+      if (this.#lifetime.signal.aborted) {
+        await reservation.retire()
+        throw this.#lifetime.signal.reason
+      }
       this.#expandWindow(permit)
-      return this.#reservation(revision)
+      return reservation
     }
   }
 
@@ -127,13 +138,10 @@ export class RevisionQueue {
   #reserve(failure?: { error: unknown; permit: OpenPermit }): Promise<OpenPermit> {
     if (failure) this.#covered -= 1
     try {
-      this.#options.signal.throwIfAborted()
+      this.#lifetime.signal.throwIfAborted()
       const retry = failure && this.#retryFor(failure.error, failure.permit)
       return new Promise<OpenPermit>((admit, cancel) => {
-        const pending = { retry, admit, cancel }
-        this.#pending.push(pending)
-        // A refused writer must keep charging even when the window shrinks.
-        if (failure && failure.permit.kind !== 'lookahead') this.#startWait(pending, performance.now())
+        this.#pending.push({ retry, admit, cancel })
       })
     } finally {
       // A failed permit and its replacement are one scheduling decision.
@@ -148,38 +156,74 @@ export class RevisionQueue {
   }
 
   #dispatch(): void {
-    if (this.#options.signal.aborted) return
-    clearTimeout(this.#demandWake)
-    while (this.#pending.length > 0) {
-      if (this.#covered >= this.#window.limit && !this.#probeDemand()) return
-      if (!this.#admitNext()) return
-    }
+    if (this.#lifetime.signal.aborted) return
+    clearTimeout(this.#wake)
+    const now = performance.now()
+    const blocked = this.#blockingRefusal()
+    this.capacity.observeBlockedFiles(blocked ? this.#pending.length + this.#probes.size : 0, now)
+    if (this.#lifetime.signal.aborted) return
+    const wakeAt = blocked ? this.#probeCapacity(blocked, now) : this.#fillWindow(now)
+    if (wakeAt < Infinity) this.#wake = setTimeout(() => this.#dispatch(), Math.ceil(wakeAt - performance.now()))
   }
 
-  #probeDemand(): boolean {
-    if (this.#covered >= this.#writers || this.#window.probeAfter === 0) return false
-    // Long-running writers may leave no completion to trigger a probe.
-    // Recheck the deadline on every wake, whichever timer runs first.
-    const delay = Math.ceil(this.#window.probeAfter - performance.now())
-    if (delay > 0) {
-      this.#demandWake = setTimeout(() => this.#dispatch(), delay)
-      return false
+  #blockingRefusal(): CapacityRetry | undefined {
+    // A prepared or writing file can still make progress, even during a slow
+    // read or commit. A retry in flight is still waiting for proof of capacity.
+    if (this.#covered !== this.#probes.size) return
+    let refusal = this.#probes.values().next().value
+    for (const { retry } of this.#pending) {
+      if (retry?.kind !== 'capacity') return
+      refusal = retry
     }
-    this.#window = { ...this.#window, limit: this.#covered + 1, probeAfter: 0 }
+    return refusal
+  }
+
+  #expireIfDue(refusal: CapacityRetry, now: number): boolean {
+    if (now < this.capacity.deadline) return false
+    this.stats.capacityTimeouts += 1
+    this.#close(refusal.error)
     return true
   }
 
-  #admitNext(): boolean {
-    const now = performance.now()
+  #probeCapacity(refusal: CapacityRetry, now: number): number {
+    if (this.#expireIfDue(refusal, now)) return Infinity
+    const deadline = this.capacity.deadline
+    // All work shares this bottleneck. Keep one probe in flight and keep its
+    // response time inside the same deadline, including on serial outputs.
+    if (this.#probes.size > 0) return deadline
+    // A recent lookahead refusal must not postpone the first real demand.
+    // Only repeated refusals during this stall justify spacing out all probes.
+    const next = Math.max(this.#earliestRetry(), this.capacity.probed ? this.#window.probeAfter : 0)
+    if (now < next) return Math.min(next, deadline)
+    this.#admitNext(now)
+    return deadline
+  }
+
+  #earliestRetry(): number {
+    let next = Infinity
+    for (const { retry } of this.#pending) {
+      if (retry?.kind === 'capacity') next = Math.min(next, retry.retryAt)
+    }
+    return next
+  }
+
+  #fillWindow(now: number): number {
+    while (this.#pending.length > 0) {
+      if (this.#covered >= this.#window.limit) {
+        const { probeAfter } = this.#window
+        if (this.#covered >= this.#writers || probeAfter === 0) return Infinity
+        if (now < probeAfter) return probeAfter
+        this.#window = { ...this.#window, limit: this.#covered + 1, probeAfter: 0 }
+      }
+      if (!this.#admitNext(now)) return this.#covered >= this.#writers ? Infinity : this.#earliestRetry()
+    }
+    return Infinity
+  }
+
+  #admitNext(now: number): boolean {
     const choice = selectOpen(this.#pending, now)
     const ahead = this.#covered >= this.#writers
-    if (!choice) {
-      // Queued siblings can absorb Retry-After without charging the wait budget.
-      if (!ahead) {
-        for (const pending of this.#pending) this.#startWait(pending, now)
-      }
-      return false
-    }
+    if (!choice) return false
     const { index, promoted } = choice
     const next = this.#pending[index]!
     if (ahead && next.retry) return false
@@ -190,20 +234,28 @@ export class RevisionQueue {
       if (next.retry?.kind === 'busy') kind = 'early-busy-check'
     }
     this.#covered += 1
-    const waitedMs = next.retry?.kind === 'capacity' ? next.retry.waitedMs : 0
-    next.admit({ kind, window: this.#window, depth: this.#covered, waitedMs })
-    this.#endWait(next.retry)
+    const probe = next.retry?.kind === 'capacity' ? next.retry : undefined
+    if (probe) this.#probes.add(probe)
+    next.admit({ kind, window: this.#window, depth: this.#covered, probe })
     return true
   }
 
   async #open(fileId: Uint8Array, permit: OpenPermit): Promise<OpenedRevision> {
-    const { signal, reader } = this.#options
+    const { signal } = this.#lifetime
+    if (permit.probe) this.capacity.recordProbe()
     signal.throwIfAborted()
     this.#opening += 1
     this.stats.peakOpening = Math.max(this.stats.peakOpening, this.#opening)
     if (permit.kind === 'lookahead') this.stats.lookaheadOpens += 1
-    try { return await reader.open(fileId, signal) }
-    finally { this.#opening -= 1 }
+    try { return await this.#reader.open(fileId, signal) }
+    finally {
+      this.#opening -= 1
+      if (permit.probe) {
+        // A background tab may deliver the response before an overdue timer.
+        this.#expireIfDue(permit.probe, performance.now())
+        this.#probes.delete(permit.probe)
+      }
+    }
   }
 
   #retryFor(error: unknown, permit: OpenPermit): Retry {
@@ -214,8 +266,7 @@ export class RevisionQueue {
       this.#reduceWindow(permit, now, delay)
       if (permit.kind === 'lookahead') this.stats.capacityDeferrals += 1
       else this.stats.demandRefusals += 1
-      if (permit.waitedMs >= MAX_CAPACITY_WAIT_MS) throw error
-      return { kind: 'capacity', error, retryAt, waitedMs: permit.waitedMs }
+      return { kind: 'capacity', error, retryAt }
     }
 
     // Advancing a busy check past queued siblings can catch the same lock.
@@ -261,34 +312,5 @@ export class RevisionQueue {
     this.#window = { limit: next, probeAfter: 0, backoffMs }
     if (next > this.#writers) this.stats.lookaheadIncreases += 1
     this.#dispatch()
-  }
-
-  #startWait(pending: PendingOpen, now: number): void {
-    const { retry } = pending
-    if (retry?.kind !== 'capacity' || retry.wait || retry.retryAt <= now) return
-    // The request remains visible even if a window probe or writer release
-    // runs before the timer at the same deadline. It holds no permit.
-    const remaining = Math.ceil(retry.retryAt - now)
-    const delay = Math.min(remaining, MAX_CAPACITY_WAIT_MS - retry.waitedMs)
-    const exceedsBudget = delay < remaining
-    retry.waitedMs += delay
-    const timer = setTimeout(() => {
-      if (retry.wait?.timer !== timer) return
-      if (exceedsBudget) {
-        this.#pending.splice(this.#pending.indexOf(pending), 1)
-        pending.cancel(retry.error)
-      }
-      this.#endWait(retry)
-      this.#dispatch()
-    }, delay)
-    retry.wait = { timer, exceedsBudget }
-    this.#options.onCapacityWait?.(1, delay, 1)
-  }
-
-  #endWait(retry: Retry | undefined): void {
-    if (retry?.kind !== 'capacity' || !retry.wait) return
-    clearTimeout(retry.wait.timer)
-    delete retry.wait
-    this.#options.onCapacityWait?.(-1, 0, 0)
   }
 }

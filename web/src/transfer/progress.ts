@@ -1,3 +1,5 @@
+import type { SenderCapacityWait } from './sender-capacity'
+
 export interface TransferProgress {
   readonly discovery: 'open' | 'complete' | 'failed'
   readonly discoveredFiles: number
@@ -60,18 +62,17 @@ export class TransferProgressTracker {
   #failedDirectories = 0
   #sourceOmittedEntries = 0n
   #contentLanes = 0
-  #capacityWaitingFiles = 0
-  #capacityAccumulatedWaitMilliseconds = 0
-  #capacityWaitAttempts = 0
-  #capacityWaitVisible = false
+  readonly #capacity: SenderCapacityWait
   #bandwidthWaitVisible = false
 
   constructor(
     jobId: string,
     onChange: (progress: TransferProgress) => void,
+    capacity: SenderCapacityWait,
     outputSessionId?: string,
   ) {
     this.#jobId = jobId
+    this.#capacity = capacity
     this.#outputSessionId = outputSessionId
     this.#onChange = onChange
   }
@@ -145,11 +146,7 @@ export class TransferProgressTracker {
     this.#emit()
   }
 
-  observeCapacityWait(deltaWaiting: number, addedWaitMs: number, addedAttempt: number): void {
-    this.#capacityWaitingFiles = Math.max(0, this.#capacityWaitingFiles + deltaWaiting)
-    this.#capacityAccumulatedWaitMilliseconds += addedWaitMs
-    this.#capacityWaitAttempts += addedAttempt
-    this.#capacityWaitVisible = this.#capacityWaitingFiles > 0
+  observeCapacityChange(): void {
     this.#emit()
   }
 
@@ -168,10 +165,7 @@ export class TransferProgressTracker {
       failedDirectories: this.#failedDirectories,
       sourceOmittedEntries: this.#sourceOmittedEntries,
       contentLanes: this.#contentLanes,
-      capacityWaitingFiles: this.#capacityWaitingFiles,
-      capacityAccumulatedWaitMilliseconds: this.#capacityAccumulatedWaitMilliseconds,
-      capacityWaitAttempts: this.#capacityWaitAttempts,
-      capacityWaitVisible: this.#capacityWaitVisible,
+      ...this.#capacity.progress,
       bandwidthWaitVisible: this.#bandwidthWaitVisible,
       transferJobId: this.#jobId,
       ...(this.#outputSessionId === undefined ? {} : { outputSessionId: this.#outputSessionId }),

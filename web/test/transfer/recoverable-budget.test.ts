@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SelectionPolicy } from '../../src/catalog/selection'
 import { REVISION_CODE_INVALID_LEASE, REVISION_CODE_LEASE_EXPIRED, REVISION_CODE_QUOTA } from '../../src/content/flow'
 import { byteRange, type ByteRange } from '../../src/content/geometry'
@@ -258,8 +258,9 @@ describe('TransferJob sender capacity', () => {
         write.resolve()
         await vi.advanceTimersByTimeAsync(0)
         expect(job.progress()).toMatchObject({
-          capacityWaitingFiles: 1, capacityWaitVisible: true, capacityAccumulatedWaitMilliseconds: 29_000,
+          capacityWaitingFiles: 1, capacityWaitVisible: true, capacityAccumulatedWaitMilliseconds: 0,
         })
+        await vi.advanceTimersByTimeAsync(750)
       }
       expect(open).toHaveBeenCalledTimes(2)
       job.stop()
@@ -268,6 +269,8 @@ describe('TransferJob sender capacity', () => {
         ? { status: 'partial', partialReason: 'stopped', completedFiles: 1n, failedFiles: 0n }
         : { status: 'stopped', completedFiles: 0n, failedFiles: 0n })
       expect(job.progress().capacityWaitingFiles).toBe(0)
+      expect(job.progress().capacityAccumulatedWaitMilliseconds).toBe(stage === 'backoff' ? 750 : 0)
+      expect(vi.getTimerCount()).toBe(0)
       expect(open).toHaveBeenCalledTimes(2)
     } finally {
       write.resolve()
@@ -312,7 +315,8 @@ describe('TransferJob sender capacity', () => {
       expect(result.failedFiles).toBe(0n)
       expect(result.sourceRevisionFailures).toBeUndefined()
       expect(result.contentWarning).toBeUndefined()
-      expect(busyAttempts).toBe(3)
+      // At the exact deadline no time remains for another round trip.
+      expect(busyAttempts).toBe(2)
     } finally {
       vi.useRealTimers()
     }
@@ -346,6 +350,191 @@ describe('TransferJob sender capacity', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+describe('task-wide sender capacity stalls', () => {
+  const capabilities = { maxConcurrentFiles: 4, resumable: true, partialOutput: true }
+  const files = [10, 11, 12, 13].map(seed => ({ seed, name: String(seed), bytes: new Uint8Array(16) }))
+  beforeEach(() => { vi.useFakeTimers({ now: 0 }) })
+  afterEach(() => { vi.useRealTimers() })
+
+  it('starts a full budget only after the last productive writer commits', async () => {
+    const source = makeShareFixture(files)
+    const transitions: number[] = []
+    const job = new TransferJob({
+      ...source, selection,
+      revisions: { open: async (id, signal) => {
+        if (id[0] === 13) throw capacityBusyError(250)
+        return source.revisions.open(id, signal)
+      } },
+      onProgress: progress => {
+        if (progress.capacityWaitVisible && transitions.length === 0) transitions.push(Date.now())
+      },
+      output: {
+        sessionId: 'productive', capabilities,
+        openFile: async () => outputFile({ writeAt: () => delay(15_000), commit: () => delay(10_000) }),
+      },
+    })
+    const run = job.run()
+    await vi.advanceTimersByTimeAsync(65_000)
+    expect(job.progress()).toMatchObject({
+      writtenBytes: 48n, completedFiles: 0, capacityWaitVisible: false, capacityAccumulatedWaitMilliseconds: 0,
+    })
+    await vi.advanceTimersByTimeAsync(64_999)
+    expect(transitions).toEqual([70_000])
+    expect(job.progress()).toMatchObject({
+      completedFiles: 3, capacityWaitVisible: true, capacityWaitingFiles: 1, capacityAccumulatedWaitMilliseconds: 59_999,
+    })
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await run).toMatchObject({ status: 'paused', completedFiles: 3n, failedFiles: 0n })
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('shares one deadline and one backed-off probe across parallel refusals, including response latency', async () => {
+    const open = vi.fn(async () => { await delay(10); throw capacityBusyError(250) })
+    const drained = vi.fn()
+    const visibility: boolean[] = []
+    const job = new TransferJob({
+      ...makeShareFixture(files), selection, revisions: { open }, onPipelineDrained: drained,
+      onProgress: p => {
+        if (visibility.at(-1) !== p.capacityWaitVisible) visibility.push(p.capacityWaitVisible)
+      },
+      output: { sessionId: 'saturated', capabilities, openFile: async () => outputFile({}) },
+    })
+    const run = job.run()
+    await vi.advanceTimersByTimeAsync(265)
+    expect(open).toHaveBeenCalledTimes(5)
+    expect(job.progress()).toMatchObject({
+      capacityWaitVisible: true, capacityWaitingFiles: 4, capacityWaitAttempts: 1, capacityAccumulatedWaitMilliseconds: 255,
+    })
+    await vi.advanceTimersByTimeAsync(60_009 - Date.now())
+    expect(job.progress().capacityAccumulatedWaitMilliseconds).toBe(59_999)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await run).toMatchObject({ status: 'paused', pauseReason: 'interrupted', failedFiles: 0n })
+    expect(visibility).toEqual([false, true, false])
+    expect(open.mock.calls.length).toBeLessThan(40)
+    expect(drained).toHaveBeenCalledWith(job.transferJobId, expect.objectContaining({
+      capacityAccumulatedWaitMilliseconds: 60_000, capacityTimeouts: 1, capacityWaitAttempts: open.mock.calls.length - 4,
+    }))
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('recovers ordinary writer concurrency on the first successful shared probe', async () => {
+    const source = makeShareFixture(files)
+    const recoveredAt = 4_000
+    const writing = gate()
+    const job = new TransferJob({
+      ...source, selection,
+      revisions: { open: async (id, signal) => {
+        if (Date.now() < recoveredAt) throw capacityBusyError(250)
+        return source.revisions.open(id, signal)
+      } },
+      output: { sessionId: 'recovery', capabilities, openFile: async () => outputFile({ writeAt: () => writing.promise }) },
+    })
+    const run = job.run()
+    await vi.advanceTimersByTimeAsync(recoveredAt + 2_000)
+    expect(source.readRanges).toHaveLength(4)
+    expect(job.progress()).toMatchObject({ capacityWaitVisible: false, capacityWaitingFiles: 0 })
+    writing.resolve()
+    expect(await run).toMatchObject({ status: 'completed', completedFiles: 4n })
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it.each(['pause', 'stop'] as const)('honors %s during a shared probe and clears its deadline', async action => {
+    let inFlight: AbortSignal | undefined
+    const job = new TransferJob({
+      ...makeShareFixture(files), selection,
+      revisions: { open: async (_id, signal) => {
+        if (!signal || Date.now() === 0) throw capacityBusyError(250)
+        inFlight = signal
+        return new Promise<never>((_, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })
+      } },
+      output: { sessionId: 'cancel-probe', capabilities, openFile: async () => outputFile({}) },
+    })
+    const run = job.run()
+    await vi.advanceTimersByTimeAsync(500)
+    expect(inFlight?.aborted).toBe(false)
+    job[action]()
+    expect(await run).toMatchObject(action === 'pause'
+      ? { status: 'paused', pauseReason: 'user', failedFiles: 0n }
+      : { status: 'stopped', failedFiles: 0n })
+    expect(inFlight?.aborted).toBe(true)
+    expect(job.progress()).toMatchObject({ capacityWaitVisible: false, capacityAccumulatedWaitMilliseconds: 500 })
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it.each([false, true])('renews a spent budget on a newly written range only (write=%s)', async write => {
+    const source = makeShareFixture(files.slice(0, 1))
+    let attempts = 0
+    const job = new TransferJob({
+      ...source, selection,
+      revisions: { open: async (id, signal) => {
+        if (++attempts !== 2) throw capacityBusyError(30_000)
+        return source.revisions.open(id, signal)
+      } },
+      broker: { readRange: async function* () {
+        // A valid lease moves the bottleneck to the read, even if it eventually expires.
+        await delay(65_000)
+        if (write) yield { offset: 0n, data: new Uint8Array(4) }
+        throw new RevisionLeaseExpiredError()
+      } },
+      output: { sessionId: 'reopen', capabilities, openFile: async () => outputFile({}) },
+    })
+    const run = job.run()
+    await vi.advanceTimersByTimeAsync(94_999)
+    expect(job.progress()).toMatchObject({ capacityWaitVisible: false, capacityAccumulatedWaitMilliseconds: 30_000 })
+    await vi.runAllTimersAsync()
+    expect(await run).toMatchObject({ status: 'paused', failedFiles: 0n })
+    expect(Date.now()).toBe(write ? 155_000 : 125_000)
+    expect(job.progress().capacityAccumulatedWaitMilliseconds).toBe(write ? 90_000 : 60_000)
+  })
+
+  it('renews the budget after committing an empty file', async () => {
+    const source = makeShareFixture(files.slice(0, 2).map(file => ({ ...file, bytes: new Uint8Array() })))
+    const job = new TransferJob({
+      ...source, selection,
+      revisions: { open: async (id, signal) => {
+        if (Date.now() === 0 || id[0] === 11) throw capacityBusyError(30_000)
+        return source.revisions.open(id, signal)
+      } },
+      output: { sessionId: 'empty', capabilities, openFile: async () => outputFile({}) },
+    })
+    const run = job.run()
+    await vi.runAllTimersAsync()
+    expect(await run).toMatchObject({ status: 'paused', completedFiles: 1n, completedBytes: 0n })
+    expect(Date.now()).toBe(90_000)
+  })
+
+  it.each([999, 1_001])('settles Portable once when a probe crosses the deadline (response=%d ms)', async response => {
+    const source = makeShareFixture(files.slice(0, 2))
+    const release = vi.fn(async () => undefined)
+    const job = new TransferJob({
+      ...source, selection,
+      revisions: { open: async (id, signal) => {
+        if (id[0] === 10) return source.revisions.open(id, signal)
+        if (Date.now() === 0) throw capacityBusyError(30_000)
+        if (Date.now() < 59_000) throw capacityBusyError(29_000)
+        // A late successful response still owns a lease, even after cancellation.
+        await delay(response)
+        return { ...await source.revisions.open(id), release }
+      } },
+      output: {
+        sessionId: 'portable', capabilities: { maxConcurrentFiles: 1, resumable: false, partialOutput: false },
+        openFile: async () => outputFile({}),
+      },
+    })
+    const run = job.run()
+    await vi.runAllTimersAsync()
+    const result = await run
+    expect(result).toMatchObject(response < 1_000
+      ? { status: 'completed', completedFiles: 2n }
+      : { status: 'failed', completedFiles: 1n, failedFiles: 1n, error: expect.any(RevisionCapacityBusyError) })
+    expect(job.progress().capacityAccumulatedWaitMilliseconds).toBe(Math.min(59_000 + response, 60_000))
+    expect(release).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(0)
   })
 })
 

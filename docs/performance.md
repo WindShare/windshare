@@ -212,8 +212,11 @@ timeouts precede new opens. Prepared files keep writing. If a check overtakes qu
 files and still finds a lock, it yields to them before one final check.
 Start one file ahead and grow on successful probes. A capacity refusal suspends
 prefetch, including during commit. Only refusals at writer demand reduce ordinary
-parallelism. Repeated pressure spaces out probes without extending file retries.
-The `file_pipeline` trace reports concurrency, waits and recovery.
+parallelism. When all remaining work needs sender capacity, retries share one
+backed-off probe and a 60-second budget including probe latency. A usable lease
+suspends the clock. New bytes or a file commit reset the budget. On timeout,
+resumable downloads pause and Portable fails. The `file_pipeline` trace reports
+concurrency, capacity wait time, probes and timeouts.
 Direct folder saving uses per-task Web Locks and IndexedDB checkpoints.
 Compare runs across the same completion boundary: handing a
 ZIP or browser-workspace file to the browser download manager is not equivalent to a folder
