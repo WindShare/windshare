@@ -103,7 +103,6 @@ func (r *resource) endFailedTerm(budget *mappingRecovery, event Event) Event {
 	}
 	r.term = nil
 	r.creation.reset()
-	r.refreshPending = false
 	return event
 }
 

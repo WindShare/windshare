@@ -17,7 +17,6 @@ type resource struct {
 	creation       creationPlan
 	recovery       map[netip.Addr]*mappingRecovery
 	graceUntil     time.Time
-	refreshPending bool
 	restarts       map[string]restartWindow
 	term           *leaseTerm
 	operationUntil time.Time
@@ -69,8 +68,8 @@ func New(config Config) *Authority {
 	}
 }
 
-// SetGateways publishes the shared discovery snapshot for new resources.
-// Surviving resources retain their immutable creation plans and lease owners.
+// Surviving sockets keep their admitted routes and progress. Resolve their
+// discovery clients lazily, after any in-flight write has been accounted for.
 func (a *Authority) SetGateways(generation uint64, gateways []Gateway) {
 	candidates := gatewayCandidates(gateways)
 	a.mu.Lock()
@@ -80,6 +79,11 @@ func (a *Authority) SetGateways(generation uint64, gateways []Gateway) {
 	}
 	a.catalogGeneration = generation
 	a.gateways = candidates
+	for _, r := range a.resources {
+		if r.term == nil && r.creation.hasDiscovery() {
+			r.creation.refreshPending = true
+		}
+	}
 }
 
 func (a *Authority) Changes() <-chan struct{}        { return a.changes }
@@ -416,7 +420,7 @@ func (a *Authority) runGatewayWindow(ctx context.Context, key resourceKey, r *re
 			}
 		}
 
-		refreshing := r.refreshPending
+		refreshing := r.creation.refreshPending
 		event := a.finishWithoutLease(key, r, result, now)
 		lost := result.previous != nil && r.term == nil
 		target, excluded = a.nextAfterFailure(key, r, result, now)
@@ -433,8 +437,8 @@ func (a *Authority) runGatewayWindow(ctx context.Context, key resourceKey, r *re
 			if target.gateway == nil {
 				return stepDone
 			}
-			// A refresh rewinds the plan. Recovery and uncertain writes require
-			// a fresh admission pass, even when the failure was immediate.
+			// A new probe window needs fresh admission even when the prior
+			// failure was immediate.
 			if refreshing || result.previous != nil || result.constrainsCreation() || result.interrupted {
 				return stepYieldFallback
 			}
@@ -466,7 +470,7 @@ func (a *Authority) tryGateway(operation context.Context, r *resource, target cr
 	result := gatewayResult{gateway: gateway, previous: r.term, issued: a.config.Now()}
 	// If dispatch misses the deadline, only the untried suffix expires.
 	// Groups already deferred by an earlier write keep their recovery slot.
-	result.batch.deferred = target.deferred
+	result.batch.deferred = target.groups
 	switch {
 	case operation.Err() != nil:
 		result.LeaseResult = Failed(operation.Err())
@@ -537,7 +541,7 @@ func (r *resource) install(term *leaseTerm) {
 	}
 	r.term = term
 	r.cancel = nil
-	r.refreshPending = false
+	r.creation.refreshPending = false
 }
 
 func (term *leaseTerm) fact(key resourceKey) Fact {

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"net/netip"
 	"slices"
 	"sync"
 
@@ -210,6 +211,10 @@ type discoveredToken struct {
 }
 
 var _ r.Selector = (*discoveredPCP)(nil)
+
+// The default route identifies the discovery source. A provisioned
+// responder can be a different server and owns its own MAP token.
+func (p *discoveredPCP) DiscoveryRouter() netip.Addr { return p.fallback.Server.Addr() }
 
 func (p *discoveredPCP) Applicable(request r.Request) bool {
 	return p.fallback.Applicable(request)

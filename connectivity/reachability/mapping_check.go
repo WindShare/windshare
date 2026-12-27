@@ -1,7 +1,6 @@
 package reachability
 
 import (
-	"slices"
 	"time"
 )
 
@@ -158,10 +157,6 @@ func (a *Authority) finishMappingCheck(key resourceKey, r *resource, check mappi
 	a.mu.Lock()
 	r.cancel = nil
 	r.restarts = nil
-	if r.refreshPending {
-		r.creation.reset()
-		r.refreshPending = false
-	}
 	event := Event{Kind: "lease-mapping-present", Endpoint: check.target.endpoint, Scope: check.target.scope, GatewayID: check.router.addr.String(), ExternalPort: check.target.ExternalPort, Error: err}
 	switch {
 	case err != nil:
@@ -171,17 +166,22 @@ func (a *Authority) finishMappingCheck(key resourceKey, r *resource, check mappi
 		delete(a.holds[check.router], check.target)
 		if gateway != nil && check.purpose == checkOwnMapping {
 			for other, waiting := range a.resources {
-				if check.router.onRoute(other) && check.target.affects(other) && waiting.term == nil && slices.Contains(waiting.creation.catalog, gateway) {
-					waiting.creation.pending[gateway.index] = creationTarget{gateway: gateway}
+				if !check.router.onRoute(other) || !check.target.affects(other) || waiting.term != nil {
+					continue
+				}
+				if slot := waiting.creation.slotFor(gateway); slot != nil {
+					slot.pending = creationTarget{gateway: gateway}
 				}
 			}
 		}
 		event.Kind = "lease-mapping-absent"
 	}
 	now := a.config.Now()
-	next, _ := a.operationDue(key, r, now)
-	pending := next.gateway != nil && !a.closed && a.needed(key, now, false)
+	var next creationTarget
+	if !a.closed && a.needed(key, now, false) {
+		next, _ = a.operationDue(key, r, now)
+	}
 	a.mu.Unlock()
 	a.emit(event)
-	return pending
+	return next.gateway != nil
 }

@@ -59,14 +59,14 @@ func (a *Authority) HasApplicableGateway(endpoint Endpoint) bool {
 
 // Keep candidate identities stable across resources. A vacancy check can
 // reopen the same gateway for multiple listeners on the route.
-func planGateways(gateways []gatewayCandidate, req Request) []*gatewayCandidate {
-	var order []*gatewayCandidate
+func planGateways(gateways []gatewayCandidate, req Request) []creationSlot {
+	var order []creationSlot
 	for i := range gateways {
 		candidate := &gateways[i]
 		if !candidate.applicable(req) {
 			continue
 		}
-		order = append(order, candidate)
+		order = append(order, creationSlot{candidate: candidate})
 	}
 	return order
 }
