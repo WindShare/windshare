@@ -105,9 +105,9 @@ func TestPCPAddressBudgetsPreserveServerIdentity(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// The first server has a silent address and a second address that
 		// rejects the request. The remaining time belongs to the next server.
-		d, gateways := dualStackGateways(t, DHCPOptions{V4: []byte{8, 192, 168, 1, 1, 192, 168, 1, 2, 4, 192, 168, 1, 3}})
+		_, gateways := dualStackGateways(t, DHCPOptions{V4: []byte{8, 192, 168, 1, 1, 192, 168, 1, 2, 4, 192, 168, 1, 3}})
 		p := gateways[0].(*discoveredPCP)
-		d.lookup(p.key, p.address)
+		p.DiscoverRouters(r.DefaultRouterFallback)
 		synctest.Wait()
 		var issued byte
 		p.fallback.Nonce = func(b []byte) (int, error) {

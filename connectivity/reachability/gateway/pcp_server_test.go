@@ -26,9 +26,9 @@ func provisionedPCP(t *testing.T, counts ...byte) *discoveredPCP {
 			options.V4 = append(options.V4, 192, 168, 1, host)
 		}
 	}
-	d, gateways := dualStackGateways(t, options)
+	_, gateways := dualStackGateways(t, options)
 	p := gateways[0].(*discoveredPCP)
-	d.lookup(p.key, p.address)
+	p.DiscoverRouters(r.DefaultRouterFallback)
 	synctest.Wait()
 	return p
 }

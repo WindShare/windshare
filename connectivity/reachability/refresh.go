@@ -22,11 +22,26 @@ func (e Endpoint) GatewayNetwork() GatewayNetwork {
 	return NewGatewayNetwork(e.Generation, e.Egress, e.Local.Addr())
 }
 
-// CreationGroups on a discovery gateway must return a cache snapshot without
-// waiting for I/O. The authority admits those exact groups under its lock.
+// RouterSource distinguishes a speculative default from a server explicitly
+// provisioned for this network, even when both have the same address.
+type RouterSource uint8
+
+const (
+	DefaultRouterFallback RouterSource = iota
+	ProvisionedRouters
+)
+
+type RouterOffer struct {
+	Source RouterSource
+	Groups []RouterGroup
+}
+
+// DiscoverRouters returns an immutable snapshot without waiting for I/O.
+// If the requested source is unavailable, subscribe to its completion.
 type discoveryGateway interface {
 	multiRouterGateway
 	DiscoveryRouter() netip.Addr
+	DiscoverRouters(required RouterSource) RouterOffer
 }
 
 func (p *creationPlan) hasDiscovery() bool {
@@ -62,41 +77,78 @@ func (slot *creationSlot) refresh(gateways []gatewayCandidate, req Request, rout
 		if !ok || source.DiscoveryRouter() != router || !candidate.applicable(req) {
 			continue
 		}
-		groups, err := source.CreationGroups(req)
-		if err == nil && len(groups) != 0 {
+		// Fresh requests may probe immediately. A retained request needs
+		// explicit evidence before replacing a provisioned server set.
+		offer := source.DiscoverRouters(slot.discovery.current.Source)
+		if len(offer.Groups) != 0 {
 			slot.candidate = candidate
-			slot.admitGroups(router, groups)
+			slot.admitGroups(offer)
 		}
 		return
 	}
 }
 
-func (slot *creationSlot) admitGroups(router netip.Addr, groups []RouterGroup) {
-	if slices.EqualFunc(slot.offered, groups, slices.Equal[RouterGroup]) {
+// A plan reset starts a fresh creation cycle. Catalog replacement alone
+// must not give a returning server another window in the current cycle.
+type discoveryProgress struct {
+	current RouterOffer
+	spent   []RouterGroup
+}
+
+func (group RouterGroup) covers(other RouterGroup) bool {
+	for _, addr := range other {
+		if !slices.Contains(group, addr) {
+			return false
+		}
+	}
+	return true
+}
+
+func containsGroup(groups []RouterGroup, group RouterGroup) bool {
+	// Preference order can change without creating an independent server.
+	return slices.ContainsFunc(groups, func(other RouterGroup) bool {
+		return group.covers(other) && other.covers(group)
+	})
+}
+
+func (slot *creationSlot) admitGroups(offer RouterOffer) {
+	progress := &slot.discovery
+	if slices.EqualFunc(progress.current.Groups, offer.Groups, slices.Equal[RouterGroup]) {
+		progress.current = offer
 		if len(slot.pending.groups) != 0 {
 			slot.pending.gateway = slot.candidate
 		}
 		return
 	}
-	// A cold cache temporarily advertises the default router. Keep the
-	// previous result for comparison when discovery completes.
-	if len(slot.offered) != 0 && len(groups) == 1 && slices.Equal(groups[0], RouterGroup{router}) {
-		return
-	}
-	remaining := groups
-	if len(slot.offered) != 0 {
-		// A new independent server does not buy a second attempt on a
-		// consumed group. Preserve aliases together for write exclusions.
-		remaining = slices.DeleteFunc(slices.Clone(groups), func(group RouterGroup) bool {
-			same := func(other RouterGroup) bool { return slices.Equal(group, other) }
-			return slices.ContainsFunc(slot.offered, same) && !slices.ContainsFunc(slot.pending.groups, same)
-		})
-	}
-	slot.offered = groups
+	remaining := progress.replace(offer, slot.pending.groups)
 	slot.pending = creationTarget{}
 	if len(remaining) != 0 {
 		slot.pending = creationTarget{gateway: slot.candidate, groups: remaining}
 	}
+}
+
+func (p *discoveryProgress) replace(offer RouterOffer, deferred []RouterGroup) []RouterGroup {
+	// Only groups that left the pending set consumed their probe window.
+	// A hold can defer an entire server, including all of its aliases.
+	for _, group := range p.current.Groups {
+		if !containsGroup(deferred, group) && !containsGroup(p.spent, group) {
+			p.spent = append(p.spent, group)
+		}
+	}
+	p.current = offer
+	remaining := offer.Groups
+	if len(p.spent) != 0 {
+		remaining = slices.DeleteFunc(slices.Clone(remaining), func(group RouterGroup) bool {
+			return containsGroup(p.spent, group)
+		})
+	}
+	// A retained socket can see arbitrarily many catalogs. Bound its history
+	// like other gateway records without evicting spent probes to make room.
+	if room := DefaultCapacity - len(p.spent); len(remaining) > room {
+		remaining = remaining[:room]
+		p.current.Groups = remaining
+	}
+	return remaining
 }
 
 // RefreshUnavailable consumes a discovery-catalog change, not a retry timer.

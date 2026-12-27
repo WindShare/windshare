@@ -2,9 +2,55 @@ package reachability
 
 import (
 	"context"
+	"net/netip"
+	"slices"
 	"testing"
 	"time"
 )
+
+func TestDiscoveryProgressKeepsDeferredGroupsAcrossCatalogChanges(t *testing.T) {
+	first := netip.MustParseAddr("192.168.1.1")
+	alias := first.Next()
+	deferred := RouterGroup{alias.Next()}
+	initial := RouterOffer{Source: ProvisionedRouters, Groups: []RouterGroup{{first, alias}, deferred}}
+	var progress discoveryProgress
+	progress.replace(initial, nil)
+	progress.replace(RouterOffer{Source: ProvisionedRouters, Groups: []RouterGroup{{alias.Next().Next()}}}, []RouterGroup{deferred})
+	returning := RouterOffer{Source: ProvisionedRouters, Groups: []RouterGroup{deferred, {alias, first}}}
+	got := progress.replace(returning, nil)
+	if len(got) != 1 || !slices.Equal(got[0], deferred) {
+		t.Fatal("replayed aliases or consumed an untried server", got)
+	}
+}
+
+func TestDiscoveryHistoryBoundAndReset(t *testing.T) {
+	gateway := &gatewayCandidate{Gateway: &fakeGateway{}}
+	plan := creationPlan{slots: []creationSlot{{candidate: gateway}}}
+	slot := &plan.slots[0]
+	first := netip.MustParseAddr("192.168.1.1")
+	offer := func(ip netip.Addr) RouterOffer {
+		return RouterOffer{Source: ProvisionedRouters, Groups: []RouterGroup{{ip}}}
+	}
+	ip := first
+	for range DefaultCapacity {
+		slot.admitGroups(offer(ip))
+		if slot.pending.gateway == nil {
+			t.Fatal("unused probe budget", ip)
+		}
+		plan.advance(gateway, nil)
+		ip = ip.Next()
+	}
+	slot.admitGroups(offer(ip))
+	slot.admitGroups(offer(first))
+	if slot.pending.gateway != nil || len(slot.discovery.spent) != DefaultCapacity {
+		t.Fatal("catalog churn exhausted history and reopened probes")
+	}
+	plan.reset()
+	slot.admitGroups(offer(first))
+	if !slices.Equal(slot.pending.groups[0], RouterGroup{first}) {
+		t.Fatal("fresh creation cycle inherited spent probes")
+	}
+}
 
 func TestGatewayCatalogOutlivesIndividualSocketGenerations(t *testing.T) {
 	now := time.Unix(1000, 0)

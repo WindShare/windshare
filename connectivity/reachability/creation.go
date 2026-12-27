@@ -70,7 +70,7 @@ type creationTarget struct {
 type creationSlot struct {
 	candidate *gatewayCandidate
 	pending   creationTarget
-	offered   []RouterGroup
+	discovery discoveryProgress
 }
 
 type creationPlan struct {
@@ -89,7 +89,7 @@ func (p *creationPlan) reset() {
 	p.refreshPending = p.hasDiscovery()
 	for i := range p.slots {
 		slot := &p.slots[i]
-		slot.offered = nil
+		slot.discovery = discoveryProgress{}
 		slot.pending = creationTarget{gateway: slot.candidate}
 	}
 }

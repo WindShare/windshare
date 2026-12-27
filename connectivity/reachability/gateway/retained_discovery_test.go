@@ -92,6 +92,97 @@ func provisionedDHCP(context.Context, networkstate.Address) (DHCPOptions, error)
 	return DHCPOptions{V4: []byte{4, 192, 168, 1, 9}}, nil
 }
 
+func (f *retainedDiscovery) warmCatalog() {
+	f.t.Helper()
+	// Another listener on the same interface may have finished discovery.
+	p := f.discovery.Gateways(f.snapshot, nil)[0].(*discoveredPCP)
+	p.DiscoverRouters(r.DefaultRouterFallback)
+	synctest.Wait()
+}
+
+func TestRetainedDemandAcceptsProvisionedDefaultRouter(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		warm bool
+	}{
+		{"discovery completes after refresh", false},
+		{"discovery completes before refresh", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var lookups int
+				var probes []netip.AddrPort
+				f := newRetainedDiscovery(t, func(ctx context.Context, address networkstate.Address) (DHCPOptions, error) {
+					lookups++
+					if lookups == 1 {
+						return provisionedDHCP(ctx, address)
+					}
+					return DHCPOptions{V4: []byte{4, 192, 168, 1, 1}}, nil
+				}, func(_ context.Context, _ netip.Addr, dst netip.AddrPort, body []byte) ([]byte, error) {
+					probes = append(probes, dst)
+					if dst == provisionedServer(1) {
+						return pcpResponse(body), nil
+					}
+					return nil, r.ErrUnavailable
+				})
+				f.publish()
+				f.warmCatalog()
+				f.refresh()
+				f.admit("download", request().Endpoint)
+				time.Sleep(r.DefaultHeadStart)
+				f.reconcile()
+				f.publish()
+				if tc.warm {
+					f.warmCatalog()
+				}
+				f.reconcile()
+				if !tc.warm {
+					if !slices.Equal(probes, []netip.AddrPort{provisionedServer(9)}) {
+						t.Fatal("cold cache authorized a speculative write", probes)
+					}
+					f.refresh()
+				}
+				want := []netip.AddrPort{provisionedServer(9), provisionedServer(1)}
+				if lookups != 2 || !slices.Equal(probes, want) || len(f.authority.Facts()) != 1 {
+					t.Fatal("missed the newly provisioned router", lookups, probes, f.authority.Facts())
+				}
+			})
+		})
+	}
+}
+
+func TestRetainedDemandDoesNotReplayReturningServers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// The cold first lookup uses .1 before DHCP supplies .9. Later
+		// catalogs can explicitly name either server again in any order.
+		servers := []byte{9, 1, 10, 9, 1}
+		var lookups int
+		var probes []netip.AddrPort
+		f := newRetainedDiscovery(t, func(context.Context, networkstate.Address) (DHCPOptions, error) {
+			host := servers[lookups]
+			lookups++
+			return DHCPOptions{V4: []byte{4, 192, 168, 1, host}}, nil
+		}, func(_ context.Context, _ netip.Addr, dst netip.AddrPort, _ []byte) ([]byte, error) {
+			probes = append(probes, dst)
+			return nil, r.ErrUnavailable
+		})
+		f.publish()
+		f.admit("download", request().Endpoint)
+		time.Sleep(r.DefaultHeadStart)
+		f.reconcile()
+		f.refresh()
+		for range servers[1:] {
+			f.publish()
+			f.reconcile()
+			f.refresh()
+		}
+		want := []netip.AddrPort{provisionedServer(1), provisionedServer(9), provisionedServer(10)}
+		if lookups != len(servers) || !slices.Equal(probes, want) {
+			t.Fatal("catalog replacement renewed a spent probe", lookups, probes)
+		}
+	})
+}
+
 func TestRetainedDemandResumesDiscoveryWithoutReplayingFallback(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var lookups, natCalls int

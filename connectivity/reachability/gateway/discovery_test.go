@@ -36,10 +36,11 @@ func TestPCPDiscoveryGroupsAndPrecedence(t *testing.T) {
 		t.Fatal("mutable config")
 	}
 	catalog, err := (DHCPOptions{V4: []byte{4, 224, 0, 0, 1}}).catalog("7")
-	if err != nil || len(catalog.forRoute(netip.MustParseAddr("192.168.1.1"), "7")) != 1 {
+	fallback := catalog.forRoute(netip.MustParseAddr("192.168.1.1"))
+	if err != nil || fallback.Source != r.DefaultRouterFallback || len(fallback.Groups) != 1 {
 		t.Fatal("discard multicast then fallback", err)
 	}
-	if len(catalog.forRoute(netip.MustParseAddr("127.0.0.1"), "7")) != 0 {
+	if len(catalog.forRoute(netip.MustParseAddr("127.0.0.1")).Groups) != 0 {
 		t.Fatal("accepted loopback router")
 	}
 	for _, bad := range []PCPDiscovery{
@@ -72,12 +73,12 @@ func TestMixedDHCPGroupsKeepTheirBoundaries(t *testing.T) {
 		t.Fatal(err)
 	}
 	clear(options.V6[0])
-	v4 := catalog.forRoute(netip.MustParseAddr("192.168.1.1"), "7")
-	v6 := catalog.forRoute(netip.MustParseAddr("fe80::1%7"), "7")
-	if len(v4) != 2 || !slices.Equal(v4[0].Addresses, []netip.Addr{first, second}) || !slices.Equal(v4[1].Addresses, []netip.Addr{third}) {
+	v4 := catalog.forRoute(netip.MustParseAddr("192.168.1.1"))
+	v6 := catalog.forRoute(netip.MustParseAddr("fe80::1%7"))
+	if v4.Source != r.ProvisionedRouters || len(v4.Groups) != 2 || !slices.Equal(v4.Groups[0], []netip.Addr{first, second}) || !slices.Equal(v4.Groups[1], []netip.Addr{third}) {
 		t.Fatalf("IPv4 groups = %v", v4)
 	}
-	if len(v6) != 1 || !slices.Equal(v6[0].Addresses, []netip.Addr{native}) {
+	if v6.Source != r.ProvisionedRouters || len(v6.Groups) != 1 || !slices.Equal(v6.Groups[0], []netip.Addr{native}) {
 		t.Fatalf("IPv6 groups = %v", v6)
 	}
 }
