@@ -167,6 +167,137 @@ func testLinuxIPv4Pair(index, cost uint32) []syscall.NetlinkMessage {
 	return pair
 }
 
+func testLinuxIPv6Half(index uint32, dst, via string, source netip.Prefix, metric uint32) syscall.NetlinkMessage {
+	attrs := [][]byte{
+		testNetlinkAttrUint32(unix.RTA_OIF, index),
+		testNetlinkAttrUint32(unix.RTA_PRIORITY, metric),
+		testNetlinkAttrBytes(unix.RTA_GATEWAY, netip.MustParseAddr(via).AsSlice()),
+	}
+	if source.IsValid() {
+		attrs = append(attrs, testNetlinkAttrBytes(unix.RTA_SRC, source.Addr().AsSlice()))
+	}
+	msg := testNetlinkSplitRouteMessage(unix.AF_INET6, dst, testRouteOpts{table: unix.RT_TABLE_MAIN}, attrs...)
+	if source.IsValid() {
+		msg.Data[2] = byte(source.Bits())
+	}
+	return msg
+}
+
+// LinuxGatewayCoverage exercises the netlink path before testing the
+// downstream gateway selectors. Only the first IPv6 source matches B and C.
+func LinuxGatewayCoverage(t *testing.T, gateway string, upperIndex uint32, extra ...Address) State {
+	t.Helper()
+	addrs := []Address{address("2001:db8:1::10", 2), address("fe80::10%2", 2)}
+	subnet := netip.MustParsePrefix("2001:db8:1::/64")
+	rows := []syscall.NetlinkMessage{
+		testLinuxIPv6Half(2, "::", gateway, netip.Prefix{}, 10),
+		testLinuxIPv6Half(2, "8000::", gateway, netip.Prefix{}, 10),
+		testLinuxIPv6Half(2, "::", "fe80::b", subnet, 100),
+		testLinuxIPv6Half(upperIndex, "8000::", "fe80::c", subnet, 100),
+	}
+	state, err := linuxNetworkState(t.Context(), rows, map[int]net.Interface{2: {Index: 2}, 3: {Index: 3}},
+		append(addrs, extra...), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+func TestLinuxSplitCoverageKeepsIndependentPolicy(t *testing.T) {
+	lan := address("192.168.1.10", 2)
+	oif := testNetlinkAttrUint32(unix.RTA_OIF, 2)
+	gw := func(ip string) []byte {
+		return testNetlinkAttrBytes(unix.RTA_GATEWAY, netip.MustParseAddr(ip).AsSlice())
+	}
+	main := testRouteOpts{table: unix.RT_TABLE_MAIN}
+	policy := testNetlinkRouteMessageWithOpts(unix.AF_INET, testRouteOpts{table: 100}, oif, gw("192.168.1.1"))
+	rows := []syscall.NetlinkMessage{
+		testNetlinkRouteMessage(unix.AF_INET, oif, gw("192.168.1.1")),
+		policy,
+		testNetlinkSplitRouteMessage(unix.AF_INET, "0.0.0.0", main, oif, gw("192.168.1.2")),
+		testNetlinkSplitRouteMessage(unix.AF_INET, "128.0.0.0", main, oif, gw("192.168.1.3")),
+	}
+	lookup := func(_, _ netip.Addr, protocol byte) (linuxDefaultRoute, error) {
+		if protocol == unix.IPPROTO_UDP {
+			return parseLinuxDefault(policy)
+		}
+		return linuxDefaultRoute{}, nil
+	}
+	for _, tc := range []struct {
+		halves int
+		want   []RouteOrigin
+	}{
+		{1, []RouteOrigin{RouteMain, RoutePolicyUDP}},
+		{2, []RouteOrigin{RoutePolicyUDP}},
+	} {
+		state, err := linuxNetworkState(t.Context(), rows[:2+tc.halves], map[int]net.Interface{2: {Index: 2}}, []Address{lan}, lookup)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, _ := (&Observer{}).Observe(state, time.Now())
+		var got []RouteOrigin
+		for _, route := range snap.Routes() {
+			got = append(got, route.Origin)
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Fatalf("%d halves: origins %v, want %v", tc.halves, got, tc.want)
+		}
+	}
+}
+
+func TestLinuxCoveragePreservesSiblingSourcePrecedence(t *testing.T) {
+	local, other := address("2001:db8:1::10", 2), address("2001:db8:2::10", 2)
+	oif := testNetlinkAttrUint32(unix.RTA_OIF, 2)
+	gw := func(ip string) []byte {
+		return testNetlinkAttrBytes(unix.RTA_GATEWAY, netip.MustParseAddr(ip).AsSlice())
+	}
+	specific := testNetlinkRouteMessage(unix.AF_INET6, oif, gw("fe80::d"), testNetlinkAttrBytes(unix.RTA_SRC, other.IP.AsSlice()))
+	specific.Data[2] = 64
+	subnet := netip.PrefixFrom(local.IP, 64).Masked()
+	rows := []syscall.NetlinkMessage{
+		testNetlinkRouteMessage(unix.AF_INET6, oif, gw("fe80::a")), specific,
+		testLinuxIPv6Half(2, "::", "fe80::b", subnet, 10),
+		testLinuxIPv6Half(2, "8000::", "fe80::c", netip.Prefix{}, 10),
+	}
+	state, err := linuxNetworkState(t.Context(), rows, map[int]net.Interface{2: {Index: 2}}, []Address{local, other}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, _ := (&Observer{}).Observe(state, time.Now())
+	got := snap.Routes()
+	if len(got) != 1 || got[0].Source.Addr() != other.IP || got[0].Gateway != netip.MustParseAddr("fe80::d%2") {
+		t.Fatalf("unrelated split changed the other source's preferred router: %+v", got)
+	}
+}
+
+func TestLinuxPartialOverrideKeepsEqualAndBackupGateways(t *testing.T) {
+	local := address("2001:db8:1::10", 2)
+	subnet := netip.PrefixFrom(local.IP, 64).Masked()
+	rows := []syscall.NetlinkMessage{testLinuxIPv6Half(2, "::", "fe80::d", subnet, 50)}
+	for via, metric := range map[string]uint32{"fe80::a": 10, "fe80::b": 10, "fe80::c": 100} {
+		for _, dst := range []string{"::", "8000::"} {
+			rows = append(rows, testLinuxIPv6Half(2, dst, via, netip.Prefix{}, metric))
+		}
+	}
+	state, err := linuxNetworkState(t.Context(), rows, map[int]net.Interface{2: {Index: 2}}, []Address{local}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, _ := (&Observer{}).Observe(state, time.Now())
+	var gateways, exits []netip.Addr
+	for _, r := range snap.Routes() {
+		gateways = append(gateways, r.Gateway)
+	}
+	for _, e := range snap.State().forwarding() {
+		exits = append(exits, e.hop.gateway)
+	}
+	ip := netip.MustParseAddr
+	if !slices.Equal(gateways, []netip.Addr{ip("fe80::a%2"), ip("fe80::b%2"), ip("fe80::c%2")}) ||
+		!slices.Equal(exits, []netip.Addr{ip("fe80::d%2"), ip("fe80::a%2"), ip("fe80::b%2")}) {
+		t.Fatalf("expected a lower override, tied upper exits and a backup: exits=%v gateways=%v", exits, gateways)
+	}
+}
+
 type LinuxRouteTransition struct {
 	Name          string
 	Before, After State
@@ -213,6 +344,7 @@ func LinuxStableTransitions(t *testing.T) []LinuxRouteTransition {
 	unused := half(3, "::", "")
 	plain, redundant, reordered := ranked(20), ranked(20, testLinuxIPv4Pair(2, 10)[0]), ranked(40)
 	return []LinuxRouteTransition{
+		{"fully covered gateway replaced", LinuxGatewayCoverage(t, "fe80::a", 2), LinuxGatewayCoverage(t, "fe80::d", 2)},
 		{"IPv4 only", plain, ranked(20, unused)},
 		{"unmatched source", state(dual, full), state(dual, full, half(2, "::", "2001:db8:9::"), half(2, "8000::", "2001:db8:9::"))},
 		{"same hop for matched source", state(dual, full), state(dual, full, lower, half(2, "8000::", "2001:db8:1::"))},

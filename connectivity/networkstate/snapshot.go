@@ -37,6 +37,9 @@ type State struct {
 	// Private, immutable once resolved. Consumers narrow their source
 	// list without changing the forwarding evidence shared by snapshots.
 	exits []routeExit
+	// Only raw observations need partial routes. Once normalized, Routes
+	// already contains the effective grants for each usable local source.
+	cover splitCoverage
 }
 
 type Snapshot struct {
@@ -106,7 +109,7 @@ func normalize(state State, now time.Time) State {
 		return a.IP.Compare(b.IP)
 	})
 	result.Addresses = slices.Compact(result.Addresses)
-	result.Routes = normalizeRoutes(state.Routes, result.Addresses)
+	result.Routes = normalizeRoutes(state.Routes, result.Addresses, state.cover)
 	result.exits = state.exits
 	return result
 }

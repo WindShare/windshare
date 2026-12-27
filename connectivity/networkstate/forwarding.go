@@ -25,62 +25,105 @@ type routeExit struct {
 	hop    routeHop
 }
 
-func (m mainTable) exits(addresses []Address) []routeExit {
+type routeSource struct {
+	index int
+	ip    netip.Addr
+}
+
+// A lower metric can choose a forwarding path without disqualifying any
+// backup. Only a stricter prefix on the source's own link can do that.
+type splitCoverage map[routeSource]routeSpecificity
+
+func (c splitCoverage) shadowsAny(r Route, addresses []Address) bool {
+	// Keep an interface-wide route compact unless a usable source actually
+	// loses it. Tentative or expired addresses must not affect normalization.
+	return len(c) != 0 && slices.ContainsFunc(addresses, func(a Address) bool {
+		return r.AppliesTo(a.InterfaceIndex, a.IP) && c[routeSource{a.InterfaceIndex, a.IP}].compare(r.specificity()) > 0
+	})
+}
+
+func (m mainTable) resolve(addresses []Address) ([]routeExit, splitCoverage) {
 	// Most sources have one winner per destination half. Equal-cost
 	// alternatives can grow the slice without a second pass over the table.
 	const halvesPerSource = 2
 	exits := make([]routeExit, 0, halvesPerSource*len(addresses))
+	var cover splitCoverage
 	for _, a := range addresses {
 		// A link-local address can serve router discovery but is never
 		// the source of traffic to a remote destination via a default.
 		if !a.IP.IsGlobalUnicast() {
 			continue
 		}
-		exits = m.appendHalf(exits, a.IP, lowerHalf, m.lower)
-		exits = m.appendHalf(exits, a.IP, upperHalf, m.upper)
+		var lower, upper routeSpecificity
+		exits, lower = m.appendHalf(exits, a, lowerHalf, m.lower)
+		exits, upper = m.appendHalf(exits, a, upperHalf, m.upper)
+		if lower.destinationBits == 0 || upper.destinationBits == 0 {
+			continue
+		}
+		// candidateDefaults handles unrestricted halves once for the whole link.
+		if lower.sourceBits == 0 && upper.sourceBits == 0 {
+			continue
+		}
+		if cover == nil {
+			cover = make(splitCoverage)
+		}
+		// A candidate survives if either half is still applicable. Its
+		// source selector only needs to match the less specific half.
+		cover[routeSource{a.InterfaceIndex, a.IP}] = routeSpecificity{
+			destinationBits: lower.destinationBits,
+			sourceBits:      min(lower.sourceBits, upper.sourceBits),
+		}
 	}
 	slices.SortFunc(exits, func(a, b routeExit) int {
 		return cmp.Or(a.source.Compare(b.source), cmp.Compare(a.half, b.half),
 			cmp.Compare(a.hop.index, b.hop.index), a.hop.gateway.Compare(b.hop.gateway))
 	})
-	return slices.Compact(exits)
+	return slices.Compact(exits), cover
 }
 
-func (m mainTable) appendHalf(out []routeExit, ip netip.Addr, half routeCoverage, specific []Route) []routeExit {
+func (m mainTable) appendHalf(out []routeExit, a Address, half routeCoverage, specific []Route) ([]routeExit, routeSpecificity) {
 	// Destination specificity wins before source specificity or cost.
-	if next := appendWinners(out, ip, half, specific); len(next) != len(out) {
-		return next
+	if len(specific) != 0 {
+		if next, local := appendWinners(out, a, half, specific); len(next) != len(out) {
+			return next, local
+		}
 	}
-	return appendWinners(out, ip, half, m.defaults)
+	return appendWinners(out, a, half, m.defaults)
 }
 
-func appendWinners(out []routeExit, ip netip.Addr, half routeCoverage, routes []Route) []routeExit {
+func appendWinners(out []routeExit, a Address, half routeCoverage, routes []Route) ([]routeExit, routeSpecificity) {
 	start := len(out)
-	var best Route
+	var best, local routeSpecificity
+	var metric uint32
 	for _, r := range routes {
 		// Darwin reports scope, and policy lookups already identify a
 		// source and transport. Neither competes in the metric table.
-		if r.Origin != RouteMain || r.Scope != ScopeUnspecified || !r.matchesSource(ip) {
+		if r.Origin != RouteMain || r.Scope != ScopeUnspecified || !r.matchesSource(a.IP) {
 			continue
 		}
-		order := cmp.Or(r.compareSpecificity(best), cmp.Compare(best.Metric, r.Metric))
+		prefix := r.specificity()
+		if prefix.destinationBits != 0 && r.InterfaceIndex == a.InterfaceIndex && prefix.compare(local) > 0 {
+			local = prefix
+		}
+		order := cmp.Or(prefix.compare(best), cmp.Compare(metric, r.Metric))
 		switch {
 		case len(out) == start || order > 0:
-			best = r
+			best, metric = prefix, r.Metric
 			out = out[:start]
 		case order < 0:
 			continue
 		}
-		out = append(out, routeExit{source: ip, half: half, hop: r.hop()})
+		out = append(out, routeExit{source: a.IP, half: half, hop: r.hop()})
 	}
-	return out
+	return out, local
 }
 
 // Ordinary defaults need no second copy on every poll. Linux resolves
 // selectors before collapsing /1 pairs and binding prefixes to interfaces.
 func (s State) forwarding() []routeExit {
 	if s.exits == nil {
-		return mainTable{defaults: s.Routes}.exits(s.Addresses)
+		exits, _ := mainTable{defaults: s.Routes}.resolve(s.Addresses)
+		return exits
 	}
 	// Host and outbound consumers can independently narrow the source set.
 	inactive := func(e routeExit) bool {

@@ -65,6 +65,68 @@ func TestLinuxDualStackKeepsPhysicalCandidatesAndDiscovery(t *testing.T) {
 	}
 }
 
+func TestLinuxGatewayCoverageBySource(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		upperIndex uint32
+		allowLocal bool
+	}{
+		{"both halves displaced on the same link", 2, false},
+		{"other link does not disqualify a local backup", 3, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			other := netip.MustParseAddr("2001:db8:2::10")
+			state := networkstate.LinuxGatewayCoverage(t, "fe80::a", tc.upperIndex,
+				networkstate.Address{IP: other, InterfaceIndex: 2, Class: networkstate.ClassEthernet})
+			snap, _ := (&networkstate.Observer{}).Observe(state, time.Now())
+			local := state.Addresses[0].IP
+			clients := gateway.Defaults(snap, nil)
+			for ip, allowed := range map[netip.Addr]bool{local: tc.allowLocal, other: true} {
+				req := reachability.Request{Endpoint: reachability.Endpoint{
+					Egress: gateway.EgressID(2), Local: netip.AddrPortFrom(ip, 4000), Protocol: reachability.UDP,
+				}}
+				var got []netip.Addr
+				for _, client := range clients {
+					if pcp, ok := client.(*gateway.PCP); ok && pcp.Applicable(req) {
+						got = append(got, pcp.Server.Addr())
+					}
+				}
+				var want []netip.Addr
+				if allowed {
+					want = []netip.Addr{netip.MustParseAddr("fe80::a%2")}
+				}
+				if !slices.Equal(got, want) {
+					t.Errorf("source %v: eligible PCP routers %v, want %v", ip, got, want)
+				}
+			}
+			plan := hostaddress.PlanFor(snap).SocketPlan()
+			if !slices.Contains(plan.Primary, other) || slices.Contains(plan.Primary, local) != tc.allowLocal ||
+				(!tc.allowLocal && plan.HostOnly != local) {
+				t.Errorf("unexpected uplink or LAN standby: %+v", plan)
+			}
+		})
+	}
+}
+
+func TestLinuxGatewayCoverageFollowsUsableSources(t *testing.T) {
+	other := networkstate.Address{IP: netip.MustParseAddr("2001:db8:2::10"), InterfaceIndex: 2, Class: networkstate.ClassEthernet}
+	state := networkstate.LinuxGatewayCoverage(t, "fe80::a", 2, other)
+	var observer networkstate.Observer
+	state.Addresses[0].Tentative = true
+	before, _ := observer.Observe(state, time.Now())
+	if routes := before.Routes(); len(routes) != 1 || routes[0].Source.IsValid() {
+		t.Fatalf("inactive selector expanded the interface default: %v", routes)
+	}
+	// A link-local address remains available for discovery but cannot
+	// keep the router eligible once its last usable source disappears.
+	state.Addresses[0].Tentative = false
+	state.Addresses[2].Deprecated = true
+	after, _ := observer.Observe(state, time.Now())
+	if clients := gateway.Defaults(after, nil); len(clients) != 0 {
+		t.Fatalf("no source can use the old router: %v", after.Routes())
+	}
+}
+
 type routeSource struct{ state networkstate.State }
 
 func (s *routeSource) Snapshot(context.Context) (networkstate.State, error) { return s.state, nil }

@@ -38,10 +38,18 @@ type Route struct {
 	Gateway        netip.Addr
 	Family         int
 	Metric         uint32
-	// A complementary pair covers the whole family but wins over a /0
-	// by destination specificity, independently of its scope and cost.
+	// A complementary pair retains the specificity of its individual
+	// halves so a literal /0 cannot outrank it by source or cost.
 	destinationBits uint8
 }
+
+type routeLink struct {
+	index int
+	v4    bool
+}
+
+func (r Route) link() routeLink   { return routeLink{r.InterfaceIndex, r.Family == 4} }
+func (a Address) link() routeLink { return routeLink{a.InterfaceIndex, a.IP.Is4()} }
 
 // ComparePreference ranks routes for new candidates. Darwin reports scope
 // instead of cost. Only global pairs outrank ordinary global defaults, and
@@ -65,7 +73,7 @@ func (r Route) matchesSource(ip netip.Addr) bool {
 		((r.Family == 4 && ip.Is4()) || (r.Family == 6 && ip.Is6()))
 }
 
-func normalizeRoutes(routes []Route, addresses []Address) []Route {
+func normalizeRoutes(routes []Route, addresses []Address, cover splitCoverage) []Route {
 	if len(routes) == 0 {
 		return nil
 	}
@@ -91,7 +99,7 @@ func normalizeRoutes(routes []Route, addresses []Address) []Route {
 		route.Gateway = route.Gateway.Unmap()
 		normalized = append(normalized, route)
 	}
-	normalized = bindRouteSources(normalized, addresses)
+	normalized = bindRouteSources(normalized, addresses, cover)
 	if len(normalized) == 0 {
 		return nil
 	}
@@ -107,24 +115,28 @@ func compareRoutes(a, b Route) int {
 	return cmp.Or(a.Gateway.Compare(b.Gateway), a.Source.Compare(b.Source), cmp.Compare(a.destinationBits, b.destinationBits))
 }
 
-// Destination specificity takes precedence over source specificity. A
-// source-specific /0 cannot hide an applicable pair of /1s on the link.
-func (r Route) compareSpecificity(other Route) int {
-	return cmp.Or(cmp.Compare(r.destinationBits, other.destinationBits), cmp.Compare(r.Source.Bits(), other.Source.Bits()))
+type routeSpecificity struct {
+	destinationBits uint8
+	sourceBits      int
+}
+
+func (r Route) specificity() routeSpecificity {
+	return routeSpecificity{r.destinationBits, max(0, r.Source.Bits())}
+}
+
+// A source-specific /0 cannot hide an applicable pair of /1s on the link.
+func (p routeSpecificity) compare(other routeSpecificity) int {
+	return cmp.Or(cmp.Compare(p.destinationBits, other.destinationBits), cmp.Compare(p.sourceBits, other.sourceBits))
 }
 
 // Only prefixes in the same table compete for specificity. Keep policy
 // observations alongside the main default so consumers can distinguish
 // transport-specific evidence from an interface-wide route.
-func bindRouteSources(routes []Route, addresses []Address) []Route {
-	type link struct {
-		index int
-		v4    bool
-	}
-	scoped := make(map[link][]Route)
+func bindRouteSources(routes []Route, addresses []Address, cover splitCoverage) []Route {
+	scoped := make(map[routeLink][]Route)
 	for _, r := range routes {
-		if r.Source.IsValid() {
-			scoped[link{r.InterfaceIndex, r.Family == 4}] = nil
+		if r.Source.IsValid() || cover.shadowsAny(r, addresses) {
+			scoped[r.link()] = nil
 		}
 	}
 	if len(scoped) == 0 {
@@ -132,7 +144,7 @@ func bindRouteSources(routes []Route, addresses []Address) []Route {
 	}
 	bound := routes[:0]
 	for _, r := range routes {
-		k := link{r.InterfaceIndex, r.Family == 4}
+		k := r.link()
 		if _, ok := scoped[k]; ok {
 			scoped[k] = append(scoped[k], r)
 		} else {
@@ -140,15 +152,20 @@ func bindRouteSources(routes []Route, addresses []Address) []Route {
 		}
 	}
 	for _, a := range addresses {
-		group := scoped[link{a.InterfaceIndex, a.IP.Is4()}]
-		var best Route
+		// Link-local addresses can bind discovery sockets, but cannot
+		// supply a source grant for a remote default route.
+		if !a.IP.IsGlobalUnicast() {
+			continue
+		}
+		group := scoped[a.link()]
+		best := cover[routeSource{a.InterfaceIndex, a.IP}]
 		for _, r := range group {
-			if r.Origin == RouteMain && r.AppliesTo(a.InterfaceIndex, a.IP) && r.compareSpecificity(best) > 0 {
-				best = r
+			if r.Origin == RouteMain && r.AppliesTo(a.InterfaceIndex, a.IP) && r.specificity().compare(best) > 0 {
+				best = r.specificity()
 			}
 		}
 		for _, r := range group {
-			if !r.AppliesTo(a.InterfaceIndex, a.IP) || (r.Origin == RouteMain && r.compareSpecificity(best) != 0) {
+			if !r.AppliesTo(a.InterfaceIndex, a.IP) || (r.Origin == RouteMain && r.specificity() != best) {
 				continue
 			}
 			r.Source = netip.PrefixFrom(a.IP, a.IP.BitLen())

@@ -2,10 +2,7 @@
 
 package networkstate
 
-import (
-	"net/netip"
-	"slices"
-)
+import "net/netip"
 
 // Only halves with identical selectors and next hops establish an ICE uplink.
 type linuxSplitKey struct {
@@ -41,15 +38,21 @@ func (t *mainTable) add(route Route, coverage routeCoverage) {
 	}
 }
 
-// A source-specific pair may supersede a default for just some local
-// addresses. Leave those decisions to bindRouteSources.
+// Only complete pairs can add an uplink. Unpaired halves already took
+// part in both forwarding and same-link coverage during resolution.
 func (t mainTable) candidateDefaults() []Route {
 	if len(t.lower) == 0 || len(t.upper) == 0 {
 		return t.defaults
 	}
 	byHop := make(map[linuxSplitKey]linuxSplitMetrics)
+	// Different next hops may displace a /0 for the whole interface
+	// without forming a candidate pair, even before it has an address.
+	unscoped := make(map[routeLink]routeCoverage)
 	record := func(routes []Route, half routeCoverage) {
 		for _, r := range routes {
+			if !r.Source.IsValid() {
+				unscoped[r.link()] |= half
+			}
 			key := linuxSplitKey{r.Family, r.Source, r.hop()}
 			m := byHop[key]
 			m.record(half, r.Metric)
@@ -58,24 +61,18 @@ func (t mainTable) candidateDefaults() []Route {
 	}
 	record(t.lower, lowerHalf)
 	record(t.upper, upperHalf)
-	var pairs []Route
+	var candidates []Route
 	for key, m := range byHop {
 		if m.coverage == splitDefault {
 			// A forwarding tie never erases a link's own cost for fresh ICE allocations.
-			pairs = append(pairs, Route{
+			candidates = append(candidates, Route{
 				Family: key.family, Source: key.source, InterfaceIndex: key.hop.index, Gateway: key.hop.gateway,
 				Metric: max(m.lower, m.upper), destinationBits: 1,
 			})
 		}
 	}
-	if len(pairs) == 0 {
-		return t.defaults
-	}
-	candidates := pairs
 	for _, r := range t.defaults {
-		if !slices.ContainsFunc(pairs, func(pair Route) bool {
-			return !pair.Source.IsValid() && r.Family == pair.Family && r.InterfaceIndex == pair.InterfaceIndex
-		}) {
+		if unscoped[r.link()] != splitDefault {
 			candidates = append(candidates, r)
 		}
 	}

@@ -25,11 +25,7 @@ type linuxRouteLookup func(source, target netip.Addr, protocol byte) (linuxDefau
 
 func linuxNetworkState(ctx context.Context, messages []syscall.NetlinkMessage, active map[int]net.Interface, addresses []Address, lookup linuxRouteLookup) (State, error) {
 	state := State{Addresses: addresses}
-	type egress struct {
-		index int
-		ipv4  bool
-	}
-	policies := make(map[egress][]linuxDefaultRoute)
+	policies := make(map[routeLink][]linuxDefaultRoute)
 	var main mainTable
 	for _, message := range messages {
 		entry, coverage, err := parseLinuxRoute(message)
@@ -46,14 +42,14 @@ func linuxNetworkState(ctx context.Context, messages []syscall.NetlinkMessage, a
 		if coverage != defaultPrefix {
 			continue
 		}
-		key := egress{entry.InterfaceIndex, entry.Family == 4}
+		key := entry.link()
 		policies[key] = append(policies[key], entry)
 	}
 	// Pairing and source binding discard the original prefix competition.
 	// Keep its result only when ordinary defaults cannot reproduce it.
 	if len(main.lower) != 0 || len(main.upper) != 0 || len(policies) != 0 ||
 		slices.ContainsFunc(main.defaults, func(r Route) bool { return r.Source.IsValid() }) {
-		state.exits = main.exits(addresses)
+		state.exits, state.cover = main.resolve(addresses)
 	}
 	state.Routes = main.candidateDefaults()
 	if len(policies) == 0 {
@@ -61,7 +57,7 @@ func linuxNetworkState(ctx context.Context, messages []syscall.NetlinkMessage, a
 	}
 
 	for _, addr := range addresses {
-		candidates := policies[egress{addr.InterfaceIndex, addr.IP.Is4()}]
+		candidates := policies[addr.link()]
 		if !addr.IP.IsGlobalUnicast() || addr.Tentative || addr.Deprecated || !slices.ContainsFunc(candidates, func(r linuxDefaultRoute) bool {
 			return r.AppliesTo(addr.InterfaceIndex, addr.IP)
 		}) {
@@ -120,6 +116,7 @@ func parseLinuxRoute(message syscall.NetlinkMessage) (linuxDefaultRoute, routeCo
 		return linuxDefaultRoute{}, 0, nil
 	}
 	entry.Gateway = linuxAddressZone(entry.Gateway, entry.InterfaceIndex)
+	entry.destinationBits = header.Dst_len
 	return entry, coverage, nil
 }
 
