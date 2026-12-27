@@ -9,7 +9,6 @@ import (
 	"github.com/windshare/windshare/connectivity/iceconfig"
 	"github.com/windshare/windshare/connectivity/icepolicy"
 	"github.com/windshare/windshare/connectivity/pionpeer"
-	"github.com/windshare/windshare/connectivity/reachability"
 	"github.com/windshare/windshare/connectivity/socketauthority"
 	"github.com/windshare/windshare/connectivity/v2signal"
 )
@@ -39,7 +38,7 @@ type PreparedAttempt struct {
 	allocation      *socketauthority.Lease
 	claim           *socketauthority.ICEClaim
 	admittedDirect  bool
-	selectedMapping reachability.Endpoint
+	selected        selectedPair
 	refreshMappings func()
 }
 

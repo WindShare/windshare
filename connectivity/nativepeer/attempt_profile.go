@@ -6,7 +6,6 @@ import (
 
 	"github.com/windshare/windshare/connectivity/icepolicy"
 	"github.com/windshare/windshare/connectivity/pionpeer"
-	"github.com/windshare/windshare/connectivity/reachability"
 	"github.com/windshare/windshare/connectivity/v2signal"
 )
 
@@ -62,35 +61,8 @@ func (p *PreparedAttempt) attemptObserver() func(pionpeer.Event) {
 				})
 			}
 		}
-		p.recordSelectedMapping(event.Pair)
+		p.recordSelectedPair(event.Pair)
 		n.observeProvider(subject, event)
-	}
-}
-
-func (p *PreparedAttempt) recordSelectedMapping(pair *pionpeer.PairFacts) {
-	if pair == nil {
-		return
-	}
-	n := p.native
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if p.path.activeProvider() != p {
-		return
-	}
-	p.selectedMapping = reachability.Endpoint{}
-	for _, fact := range n.mappingFactsLocked(p.path) {
-		protocol := "udp"
-		if fact.Endpoint.Protocol == reachability.TCP {
-			protocol = "tcp"
-		}
-		// Synthesized mapped candidates share the local host socket in upstream Pion,
-		// so the selected local pair may report either the external mapping or its local base.
-		if pair.Protocol == protocol &&
-			((pair.LocalAddress == fact.External.Addr().String() && pair.LocalPort == fact.External.Port()) ||
-				(pair.LocalAddress == fact.Endpoint.Local.Addr().String() && pair.LocalPort == fact.Endpoint.Local.Port())) {
-			p.selectedMapping = fact.Endpoint
-			break
-		}
 	}
 }
 

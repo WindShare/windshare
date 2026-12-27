@@ -319,15 +319,24 @@ type PairFacts struct {
 	RemoteAddress string
 	LocalPort     uint16
 	RemotePort    uint16
+	// A reflexive pair may report a public tuple instead of the socket
+	// that actually sent the checks. Its base must still match a live bind.
+	LocalBase     netip.AddrPort
 	RoundTripTime time.Duration
 }
 
 func candidatePairFacts(pair *pion.ICECandidatePair) PairFacts {
-	return PairFacts{
+	facts := PairFacts{
 		LocalType: pair.Local.Typ.String(), RemoteType: pair.Remote.Typ.String(),
 		Protocol: pair.Local.Protocol.String(), LocalAddress: pair.Local.Address, RemoteAddress: pair.Remote.Address,
 		LocalPort: pair.Local.Port, RemotePort: pair.Remote.Port,
 	}
+	if pair.Local.RelatedPort != 0 {
+		if ip, err := netip.ParseAddr(pair.Local.RelatedAddress); err == nil && !ip.IsUnspecified() {
+			facts.LocalBase = netip.AddrPortFrom(ip.Unmap(), pair.Local.RelatedPort)
+		}
+	}
+	return facts
 }
 
 func (c *Connection) SelectedPair() (PairFacts, bool) {

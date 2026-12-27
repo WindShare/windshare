@@ -33,7 +33,7 @@ func (n *NativePeerConnectivity) refreshDemandLocked(key pathKey, path *pathReso
 		}
 		err := n.config.Reachability.SetDemand(reachability.Demand{
 			ID: id, Endpoint: endpoint, Until: now.Add(reachability.DefaultDemandTTL), Content: true, Direct: direct,
-			RetainLease: direct && path.provider.selectedMapping == endpoint,
+			RetainLease: direct && path.provider.selected.mapping == endpoint,
 		})
 		if err != nil || registered {
 			continue

@@ -23,7 +23,7 @@ type mainTable struct {
 }
 
 type routeExit struct {
-	source netip.Addr
+	source routeSource
 	half   routeCoverage
 	hop    routeHop
 }
@@ -78,7 +78,7 @@ func (m mainTable) resolve(addresses []Address) ([]routeExit, splitCoverage) {
 		}
 	}
 	slices.SortFunc(exits, func(a, b routeExit) int {
-		return cmp.Or(a.source.Compare(b.source), cmp.Compare(a.half, b.half),
+		return cmp.Or(a.source.ip.Compare(b.source.ip), cmp.Compare(a.source.index, b.source.index), cmp.Compare(a.half, b.half),
 			cmp.Compare(a.hop.index, b.hop.index), a.hop.gateway.Compare(b.hop.gateway))
 	})
 	return slices.Compact(exits), cover
@@ -119,43 +119,69 @@ func (m mainTable) appendWinners(out []routeExit, a Address, half routeCoverage,
 		case order < 0:
 			continue
 		}
-		out = append(out, routeExit{source: a.IP, half: half, hop: r.hop()})
+		out = append(out, routeExit{source: routeSource{a.InterfaceIndex, a.IP}, half: half, hop: r.hop()})
 	}
 	return out, local
 }
 
-// Ordinary defaults need no second copy on every poll. Resolve selectors
-// before collapsing /1 pairs and binding prefixes to interfaces.
-func (s State) forwarding() []routeExit {
-	if s.boundExits == nil {
-		exits, _ := mainTable{defaults: s.Routes}.resolve(s.Addresses)
+// The same immutable slice serves both lookups unless a source bind
+// restricts the eligible links. An empty result always means no exit.
+type forwardingPaths struct {
+	bound, unbound []routeExit
+}
+
+func (p *forwardingPaths) equal(other *forwardingPaths) bool {
+	return p == other || (p != nil && other != nil &&
+		slices.Equal(p.bound, other.bound) && slices.Equal(p.unbound, other.unbound))
+}
+
+func (m mainTable) resolvePaths(addresses []Address) (*forwardingPaths, splitCoverage) {
+	bound, cover := m.resolve(addresses)
+	paths := &forwardingPaths{bound: bound, unbound: bound}
+	if len(m.strongHost) > 0 {
+		m.strongHost = nil
+		paths.unbound, _ = m.resolve(addresses)
+	}
+	return paths, cover
+}
+
+func (s State) forwardingPaths() *forwardingPaths {
+	if s.paths != nil {
+		return s.paths
+	}
+	table := s.table
+	if table == nil {
+		table = &mainTable{defaults: s.Routes}
+	}
+	paths, _ := table.resolvePaths(s.Addresses)
+	return paths
+}
+
+// Consumers narrow the same observation independently. An IP can be on
+// several adapters, only one of which may be in the narrower view.
+func (s State) activeExits(exits []routeExit) []routeExit {
+	if s.paths == nil {
 		return exits
 	}
-	// Host and outbound consumers can independently narrow the source set.
 	inactive := func(e routeExit) bool {
-		return !slices.ContainsFunc(s.Addresses, func(a Address) bool { return a.IP == e.source })
+		return !slices.ContainsFunc(s.Addresses, func(a Address) bool {
+			return a.InterfaceIndex == e.source.index && a.IP == e.source.ip
+		})
 	}
-	if !slices.ContainsFunc(s.boundExits, inactive) {
-		return s.boundExits
+	if !slices.ContainsFunc(exits, inactive) {
+		return exits
 	}
-	return slices.DeleteFunc(slices.Clone(s.boundExits), inactive)
+	return slices.DeleteFunc(slices.Clone(exits), inactive)
 }
 
-// Most platforms share one lookup for public egress and bound sockets.
-// Windows can redirect new traffic without moving an existing source.
-func (s State) unboundForwarding() []routeExit {
-	if s.unboundExits != nil {
-		s.boundExits = s.unboundExits
-	}
-	return s.forwarding()
-}
+func (s State) forwarding() []routeExit { return s.activeExits(s.forwardingPaths().bound) }
+
+func (s State) unboundForwarding() []routeExit { return s.activeExits(s.forwardingPaths().unbound) }
 
 func (s State) sameForwardingPaths(other State) bool {
-	if !s.SameForwarding(other) {
-		return false
-	}
-	return (s.unboundExits == nil && other.unboundExits == nil) ||
-		slices.Equal(s.unboundForwarding(), other.unboundForwarding())
+	a, b := s.forwardingPaths(), other.forwardingPaths()
+	return slices.Equal(s.activeExits(a.bound), other.activeExits(b.bound)) &&
+		slices.Equal(s.activeExits(a.unbound), other.activeExits(b.unbound))
 }
 
 // GainsExit compares effective next hops and source-specific gateway grants.

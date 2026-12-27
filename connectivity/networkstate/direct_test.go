@@ -27,6 +27,7 @@ type directFixture struct {
 	native  *nativepeer.NativePeerConnectivity
 	request nativepeer.AttemptRequest
 	lease   *socketauthority.Lease
+	observe func(pionpeer.Event)
 	closed  chan struct{}
 	changes <-chan nativepeer.Change
 }
@@ -58,6 +59,7 @@ func newDirectWithListener(t *testing.T, state networkstate.State, listen socket
 				}
 			}
 			f.lease = cfg.SocketLease
+			f.observe = cfg.Observe
 			return pionpeer.NewPeerConnection(base, cfg)
 		},
 	})

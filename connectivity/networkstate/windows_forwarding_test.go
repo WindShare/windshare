@@ -13,19 +13,49 @@ func windowsIPv4Table(rows ...windowsForwardRow) mainTable {
 
 func strongHost(routeLink) bool { return false }
 
-// The proxy stays installed while its redirect is toggled. Fake-IP is
-// excluded from ICE, so the provider owns only the Wi-Fi socket.
-func WindowsProxyTransitions() (off, on, adjusted State) {
+// The adapter remains up when a user toggles the redirect.
+func WindowsTunnelTransitions(ip netip.Addr) (off, partial, on, adjusted State) {
 	addrs := []Address{
 		{InterfaceIndex: 2, IP: netip.MustParseAddr("192.168.1.2"), Class: ClassWiFi},
-		{InterfaceIndex: 3, IP: netip.MustParseAddr("198.18.0.1"), Class: ClassVPN},
+		{InterfaceIndex: 3, IP: ip, Class: ClassVPN},
 	}
 	wifi := windowsRow(2, "0.0.0.0/0", "192.168.1.1", 100)
 	tunnel := func(cost uint32) State {
 		return windowsIPv4Table(wifi, windowsRow(3, "0.0.0.0/1", "", cost),
 			windowsRow(3, "128.0.0.0/1", "", cost)).windowsState(addrs, strongHost)
 	}
-	return windowsIPv4Table(wifi).windowsState(addrs, strongHost), tunnel(20), tunnel(120)
+	return windowsIPv4Table(wifi).windowsState(addrs, strongHost),
+		windowsIPv4Table(wifi, windowsRow(3, "0.0.0.0/1", "", 20)).windowsState(addrs, strongHost),
+		tunnel(20), tunnel(120)
+}
+
+func TestWindowsForwardingUsesOnlyUsableSources(t *testing.T) {
+	now := time.Unix(100, 0)
+	lan := address("192.168.1.2", 2)
+	other := address("192.168.1.2", 3)
+	table := windowsIPv4Table(windowsRow(2, "0.0.0.0/0", "", 10), windowsRow(3, "0.0.0.0/0", "", 20))
+	sample := func(addrs ...Address) State { return table.windowsState(addrs, strongHost) }
+	baseline := normalize(sample(lan), now)
+	for _, configure := range []func(*Address){
+		func(a *Address) { a.Tentative = true },
+		func(a *Address) { a.Deprecated = true },
+		func(a *Address) { a.PreferredUntil = now },
+		func(a *Address) { a.ValidUntil = now },
+	} {
+		duplicate := other
+		configure(&duplicate)
+		if !normalize(sample(lan, duplicate), now).Equivalent(baseline) {
+			t.Fatalf("unusable duplicate affected the active source: %+v", duplicate)
+		}
+	}
+	both := normalize(sample(lan, other), now)
+	if both.SameForwarding(baseline) {
+		t.Fatal("lost the second adapter's own exit")
+	}
+	both.Addresses = []Address{lan}
+	if !both.SameNetwork(baseline) {
+		t.Fatal("narrowing by adapter retained another interface with the same IP")
+	}
 }
 
 func TestWindowsBoundAndUnboundExits(t *testing.T) {

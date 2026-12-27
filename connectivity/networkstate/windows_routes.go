@@ -34,14 +34,10 @@ func (m mainTable) windowsState(addresses []Address, weakHostSend func(routeLink
 			m.strongHost[link] = !weakHostSend(link)
 		}
 	}
-	// Pairing loses per-half costs and competing partial redirects. Keep
-	// both lookups when a source bind constrains the eligible interfaces.
+	// Preserve the original competition until the observer has removed
+	// unusable sources, including duplicates on a different adapter.
 	if m.strongHost != nil || len(m.lower) != 0 || len(m.upper) != 0 {
-		state.boundExits, _ = m.resolve(addresses)
-	}
-	if m.strongHost != nil {
-		m.strongHost = nil
-		state.unboundExits, _ = m.resolve(addresses)
+		state.table = &m
 	}
 	return state
 }

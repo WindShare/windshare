@@ -50,8 +50,10 @@ func (l *Lease) Claim() (*Mux, func(), error) {
 	}
 	claim := &ICEClaim{}
 	l.entry.owner = claim
+	// A later route change can publish a narrower mux for the next owner.
+	mux := l.entry.mux
 	a.mu.Unlock()
-	return l.entry.mux, func() {
+	return mux, func() {
 		claim.release.Do(func() {
 			a.mu.Lock()
 			l.entry.owner = nil

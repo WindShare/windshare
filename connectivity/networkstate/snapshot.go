@@ -34,13 +34,10 @@ type State struct {
 	Addresses      []Address
 	Routes         []Route
 	ResumeSequence uint64
-	// Immutable after resolution. A nil bound lookup derives from Routes.
-	// A nil unbound lookup shares the bound result. Empty means no exit.
-	boundExits   []routeExit
-	unboundExits []routeExit
-	// Only raw observations need partial routes. Once normalized, Routes
-	// already contains the effective grants for each usable local source.
-	cover splitCoverage
+	// Ordinary defaults are self-contained. For more complex observations
+	// normalization replaces the raw table with immutable forwarding evidence.
+	table *mainTable
+	paths *forwardingPaths
 }
 
 type Snapshot struct {
@@ -112,9 +109,12 @@ func normalize(state State, now time.Time) State {
 		return a.IP.Compare(b.IP)
 	})
 	result.Addresses = slices.Compact(result.Addresses)
-	result.Routes = normalizeRoutes(state.Routes, result.Addresses, state.cover)
-	result.boundExits = state.boundExits
-	result.unboundExits = state.unboundExits
+	var cover splitCoverage
+	result.paths = state.paths
+	if state.table != nil {
+		result.paths, cover = state.table.resolvePaths(result.Addresses)
+	}
+	result.Routes = normalizeRoutes(state.Routes, result.Addresses, cover)
 	return result
 }
 
@@ -128,10 +128,9 @@ func (a State) sameRouteObservation(b State) bool {
 	if !slices.Equal(a.Routes, b.Routes) {
 		return false
 	}
-	// Most polls can compare the cached tables without re-resolving
-	// defaults. A change of representation alone must not restart ICE.
-	if (a.boundExits == nil) == (b.boundExits == nil) && (a.unboundExits == nil) == (b.unboundExits == nil) &&
-		slices.Equal(a.boundExits, b.boundExits) && slices.Equal(a.unboundExits, b.unboundExits) {
+	// Settled observations usually have the same representation. Compare
+	// them directly before filtering exits for narrower consumer views.
+	if a.table == nil && b.table == nil && a.paths.equal(b.paths) {
 		return true
 	}
 	return a.sameForwardingPaths(b)
@@ -168,7 +167,8 @@ func (a State) SameGatewayInputs(b State) bool {
 // A tunnel on a different interface can still win either destination half.
 // Keep all competing routes when narrowing the source set.
 func (s State) forSource(ip netip.Addr) State {
-	view := State{ResumeSequence: s.ResumeSequence, Routes: s.Routes, boundExits: s.boundExits}
+	view := s
+	view.Addresses = nil
 	for _, a := range s.Addresses {
 		if a.IP == ip {
 			view.Addresses = append(view.Addresses, a)

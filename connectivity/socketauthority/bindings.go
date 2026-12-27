@@ -1,6 +1,7 @@
 package socketauthority
 
 import (
+	"log/slog"
 	"net/netip"
 	"slices"
 
@@ -25,7 +26,8 @@ type BindingValidator interface {
 	PreservesHostOnly(netip.Addr) bool
 }
 
-func (entry *pathSockets) preservedBy(change BindingValidator, validPrimary map[netip.Addr]bool) bool {
+func (entry *pathSockets) invalidBindings(change BindingValidator, validPrimary map[netip.Addr]bool) []int {
+	var invalid []int
 	for i := range entry.bindings {
 		b := &entry.bindings[i]
 		// TCP and mapping work can only be attached to a successful UDP bind.
@@ -34,7 +36,7 @@ func (entry *pathSockets) preservedBy(change BindingValidator, validPrimary map[
 		}
 		if b.hostOnly {
 			if !change.PreservesHostOnly(b.source) {
-				return false
+				invalid = append(invalid, i)
 			}
 			continue
 		}
@@ -44,17 +46,28 @@ func (entry *pathSockets) preservedBy(change BindingValidator, validPrimary map[
 			validPrimary[b.source] = valid
 		}
 		if !valid {
-			return false
+			invalid = append(invalid, i)
 		}
 	}
-	return true
+	return invalid
 }
 
-// RetireInvalid stops new claims before the network owner cancels providers.
-// Physical capacity is returned only by the last reference, as on full retirement.
-func (a *Authority) RetireInvalid(change BindingValidator) (retired, retained int) {
+// A selected source belongs to one admitted provider. No other attempt,
+// including a later owner of the same ports, inherits that evidence.
+type SelectedSources map[*ICEClaim]netip.Addr
+
+type BindingChanges struct {
+	Retired, Retained int
+	Pruned            map[*ICEClaim][]netip.Addr
+}
+
+// ReconcileBindings preserves a partial allocation only when its live ICE
+// owner can still use the selected socket. Negotiations need the entire set
+// they advertised and queued transfers already own their donors' capacity.
+func (a *Authority) ReconcileBindings(change BindingValidator, selected SelectedSources) BindingChanges {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	var result BindingChanges
 	// Receivers can share a source across generations. Resolve its routes
 	// only once per transition and only if a socket actually bound it.
 	validPrimary := make(map[netip.Addr]bool)
@@ -62,17 +75,59 @@ func (a *Authority) RetireInvalid(change BindingValidator) (retired, retained in
 		if entry.closing != nil || entry.retired || entry.key.generation <= a.retiredThrough {
 			continue
 		}
-		if entry.preservedBy(change, validPrimary) {
-			retained++
-		} else {
-			entry.retired = true
-			retired++
+		invalid := entry.invalidBindings(change, validPrimary)
+		if len(invalid) == 0 {
+			result.Retained++
+			continue
 		}
+		source := selected[entry.owner]
+		if entry.owner == nil || entry.successor != nil || !entry.canKeep(source, invalid) {
+			entry.retired = true
+			result.Retired++
+			continue
+		}
+		if result.Pruned == nil {
+			result.Pruned = make(map[*ICEClaim][]netip.Addr)
+		}
+		result.Pruned[entry.owner] = a.pruneLocked(entry, invalid)
+		result.Retained++
+		slog.Debug("direct_bindings_pruned", "generation", entry.key.generation, "session", entry.key.session,
+			"path", entry.key.path, "removed", len(invalid), "remaining", len(entry.mux.endpoints))
 	}
-	if retired > 0 {
+	if result.Retired > 0 {
 		a.notifyLocked()
 	}
-	return retired, retained
+	return result
+}
+
+func (entry *pathSockets) canKeep(source netip.Addr, invalid []int) bool {
+	for i, b := range entry.bindings {
+		if b.source == source && b.udp.mux != nil {
+			return !slices.Contains(invalid, i)
+		}
+	}
+	return false
+}
+
+func (a *Authority) pruneLocked(entry *pathSockets, invalid []int) []netip.Addr {
+	// Published muxes are immutable. Move the failed endpoints into their
+	// own close operation so shutdown joins them and the ledgers credit
+	// capacity only after I/O stops. A warm retry must bind them afresh.
+	stale := &pathSockets{key: entry.key}
+	sources := make([]netip.Addr, 0, len(invalid))
+	for _, i := range invalid {
+		b := &entry.bindings[i]
+		stale.bindings = append(stale.bindings, *b)
+		sources = append(sources, b.source)
+		*b = addressBinding{source: b.source, hostOnly: b.hostOnly}
+	}
+	entry.publishUDP()
+	entry.publishTCP()
+	stale.publishUDP()
+	stale.publishTCP()
+	a.entries[stale] = struct{}{}
+	a.startCloseLocked(stale)
+	return sources
 }
 
 func (l *Lease) Retired() bool {
@@ -123,6 +178,11 @@ func (entry *pathSockets) publishTCP() {
 		if tcp := entry.bindings[i].tcp; tcp.mux != nil {
 			mux.endpoints = append(mux.endpoints, tcp)
 		}
+	}
+	// Losing the last listener restores the full initial TCP budget check.
+	if len(mux.endpoints) == 0 {
+		entry.tcp = nil
+		return
 	}
 	entry.tcp = mux
 }
