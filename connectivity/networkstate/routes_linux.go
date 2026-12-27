@@ -30,7 +30,7 @@ func linuxNetworkState(ctx context.Context, messages []syscall.NetlinkMessage, a
 		ipv4  bool
 	}
 	policies := make(map[egress][]linuxDefaultRoute)
-	var splits linuxSplitCollector
+	var main linuxMainTable
 	for _, message := range messages {
 		entry, coverage, err := parseLinuxRoute(message)
 		if err != nil {
@@ -40,11 +40,7 @@ func linuxNetworkState(ctx context.Context, messages []syscall.NetlinkMessage, a
 			continue
 		}
 		if entry.table == unix.RT_TABLE_MAIN {
-			if coverage == defaultPrefix {
-				state.Routes = append(state.Routes, entry.Route)
-			} else {
-				splits.add(entry.Route, coverage)
-			}
+			main.add(entry.Route, coverage)
 			continue
 		}
 		if coverage != defaultPrefix {
@@ -53,7 +49,7 @@ func linuxNetworkState(ctx context.Context, messages []syscall.NetlinkMessage, a
 		key := egress{entry.InterfaceIndex, entry.Family == 4}
 		policies[key] = append(policies[key], entry)
 	}
-	splits.resolve(&state)
+	state.Routes, state.exits = main.resolve(addresses)
 	if len(policies) == 0 {
 		return state, ctx.Err()
 	}

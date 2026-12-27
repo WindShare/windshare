@@ -7,9 +7,16 @@ import (
 	"slices"
 )
 
+// A source selector competes across interfaces for forwarding. Only halves
+// with identical selectors and next hops can establish an ICE uplink.
+type linuxSplitKey struct {
+	source netip.Prefix
+	hop    routeHop
+}
+
 type linuxSplitMetrics struct {
-	coverage, tied routeCoverage
-	lower, upper   uint32
+	coverage     routeCoverage
+	lower, upper uint32
 }
 
 func (m *linuxSplitMetrics) record(half routeCoverage, metric uint32) {
@@ -19,140 +26,154 @@ func (m *linuxSplitMetrics) record(half routeCoverage, metric uint32) {
 	}
 	if m.coverage&half == 0 || metric < *best {
 		*best = metric
-		m.tied &^= half
-	} else if metric == *best {
-		m.tied |= half
 	}
 	m.coverage |= half
 }
 
-type linuxSplitScope struct {
-	family int
-	source netip.Prefix
+type linuxMainTable struct {
+	defaults []Route
+	v4, v6   linuxSelectors
 }
 
-type linuxNextHop struct {
-	index   int
-	gateway netip.Addr
+// Unscoped /0s need no auxiliary table. Keep more specific rows intact
+// until forwarding and link eligibility have each been resolved.
+type linuxSelectors struct {
+	lower, upper []Route
 }
 
-// Only identical next hops can jointly establish a default. A single half
-// can still win traffic and must participate in the forwarding decision.
-type linuxSplitCollector map[linuxSplitScope]linuxSplitHops
-type linuxSplitHops map[linuxNextHop]linuxSplitMetrics
+func (s linuxSelectors) empty() bool { return len(s.lower) == 0 && len(s.upper) == 0 }
 
-func (c *linuxSplitCollector) add(route Route, half routeCoverage) {
-	if *c == nil {
-		*c = make(linuxSplitCollector)
-	}
-	scope := linuxSplitScope{route.Family, route.Source}
-	hops := (*c)[scope]
-	if hops == nil {
-		hops = make(linuxSplitHops)
-		(*c)[scope] = hops
-	}
-	hop := linuxNextHop{route.InterfaceIndex, route.Gateway}
-	metrics := hops[hop]
-	metrics.record(half, route.Metric)
-	hops[hop] = metrics
-}
-
-// Aggregate only after duplicate rows for each hop have been collapsed.
-func (hops linuxSplitHops) best() linuxSplitMetrics {
-	var best linuxSplitMetrics
-	for _, m := range hops {
-		if m.coverage&lowerHalf != 0 {
-			best.record(lowerHalf, m.lower)
+func (t *linuxMainTable) add(route Route, coverage routeCoverage) {
+	if coverage == defaultPrefix {
+		t.defaults = append(t.defaults, route)
+		if !route.Source.IsValid() {
+			return
 		}
-		if m.coverage&upperHalf != 0 {
-			best.record(upperHalf, m.upper)
-		}
+	} else {
+		route.destinationBits = 1
 	}
-	return best
+	s := &t.v4
+	if route.Family == 6 {
+		s = &t.v6
+	}
+	if coverage != upperHalf {
+		s.lower = append(s.lower, route)
+	}
+	if coverage != lowerHalf {
+		s.upper = append(s.upper, route)
+	}
 }
 
-func (m linuxSplitMetrics) winningHalves(best linuxSplitMetrics) routeCoverage {
-	var won routeCoverage
-	if m.coverage&lowerHalf != 0 && m.lower == best.lower {
-		won |= lowerHalf
+func (t *linuxMainTable) resolve(addresses []Address) ([]Route, mainExits) {
+	if t.v4.empty() && t.v6.empty() {
+		return t.defaults, mainExits{}
 	}
-	if m.coverage&upperHalf != 0 && m.upper == best.upper {
-		won |= upperHalf
+	exits := mainExits{
+		v4: t.v4.exits(4, t.defaults, addresses),
+		v6: t.v6.exits(6, t.defaults, addresses),
 	}
-	return won
-}
-
-func (c linuxSplitCollector) resolve(state *State) {
-	var pairs []Route
-	for scope, hops := range c {
-		best := hops.best()
-		fallback := scope.implicitExit(state.Routes, hops)
-		for hop, m := range hops {
-			won := m.winningHalves(best)
-			if hop == fallback && won == splitDefault && best.tied == 0 {
-				continue
-			}
-			// A lone half on the fallback only adds information in a tie.
-			// A competing full pair needs its own ICE cost even on that link.
-			if hop == fallback && m.coverage != splitDefault {
-				won &= best.tied
-			}
-			if won != 0 {
-				state.redirects = append(state.redirects, routeRedirect{
-					family: scope.family, source: scope.source, coverage: won,
-					index: hop.index, gateway: hop.gateway,
-				})
-			}
-			if m.coverage != splitDefault {
-				continue
-			}
-			// ICE ranks a whole link. Its conservative metric cannot tell
-			// which next hop actually won either destination half.
-			pairs = append(pairs, Route{
-				Family: scope.family, Source: scope.source, InterfaceIndex: hop.index, Gateway: hop.gateway,
-				Metric: max(m.lower, m.upper), destinationBits: 1,
-			})
-		}
-	}
+	pairs := t.v4.appendPairs(nil, 4)
+	pairs = t.v6.appendPairs(pairs, 6)
+	// Source-specific pairs can supersede a default for only some local
+	// addresses. Leave those decisions to bindRouteSources.
 	if len(pairs) == 0 {
-		return
+		return t.defaults, exits
 	}
-	// Source-specific pairs compete with /0 only when binding local addresses.
-	state.Routes = slices.DeleteFunc(state.Routes, func(r Route) bool {
+	defaults := slices.DeleteFunc(t.defaults, func(r Route) bool {
 		return slices.ContainsFunc(pairs, func(pair Route) bool {
 			return !pair.Source.IsValid() && r.Family == pair.Family && r.InterfaceIndex == pair.InterfaceIndex
 		})
 	})
-	state.Routes = append(state.Routes, pairs...)
+	return append(defaults, pairs...), exits
 }
 
-// Only a unique, unambiguous /0 can supply the same implicit exit across
-// the entire source scope. A pair on the same link via a different router
-// supersedes that /0 and would otherwise hide its next hop from the plan.
-func (scope linuxSplitScope) implicitExit(defaults []Route, hops linuxSplitHops) linuxNextHop {
-	var best Route
-	tied := false
-	for _, route := range defaults {
-		if route.Family != scope.family {
+func (s linuxSelectors) appendPairs(pairs []Route, family int) []Route {
+	if len(s.lower) == 0 || len(s.upper) == 0 {
+		return pairs
+	}
+	byHop := make(map[linuxSplitKey]linuxSplitMetrics)
+	record := func(routes []Route, half routeCoverage) {
+		for _, r := range routes {
+			if r.destinationBits == 0 {
+				continue
+			}
+			key := linuxSplitKey{r.Source, r.hop()}
+			m := byHop[key]
+			m.record(half, r.Metric)
+			byHop[key] = m
+		}
+	}
+	record(s.lower, lowerHalf)
+	record(s.upper, upperHalf)
+	for key, m := range byHop {
+		if m.coverage == splitDefault {
+			// A forwarding tie or an identical /0 never erases a link's
+			// own cost for fresh ICE allocations.
+			pairs = append(pairs, Route{
+				Family: family, Source: key.source, InterfaceIndex: key.hop.index, Gateway: key.hop.gateway,
+				Metric: max(m.lower, m.upper), destinationBits: 1,
+			})
+		}
+	}
+	return pairs
+}
+
+func (s linuxSelectors) exits(family int, defaults []Route, addresses []Address) []routeExit {
+	if s.empty() {
+		return nil
+	}
+	for _, r := range defaults {
+		if r.Family == family && !r.Source.IsValid() {
+			s.lower = append(s.lower, r)
+			s.upper = append(s.upper, r)
+		}
+	}
+	exits := resolveHalf(s.lower, lowerHalf, addresses)
+	return append(exits, resolveHalf(s.upper, upperHalf, addresses)...)
+}
+
+func resolveHalf(routes []Route, half routeCoverage, addresses []Address) []routeExit {
+	var exits []routeExit
+	// Keep only source exceptions to avoid coupling ordinary forwarding
+	// to the lifetime of unrelated local addresses.
+	base := winningHops(routes, netip.Addr{})
+	for _, hop := range base {
+		exits = append(exits, routeExit{half: half, hop: hop})
+	}
+	if !slices.ContainsFunc(routes, func(r Route) bool { return r.Source.IsValid() }) {
+		return exits
+	}
+	for _, a := range addresses {
+		if !slices.ContainsFunc(routes, func(r Route) bool { return r.Source.Contains(a.IP) }) {
 			continue
 		}
-		if route.Source != scope.source {
-			return linuxNextHop{}
+		winners := winningHops(routes, a.IP)
+		if slices.Equal(winners, base) {
+			continue
 		}
+		for _, hop := range winners {
+			exits = append(exits, routeExit{half: half, source: a.IP, hop: hop})
+		}
+	}
+	return exits
+}
+
+func winningHops(routes []Route, source netip.Addr) []routeHop {
+	var best Route
+	var winners []routeHop
+	for _, r := range routes {
+		if r.Source.IsValid() && !r.Source.Contains(source) {
+			continue
+		}
+		specificity := r.compareSpecificity(best)
 		switch {
-		case best.InterfaceIndex == 0 || route.Metric < best.Metric:
-			best, tied = route, false
-		case route.Metric == best.Metric && route != best:
-			tied = true
+		case len(winners) == 0 || specificity > 0 || specificity == 0 && r.Metric < best.Metric:
+			best = r
+			winners = append(winners[:0], r.hop())
+		case specificity == 0 && r.Metric == best.Metric:
+			winners = append(winners, r.hop())
 		}
 	}
-	if tied {
-		return linuxNextHop{}
-	}
-	for hop, m := range hops {
-		if m.coverage == splitDefault && hop.index == best.InterfaceIndex && hop.gateway != best.Gateway {
-			return linuxNextHop{}
-		}
-	}
-	return linuxNextHop{best.InterfaceIndex, best.Gateway}
+	slices.SortFunc(winners, compareHops)
+	return slices.Compact(winners)
 }

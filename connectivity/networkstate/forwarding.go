@@ -6,42 +6,112 @@ import (
 	"slices"
 )
 
-// A partial redirect affects live traffic without granting its next hop a
-// default route, public discovery, or mapping eligibility.
-type routeRedirect struct {
-	family   int
-	source   netip.Prefix
-	coverage routeCoverage
-	index    int
-	gateway  netip.Addr
+type routeHop struct {
+	index   int
+	gateway netip.Addr
 }
 
-func normalizeRedirects(redirects []routeRedirect, addresses []Address) []routeRedirect {
-	if len(redirects) == 0 {
+func (r Route) hop() routeHop { return routeHop{r.InterfaceIndex, r.Gateway} }
+
+func compareHops(a, b routeHop) int {
+	return cmp.Or(cmp.Compare(a.index, b.index), a.gateway.Compare(b.gateway))
+}
+
+// A single half can move traffic but grants neither an ICE uplink nor a
+// mapping. An empty source is the exit for sources without an override.
+type routeExit struct {
+	half   routeCoverage
+	source netip.Addr
+	hop    routeHop
+}
+
+type mainExits struct {
+	v4, v6 []routeExit
+}
+
+func (e mainExits) family(family int) []routeExit {
+	if family == 4 {
+		return e.v4
+	}
+	return e.v6
+}
+
+// Host and egress consumers narrow the address set independently. A
+// source-specific exception cannot outlive its address in either view.
+func exitsForAddresses(exits []routeExit, addresses []Address) []routeExit {
+	inactive := func(r routeExit) bool {
+		return r.source.IsValid() && !slices.ContainsFunc(addresses, func(a Address) bool {
+			return r.source == a.IP
+		})
+	}
+	if !slices.ContainsFunc(exits, inactive) {
+		return exits
+	}
+	return slices.DeleteFunc(slices.Clone(exits), inactive)
+}
+
+func normalizeExits(exits []routeExit, addresses []Address) []routeExit {
+	if len(exits) == 0 {
 		return nil
 	}
-	active := slices.DeleteFunc(slices.Clone(redirects), func(r routeRedirect) bool {
-		return r.source.IsValid() && !slices.ContainsFunc(addresses, func(a Address) bool {
-			return r.source.Contains(a.IP)
-		})
+	active := slices.Clone(exits)
+	slices.SortFunc(active, func(a, b routeExit) int {
+		return cmp.Or(cmp.Compare(a.half, b.half), a.source.Compare(b.source), compareHops(a.hop, b.hop))
 	})
-	slices.SortFunc(active, func(a, b routeRedirect) int {
-		return cmp.Or(cmp.Compare(a.family, b.family), a.source.Compare(b.source),
-			cmp.Compare(a.coverage, b.coverage), cmp.Compare(a.index, b.index), a.gateway.Compare(b.gateway))
-	})
-	return slices.Compact(active)
+	return exitsForAddresses(slices.Compact(active), addresses)
 }
 
-// Retain relative order and ties among ordinary defaults. The synthesized
-// cost of a split default is only for ICE ranking. Its actual winners are
-// already recorded per half, so crossing a /0 metric cannot change them.
-func forwardingOrder(routes []Route) []Route {
-	view := slices.Clone(routes)
+// Ordinary /0 snapshots need no extra representation. Expand their best
+// equal-cost exits only when comparing against an explicit half decision.
+func ordinaryExits(routes []Route, family int) []routeExit {
+	var exits []routeExit
+	var best uint32
+	for _, r := range routes {
+		if r.Family != family || r.Origin != RouteMain {
+			continue
+		}
+		if len(exits) != 0 && r.Metric != best {
+			break
+		}
+		best = r.Metric
+		exits = append(exits, routeExit{half: lowerHalf, hop: r.hop()})
+	}
+	for _, exit := range exits {
+		exit.half = upperHalf
+		exits = append(exits, exit)
+	}
+	return exits
+}
+
+func (s State) sameExits(other State) bool {
+	for _, family := range [...]int{4, 6} {
+		a, b := s.exits.family(family), other.exits.family(family)
+		if slices.Equal(a, b) {
+			continue
+		}
+		if len(a) == 0 {
+			a = ordinaryExits(s.Routes, family)
+		} else if len(b) == 0 {
+			b = ordinaryExits(other.Routes, family)
+		}
+		if !slices.Equal(exitsForAddresses(a, s.Addresses), exitsForAddresses(b, other.Addresses)) {
+			return false
+		}
+	}
+	return true
+}
+
+// Explicit exits already capture destination, source and cost precedence.
+// Compare their binding and gateway identities separately from ICE rank.
+// Other families and policy tables retain their own relative order and ties.
+func (s State) forwardingOrder(other mainExits) []Route {
+	view := slices.Clone(s.Routes)
 	var previous Route
 	var rank uint32
-	for i, route := range routes {
-		if route.destinationBits != 0 {
+	for i, route := range s.Routes {
+		if route.Origin == RouteMain && (len(s.exits.family(route.Family)) > 0 || len(other.family(route.Family)) > 0) {
 			view[i].Metric = 0
+			view[i].destinationBits = 0
 			continue
 		}
 		switch {

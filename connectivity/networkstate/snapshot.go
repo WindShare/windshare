@@ -33,7 +33,7 @@ type State struct {
 	Addresses      []Address
 	Routes         []Route
 	ResumeSequence uint64
-	redirects      []routeRedirect
+	exits          mainExits
 }
 
 type Snapshot struct {
@@ -57,7 +57,7 @@ func (s Snapshot) Routes() []Route      { return slices.Clone(s.state.Routes) }
 // a settled observation without changing what other subscribers see.
 func (s Snapshot) State() State {
 	return State{Addresses: s.Addresses(), Routes: s.Routes(), ResumeSequence: s.state.ResumeSequence,
-		redirects: slices.Clone(s.state.redirects)}
+		exits: mainExits{v4: slices.Clone(s.state.exits.v4), v6: slices.Clone(s.state.exits.v6)}}
 }
 
 func (s Snapshot) LocalAddresses() []netip.Addr {
@@ -105,7 +105,8 @@ func normalize(state State, now time.Time) State {
 	})
 	result.Addresses = slices.Compact(result.Addresses)
 	result.Routes = normalizeRoutes(state.Routes, result.Addresses)
-	result.redirects = normalizeRedirects(state.redirects, result.Addresses)
+	result.exits.v4 = normalizeExits(state.exits.v4, result.Addresses)
+	result.exits.v6 = normalizeExits(state.exits.v6, result.Addresses)
 	return result
 }
 
@@ -116,7 +117,7 @@ func (a State) Equivalent(b State) bool {
 }
 
 func (a State) sameLinks(b State) bool {
-	return a.ResumeSequence == b.ResumeSequence && slices.Equal(a.redirects, b.redirects) &&
+	return a.ResumeSequence == b.ResumeSequence && a.sameExits(b) &&
 		slices.EqualFunc(a.Addresses, b.Addresses, Address.Equivalent)
 }
 
@@ -126,7 +127,7 @@ func (a State) SameNetwork(b State) bool {
 	if !a.sameLinks(b) || len(a.Routes) != len(b.Routes) {
 		return false
 	}
-	return slices.Equal(a.Routes, b.Routes) || slices.Equal(forwardingOrder(a.Routes), forwardingOrder(b.Routes))
+	return slices.Equal(a.Routes, b.Routes) || slices.Equal(a.forwardingOrder(b.exits), b.forwardingOrder(a.exits))
 }
 
 func (a Address) Equivalent(b Address) bool {
@@ -163,16 +164,16 @@ func (o *Observer) Observe(state State, now time.Time) (Snapshot, bool) {
 	}
 	generation := o.current.generation + 1
 	egress := generation
-	redirectsChanged := !slices.Equal(o.current.state.redirects, state.redirects)
+	exitsChanged := !o.current.state.sameExits(state)
 	if o.current.state.egressView().SameNetwork(state.egressView()) {
 		egress = o.current.egressGeneration
 		slog.Debug("network_egress_retained", "observation", generation, "egress_generation", egress)
-	} else if !slices.Equal(o.current.state.Routes, state.Routes) || redirectsChanged {
+	} else if !slices.Equal(o.current.state.Routes, state.Routes) || exitsChanged {
 		// Route preference can change without adding an address or a gateway.
 		// Log only settled transitions, without exposing local IPs.
 		slog.Debug("network_routes_changed", "observation", generation, "previous_egress_generation", o.current.egressGeneration,
 			"previous_routes", len(o.current.state.Routes), "routes", len(state.Routes),
-			"redirects_changed", redirectsChanged)
+			"explicit_exits_changed", exitsChanged)
 	}
 	o.current = Snapshot{generation: generation, egressGeneration: egress, state: state}
 	o.pendingSet = false

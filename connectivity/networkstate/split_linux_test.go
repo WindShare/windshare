@@ -63,11 +63,6 @@ func TestLinuxSplitEgressTransitions(t *testing.T) {
 			[]syscall.NetlinkMessage{physical, tunnel, lower, upper}, true,
 		},
 		{
-			"redundant pair on the preferred exit",
-			[]syscall.NetlinkMessage{physical, route(3, "", 50)},
-			[]syscall.NetlinkMessage{physical, route(3, "", 50), lower, upper}, false,
-		},
-		{
 			"losing half leaves a redundant redirect unchanged",
 			[]syscall.NetlinkMessage{physical, route(3, "", 50), lower, upper},
 			[]syscall.NetlinkMessage{physical, route(3, "", 50), lower, upper, route(2, "0.0.0.0", 300)}, false,
@@ -163,24 +158,169 @@ func TestLinuxSplitCostChangesRefreshRankingWithoutReplacingEgress(t *testing.T)
 	}
 }
 
+func testLinuxIPv4Pair(index, cost uint32) []syscall.NetlinkMessage {
+	var pair []syscall.NetlinkMessage
+	for _, dst := range []string{"0.0.0.0", "128.0.0.0"} {
+		pair = append(pair, testNetlinkSplitRouteMessage(unix.AF_INET, dst, testRouteOpts{table: unix.RT_TABLE_MAIN},
+			testNetlinkAttrUint32(unix.RTA_OIF, index), testNetlinkAttrUint32(unix.RTA_PRIORITY, cost)))
+	}
+	return pair
+}
+
 func TestLinuxCompetingPairsRankIndependentlyOfUnderlyingDefaults(t *testing.T) {
-	// The cheaper /0 on link 2 must not outrank link 3's better /1s.
-	var messages []syscall.NetlinkMessage
-	for _, link := range []struct{ index, ordinary, pair uint32 }{{2, 10, 200}, {3, 50, 100}} {
-		oif := testNetlinkAttrUint32(unix.RTA_OIF, link.index)
-		messages = append(messages, testNetlinkRouteMessage(unix.AF_INET, oif, testNetlinkAttrUint32(unix.RTA_PRIORITY, link.ordinary)))
-		for _, dst := range []string{"0.0.0.0", "128.0.0.0"} {
-			messages = append(messages, testNetlinkSplitRouteMessage(unix.AF_INET, dst, testRouteOpts{table: unix.RT_TABLE_MAIN},
-				oif, testNetlinkAttrUint32(unix.RTA_PRIORITY, link.pair)))
+	active := map[int]net.Interface{2: {Index: 2}, 3: {Index: 3}}
+	addrs := []Address{address("10.8.0.2", 2), address("10.9.0.2", 3)}
+	var observer Observer
+	observe := func(defaultB uint32, pairs ...[]syscall.NetlinkMessage) Snapshot {
+		t.Helper()
+		messages := []syscall.NetlinkMessage{
+			testNetlinkRouteMessage(unix.AF_INET, testNetlinkAttrUint32(unix.RTA_OIF, 2), testNetlinkAttrUint32(unix.RTA_PRIORITY, 50)),
+			testNetlinkRouteMessage(unix.AF_INET, testNetlinkAttrUint32(unix.RTA_OIF, 3), testNetlinkAttrUint32(unix.RTA_PRIORITY, defaultB)),
+		}
+		for _, pair := range pairs {
+			messages = append(messages, pair...)
+		}
+		state, err := linuxNetworkState(t.Context(), messages, active, addrs, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, _ := observer.Observe(state, time.Now())
+		return snap
+	}
+	plain := observe(100)
+	split := observe(100, testLinuxIPv4Pair(2, 200))
+	if split.GenerationID() == plain.GenerationID() || split.EgressGenerationID() != plain.EgressGenerationID() ||
+		!split.State().SameNetwork(plain.State()) || len(split.Routes()) != 2 || split.Routes()[1].Metric != 200 {
+		t.Fatalf("same exit needs a fresh rank without replacing the network: %+v -> %+v", plain.Routes(), split.Routes())
+	}
+	crossed := observe(30, testLinuxIPv4Pair(2, 200))
+	if !split.State().SameNetwork(crossed.State()) || crossed.EgressGenerationID() != plain.EgressGenerationID() {
+		t.Fatal("a masked /0 took over from a /1")
+	}
+	for _, cost := range []uint32{20, 60} {
+		both := observe(100, testLinuxIPv4Pair(2, 10), testLinuxIPv4Pair(3, cost))
+		got := both.Routes()
+		if len(got) != 2 || got[0].InterfaceIndex != 2 || got[0].Metric != 10 || got[1].Metric != cost ||
+			both.EgressGenerationID() != plain.EgressGenerationID() {
+			t.Fatalf("ICE must use both pair costs while A keeps both halves: %+v", both)
 		}
 	}
-	state, err := linuxNetworkState(t.Context(), messages, map[int]net.Interface{2: {Index: 2}, 3: {Index: 3}}, nil, nil)
-	if err != nil {
-		t.Fatal(err)
+	if back := observe(100); !plain.State().Equivalent(back.State()) || back.EgressGenerationID() != plain.EgressGenerationID() {
+		t.Fatal("removing redundant splits should restore ordinary ranking without retiring the network")
 	}
-	snap, _ := (&Observer{}).Observe(state, time.Now())
-	if got := snap.Routes(); len(got) != 2 || got[0].InterfaceIndex != 3 || got[0].Metric != 100 || got[1].Metric != 200 {
-		t.Fatalf("wrong competing pair order: %+v", got)
+	// The cheaper /0 on link 2 must not outrank link 3's better /1s.
+	moved := observe(100, testLinuxIPv4Pair(2, 200), testLinuxIPv4Pair(3, 100))
+	if got := moved.Routes(); moved.EgressGenerationID() == plain.EgressGenerationID() ||
+		len(got) != 2 || got[0].InterfaceIndex != 3 || got[0].Metric != 100 || got[1].Metric != 200 {
+		t.Fatalf("wrong competing pair order or missed exit change: %+v", got)
+	}
+}
+
+func TestLinuxOneHalfLeavesOtherDestinationsAndFamiliesIndependent(t *testing.T) {
+	active := map[int]net.Interface{2: {Index: 2}, 3: {Index: 3}}
+	var observer Observer
+	observe := func(v4Cost, v6Cost uint32, halves ...syscall.NetlinkMessage) Snapshot {
+		t.Helper()
+		ordinary := func(family byte, index, cost uint32) syscall.NetlinkMessage {
+			return testNetlinkRouteMessage(family, testNetlinkAttrUint32(unix.RTA_OIF, index), testNetlinkAttrUint32(unix.RTA_PRIORITY, cost))
+		}
+		defaults := []syscall.NetlinkMessage{
+			ordinary(unix.AF_INET, 2, 50), ordinary(unix.AF_INET, 3, v4Cost),
+			ordinary(unix.AF_INET6, 2, 50), ordinary(unix.AF_INET6, 3, v6Cost),
+		}
+		state, err := linuxNetworkState(t.Context(), append(defaults, halves...), active, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, _ := observer.Observe(state, time.Now())
+		return snap
+	}
+	base := observe(100, 100)
+	lower := testLinuxIPv4Pair(2, 200)[0]
+	if redundant := observe(100, 100, lower); redundant.GenerationID() != base.GenerationID() {
+		t.Fatal("redundant half changed the observation without adding a candidate")
+	}
+	upperMoved := observe(10, 100, lower)
+	if upperMoved.EgressGenerationID() == base.EgressGenerationID() {
+		t.Fatal("IPv4 upper half did not follow the default")
+	}
+	v6Moved := observe(10, 10, lower)
+	if v6Moved.EgressGenerationID() == upperMoved.EgressGenerationID() {
+		t.Fatal("IPv4 split suppressed an IPv6 default change")
+	}
+	if removed := observe(10, 10); removed.EgressGenerationID() == v6Moved.EgressGenerationID() {
+		t.Fatal("removing the only lower half did not move traffic back to the default")
+	}
+}
+
+func TestLinuxSourceSpecificHalfOverridesBroaderSplit(t *testing.T) {
+	active := map[int]net.Interface{2: {Index: 2}, 3: {Index: 3}}
+	a, b := address("2001:db8:1::2", 2), address("2001:db8:2::2", 3)
+	route := func(index uint32, dst string, bits byte, metric uint32) syscall.NetlinkMessage {
+		attrs := [][]byte{testNetlinkAttrUint32(unix.RTA_OIF, index), testNetlinkAttrUint32(unix.RTA_PRIORITY, metric)}
+		if bits > 0 {
+			attrs = append(attrs, testNetlinkAttrBytes(unix.RTA_SRC, a.IP.AsSlice()))
+		}
+		msg := testNetlinkRouteMessage(unix.AF_INET6, attrs...)
+		if dst != "" {
+			msg = testNetlinkSplitRouteMessage(unix.AF_INET6, dst, testRouteOpts{table: unix.RT_TABLE_MAIN}, attrs...)
+		}
+		msg.Data[2] = bits
+		return msg
+	}
+	for _, broad := range []byte{0, 48} {
+		var observer Observer
+		observe := func(extra ...syscall.NetlinkMessage) Snapshot {
+			t.Helper()
+			messages := []syscall.NetlinkMessage{
+				route(2, "", 64, 50), route(3, "::", broad, 20), route(3, "8000::", broad, 20),
+			}
+			state, err := linuxNetworkState(t.Context(), append(messages, extra...), active, []Address{a, b}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			snap, _ := observer.Observe(state, time.Now())
+			return snap
+		}
+		base := observe()
+		lower := route(2, "::", 64, 100)
+		one := observe(lower)
+		if one.EgressGenerationID() == base.EgressGenerationID() || !slices.Equal(base.Routes(), one.Routes()) {
+			t.Fatalf("source /64 must reclaim the lower half from /%d without creating a default: %+v -> %+v", broad, base, one)
+		}
+		shadowed := observe(lower, route(3, "::", 56, 1))
+		if !shadowed.State().Equivalent(one.State()) {
+			t.Fatal("a cheaper but less specific half won for the only matching local source")
+		}
+		both := observe(lower, route(2, "8000::", 64, 100))
+		if both.EgressGenerationID() == one.EgressGenerationID() || both.State().SameNetwork(base.State()) {
+			t.Fatal("second scoped half failed to reclaim the upper exit")
+		}
+		if back := observe(); !back.State().Equivalent(base.State()) || back.EgressGenerationID() == both.EgressGenerationID() {
+			t.Fatal("removing the source override did not restore the broader exit")
+		}
+	}
+}
+
+func TestLinuxScopedHalfDoesNotBindAnUnusedStandby(t *testing.T) {
+	var observer Observer
+	observe := func(ip string) Snapshot {
+		t.Helper()
+		standby := address(ip, 3)
+		half := testNetlinkSplitRouteMessage(unix.AF_INET6, "::", testRouteOpts{table: unix.RT_TABLE_MAIN},
+			testNetlinkAttrUint32(unix.RTA_OIF, 3), testNetlinkAttrBytes(unix.RTA_SRC, standby.IP.AsSlice()))
+		half.Data[2] = 64
+		state, err := linuxNetworkState(t.Context(), []syscall.NetlinkMessage{half},
+			map[int]net.Interface{3: {Index: 3}}, []Address{standby}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, _ := observer.Observe(state, time.Now())
+		return snap
+	}
+	a, b := observe("2001:db8::1"), observe("2001:db8::2")
+	if a.GenerationID() == b.GenerationID() || a.EgressGenerationID() != b.EgressGenerationID() || len(b.Routes()) != 0 {
+		t.Fatal("a scoped half should follow the local address without creating an egress dependency")
 	}
 }
 
