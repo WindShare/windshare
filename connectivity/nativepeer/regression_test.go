@@ -242,7 +242,8 @@ func TestHostOnlyIPv6StaysOffPublicDiscoveryAndMappingPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.native.config.Pool = func() icepolicy.ICEEndpointPool { return pool }
-	_, _ = h.native.NewPeerConnection(t.Context(), request(1))
+	req := request(1)
+	_, _ = h.native.NewPeerConnection(t.Context(), req)
 	if len(h.requests) != 1 {
 		t.Fatal("no attempt")
 	}
@@ -255,7 +256,8 @@ func TestHostOnlyIPv6StaysOffPublicDiscoveryAndMappingPaths(t *testing.T) {
 		t.Fatal(servers)
 	}
 	h.native.mu.Lock()
-	endpoints := h.native.pathEndpointsLocked(&pathResources{lease: lease, generation: lease.GenerationID()})
+	key := pathKey{req.ProtocolSessionID, req.Binding.PeerPathID}
+	endpoints := h.native.pathEndpointsLocked(h.native.paths[key])
 	h.native.mu.Unlock()
 	if len(endpoints) != 2 || endpoints[0].Local.Addr() == ip || endpoints[1].Local.Addr() == ip {
 		t.Fatalf("gateway demand: %v", endpoints)

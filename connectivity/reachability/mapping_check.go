@@ -1,9 +1,6 @@
 package reachability
 
-import (
-	"slices"
-	"time"
-)
+import "time"
 
 type checkPurpose uint8
 
@@ -98,7 +95,7 @@ type historyPass struct {
 
 func (p *historyPass) next(a *Authority, key resourceKey, r *resource, now time.Time) mappingRead {
 	for router, records := range a.holds {
-		if !records.saturated() || !router.onRoute(key) || !router.addr.IsValid() {
+		if !router.onRoute(key) || !router.addr.IsValid() || !records.saturated(key) {
 			continue
 		}
 		if records.blocked(key) || !r.creation.waitingFor(router.addr) {
@@ -119,7 +116,7 @@ func (p *historyPass) next(a *Authority, key resourceKey, r *resource, now time.
 		if p.checked == nil {
 			p.checked = make(map[routerKey]bool)
 		}
-		check := records.reserveHistory(router, a.resources, now)
+		check := records.reserveHistory(router, key, a.resources, now)
 		p.checked[router] = check.read != nil
 		if check.read != nil {
 			budget.historyChecks++
@@ -129,11 +126,11 @@ func (p *historyPass) next(a *Authority, key resourceKey, r *resource, now time.
 	return mappingRead{}
 }
 
-func (records routerHolds) reserveHistory(router routerKey, active map[resourceKey]*resource, now time.Time) mappingRead {
+func (records routerHolds) reserveHistory(router routerKey, key resourceKey, active map[resourceKey]*resource, now time.Time) mappingRead {
 	for target, hold := range records {
 		// A live resource (including a grace-period handoff) owns its
 		// own recovery and may already be verifying this exact rule.
-		if hold.canCheck(now, checkCapacity) && !target.inUse(router, active) {
+		if target.sharesHistory(key) && hold.canCheck(now, checkCapacity) && !target.inUse(router, active) {
 			return records.reserve(router, target, checkCapacity)
 		}
 	}
@@ -158,10 +155,6 @@ func (a *Authority) finishMappingCheck(key resourceKey, r *resource, check mappi
 	a.mu.Lock()
 	r.cancel = nil
 	r.restarts = nil
-	if r.refreshPending {
-		r.creation.reset()
-		r.refreshPending = false
-	}
 	event := Event{Kind: "lease-mapping-present", Endpoint: check.target.endpoint, Scope: check.target.scope, GatewayID: check.router.addr.String(), ExternalPort: check.target.ExternalPort, Error: err}
 	switch {
 	case err != nil:
@@ -171,17 +164,19 @@ func (a *Authority) finishMappingCheck(key resourceKey, r *resource, check mappi
 		delete(a.holds[check.router], check.target)
 		if gateway != nil && check.purpose == checkOwnMapping {
 			for other, waiting := range a.resources {
-				if check.router.onRoute(other) && check.target.affects(other) && waiting.term == nil && slices.Contains(waiting.creation.catalog, gateway) {
-					waiting.creation.pending[gateway.index] = creationTarget{gateway: gateway}
+				if check.router.onRoute(other) && check.target.affects(other) && waiting.term == nil {
+					waiting.creation.reopenPort(gateway, check.target.ServiceID)
 				}
 			}
 		}
 		event.Kind = "lease-mapping-absent"
 	}
 	now := a.config.Now()
-	next, _ := a.operationDue(key, r, now)
-	pending := next.gateway != nil && !a.closed && a.needed(key, now, false)
+	var next creationTarget
+	if !a.closed && a.needed(key, now, false) {
+		next, _ = a.operationDue(key, r, now)
+	}
 	a.mu.Unlock()
 	a.emit(event)
-	return pending
+	return next.gateway != nil
 }

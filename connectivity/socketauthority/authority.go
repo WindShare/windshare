@@ -48,6 +48,7 @@ type pathKey struct {
 
 type pathSockets struct {
 	optional bool
+	retired  bool
 	key      pathKey
 	// A disappearing address must not invalidate retries of the frozen
 	// request. Only successful UDP binds can admit TCP or gateway work.
@@ -159,7 +160,10 @@ func (a *Authority) acquireLocked(key pathKey, plan AddressPlan, optional bool, 
 			a.mu.Lock()
 			continue
 		}
-		if !entry.requested.sameRequest(plan) {
+		if entry.retired {
+			return nil, ErrRetired
+		}
+		if !entry.requested.sameBindings(plan) {
 			return nil, ErrInvalid
 		}
 		if entry.owner != nil {
@@ -185,22 +189,6 @@ func (a *Authority) acquireLocked(key pathKey, plan AddressPlan, optional bool, 
 	a.entries[entry] = struct{}{}
 	a.paths[key] = entry
 	return &Lease{authority: a, entry: entry}, nil
-}
-
-// BoundHostOnly includes superseded allocations still held by active ICE owners.
-// Only a bound standby pins its network evidence across retries.
-func (a *Authority) BoundHostOnly(generation uint64) []netip.Addr {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	var bound []netip.Addr
-	for entry := range a.entries {
-		if entry.key.generation == generation && entry.closing == nil {
-			if host := entry.boundHostOnly(); host.IsValid() {
-				bound = append(bound, host)
-			}
-		}
-	}
-	return bound
 }
 
 // Retire prevents new demand but lets existing admitted lanes release normally.

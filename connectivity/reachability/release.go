@@ -8,16 +8,25 @@ import (
 
 // Cleanup must outlive the demand that authorized the write without extending
 // shutdown to await a lease expiry or a second gateway round trip.
-func revoke(ctx context.Context, gateway Gateway, request Request, lease Lease, timeout time.Duration) error {
+func (term *leaseTerm) revoke(ctx context.Context, request Request, timeout time.Duration) error {
 	operation, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
-	return gateway.Delete(operation, request, lease)
+	if err := term.claim.begin(operation, term); err != nil {
+		term.claim.forget()
+		return err
+	}
+	defer term.claim.finish(nil)
+	term.claim.forget()
+	return term.gateway.Delete(operation, request, term.lease)
 }
 
 // RollbackInvalidGrant retires an unusable grant. Its lifetime may exceed the
 // requested term even though the address cannot be published.
 func RollbackInvalidGrant(ctx context.Context, gateway Gateway, request Request, lease Lease, timeout time.Duration) LeaseResult {
-	err := revoke(ctx, gateway, request, lease, timeout)
+	// The creating operation still holds the endpoint through rollback.
+	operation, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancel()
+	err := gateway.Delete(operation, request, lease)
 	cause := errors.Join(ErrLeaseLost, ErrInvalidResponse, err)
 	if err == nil {
 		return Lost(cause)
@@ -34,11 +43,17 @@ func (a *Authority) releaseLease(ctx context.Context, key resourceKey, r *resour
 	now := a.config.Now()
 	// A delayed grant or a cleanup grace period can outlive ownership.
 	// Stable MAP identity only permits recovery while demand continues.
-	if term.live(now) {
+	if !term.live(now) {
+		term.claim.forget()
+	} else {
 		timeout := min(a.config.OperationTimeout, term.expires.Sub(now))
-		event.Error = revoke(ctx, term.gateway, r.request, term.lease, timeout)
-		event.Kind = "lease-revoked"
-		if event.Error != nil {
+		switch err := term.revoke(ctx, r.request, timeout); {
+		case err == nil:
+			event.Kind = "lease-revoked"
+		case errors.Is(err, errMappingSuperseded):
+			event.Kind = "lease-superseded"
+		default:
+			event.Error = err
 			event.Kind = "lease-revocation-unconfirmed"
 		}
 	}

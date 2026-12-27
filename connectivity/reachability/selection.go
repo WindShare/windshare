@@ -46,6 +46,8 @@ func (g *gatewayCandidate) applicable(req Request) bool {
 // HasApplicableGateway uses the same immutable selectors as a wildcard mapping demand.
 // It checks eligibility only, without probing a router or reserving a lease.
 func (a *Authority) HasApplicableGateway(endpoint Endpoint) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	req := Request{Endpoint: endpoint, Lifetime: a.config.LeaseTTL}
 	for i := range a.gateways {
 		if a.gateways[i].applicable(req) {
@@ -57,14 +59,14 @@ func (a *Authority) HasApplicableGateway(endpoint Endpoint) bool {
 
 // Keep candidate identities stable across resources. A vacancy check can
 // reopen the same gateway for multiple listeners on the route.
-func planGateways(gateways []gatewayCandidate, req Request) []*gatewayCandidate {
-	var order []*gatewayCandidate
+func planGateways(gateways []gatewayCandidate, req Request) []creationSlot {
+	var order []creationSlot
 	for i := range gateways {
 		candidate := &gateways[i]
 		if !candidate.applicable(req) {
 			continue
 		}
-		order = append(order, candidate)
+		order = append(order, creationSlot{candidate: candidate})
 	}
 	return order
 }

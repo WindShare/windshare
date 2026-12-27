@@ -25,13 +25,10 @@ type linuxRouteLookup func(source, target netip.Addr, protocol byte) (linuxDefau
 
 func linuxNetworkState(ctx context.Context, messages []syscall.NetlinkMessage, active map[int]net.Interface, addresses []Address, lookup linuxRouteLookup) (State, error) {
 	state := State{Addresses: addresses}
-	type egress struct {
-		index int
-		ipv4  bool
-	}
-	policies := make(map[egress][]linuxDefaultRoute)
+	policies := make(map[routeLink][]linuxDefaultRoute)
+	var main mainTable
 	for _, message := range messages {
-		entry, err := parseLinuxDefault(message)
+		entry, coverage, err := parseLinuxRoute(message)
 		if err != nil {
 			return State{}, err
 		}
@@ -39,18 +36,28 @@ func linuxNetworkState(ctx context.Context, messages []syscall.NetlinkMessage, a
 			continue
 		}
 		if entry.table == unix.RT_TABLE_MAIN {
-			state.Routes = append(state.Routes, entry.Route)
+			main.add(entry.Route, coverage)
 			continue
 		}
-		key := egress{entry.InterfaceIndex, entry.Family == 4}
+		if coverage != defaultPrefix {
+			continue
+		}
+		key := entry.link()
 		policies[key] = append(policies[key], entry)
 	}
+	// Pairing and source binding discard the original prefix competition.
+	// Keep its result only when ordinary defaults cannot reproduce it.
+	if len(main.lower) != 0 || len(main.upper) != 0 || len(policies) != 0 ||
+		slices.ContainsFunc(main.defaults, func(r Route) bool { return r.Source.IsValid() }) {
+		state.exits, state.cover = main.resolve(addresses)
+	}
+	state.Routes = main.candidateDefaults()
 	if len(policies) == 0 {
 		return state, ctx.Err()
 	}
 
 	for _, addr := range addresses {
-		candidates := policies[egress{addr.InterfaceIndex, addr.IP.Is4()}]
+		candidates := policies[addr.link()]
 		if !addr.IP.IsGlobalUnicast() || addr.Tentative || addr.Deprecated || !slices.ContainsFunc(candidates, func(r linuxDefaultRoute) bool {
 			return r.AppliesTo(addr.InterfaceIndex, addr.IP)
 		}) {
@@ -74,62 +81,108 @@ func linuxNetworkState(ctx context.Context, messages []syscall.NetlinkMessage, a
 // The dump and the kernel's FIB match must satisfy the same eligibility rules.
 // A zero result has no egress and cannot match an active interface.
 func parseLinuxDefault(message syscall.NetlinkMessage) (linuxDefaultRoute, error) {
+	entry, coverage, err := parseLinuxRoute(message)
+	if err != nil || coverage != defaultPrefix {
+		return linuxDefaultRoute{}, err
+	}
+	return entry, nil
+}
+
+func parseLinuxRoute(message syscall.NetlinkMessage) (linuxDefaultRoute, routeCoverage, error) {
 	// Avoid decoding every prefix when a VPN or routing daemon installs a large FIB.
 	const dstLenOffset = 1 // offsetof(struct rtmsg, rtm_dst_len)
-	if message.Header.Type != unix.RTM_NEWROUTE || len(message.Data) < unix.SizeofRtMsg || message.Data[dstLenOffset] != 0 {
-		return linuxDefaultRoute{}, nil
+	if message.Header.Type != unix.RTM_NEWROUTE || len(message.Data) < unix.SizeofRtMsg || message.Data[dstLenOffset] > 1 {
+		return linuxDefaultRoute{}, 0, nil
 	}
 	var header unix.RtMsg
 	if _, err := binary.Decode(message.Data, binary.NativeEndian, &header); err != nil {
-		return linuxDefaultRoute{}, err
+		return linuxDefaultRoute{}, 0, err
 	}
 	// Source-specific IPv6 defaults can be the only route advertised by a home router.
 	if header.Tos != 0 || header.Type != unix.RTN_UNICAST || header.Flags&linuxRouteDisallowedFlags != 0 {
-		return linuxDefaultRoute{}, nil
+		return linuxDefaultRoute{}, 0, nil
 	}
-	entry := linuxDefaultRoute{table: uint32(header.Table)}
-	switch header.Family {
-	case unix.AF_INET:
-		entry.Family = 4
-	case unix.AF_INET6:
-		entry.Family = 6
-	default:
-		return linuxDefaultRoute{}, nil
+	entry := linuxDefaultRoute{table: uint32(header.Table), Family: linuxIPFamily(uint16(header.Family))}
+	if entry.Family == 0 {
+		return linuxDefaultRoute{}, 0, nil
 	}
 	attrs, err := syscall.ParseNetlinkRouteAttr(&message)
 	if err != nil {
-		return linuxDefaultRoute{}, err
+		return linuxDefaultRoute{}, 0, err
 	}
+	coverage := entry.decodeAttributes(header, attrs)
+	// Multipath routes without a top-level OIF have no single socket owner.
+	if coverage == 0 || entry.InterfaceIndex <= 0 || entry.table == unix.RT_TABLE_UNSPEC {
+		return linuxDefaultRoute{}, 0, nil
+	}
+	entry.Gateway = linuxAddressZone(entry.Gateway, entry.InterfaceIndex)
+	entry.destinationBits = header.Dst_len
+	return entry, coverage, nil
+}
+
+func linuxIPFamily(family uint16) int {
+	switch family {
+	case unix.AF_INET:
+		return 4
+	case unix.AF_INET6:
+		return 6
+	default:
+		return 0
+	}
+}
+
+func (e *linuxDefaultRoute) decodeAttributes(header unix.RtMsg, attrs []syscall.NetlinkRouteAttr) routeCoverage {
+	var dst netip.Addr
 	for _, attr := range attrs {
 		kind := attr.Attr.Type & linuxNetlinkAttrTypeMask
-		if kind == unix.RTA_SRC && header.Src_len > 0 {
-			ip, ok := netip.AddrFromSlice(attr.Value)
-			if !ok || ip.Is4() != (entry.Family == 4) {
-				return linuxDefaultRoute{}, nil
+		switch kind {
+		case unix.RTA_SRC, unix.RTA_DST:
+			if kind == unix.RTA_SRC && header.Src_len == 0 {
+				continue
 			}
-			entry.Source = netip.PrefixFrom(ip, int(header.Src_len)).Masked()
-		}
-		if !entry.applyAttribute(kind, attr.Value) {
-			return linuxDefaultRoute{}, nil
+			ip, ok := netip.AddrFromSlice(attr.Value)
+			if !ok || ip.Is4() != (e.Family == 4) {
+				return 0
+			}
+			if kind == unix.RTA_DST {
+				dst = ip
+			} else {
+				e.Source = netip.PrefixFrom(ip, int(header.Src_len)).Masked()
+			}
+		default:
+			if !e.applyAttribute(kind, attr.Value) {
+				return 0
+			}
 		}
 	}
 	// A missing or malformed selector must never widen a scoped route.
-	if header.Src_len > 0 && !entry.Source.IsValid() {
-		return linuxDefaultRoute{}, nil
+	if header.Src_len > 0 && !e.Source.IsValid() {
+		return 0
 	}
-	// Multipath routes without a top-level OIF have no single socket owner.
-	if entry.InterfaceIndex <= 0 || entry.table == unix.RT_TABLE_UNSPEC {
-		return linuxDefaultRoute{}, nil
+	// Linux may omit RTA_DST only for a literal default.
+	if header.Dst_len == 0 && !dst.IsValid() {
+		return defaultPrefix
 	}
-	entry.Gateway = linuxAddressZone(entry.Gateway, entry.InterfaceIndex)
-	return entry, nil
+	return defaultCoverage(dst, header.Dst_len)
 }
 
 func (e *linuxDefaultRoute) applyAttribute(kind uint16, value []byte) bool {
 	switch kind {
-	case unix.RTA_GATEWAY:
+	case unix.RTA_VIA, unix.RTA_GATEWAY:
+		// rtvia carries the next hop's own family. An IPv4 default via
+		// IPv6 still identifies the outbound link and its real next hop.
+		family := e.Family
+		if kind == unix.RTA_VIA {
+			const familySize = 2 // struct rtvia.rtvia_family
+			if len(value) < familySize {
+				return false
+			}
+			family = linuxIPFamily(binary.NativeEndian.Uint16(value))
+			value = value[familySize:]
+		}
 		gateway, ok := netip.AddrFromSlice(value)
-		if !ok || gateway.IsLoopback() || gateway.IsMulticast() {
+		if !ok || e.Gateway.IsValid() || family == 0 || gateway.Is4() != (family == 4) || gateway.Is4In6() ||
+			gateway.IsUnspecified() || gateway.IsLoopback() || gateway.IsMulticast() {
 			return false
 		}
 		e.Gateway = gateway

@@ -28,7 +28,11 @@ func (p idlePacket) ReadFrom(buf []byte) (int, net.Addr, error) {
 func (p idlePacket) WriteTo(buf []byte, _ net.Addr) (int, error) { return len(buf), nil }
 
 func supervisionSockets() *socketauthority.Authority {
-	return socketauthority.New(socketauthority.Config{
+	return socketauthority.New(supervisionSocketConfig())
+}
+
+func supervisionSocketConfig() socketauthority.Config {
+	return socketauthority.Config{
 		ListenPacket: func(_, address string) (net.PacketConn, error) {
 			local, err := netip.ParseAddrPort(address)
 			if err != nil {
@@ -38,7 +42,7 @@ func supervisionSockets() *socketauthority.Authority {
 			return addressedPacket{idlePacket{conn}, net.UDPAddrFromAddrPort(netip.AddrPortFrom(local.Addr(), 40001))}, nil
 		},
 		ListenTCP: func(string, string) (net.Listener, error) { return nil, net.ErrClosed },
-	})
+	}
 }
 
 func testSocketAuthority(t *testing.T, capacity int) *socketauthority.Authority {

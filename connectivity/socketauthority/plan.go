@@ -45,10 +45,39 @@ func (p AddressPlan) withHostOnly(ip netip.Addr) (AddressPlan, error) {
 	return p, nil
 }
 
-// Only a host-only LAN needs the standby to identify the request. Otherwise
-// its preference may change until a socket actually binds.
-func (p AddressPlan) sameRequest(other AddressPlan) bool {
-	return slices.Equal(p.Primary, other.Primary) && (len(p.Primary) > 0 || p.HostOnly == other.HostOnly)
+// Frozen plans contain unique IPs. A permutation has the same admission
+// cost and can reuse the original ports in their original order. With no
+// primary, the LAN address itself is the mandatory binding.
+func (p AddressPlan) sameBindings(other AddressPlan) bool {
+	if len(p.Primary) != len(other.Primary) {
+		return false
+	}
+	if len(p.Primary) == 0 {
+		return p.HostOnly == other.HostOnly
+	}
+	if slices.Equal(p.Primary, other.Primary) {
+		return true
+	}
+	for _, ip := range p.Primary {
+		if !slices.Contains(other.Primary, ip) {
+			return false
+		}
+	}
+	return true
+}
+
+// Most activations can reuse the frozen order without another copy.
+// Reordered candidates must pass the same deduplication as the original
+// request before comparing their mandatory bindings.
+func (p AddressPlan) atActivation(current AddressPlan) (AddressPlan, error) {
+	if len(p.Primary) > 0 && slices.Equal(p.Primary, current.Primary) {
+		return p.withHostOnly(current.HostOnly)
+	}
+	plan, err := current.freeze()
+	if err != nil || !p.sameBindings(plan) {
+		return AddressPlan{}, ErrInvalid
+	}
+	return plan, nil
 }
 
 // Admission budgets the full primary set. A host-only LAN needs one slot.

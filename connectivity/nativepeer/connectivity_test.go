@@ -246,12 +246,25 @@ func TestSTUNSuccessSurvivesCandidateDeduplication(t *testing.T) {
 }
 
 func TestNotifyCoalescesOrthogonalChangesWithoutLoss(t *testing.T) {
+	retry := Change{LocalNetworkChanged: true, NetworkGenerationID: 1, RetrySource: netip.MustParseAddr("2001:db8::1")}
 	for _, tc := range []struct {
 		name    string
 		pending Change
 		next    Change
 		want    Change
 	}{
+		{
+			name:    "new exit preserves the retained allocation's pending mapping",
+			pending: Change{LocalMappingReady: true, NetworkGenerationID: 1},
+			next:    retry,
+			want:    Change{LocalNetworkChanged: true, NetworkGenerationID: 1, RetrySource: retry.RetrySource, LocalMappingReady: true},
+		},
+		{
+			name:    "replacement supersedes an unread warm retry",
+			pending: retry,
+			next:    Change{LocalNetworkChanged: true, NetworkGenerationID: 2},
+			want:    Change{LocalNetworkChanged: true, NetworkGenerationID: 2},
+		},
 		{
 			name:    "remote mapping ready does not drop remote network change",
 			pending: Change{RemoteNetworkChanged: true},

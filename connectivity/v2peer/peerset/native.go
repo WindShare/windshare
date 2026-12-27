@@ -185,8 +185,11 @@ func (p *Path) handleNativeChange(ctx context.Context, change nativepeer.Change)
 		p.signalWake()
 		return
 	}
-	if change.LocalNetworkChanged && change.NetworkGenerationID > p.networkGeneration {
+	if change.ReplacesNetwork() && change.NetworkGenerationID > p.networkGeneration {
 		p.recordReplacementLocked(change.NetworkGenerationID)
+	}
+	if change.RetrySource.IsValid() && change.NetworkGenerationID >= p.networkGeneration {
+		p.hints.networkOpportunity.mark()
 	}
 	if change.NetworkGenerationID > p.networkGeneration {
 		p.networkGeneration = change.NetworkGenerationID

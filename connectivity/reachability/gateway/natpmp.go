@@ -49,6 +49,10 @@ func (p *pmpExchange) observe(epoch uint32) {
 
 func (p *NATPMP) CreationRouter() netip.Addr { return p.Server.Addr() }
 
+// RFC 6886 §3.4 ignores the external port on deletion. Neither a new
+// socket generation nor a different suggested port distinguishes the rule.
+func (p *NATPMP) EndpointMappingServer() netip.AddrPort { return p.Server }
+
 func (p *NATPMP) Create(ctx context.Context, request r.Request) r.LeaseResult {
 	return p.mapping(ctx, request, r.Lease{}, createMapping)
 }

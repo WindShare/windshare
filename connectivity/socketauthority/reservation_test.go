@@ -313,15 +313,21 @@ func TestReservationAbandonmentAndFailedActivationReturnCapacity(t *testing.T) {
 
 func TestActivationCannotChangeRequiredAddressOrSpendInvalidReservation(t *testing.T) {
 	ip := netip.MustParseAddr("127.0.0.1")
+	other := netip.MustParseAddr("127.0.0.2")
+	primary := AddressPlan{Primary: []netip.Addr{ip}}
+	lan := AddressPlan{HostOnly: ip}
 	a := New(Config{UDPCapacity: 1})
 	defer a.Close()
 	for _, tc := range []struct {
-		plan AddressPlan
-		host netip.Addr
+		plan, current AddressPlan
 	}{
-		{AddressPlan{HostOnly: ip}, netip.MustParseAddr("127.0.0.2")},
-		{AddressPlan{HostOnly: ip}, netip.Addr{}},
-		{AddressPlan{Primary: []netip.Addr{ip}}, netip.IPv6Unspecified()},
+		{lan, AddressPlan{HostOnly: other}},
+		{lan, AddressPlan{}},
+		{lan, primary},
+		{primary, lan},
+		{primary, AddressPlan{Primary: []netip.Addr{ip}, HostOnly: netip.IPv6Unspecified()}},
+		{primary, AddressPlan{Primary: []netip.Addr{other}}},
+		{primary, AddressPlan{Primary: []netip.Addr{other, ip}}},
 	} {
 		req, err := a.Request([16]byte{1}, 1, [16]byte{1}, tc.plan)
 		if err != nil {
@@ -331,7 +337,7 @@ func TestActivationCannotChangeRequiredAddressOrSpendInvalidReservation(t *testi
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := res.Activate(tc.host); !errors.Is(err, ErrInvalid) || a.udpReserved != 0 || a.udpCount != 0 {
+		if _, err := res.ActivatePlan(tc.current, OrdinaryRecovery); !errors.Is(err, ErrInvalid) || a.udpReserved != 0 || a.udpCount != 0 {
 			t.Fatalf("invalid activation: err=%v reserved=%d used=%d", err, a.udpReserved, a.udpCount)
 		}
 	}

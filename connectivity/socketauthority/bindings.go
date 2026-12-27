@@ -18,6 +18,69 @@ type addressBinding struct {
 	tcpErr   error
 }
 
+// BindingValidator must be pure. The authority owns bind results, including
+// those of superseded allocations still held by a running ICE provider.
+type BindingValidator interface {
+	PreservesPrimary(netip.Addr) bool
+	PreservesHostOnly(netip.Addr) bool
+}
+
+func (entry *pathSockets) preservedBy(change BindingValidator, validPrimary map[netip.Addr]bool) bool {
+	for i := range entry.bindings {
+		b := &entry.bindings[i]
+		// TCP and mapping work can only be attached to a successful UDP bind.
+		if b.udp.mux == nil {
+			continue
+		}
+		if b.hostOnly {
+			if !change.PreservesHostOnly(b.source) {
+				return false
+			}
+			continue
+		}
+		valid, checked := validPrimary[b.source]
+		if !checked {
+			valid = change.PreservesPrimary(b.source)
+			validPrimary[b.source] = valid
+		}
+		if !valid {
+			return false
+		}
+	}
+	return true
+}
+
+// RetireInvalid stops new claims before the network owner cancels providers.
+// Physical capacity is returned only by the last reference, as on full retirement.
+func (a *Authority) RetireInvalid(change BindingValidator) (retired, retained int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	// Receivers can share a source across generations. Resolve its routes
+	// only once per transition and only if a socket actually bound it.
+	validPrimary := make(map[netip.Addr]bool)
+	for entry := range a.entries {
+		if entry.closing != nil || entry.retired || entry.key.generation <= a.retiredThrough {
+			continue
+		}
+		if entry.preservedBy(change, validPrimary) {
+			retained++
+		} else {
+			entry.retired = true
+			retired++
+		}
+	}
+	if retired > 0 {
+		a.notifyLocked()
+	}
+	return retired, retained
+}
+
+func (l *Lease) Retired() bool {
+	l.authority.mu.Lock()
+	defer l.authority.mu.Unlock()
+	return l.entry.retired || l.entry.key.generation <= l.authority.retiredThrough
+}
+
 // Only an unbound standby follows the latest network selection. A withdrawn
 // candidate must take its old bind error with it, even if no slots are free.
 func (entry *pathSockets) prepareStandby(ip netip.Addr) bool {
@@ -99,6 +162,9 @@ func (l *Lease) PrimaryAddresses() []netip.Addr {
 func (l *Lease) PrimaryEndpoints() (udp, tcp []netip.AddrPort) {
 	l.authority.mu.Lock()
 	defer l.authority.mu.Unlock()
+	if l.unavailableLocked() != nil {
+		return nil, nil
+	}
 	udp = make([]netip.AddrPort, 0, len(l.entry.mux.endpoints))
 	tcp = make([]netip.AddrPort, 0, l.entry.tcpCount())
 	for i := range l.entry.bindings {

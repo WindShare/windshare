@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"net/netip"
 	"slices"
 	"sync"
 
@@ -27,8 +28,9 @@ type discoveryKey struct {
 	index      int
 }
 type discoveryEntry struct {
-	catalog pcpCatalog
-	cancel  context.CancelFunc
+	catalog              pcpCatalog
+	cancel               context.CancelFunc
+	awaitingConfirmation []netip.Addr
 }
 
 // Discovery belongs to the process, not an attempt. A blocking OS DHCP call
@@ -121,19 +123,17 @@ func (d *Discovery) Gateways(snapshot networkstate.Snapshot, observe func(r.Even
 	return gateways
 }
 
-// Entries are immutable after publication. Parsing once also decouples cached
-// server groups from the platform's DHCP buffers.
-func (d *Discovery) lookup(key discoveryKey, address networkstate.Address) pcpCatalog {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+// Caller holds d.mu through both snapshot selection and subscription, so a
+// completion racing a retained listener cannot be lost between the two.
+func (d *Discovery) lookupLocked(key discoveryKey, address networkstate.Address) *discoveryEntry {
 	if d.closed || key.generation != d.generation {
-		return pcpCatalog{}
+		return nil
 	}
 	if entry := d.entries[key]; entry != nil {
-		return entry.catalog
+		return entry
 	}
 	if len(d.entries) >= MaxDiscoveryEntries {
-		return pcpCatalog{}
+		return nil
 	}
 	// Reserve the entry before waiting for a worker. Concurrent probes share
 	// one waiter per interface, bounded by MaxDiscoveryEntries per generation.
@@ -141,7 +141,7 @@ func (d *Discovery) lookup(key discoveryKey, address networkstate.Address) pcpCa
 	entry := &discoveryEntry{cancel: cancel}
 	d.entries[key] = entry
 	go d.acquire(ctx, key, address, entry)
-	return pcpCatalog{}
+	return entry
 }
 
 func (d *Discovery) acquire(ctx context.Context, key discoveryKey, address networkstate.Address, entry *discoveryEntry) {
@@ -170,15 +170,34 @@ func (d *Discovery) acquire(ctx context.Context, key discoveryKey, address netwo
 		return
 	}
 	entry.catalog = catalog
-	d.publishChanges(key, catalog)
+	d.publishChanges(key, entry)
 }
 
-// A DHCP completion must not rewind probes on other networks. Multiple
-// interfaces can finish before maintenance runs, so merge their wakeups.
-func (d *Discovery) publishChanges(key discoveryKey, catalog pcpCatalog) {
+// A fresh listener can already probe the default. Its confirmation only
+// matters to listeners that needed a provisioned server before proceeding.
+func (entry *discoveryEntry) changed(router netip.Addr) bool {
+	groups := entry.catalog.forFamily(router)
+	if len(groups) == 0 {
+		return false
+	}
+	if slices.Contains(entry.awaitingConfirmation, router) {
+		return true
+	}
+	for _, group := range groups {
+		for _, address := range group {
+			if address != router {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Multiple interfaces can finish before maintenance runs, so merge their wakeups.
+func (d *Discovery) publishChanges(key discoveryKey, entry *discoveryEntry) {
 	var changed []r.GatewayNetwork
 	for _, route := range d.routes {
-		if route.InterfaceIndex != key.index || !catalog.hasAlternativeTo(route.Gateway) {
+		if route.InterfaceIndex != key.index || !mappingRouter(route) || !entry.changed(route.Gateway) {
 			continue
 		}
 		network := r.NewGatewayNetwork(key.generation, EgressID(key.index), route.Gateway)
@@ -211,6 +230,10 @@ type discoveredToken struct {
 
 var _ r.Selector = (*discoveredPCP)(nil)
 
+// The default route identifies the discovery source. A provisioned
+// responder can be a different server and owns its own MAP token.
+func (p *discoveredPCP) DiscoveryRouter() netip.Addr { return p.fallback.Server.Addr() }
+
 func (p *discoveredPCP) Applicable(request r.Request) bool {
 	return p.fallback.Applicable(request)
 }
@@ -230,13 +253,26 @@ func (p *discoveredPCP) CreationGroups(request r.Request) ([]r.RouterGroup, erro
 	if !p.Applicable(request) {
 		return nil, r.ErrUnavailable
 	}
-	catalog := p.discovery.lookup(p.key, p.address)
-	servers := catalog.forRoute(p.fallback.Server.Addr(), p.fallback.Egress)
-	groups := make([]r.RouterGroup, len(servers))
-	for i, server := range servers {
-		groups[i] = server.Addresses
+	return p.DiscoverRouters(r.DefaultRouterFallback).Groups, nil
+}
+
+func (p *discoveredPCP) DiscoverRouters(required r.RouterSource) r.RouterOffer {
+	d := p.discovery
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	router := p.DiscoveryRouter()
+	entry := d.lookupLocked(p.key, p.address)
+	var catalog pcpCatalog
+	if entry != nil {
+		catalog = entry.catalog
 	}
-	return groups, nil
+	if required == r.ProvisionedRouters && len(catalog.forFamily(router)) == 0 {
+		if entry != nil && !slices.Contains(entry.awaitingConfirmation, router) {
+			entry.awaitingConfirmation = append(entry.awaitingConfirmation, router)
+		}
+		return r.RouterOffer{}
+	}
+	return catalog.forRoute(router)
 }
 
 func (p *discoveredPCP) Renew(ctx context.Context, request r.Request, lease r.Lease) r.LeaseResult {

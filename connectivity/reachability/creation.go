@@ -40,13 +40,13 @@ type multiRouterGateway interface {
 type gatewayCandidate struct {
 	Gateway
 	router netip.Addr
-	index  int
 }
 
 func gatewayCandidates(gateways []Gateway) []gatewayCandidate {
+	gateways = gateways[:min(len(gateways), DefaultCapacity)]
 	candidates := make([]gatewayCandidate, len(gateways))
 	for i, gateway := range gateways {
-		candidate := gatewayCandidate{Gateway: gateway, index: i}
+		candidate := gatewayCandidate{Gateway: gateway}
 		if router, ok := gateway.(creationRouter); ok {
 			candidate.router = router.CreationRouter().Unmap()
 		}
@@ -60,37 +60,58 @@ func gatewayCandidates(gateways []Gateway) []gatewayCandidate {
 // start a new window once their holds lift.
 type creationTarget struct {
 	gateway       *gatewayCandidate
-	deferred      []RouterGroup
+	groups        []RouterGroup
 	continuation  *RouterBatch
 	excludedPorts []ServicePort
 }
 
+// A slot belongs to a request's fallback order. Its position is independent
+// of the index of its gateway in any particular discovery snapshot.
+type creationSlot struct {
+	candidate *gatewayCandidate
+	pending   creationTarget
+	discovery discoveryProgress
+}
+
 type creationPlan struct {
-	startAt time.Time
-	catalog []*gatewayCandidate
-	pending []creationTarget
+	startAt        time.Time
+	slots          []creationSlot
+	refreshPending bool
 }
 
 func newCreationPlan(startAt time.Time, gateways []gatewayCandidate, req Request) creationPlan {
-	p := creationPlan{startAt: startAt, catalog: planGateways(gateways, req), pending: make([]creationTarget, len(gateways))}
+	p := creationPlan{startAt: startAt, slots: planGateways(gateways, req)}
 	p.reset()
 	return p
 }
 
 func (p *creationPlan) reset() {
-	for _, gateway := range p.catalog {
-		p.pending[gateway.index] = creationTarget{gateway: gateway}
+	p.refreshPending = p.hasDiscovery()
+	for i := range p.slots {
+		slot := &p.slots[i]
+		slot.discovery = discoveryProgress{}
+		slot.pending = creationTarget{gateway: slot.candidate}
 	}
+}
+
+func (p *creationPlan) slotFor(gateway *gatewayCandidate) *creationSlot {
+	for i := range p.slots {
+		if p.slots[i].candidate == gateway {
+			return &p.slots[i]
+		}
+	}
+	return nil
 }
 
 // History can only help a candidate that is still waiting for this router.
 // A resolved discovery target may have several aliases for a single server.
 func (p *creationPlan) waitingFor(addr netip.Addr) bool {
-	for _, target := range p.pending {
+	for i := range p.slots {
+		target := &p.slots[i].pending
 		if target.gateway == nil {
 			continue
 		}
-		if target.gateway.router == addr || slices.ContainsFunc(target.deferred, func(group RouterGroup) bool {
+		if target.gateway.router == addr || slices.ContainsFunc(target.groups, func(group RouterGroup) bool {
 			return slices.Contains(group, addr)
 		}) {
 			return true
@@ -100,11 +121,12 @@ func (p *creationPlan) waitingFor(addr netip.Addr) bool {
 }
 
 func (p *creationPlan) advance(gateway *gatewayCandidate, deferred []RouterGroup) {
+	slot := p.slotFor(gateway)
 	if len(deferred) == 0 {
-		p.pending[gateway.index] = creationTarget{}
+		slot.pending = creationTarget{}
 		return
 	}
-	p.pending[gateway.index] = creationTarget{gateway: gateway, deferred: deferred}
+	slot.pending = creationTarget{gateway: gateway, groups: deferred}
 }
 
 func (t creationTarget) eligible(excluded []netip.Addr) bool {
@@ -114,8 +136,8 @@ func (t creationTarget) eligible(excluded []netip.Addr) bool {
 	if t.continuation != nil || len(excluded) == 0 {
 		return true
 	}
-	if len(t.deferred) != 0 {
-		return slices.ContainsFunc(t.deferred, func(group RouterGroup) bool { return !group.blocked(excluded) })
+	if len(t.groups) != 0 {
+		return slices.ContainsFunc(t.groups, func(group RouterGroup) bool { return !group.blocked(excluded) })
 	}
 	if _, dynamic := t.gateway.Gateway.(multiRouterGateway); dynamic {
 		return true
@@ -124,21 +146,20 @@ func (t creationTarget) eligible(excluded []netip.Addr) bool {
 	return router.IsValid() && !slices.Contains(excluded, router)
 }
 
-// Different uplinks can reuse a gateway address, and interface indices can
-// be recycled after a network change. Control protocols on one route may
-// write the same rule, so they share a single limit.
+// All listeners on a live gateway share its external port space. The
+// resource in holdKey still owns its own unconfirmed writes and leases.
 type routerKey struct {
-	generation uint64
-	egress     string
-	addr       netip.Addr
+	egress string
+	addr   netip.Addr
+	ipv4   bool
 }
 
 func (key resourceKey) router(addr netip.Addr) routerKey {
-	return routerKey{generation: key.endpoint.Generation, egress: key.endpoint.Egress, addr: addr.Unmap()}
+	return routerKey{egress: key.endpoint.Egress, addr: addr.Unmap(), ipv4: key.endpoint.Local.Addr().Is4()}
 }
 
 func (router routerKey) onRoute(key resourceKey) bool {
-	return router.generation == key.endpoint.Generation && router.egress == key.endpoint.Egress
+	return router == key.router(router.addr)
 }
 
 // A write may outlive all demand for the socket. Keep only the exclusion,
@@ -167,16 +188,33 @@ func (records routerHolds) blocked(key resourceKey) bool {
 	return false
 }
 
-func (records routerHolds) saturated() bool { return len(records) >= DefaultCapacity }
+// An uncertain write belongs to its socket allocation. A disputed port
+// occupies one slot in every allocation using the same gateway.
+func (target holdKey) sharesHistory(key resourceKey) bool {
+	return target.ExternalPort != 0 || target.endpoint.Generation == key.endpoint.Generation
+}
+
+func (records routerHolds) saturated(key resourceKey) bool {
+	if len(records) < DefaultCapacity {
+		return false
+	}
+	count := 0
+	for target := range records {
+		if target.sharesHistory(key) {
+			count++
+			if count == DefaultCapacity {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 func (holds creationHolds) prune(now time.Time, retiredThrough uint64) {
 	for router, records := range holds {
-		if router.generation <= retiredThrough {
-			delete(holds, router)
-			continue
-		}
 		for key, hold := range records {
-			if !hold.expires.IsZero() && !now.Before(hold.expires) {
+			if (key.ExternalPort == 0 && key.endpoint.Generation <= retiredThrough) ||
+				(!hold.expires.IsZero() && !now.Before(hold.expires)) {
 				delete(records, key)
 			}
 		}
@@ -194,7 +232,7 @@ func (holds creationHolds) excluded(key resourceKey) []netip.Addr {
 		}
 		// Fail closed for a saturated router instead of evicting evidence.
 		// At most one already admitted pass (Capacity workers) can overshoot.
-		if records.saturated() || records.blocked(key) {
+		if records.saturated(key) || records.blocked(key) {
 			excluded = append(excluded, router.addr)
 		}
 	}
@@ -284,8 +322,11 @@ func (a *Authority) operationDue(key resourceKey, r *resource, now time.Time) (c
 	if slices.Contains(excluded, netip.Addr{}) {
 		return creationTarget{}, nil
 	}
-	for i := range r.creation.pending {
-		target := &r.creation.pending[i]
+	if r.creation.refreshPending {
+		r.creation.refresh(a.gateways, r.request)
+	}
+	for i := range r.creation.slots {
+		target := &r.creation.slots[i].pending
 		if target.continuation != nil && !now.Before(target.continuation.until) {
 			target.continuation = nil
 		}
@@ -316,11 +357,11 @@ func (t creationTarget) create(ctx context.Context, request Request, excluded []
 		request.ExcludedPorts = t.excludedPorts
 		return t.gateway.Create(ctx, request), batch
 	}
-	groups := t.deferred
+	groups := t.groups
 	if t.continuation != nil {
 		groups = t.continuation.Groups
 		batch.until = t.continuation.until
-		batch.deferred = t.deferred
+		batch.deferred = t.groups
 	} else if len(groups) == 0 {
 		var err error
 		groups, err = dynamic.CreationGroups(request)
@@ -351,11 +392,11 @@ func (p *creationPlan) deferResponder(result gatewayResult, until time.Time) {
 	b := result.batch
 	for i, group := range b.Groups {
 		if slices.Contains(group, result.Router.Server.Addr()) {
-			target := creationTarget{gateway: result.gateway, deferred: append(b.deferred, group)}
+			target := creationTarget{gateway: result.gateway, groups: append(b.deferred, group)}
 			if tail := b.Groups[i+1:]; len(tail) > 0 {
 				target.continuation = &RouterBatch{Groups: tail, until: until}
 			}
-			p.pending[result.gateway.index] = target
+			p.slotFor(result.gateway).pending = target
 			return
 		}
 	}
@@ -401,9 +442,6 @@ func (a *Authority) finishWithoutLease(key resourceKey, r *resource, result gate
 		event.GatewayID = candidate.router.String()
 	}
 	switch {
-	case r.refreshPending:
-		r.creation.reset()
-		r.refreshPending = false
 	case constrained && len(result.Router.Group) > 0:
 		r.creation.deferResponder(result, r.operationUntil)
 	case !constrained && !result.interrupted:
