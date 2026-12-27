@@ -242,6 +242,31 @@ func TestGatewayReplacementOnMappedSocket(t *testing.T) {
 	}
 }
 
+func TestSelectedMappingAcrossPrefixChange(t *testing.T) {
+	h, router, m := startMappedSocket(t, "udp")
+	n, cfg, req := h.native, h.requests[0], request(1)
+	cfg.Observe(pionpeer.Event{Pair: &pionpeer.PairFacts{
+		Protocol: "udp", LocalBase: m.Local, LocalAddress: m.External.Addr().String(), LocalPort: m.External.Port(),
+		RemoteAddress: "203.0.113.3", RemotePort: 5678,
+	}})
+	n.SetAdmitted(req.ProtocolSessionID, req.Binding, true)
+	owner := cfg.SocketLease.ActiveClaim()
+	state := &h.monitor.state
+	state.Addresses[0].OnLinkPrefix = netip.MustParsePrefix("192.0.2.0/23")
+	n.Maintain(t.Context())
+	if owner == nil || cfg.SocketLease.ActiveClaim() != owner || !slices.ContainsFunc(n.config.Reachability.Facts(), func(f reachability.Fact) bool {
+		return f.Endpoint.Local == m.Local && f.External == m.External && f.GatewayID != ""
+	}) {
+		t.Fatal("the same mapping and forwarding hop should survive an unrelated prefix change")
+	}
+	state.Routes = nil
+	n.config.Reachability.SetGateways(2, nil)
+	n.Maintain(t.Context())
+	if !cfg.SocketLease.Retired() || router.deletes.Load() == 0 || len(n.config.Reachability.Facts()) != 0 {
+		t.Fatal("the pair or its mapping outlived the gateway")
+	}
+}
+
 func TestSelectedPairSwitchDuringMappingGrace(t *testing.T) {
 	h, old, m := startMappedSocket(t, "udp")
 	n, cfg, req := h.native, h.requests[0], request(1)

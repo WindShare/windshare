@@ -39,7 +39,7 @@ func PlanFor(snapshot networkstate.Snapshot) Plan {
 func (p Plan) Equivalent(other Plan) bool {
 	return p.HostOnly == other.HostOnly && slices.Equal(p.Primary, other.Primary) &&
 		p.primarySources.SameNetwork(other.primarySources) &&
-		(!p.HostOnly.IP.IsValid() || p.observed.SameAttachment(other.observed, p.HostOnly.IP))
+		(!p.HostOnly.IP.IsValid() || p.observed.SameHostBinding(other.observed, p.HostOnly.IP))
 }
 
 func (p Plan) ObservePath(path networkstate.BoundPath, lookup networkstate.PathLookup) networkstate.PathObservation {
@@ -127,7 +127,7 @@ func (t Transition) PreservesGateway(index int, router netip.Addr) bool {
 	}
 	for _, source := range before.Addresses {
 		if source.InterfaceIndex == index && source.IP.Is4() == router.Is4() &&
-			slices.ContainsFunc(after.Addresses, source.Equivalent) &&
+			slices.ContainsFunc(after.Addresses, source.SameAttachment) &&
 			onRouter(before, source.IP) && onRouter(after, source.IP) {
 			return true
 		}
@@ -140,5 +140,5 @@ func (t Transition) GainsPrimaryExit(ip netip.Addr) bool {
 }
 
 func (t Transition) PreservesHostOnly(ip netip.Addr) bool {
-	return networkstate.IsGlobalIPv6(ip) && t.previous.observed.SameAttachment(t.next.observed, ip)
+	return networkstate.IsGlobalIPv6(ip) && t.previous.observed.SameHostBinding(t.next.observed, ip)
 }

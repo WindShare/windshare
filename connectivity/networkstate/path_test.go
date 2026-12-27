@@ -59,6 +59,18 @@ func TestBoundPathRequiresContinuousAttachment(t *testing.T) {
 	}
 }
 
+func TestConnectedPeerCannotInheritGatewaylessDefault(t *testing.T) {
+	local := address("192.0.2.1", 2)
+	local.OnLinkPrefix = netip.MustParsePrefix("192.0.2.0/24")
+	path := BoundPath{local.IP, netip.MustParseAddr("192.0.2.200")}
+	before := State{Addresses: []Address{local}, Routes: []Route{{Family: 4, InterfaceIndex: 2}}}
+	local.OnLinkPrefix = netip.MustParsePrefix("192.0.2.0/25")
+	after := State{Addresses: []Address{local}, Routes: before.Routes}
+	if compareObservedPath(before, after, path) != PathChanged {
+		t.Fatal("a gatewayless exit did not prove the peer was still on the local link")
+	}
+}
+
 func TestIPv6PathUsesSelectedHalf(t *testing.T) {
 	local := address("2001:db8::2", 2)
 	main := windowsRow(2, "::/0", "fe80::1", 10)

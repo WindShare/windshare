@@ -75,6 +75,32 @@ func TestWindowsSelectedNeighborAcrossGatewayChange(t *testing.T) {
 	}
 }
 
+func TestWindowsHostOnlyRechecksPeerOnEachPrefixChange(t *testing.T) {
+	local := networkstate.Address{IP: netip.MustParseAddr("2001:db8::1"), InterfaceIndex: 1, OnLinkPrefix: netip.MustParsePrefix("2001:db8::/64")}
+	state := networkstate.State{Addresses: []networkstate.Address{local}}
+	var hop netip.Addr
+	var calls int
+	source := &routeSource{state: state, lookup: func(networkstate.BoundPath) (int, netip.Addr, error) {
+		calls++
+		return local.InterfaceIndex, hop, nil
+	}}
+	f := newDirectFromSource(t, source, testloopback.ListenPacketAs)
+	f.selectPeer("2001:db8::3")
+	state.Addresses[0].OnLinkPrefix = netip.MustParsePrefix("2001:db8::/65")
+	f.checkPathChange(t, state, true)
+	f.settle(t, state)
+	if calls != 2 {
+		t.Fatalf("expected only selection and one settled recheck, got %d lookups", calls)
+	}
+	// The peer still shares the prefix but a more specific route now wins.
+	hop = netip.MustParseAddr("fe80::1%1")
+	state.Addresses[0].OnLinkPrefix = netip.MustParsePrefix("2001:db8::/66")
+	f.checkPathChange(t, state, false)
+	if calls != 3 {
+		t.Fatalf("expected another lookup after the second edit, got %d", calls)
+	}
+}
+
 func TestWindowsDirectUsesCurrentDestination(t *testing.T) {
 	const router = "192.168.1.254"
 	for _, tc := range []struct {

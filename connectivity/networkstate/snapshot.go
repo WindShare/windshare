@@ -139,7 +139,7 @@ func normalize(state State, now time.Time) State {
 // Equivalent compares normalized states. Lifetime countdowns are irrelevant
 // until an address loses suitability and disappears during normalization.
 func (a State) Equivalent(b State) bool {
-	return a.sameLinks(b) && a.sameRouteObservation(b)
+	return a.sameAddresses(b) && a.sameRouteObservation(b)
 }
 
 func (a State) sameRouteObservation(b State) bool {
@@ -154,15 +154,20 @@ func (a State) sameRouteObservation(b State) bool {
 	return a.sameForwardingPaths(b)
 }
 
-func (a State) sameLinks(b State) bool {
+func (a State) sameAddresses(b State) bool {
 	return a.ResumeSequence == b.ResumeSequence &&
 		slices.EqualFunc(a.Addresses, b.Addresses, Address.Equivalent)
+}
+
+func (a State) sameAttachments(b State) bool {
+	return a.ResumeSequence == b.ResumeSequence &&
+		slices.EqualFunc(a.Addresses, b.Addresses, Address.SameAttachment)
 }
 
 // SameNetwork compares outbound forwarding, including the scope of a
 // default even when its position in the ordered list hasn't changed.
 func (a State) SameNetwork(b State) bool {
-	return a.SameGatewayInputs(b) && a.sameForwardingPaths(b) && slices.Equal(a.scopedDefaults(), b.scopedDefaults()) &&
+	return a.sameAddresses(b) && a.sameGatewayGrants(b) && a.sameForwardingPaths(b) && slices.Equal(a.scopedDefaults(), b.scopedDefaults()) &&
 		slices.EqualFunc(a.uplinks, b.uplinks, func(x, y Route) bool {
 			x.Metric, y.Metric = 0, 0
 			return x == y
@@ -174,42 +179,46 @@ func (a State) SameBindings(b State) bool {
 	return a.SameGatewayInputs(b) && a.SameForwarding(b)
 }
 
-// SameForwarding compares exits for source-bound sockets. The system's
-// choice for an unbound connection is only relevant to SameNetwork.
+// A connected route can gain or lose peers without changing either
+// default half. Only the selected destination can narrow that change.
 func (a State) SameForwarding(b State) bool {
-	return slices.Equal(a.forwarding(), b.forwarding())
+	return slices.Equal(a.connectedRoutes(), b.connectedRoutes()) && slices.Equal(a.forwarding(), b.forwarding())
 }
 
-// SameGatewayInputs excludes forwarding overrides that grant no new mappings.
+// Discovery binds local addresses and consumes the OS's gateway grants.
+// A connected prefix describes peer reachability, not a new mapping grant.
 func (a State) SameGatewayInputs(b State) bool {
-	return a.sameLinks(b) &&
-		(slices.Equal(a.Routes, b.Routes) || maps.Equal(a.bindings(), b.bindings()))
+	return a.sameAttachments(b) && a.sameGatewayGrants(b)
 }
 
-func (s State) sourceAddresses(ip netip.Addr) []Address {
-	var addresses []Address
-	for _, a := range s.Addresses {
-		if a.IP == ip {
-			addresses = append(addresses, a)
-		}
-	}
-	return addresses
-}
-
-// SameAttachment checks every adapter that could own a bind to this IP.
-// A host-only socket has no dependency on a gateway discovery address.
-func (a State) SameAttachment(b State, ip netip.Addr) bool {
-	before := a.sourceAddresses(ip)
-	return a.ResumeSequence == b.ResumeSequence && len(before) != 0 &&
-		slices.EqualFunc(before, b.sourceAddresses(ip), Address.Equivalent)
+func (a State) sameGatewayGrants(b State) bool {
+	return slices.Equal(a.Routes, b.Routes) || maps.Equal(a.bindings(), b.bindings())
 }
 
 // A tunnel on a different interface can still win either destination half.
 // Keep all competing routes when narrowing the source set.
 func (s State) forSource(ip netip.Addr) State {
 	view := s
-	view.Addresses = s.sourceAddresses(ip)
-	// IPv6 gateway discovery uses a link-local source on the same adapter.
+	view.Addresses = nil
+	for _, a := range s.Addresses {
+		if a.IP == ip {
+			view.Addresses = append(view.Addresses, a)
+		}
+	}
+	return view
+}
+
+// A host-only binding can be reused for arbitrary peers only while its
+// connected prefix survives. It never needs a router discovery address.
+func (a State) SameHostBinding(b State, ip netip.Addr) bool {
+	before := a.forSource(ip)
+	return len(before.Addresses) != 0 && before.sameAddresses(b.forSource(ip))
+}
+
+func (s State) forSourceWithDiscovery(ip netip.Addr) State {
+	view := s.forSource(ip)
+	// IPv6 SSDP needs a link-local address even when the selected ICE
+	// socket uses a global address on the same adapter.
 	if ip.Is6() {
 		sources := view.Addresses
 		for _, a := range s.Addresses {
@@ -224,7 +233,14 @@ func (s State) forSource(ip netip.Addr) State {
 }
 
 func (a State) SameSourceBindings(b State, ip netip.Addr) bool {
-	return a.forSource(ip).SameBindings(b.forSource(ip))
+	return a.forSourceWithDiscovery(ip).SameBindings(b.forSourceWithDiscovery(ip))
+}
+
+// SameAttachment compares the identity of a usable address after normalization.
+// A prefix change can affect routing without replacing the socket's adapter.
+func (a Address) SameAttachment(b Address) bool {
+	return a.IP == b.IP && a.InterfaceIndex == b.InterfaceIndex && a.AdapterID == b.AdapterID &&
+		a.InterfaceName == b.InterfaceName && a.Class == b.Class
 }
 
 func (a Address) Equivalent(b Address) bool {

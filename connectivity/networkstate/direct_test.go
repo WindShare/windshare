@@ -2,6 +2,8 @@ package networkstate_test
 
 import (
 	"context"
+	"net/netip"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -123,12 +125,18 @@ func (f *directFixture) selectPeer(remote string) {
 
 func (f *directFixture) checkRedirect(t *testing.T, next networkstate.State, keep bool) {
 	t.Helper()
-	claim := f.lease.ActiveClaim()
 	before := f.monitor.Current()
-	after := f.settle(t, next)
+	f.checkPathChange(t, next, keep)
+	after := f.monitor.Current()
 	if before.EgressGenerationID() == after.EgressGenerationID() {
 		t.Fatal("new traffic missed the redirect")
 	}
+}
+
+func (f *directFixture) checkPathChange(t *testing.T, next networkstate.State, keep bool) {
+	t.Helper()
+	claim := f.lease.ActiveClaim()
+	f.settle(t, next)
 	if keep {
 		if claim == nil || f.lease.ActiveClaim() != claim || f.lease.Retired() {
 			t.Fatal("unrelated route change revoked the selected pair")
@@ -150,5 +158,63 @@ func (f *directFixture) checkRedirect(t *testing.T, next networkstate.State, kee
 		}
 	default:
 		t.Fatal("missing recovery")
+	}
+}
+
+func TestSelectedPeerAcrossPrefixChange(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, peer, gateway string
+		bits                        int
+		keep                        bool
+	}{
+		{"neighbor", "192.0.2.1", "192.0.2.3", "192.0.2.126", 24, true},
+		{"neighbor now routed", "192.0.2.1", "192.0.2.200", "192.0.2.126", 24, false},
+		{"unchanged public hop", "192.0.2.1", "203.0.113.3", "192.0.2.126", 24, true},
+		{"unresolved peer", "192.0.2.1", "peer.local", "192.0.2.126", 24, false},
+		{"host-only neighbor", "2001:db8::1", "2001:db8::3", "", 64, true},
+		{"host-only peer unreachable", "2001:db8::1", "2001:db8::8000:0:0:3", "", 64, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ip := netip.MustParseAddr(tc.source)
+			local := networkstate.Address{IP: ip, InterfaceIndex: 1, OnLinkPrefix: netip.PrefixFrom(ip, tc.bits).Masked()}
+			state := networkstate.State{Addresses: []networkstate.Address{local}}
+			if tc.gateway != "" {
+				state.Routes = []networkstate.Route{{Family: 4, InterfaceIndex: 1, Gateway: netip.MustParseAddr(tc.gateway)}}
+			}
+			f := newDirectFixture(t, state)
+			f.selectPeer(tc.peer)
+			ports := f.lease.Endpoints()
+			before := f.monitor.Current()
+			state.Addresses[0].OnLinkPrefix = netip.PrefixFrom(ip, tc.bits+1).Masked()
+			f.checkPathChange(t, state, tc.keep)
+			after := f.monitor.Current()
+			if before.GenerationID() == after.GenerationID() || after.Addresses()[0].OnLinkPrefix != state.Addresses[0].OnLinkPrefix {
+				t.Fatal("prefix change was not published for new peers")
+			}
+			if tc.keep && !slices.Equal(ports, f.lease.Endpoints()) {
+				t.Fatal("a prefix edit replaced an unaffected socket")
+			}
+			if tc.gateway != "" && (!before.State().SameGatewayInputs(after.State()) || before.State().SameForwarding(after.State())) {
+				t.Fatal("a prefix edit changed the forwarding scope but not the gateway")
+			}
+		})
+	}
+}
+
+func TestSelectedIPv6NeighborOutlivesDiscoverySource(t *testing.T) {
+	local := networkstate.Address{IP: netip.MustParseAddr("2001:db8::1"), InterfaceIndex: 1, OnLinkPrefix: netip.MustParsePrefix("2001:db8::/64")}
+	discovery := networkstate.Address{IP: netip.MustParseAddr("fe80::2%1"), InterfaceIndex: 1}
+	state := networkstate.State{
+		Addresses: []networkstate.Address{local, discovery},
+		Routes:    []networkstate.Route{{Family: 6, InterfaceIndex: 1, Gateway: netip.MustParseAddr("fe80::1%1")}},
+	}
+	f := newDirectFixture(t, state)
+	f.selectPeer("2001:db8::3")
+	before := f.monitor.Current().State()
+	state.Addresses = state.Addresses[:1]
+	f.checkRedirect(t, state, true)
+	after := f.monitor.Current().State()
+	if !before.SameForwarding(after) || before.SameGatewayInputs(after) || before.RetainsSourceGateways(after, local.IP) {
+		t.Fatal("the selected neighbor incorrectly vouched for the missing discovery source")
 	}
 }

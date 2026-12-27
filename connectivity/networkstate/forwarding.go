@@ -35,6 +35,21 @@ type routeSource struct {
 	ip    netip.Addr
 }
 
+type connectedRoute struct {
+	source routeSource
+	prefix netip.Prefix
+}
+
+func (s State) connectedRoutes() []connectedRoute {
+	var routes []connectedRoute
+	for _, a := range s.Addresses {
+		if a.OnLinkPrefix.IsValid() {
+			routes = append(routes, connectedRoute{routeSource{a.InterfaceIndex, a.IP}, a.OnLinkPrefix})
+		}
+	}
+	return routes
+}
+
 // A lower metric can choose a forwarding path without disqualifying any
 // backup. Only a stricter prefix on the source's own link can do that.
 type splitCoverage map[routeSource]routeSpecificity

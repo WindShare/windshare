@@ -93,13 +93,15 @@ func (before State) ComparePath(after State, old, next PathObservation) PathCont
 		return PathUnconfirmed
 	}
 	a, b := before.forSource(old.path.Source), after.forSource(old.path.Source)
-	if !a.sameLinks(b) {
+	if !a.sameAttachments(b) {
 		return PathChanged
 	}
 	if !next.Known() {
 		return PathUnconfirmed
 	}
-	if old.hop != next.hop {
+	// A gatewayless default can have the same hop as a connected route.
+	// Losing the latter also loses evidence that the pair bypasses a lease.
+	if old.hop != next.hop || old.onLink != next.onLink {
 		return PathChanged
 	}
 	return PathPreserved
@@ -114,8 +116,8 @@ func (s State) hasPolicyRoute(local Address) bool {
 // A mapped pair identifies the local endpoint but may not identify its
 // router. Adding another eligible router cannot invalidate the old grant.
 func (before State) RetainsSourceGateways(after State, source netip.Addr) bool {
-	a, b := before.forSource(source), after.forSource(source)
-	if !a.sameLinks(b) {
+	a, b := before.forSourceWithDiscovery(source), after.forSourceWithDiscovery(source)
+	if !a.sameAttachments(b) {
 		return false
 	}
 	old, next := a.bindings(), b.bindings()

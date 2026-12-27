@@ -138,6 +138,15 @@ func (path *pathResources) admittedSelection() *selectedPair {
 	return path.provider.selected
 }
 
+// Either kind of binding can lose a connected prefix while the selected
+// peer stays reachable. Only that owner may use the narrower route proof.
+func (path *pathResources) bindingPreserved(change hostaddress.Transition, source netip.Addr) bool {
+	if path.lease.HostOnly() == source {
+		return change.PreservesHostOnly(source)
+	}
+	return change.PreservesPrimary(source)
+}
+
 // Each selection gets its own identity, even when ICE reselects a familiar
 // tuple. A late result cannot vouch for a replacement owner or pair.
 type routeChecks map[*selectedPair]networkstate.PathObservation
@@ -150,7 +159,7 @@ func (n *NativePeerConnectivity) checkRoutesLocked(plan hostaddress.Plan, change
 			continue
 		}
 		src := pair.path.Source
-		if path.lease.HostOnly() == src || change.PreservesPrimary(src) {
+		if path.bindingPreserved(change, src) {
 			continue
 		}
 		// A stable forwarding decision cannot replace a lost port mapping.
@@ -185,11 +194,7 @@ func (n *NativePeerConnectivity) preservedSelectionsLocked(change hostaddress.Tr
 		}
 		p := path.provider
 		source := pair.path.Source
-		if path.lease.HostOnly() == source {
-			if !change.PreservesHostOnly(source) {
-				continue
-			}
-		} else if !change.PreservesPrimary(source) {
+		if !path.bindingPreserved(change, source) {
 			continuity := change.ComparePath(pair.route, checks[pair])
 			slog.Debug("direct_selected_path_checked", "generation", p.generation, "observation", n.lastObservation,
 				"session", key.session, "path", key.path, "attempt", p.request.Binding.AttemptID,
