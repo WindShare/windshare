@@ -122,6 +122,8 @@ with virtual clocks. Run `go test ./core/session/internal/sessioncore -run TestD
 and `pnpm -C web exec vitest run test/content/delivery-workloads.test.ts`.
 Folder deadlines cover opening files, transferring data and simulated publication.
 Web uses the actual transfer job so revision lookahead affects lane selection.
+For 200 and 300 files, `webPipelineMaxMs` requires at least a 25% reduction
+from the pre-lookahead times of 10,785 and 15,604 ms, respectively.
 Narrow links also bound payload queueing after the response delay. Stream and isolated
 reply cases bound redundant fragment bytes. The parallel case must beat the
 fastest link alone. These budgets allow different routing decisions and exclude real I/O.

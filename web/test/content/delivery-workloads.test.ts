@@ -6,6 +6,8 @@ import { FileGeometry } from '../../src/content/geometry'
 import { LaneSet, type BlockDemand, type BlockLane, type BlockReadObserver } from '../../src/content/lane-set'
 import type { BlockRecord, FileRevisionDescriptor } from '../../src/content/records'
 import type { BlockRouteEligibility } from '../../src/content/route-policy'
+import { delayWithAbort } from '../../src/content/scheduling/deadlines'
+import { LeaseRetirementQueue, type LeaseRetirementObservation } from '../../src/content/scheduling/lease-retirement'
 import { TransferJob } from '../../src/transfer/job'
 import { makeShareFixture, outputFile } from '../transfer/share-fixture'
 
@@ -13,7 +15,6 @@ const routes: BlockRouteEligibility = {
   active: true, allows: () => true, assertActive: () => undefined, subscribe: () => () => undefined,
 }
 const { fragmentBytes, framingBytes, blockBytes, fileConcurrency, commitMs } = workload
-const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
 
 interface Path {
   route: string
@@ -79,7 +80,11 @@ function file(index: number, bytes: number): FileRevisionDescriptor {
   }
 }
 
-async function replay(paths: Path[], maxMs: number, transfer: (lanes: LaneSet, broker: BlockBroker) => Promise<void>) {
+async function replay(
+  paths: Path[], maxMs: number,
+  transfer: (lanes: LaneSet, broker: BlockBroker, signal: AbortSignal) => Promise<void>,
+) {
+  const lifetime = new AbortController()
   const lanes = new LaneSet({ now: Date.now })
   const links = paths.map((path, index) => {
     if (path.route !== 'direct' && path.route !== 'application-relay') throw new Error(path.route)
@@ -92,13 +97,14 @@ async function replay(paths: Path[], maxMs: number, transfer: (lanes: LaneSet, b
     // Bound virtual time even if the scheduler stops making progress.
     let complete = false
     await Promise.all([
-      transfer(lanes, broker).then(() => { complete = true }),
+      transfer(lanes, broker, lifetime.signal).then(() => { complete = true }),
       vi.advanceTimersByTimeAsync(maxMs).then(() => {
         expect(complete, `download exceeded ${maxMs} ms, received bytes: ${links.map(l => l.receivedBytes)}`).toBe(true)
       }),
     ])
     return links
   } finally {
+    lifetime.abort()
     broker.close()
     lanes.close()
   }
@@ -123,21 +129,31 @@ describe('shared delivery workloads', () => {
     const source = makeShareFixture(files)
     const total = files.reduce((sum, file) => sum + file.bytes.length, 0)
     const blocks = files.reduce((sum, file) => sum + Math.ceil(file.bytes.length / blockBytes), 0)
-    const links = await replay(paths, maxMs, async (lanes, broker) => {
-      const control = (kind: 'open_revisions' | 'release_lease') =>
-        lanes.requests.run({ kind }, ({ laneId }) => delay(paths[laneId - 1]!.rttMs))
+    const deadlineMs = Math.min(maxMs, folder.webPipelineMaxMs ?? maxMs)
+    const retirementFailures: LeaseRetirementObservation[] = []
+    const links = await replay(paths, deadlineMs, async (lanes, broker, signal) => {
+      const control = (kind: 'open_revisions' | 'release_lease', requestSignal: AbortSignal) =>
+        lanes.requests.run({ kind, signal: requestSignal }, ({ laneId, signal }) =>
+          delayWithAbort(paths[laneId - 1]!.rttMs, signal))
+      const releaseLease = (cleanup: AbortSignal) => control('release_lease', cleanup)
+      // Publication need not wait for remote cleanup, but teardown must cancel it before closing lanes.
+      const retirements = new LeaseRetirementQueue({
+        signal,
+        observe: event => {
+          if (event.transition === 'abandoned' && event.reason !== 'service_closed') retirementFailures.push(event)
+        },
+      })
       // Revision lookahead changes which receipts are available when the next block is ranked.
       const job = new TransferJob({
         descriptor: source.descriptor, catalog: source.catalog, selection: new SelectionPolicy(true).snapshot(),
         revisions: {
-          open: async fileId => {
-            await control('open_revisions')
+          open: async (fileId, openSignal = signal) => {
+            await control('open_revisions', openSignal)
             const { descriptor } = await source.revisions.open(fileId)
             return {
               descriptor: { ...descriptor, geometry: new FileGeometry(descriptor.exactSize, BigInt(blockBytes)) },
               leaseId: descriptor.fileId,
-              // Retirement competes for control capacity without delaying file publication.
-              release: async () => { void control('release_lease') },
+              release: async () => retirements.retire(descriptor.fileIdText, releaseLease),
             }
           },
         },
@@ -147,14 +163,15 @@ describe('shared delivery workloads', () => {
         },
         output: {
           sessionId: 'folder', capabilities: { maxConcurrentFiles: fileConcurrency, partialOutput: true, resumable: true },
-          openFile: async () => outputFile({ commit: () => delay(commitMs) }),
+          openFile: async () => outputFile({ commit: () => delayWithAbort(commitMs, signal) }),
         },
       })
-      const result = await job.run()
+      const result = await job.run(signal)
       expect(result.status).toBe('completed')
       expect(result.completedFiles).toBe(BigInt(files.length))
       expect(result.completedBytes).toBe(BigInt(total))
     })
+    expect(retirementFailures).toEqual([])
     if (maxRedundantBytes !== undefined) checkRedundantBytes(links, total + blocks * framingBytes, maxRedundantBytes)
     if (maxQueueMs !== undefined) {
       for (const link of links) expect(link.peakQueueMs).toBeLessThanOrEqual(maxQueueMs)

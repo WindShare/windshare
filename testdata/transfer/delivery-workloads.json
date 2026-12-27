@@ -14,7 +14,8 @@
         { "route": "application-relay", "rttMs": 370, "kiBps": 12288 },
         { "route": "application-relay", "rttMs": 375, "kiBps": 12288 }
       ],
-      "maxMs": 13000
+      "maxMs": 13000,
+      "webPipelineMaxMs": 8000
     },
     {
       "name": "similar small files with a slower relay",
@@ -24,7 +25,8 @@
         { "route": "direct", "rttMs": 67, "kiBps": 12288 },
         { "route": "application-relay", "rttMs": 220, "kiBps": 12288 }
       ],
-      "maxMs": 16800
+      "maxMs": 16800,
+      "webPipelineMaxMs": 11500
     },
     {
       "name": "fast direct with a slow relay",
