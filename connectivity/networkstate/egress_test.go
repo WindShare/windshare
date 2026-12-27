@@ -40,10 +40,13 @@ func TestEgressUsesDefaultsForTheSpecificIPv6Source(t *testing.T) {
 func TestEgressTracksDefaultOrderAndTiesIndependentlyOfMetricValues(t *testing.T) {
 	var observer Observer
 	observe := func(first, second uint32) Snapshot {
-		state := State{Routes: []Route{
-			{InterfaceIndex: 2, Family: 4, Metric: first},
-			{InterfaceIndex: 3, Family: 4, Metric: second},
-		}}
+		state := State{
+			Addresses: []Address{address("192.168.1.2", 2), address("10.8.0.2", 3)},
+			Routes: []Route{
+				{InterfaceIndex: 2, Family: 4, Metric: first},
+				{InterfaceIndex: 3, Family: 4, Metric: second},
+			},
+		}
 		snap, _ := observer.Observe(state, time.Now())
 		return snap
 	}
@@ -57,6 +60,30 @@ func TestEgressTracksDefaultOrderAndTiesIndependentlyOfMetricValues(t *testing.T
 		if snap.GenerationID() != snap.EgressGenerationID() {
 			t.Fatalf("lost a change to preferred exits: %+v", snap.Routes())
 		}
+	}
+}
+
+func TestDefaultNeedsApplicableSourceToAffectEgress(t *testing.T) {
+	var observer Observer
+	state := State{Addresses: []Address{address("192.168.1.2", 2), address("fe80::2%2", 2)}}
+	observe := func() Snapshot {
+		snap, _ := observer.Observe(state, time.Now())
+		return snap
+	}
+	before := observe()
+	state.Routes = []Route{{Family: 6, InterfaceIndex: 2, Gateway: netip.MustParseAddr("fe80::1%2")}}
+	unused := observe()
+	if unused.GenerationID() == before.GenerationID() || unused.EgressGenerationID() != before.EgressGenerationID() ||
+		!before.State().SameBindings(unused.State()) {
+		t.Fatal("a discovery address made an IPv6 default an active dependency")
+	}
+	state.Addresses = append(state.Addresses, address("2001:db8::2", 2))
+	active := observe()
+	state.Routes[0].Gateway = netip.MustParseAddr("fe80::3%2")
+	replaced := observe()
+	if active.EgressGenerationID() == unused.EgressGenerationID() || replaced.EgressGenerationID() == active.EgressGenerationID() ||
+		active.State().SameBindings(replaced.State()) {
+		t.Fatal("a usable IPv6 source must track the gateway it acquired")
 	}
 }
 

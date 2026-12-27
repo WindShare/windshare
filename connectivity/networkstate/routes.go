@@ -57,7 +57,11 @@ func (r Route) ComparePreference(other Route) int {
 }
 
 func (r Route) AppliesTo(index int, ip netip.Addr) bool {
-	return r.InterfaceIndex == index && (!r.Source.IsValid() || r.Source.Contains(ip)) &&
+	return r.InterfaceIndex == index && r.matchesSource(ip)
+}
+
+func (r Route) matchesSource(ip netip.Addr) bool {
+	return (!r.Source.IsValid() || r.Source.Contains(ip)) &&
 		((r.Family == 4 && ip.Is4()) || (r.Family == 6 && ip.Is6()))
 }
 

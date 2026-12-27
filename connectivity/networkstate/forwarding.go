@@ -13,139 +13,114 @@ type routeHop struct {
 
 func (r Route) hop() routeHop { return routeHop{r.InterfaceIndex, r.Gateway} }
 
-func compareHops(a, b routeHop) int {
-	return cmp.Or(cmp.Compare(a.index, b.index), a.gateway.Compare(b.gateway))
+// Forwarding competes across interfaces. A single /1 can redirect traffic
+// from a local source without granting any interface a full default.
+type mainTable struct {
+	defaults, lower, upper []Route
 }
 
-// A single half can move traffic but grants neither an ICE uplink nor a
-// mapping. An empty source is the exit for sources without an override.
 type routeExit struct {
-	half   routeCoverage
 	source netip.Addr
+	half   routeCoverage
 	hop    routeHop
 }
 
-type mainExits struct {
-	v4, v6 []routeExit
-}
-
-func (e mainExits) family(family int) []routeExit {
-	if family == 4 {
-		return e.v4
+func (m mainTable) exits(addresses []Address) []routeExit {
+	// Most sources have one winner per destination half. Equal-cost
+	// alternatives can grow the slice without a second pass over the table.
+	const halvesPerSource = 2
+	exits := make([]routeExit, 0, halvesPerSource*len(addresses))
+	for _, a := range addresses {
+		// A link-local address can serve router discovery but is never
+		// the source of traffic to a remote destination via a default.
+		if !a.IP.IsGlobalUnicast() {
+			continue
+		}
+		exits = m.appendHalf(exits, a.IP, lowerHalf, m.lower)
+		exits = m.appendHalf(exits, a.IP, upperHalf, m.upper)
 	}
-	return e.v6
-}
-
-// Host and egress consumers narrow the address set independently. A
-// source-specific exception cannot outlive its address in either view.
-func exitsForAddresses(exits []routeExit, addresses []Address) []routeExit {
-	inactive := func(r routeExit) bool {
-		return r.source.IsValid() && !slices.ContainsFunc(addresses, func(a Address) bool {
-			return r.source == a.IP
-		})
-	}
-	if !slices.ContainsFunc(exits, inactive) {
-		return exits
-	}
-	return slices.DeleteFunc(slices.Clone(exits), inactive)
-}
-
-func normalizeExits(exits []routeExit, addresses []Address) []routeExit {
-	if len(exits) == 0 {
-		return nil
-	}
-	active := slices.Clone(exits)
-	slices.SortFunc(active, func(a, b routeExit) int {
-		return cmp.Or(cmp.Compare(a.half, b.half), a.source.Compare(b.source), compareHops(a.hop, b.hop))
+	slices.SortFunc(exits, func(a, b routeExit) int {
+		return cmp.Or(a.source.Compare(b.source), cmp.Compare(a.half, b.half),
+			cmp.Compare(a.hop.index, b.hop.index), a.hop.gateway.Compare(b.hop.gateway))
 	})
-	return exitsForAddresses(slices.Compact(active), addresses)
+	return slices.Compact(exits)
 }
 
-// Ordinary /0 snapshots need no extra representation. Expand their best
-// equal-cost exits only when comparing against an explicit half decision.
-func ordinaryExits(routes []Route, family int) []routeExit {
-	var exits []routeExit
-	var best uint32
+func (m mainTable) appendHalf(out []routeExit, ip netip.Addr, half routeCoverage, specific []Route) []routeExit {
+	// Destination specificity wins before source specificity or cost.
+	if next := appendWinners(out, ip, half, specific); len(next) != len(out) {
+		return next
+	}
+	return appendWinners(out, ip, half, m.defaults)
+}
+
+func appendWinners(out []routeExit, ip netip.Addr, half routeCoverage, routes []Route) []routeExit {
+	start := len(out)
+	var best Route
 	for _, r := range routes {
-		if r.Family != family || r.Origin != RouteMain {
+		// Darwin reports scope, and policy lookups already identify a
+		// source and transport. Neither competes in the metric table.
+		if r.Origin != RouteMain || r.Scope != ScopeUnspecified || !r.matchesSource(ip) {
 			continue
 		}
-		if len(exits) != 0 && r.Metric != best {
-			break
-		}
-		best = r.Metric
-		exits = append(exits, routeExit{half: lowerHalf, hop: r.hop()})
-	}
-	for _, exit := range exits {
-		exit.half = upperHalf
-		exits = append(exits, exit)
-	}
-	return exits
-}
-
-func (s State) sameExits(other State) bool {
-	for _, family := range [...]int{4, 6} {
-		a, b := s.exits.family(family), other.exits.family(family)
-		if slices.Equal(a, b) {
-			continue
-		}
-		if len(a) == 0 {
-			a = ordinaryExits(s.Routes, family)
-		} else if len(b) == 0 {
-			b = ordinaryExits(other.Routes, family)
-		}
-		if !slices.Equal(exitsForAddresses(a, s.Addresses), exitsForAddresses(b, other.Addresses)) {
-			return false
-		}
-	}
-	return true
-}
-
-type routeView uint8
-
-const (
-	outboundRoutes routeView = iota
-	boundRoutes
-)
-
-func (v routeView) equal(a, b State) bool {
-	if !a.sameLinks(b) || len(a.Routes) != len(b.Routes) {
-		return false
-	}
-	return slices.Equal(a.Routes, b.Routes) || slices.Equal(v.forwardingOrder(a, b.exits), v.forwardingOrder(b, a.exits))
-}
-
-// Explicit exits already capture destination, source and cost precedence.
-// Compare their binding and gateway identities separately from ICE rank.
-// Other families and policy tables retain their own relative order and ties.
-func (v routeView) forwardingOrder(s State, other mainExits) []Route {
-	view := slices.Clone(s.Routes)
-	var previous Route
-	var rank uint32
-	for i, route := range s.Routes {
-		if route.Scope != ScopeUnspecified {
-			// A change in where unbound traffic goes cannot revoke a socket
-			// on the same interface with the same usable next hop.
-			if v == boundRoutes {
-				view[i].Scope = ScopeInterface
-				view[i].destinationBits = 0
-			}
-			continue
-		}
-		if route.Origin == RouteMain && (len(s.exits.family(route.Family)) > 0 || len(other.family(route.Family)) > 0) {
-			view[i].Metric = 0
-			view[i].destinationBits = 0
-			continue
-		}
+		order := cmp.Or(r.compareSpecificity(best), cmp.Compare(best.Metric, r.Metric))
 		switch {
-		case route.Family != previous.Family || route.Origin != previous.Origin:
-			rank = 0
-		case route.Metric != previous.Metric:
-			rank++
+		case len(out) == start || order > 0:
+			best = r
+			out = out[:start]
+		case order < 0:
+			continue
 		}
-		view[i].Metric = rank
-		previous = route
+		out = append(out, routeExit{source: ip, half: half, hop: r.hop()})
 	}
-	slices.SortFunc(view, compareRoutes)
-	return view
+	return out
+}
+
+// Ordinary defaults need no second copy on every poll. Linux resolves
+// selectors before collapsing /1 pairs and binding prefixes to interfaces.
+func (s State) forwarding() []routeExit {
+	if s.exits == nil {
+		return mainTable{defaults: s.Routes}.exits(s.Addresses)
+	}
+	// Host and outbound consumers can independently narrow the source set.
+	inactive := func(e routeExit) bool {
+		return !slices.ContainsFunc(s.Addresses, func(a Address) bool { return a.IP == e.source })
+	}
+	if !slices.ContainsFunc(s.exits, inactive) {
+		return s.exits
+	}
+	return slices.DeleteFunc(slices.Clone(s.exits), inactive)
+}
+
+// Darwin scope describes unbound traffic. A global tunnel can carry
+// other interfaces' traffic without an address of its own.
+func (s State) scopedDefaults() []Route {
+	var scoped []Route
+	for _, r := range s.Routes {
+		if r.Scope != ScopeUnspecified {
+			scoped = append(scoped, r)
+		}
+	}
+	return scoped
+}
+
+type routeBinding struct {
+	source netip.Addr
+	hop    routeHop
+	origin RouteOrigin
+}
+
+// An interface-wide default and a set of exact source routes can grant
+// exactly the same sockets and gateway mappings. Compare those grants once
+// per local address, independently of the order for new allocations.
+func (s State) bindings() map[routeBinding]struct{} {
+	bindings := make(map[routeBinding]struct{})
+	for _, r := range s.Routes {
+		for _, a := range s.Addresses {
+			if a.IP.IsGlobalUnicast() && r.AppliesTo(a.InterfaceIndex, a.IP) {
+				bindings[routeBinding{a.IP, r.hop(), r.Origin}] = struct{}{}
+			}
+		}
+	}
+	return bindings
 }

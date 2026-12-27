@@ -36,11 +36,35 @@ func rankedTunnels(first, second netip.Addr, udpCost uint32) networkstate.State 
 }
 
 func TestPrimaryReorderingKeepsDirectAndRefreshesNewAllocations(t *testing.T) {
+	first, second := netip.MustParseAddr("10.1.0.2"), netip.MustParseAddr("10.2.0.2")
+	checkPrimaryReorder(t, rankedTunnels(first, second, 10), rankedTunnels(first, second, 30),
+		[]netip.Addr{first, second}, []netip.Addr{second, first})
+}
+
+func TestBackupDefaultsRefreshQueuedBindsWithoutReplacingLiveSockets(t *testing.T) {
+	lan := netip.MustParseAddr("192.168.1.10")
+	first, second := netip.MustParseAddr("10.8.0.2"), netip.MustParseAddr("10.9.0.2")
+	state := func(cost uint32) networkstate.State {
+		return networkstate.State{
+			Addresses: []networkstate.Address{
+				{InterfaceIndex: 1, IP: lan}, {InterfaceIndex: 2, IP: first}, {InterfaceIndex: 3, IP: second},
+			},
+			Routes: []networkstate.Route{
+				{Family: 4, InterfaceIndex: 1, Metric: 10},
+				{Family: 4, InterfaceIndex: 2, Metric: cost},
+				{Family: 4, InterfaceIndex: 3, Metric: 30},
+			},
+		}
+	}
+	checkPrimaryReorder(t, state(20), state(40), []netip.Addr{lan, first, second}, []netip.Addr{lan, second, first})
+}
+
+func checkPrimaryReorder(t *testing.T, before, after networkstate.State, initial, reordered []netip.Addr) {
+	t.Helper()
 	_, _, makeNative := newAdmissionFixture(t, 0)
 	n := makeNative()
 	monitor := n.config.Monitor.(*testMonitor)
-	first, second := netip.MustParseAddr("10.1.0.2"), netip.MustParseAddr("10.2.0.2")
-	monitor.state = rankedTunnels(first, second, 10)
+	monitor.state = before
 	req := request(1)
 	active, err := n.PrepareAttempt(t.Context(), req)
 	if err != nil {
@@ -58,7 +82,7 @@ func TestPrimaryReorderingKeepsDirectAndRefreshesNewAllocations(t *testing.T) {
 	}
 	lease := active.path.lease
 	udp, tcp := lease.PrimaryEndpoints()
-	if !slices.Equal(lease.PrimaryAddresses(), []netip.Addr{first, second}) {
+	if !slices.Equal(lease.PrimaryAddresses(), initial) {
 		t.Fatal("wrong initial order", udp)
 	}
 	pending, err := n.PrepareAttempt(t.Context(), attemptFor(2))
@@ -66,7 +90,7 @@ func TestPrimaryReorderingKeepsDirectAndRefreshesNewAllocations(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pending.Close()
-	monitor.state = rankedTunnels(first, second, 30)
+	monitor.state = after
 	n.Maintain(t.Context())
 	if active.ctx.Err() != nil || n.NetworkGeneration() != lease.GenerationID() || active.path.lease != lease {
 		t.Fatal("ranking change retired an admitted direct path")
@@ -81,7 +105,7 @@ func TestPrimaryReorderingKeepsDirectAndRefreshesNewAllocations(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer fresh.Close()
-	if got := pending.path.lease.PrimaryAddresses(); !slices.Equal(got, []netip.Addr{second, first}) {
+	if got := pending.path.lease.PrimaryAddresses(); !slices.Equal(got, reordered) {
 		t.Fatal("queued allocation missed new order", got)
 	}
 	if err := pc.Close(); err != nil {
@@ -103,7 +127,7 @@ func TestPrimaryReorderingKeepsDirectAndRefreshesNewAllocations(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer replacement.Close()
-	if got := active.path.lease; got.SameAllocation(warm) || !slices.Equal(got.PrimaryAddresses(), []netip.Addr{second, first}) {
+	if got := active.path.lease; got.SameAllocation(warm) || !slices.Equal(got.PrimaryAddresses(), reordered) {
 		t.Fatal("isolated replacement missed new order", got.PrimaryAddresses())
 	}
 	monitor.state.Addresses[0].Deprecated = true

@@ -69,38 +69,48 @@ type routeSource struct{ state networkstate.State }
 
 func (s *routeSource) Snapshot(context.Context) (networkstate.State, error) { return s.state, nil }
 
-func TestLinuxSourceSpecificExitChangeReplacesDirectLease(t *testing.T) {
-	_, tunnel, moved := networkstate.LinuxDualStackRoutes(t)
-	source := &routeSource{state: tunnel}
+type directFixture struct {
+	source  *routeSource
+	monitor *networkstate.Monitor
+	elapsed atomic.Int64
+	native  *nativepeer.NativePeerConnectivity
+	request nativepeer.AttemptRequest
+	lease   *socketauthority.Lease
+	closed  chan struct{}
+	changes <-chan nativepeer.Change
+}
+
+func newDirectFixture(t *testing.T, state networkstate.State) *directFixture {
+	t.Helper()
+	source := &routeSource{state: state}
 	monitor := networkstate.NewMonitor(source, networkstate.DefaultDebounce)
-	var elapsed atomic.Int64
-	var lease *socketauthority.Lease
-	closed := make(chan struct{})
+	f := &directFixture{source: source, monitor: monitor, closed: make(chan struct{})}
 	n, err := nativepeer.New(nativepeer.Config{
 		Admission: nativepeer.NewAdmission(nativepeer.AdmissionClock{}),
 		Monitor:   monitor,
-		Now:       func() time.Time { return time.Unix(0, elapsed.Load()) },
+		Now:       func() time.Time { return time.Unix(0, f.elapsed.Load()) },
 		Sockets: socketauthority.New(socketauthority.Config{
 			ListenPacket: testloopback.ListenPacketAs,
 			ListenTCP:    testloopback.ListenTCPAs,
 		}),
 		Reachability: reachability.New(reachability.Config{}),
 		Connect: func(base pion.Configuration, cfg pionpeer.AttemptConfig) (*pionpeer.Connection, error) {
-			if lease == nil {
+			if f.lease == nil {
 				onClosed := cfg.OnClosed
 				cfg.OnClosed = func() {
 					onClosed()
-					close(closed)
+					close(f.closed)
 				}
 			}
-			lease = cfg.SocketLease
+			f.lease = cfg.SocketLease
 			return pionpeer.NewPeerConnection(base, cfg)
 		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer n.Close(t.Context())
+	f.native = n
+	t.Cleanup(func() { n.Close(context.Background()) })
 	req := nativepeer.AttemptRequest{
 		ProtocolSessionID: [16]byte{1},
 		Binding:           v2signal.Binding{PeerPathID: v2signal.PeerPathID{1}, AttemptID: v2signal.AttemptID{1}, AttemptSequence: 1},
@@ -109,31 +119,66 @@ func TestLinuxSourceSpecificExitChangeReplacesDirectLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pc.Close()
+	t.Cleanup(func() { _ = pc.Close() })
 	n.SetAdmitted(req.ProtocolSessionID, req.Binding, true)
 	changes, err := n.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	before, original := monitor.Current(), lease
+	f.request, f.changes = req, changes
+	return f
+}
+
+func (f *directFixture) settle(t *testing.T, state networkstate.State) networkstate.Snapshot {
+	t.Helper()
+	f.source.state = state
+	f.native.Maintain(t.Context())
+	if f.lease.ActiveClaim() == nil {
+		t.Fatal("an unsettled route sample revoked active ICE")
+	}
+	f.elapsed.Add(networkstate.DefaultDebounce.Nanoseconds())
+	f.native.Maintain(t.Context())
+	return f.monitor.Current()
+}
+
+func TestLinuxStableExitsKeepDirectLease(t *testing.T) {
+	for _, tc := range networkstate.LinuxStableTransitions(t) {
+		t.Run(tc.Name, func(t *testing.T) {
+			f := newDirectFixture(t, tc.Before)
+			initial := f.monitor.Current()
+			claim := f.lease.ActiveClaim()
+			for _, state := range []networkstate.State{tc.After, tc.Before} {
+				next := f.settle(t, state)
+				if initial.EgressGenerationID() != next.EgressGenerationID() ||
+					f.native.NetworkGeneration() != initial.GenerationID() || f.lease.ActiveClaim() != claim {
+					t.Fatalf("unrelated change replaced live sockets: egress %d -> %d, direct %d -> %d",
+						initial.EgressGenerationID(), next.EgressGenerationID(), initial.GenerationID(), f.native.NetworkGeneration())
+				}
+				select {
+				case change := <-f.changes:
+					t.Fatalf("unexpected recovery: %+v", change)
+				default:
+				}
+			}
+		})
+	}
+}
+
+func TestLinuxSourceSpecificExitChangeReplacesDirectLease(t *testing.T) {
+	_, tunnel, moved := networkstate.LinuxDualStackRoutes(t)
+	f := newDirectFixture(t, tunnel)
+	before, original := f.monitor.Current(), f.lease
 	sourceIP := netip.MustParseAddr("2001:db8:1::10")
 	if !slices.Contains(original.PrimaryAddresses(), sourceIP) {
 		t.Fatal("missing the source affected by the route override")
 	}
-	source.state = moved
-	n.Maintain(t.Context())
-	if original.ActiveClaim() == nil {
-		t.Fatal("an unsettled route sample revoked active ICE")
-	}
-	elapsed.Add(networkstate.DefaultDebounce.Nanoseconds())
-	n.Maintain(t.Context())
-	after := monitor.Current()
+	after := f.settle(t, moved)
 	if !slices.Equal(before.Routes(), after.Routes()) || !slices.Equal(before.Addresses(), after.Addresses()) ||
 		before.EgressGenerationID() == after.EgressGenerationID() {
 		t.Fatal("expected a source-specific exit change with identical candidate defaults")
 	}
 	select {
-	case change := <-changes:
+	case change := <-f.changes:
 		if !change.LocalNetworkChanged || change.NetworkGenerationID != after.GenerationID() {
 			t.Fatalf("wrong recovery notification: %+v", change)
 		}
@@ -142,18 +187,20 @@ func TestLinuxSourceSpecificExitChangeReplacesDirectLease(t *testing.T) {
 	}
 	const providerCloseTimeout = 5 * time.Second
 	select {
-	case <-closed:
+	case <-f.closed:
 	case <-time.After(providerCloseTimeout):
 		t.Fatal("superseded ICE provider remained active")
 	}
+	req := f.request
 	req.Binding.Purpose = v2signal.Recovery
 	req.Binding.AttemptSequence++
 	req.Binding.AttemptID = v2signal.AttemptID{2}
-	retry, err := n.NewPeerConnection(t.Context(), req)
+	retry, err := f.native.NewPeerConnection(t.Context(), req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer retry.Close()
+	lease := f.lease
 	if lease.SameAllocation(original) || lease.GenerationID() != after.GenerationID() || lease.ActiveClaim() == nil ||
 		!slices.Contains(lease.PrimaryAddresses(), sourceIP) {
 		t.Fatal("recovery did not claim fresh sockets on the new exit")

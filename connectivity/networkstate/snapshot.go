@@ -4,6 +4,7 @@ package networkstate
 import (
 	"cmp"
 	"log/slog"
+	"maps"
 	"net/netip"
 	"slices"
 	"time"
@@ -33,7 +34,9 @@ type State struct {
 	Addresses      []Address
 	Routes         []Route
 	ResumeSequence uint64
-	exits          mainExits
+	// Private, immutable once resolved. Consumers narrow their source
+	// list without changing the forwarding evidence shared by snapshots.
+	exits []routeExit
 }
 
 type Snapshot struct {
@@ -56,8 +59,7 @@ func (s Snapshot) Routes() []Route      { return slices.Clone(s.state.Routes) }
 // State gives consumers an independent copy for deriving narrower views of
 // a settled observation without changing what other subscribers see.
 func (s Snapshot) State() State {
-	return State{Addresses: s.Addresses(), Routes: s.Routes(), ResumeSequence: s.state.ResumeSequence,
-		exits: mainExits{v4: slices.Clone(s.state.exits.v4), v6: slices.Clone(s.state.exits.v6)}}
+	return State{Addresses: s.Addresses(), Routes: s.Routes(), ResumeSequence: s.state.ResumeSequence, exits: s.state.exits}
 }
 
 func (s Snapshot) LocalAddresses() []netip.Addr {
@@ -105,32 +107,33 @@ func normalize(state State, now time.Time) State {
 	})
 	result.Addresses = slices.Compact(result.Addresses)
 	result.Routes = normalizeRoutes(state.Routes, result.Addresses)
-	result.exits.v4 = normalizeExits(state.exits.v4, result.Addresses)
-	result.exits.v6 = normalizeExits(state.exits.v6, result.Addresses)
+	result.exits = state.exits
 	return result
 }
 
 // Equivalent compares normalized states. Lifetime countdowns are irrelevant
 // until an address loses suitability and disappears during normalization.
 func (a State) Equivalent(b State) bool {
-	return a.sameLinks(b) && slices.Equal(a.Routes, b.Routes)
+	return a.sameLinks(b) && slices.Equal(a.Routes, b.Routes) &&
+		(slices.Equal(a.exits, b.exits) || slices.Equal(a.forwarding(), b.forwarding()))
 }
 
 func (a State) sameLinks(b State) bool {
-	return a.ResumeSequence == b.ResumeSequence && a.sameExits(b) &&
+	return a.ResumeSequence == b.ResumeSequence &&
 		slices.EqualFunc(a.Addresses, b.Addresses, Address.Equivalent)
 }
 
 // SameNetwork compares outbound forwarding, including the scope of a
 // default even when its position in the ordered list hasn't changed.
 func (a State) SameNetwork(b State) bool {
-	return outboundRoutes.equal(a, b)
+	return a.SameBindings(b) && slices.Equal(a.scopedDefaults(), b.scopedDefaults())
 }
 
 // SameBindings compares the link, source and gateway evidence that an
 // existing allocation depends on. New allocations see the full snapshot.
 func (a State) SameBindings(b State) bool {
-	return boundRoutes.equal(a, b)
+	return a.sameLinks(b) && slices.Equal(a.forwarding(), b.forwarding()) &&
+		(slices.Equal(a.Routes, b.Routes) || maps.Equal(a.bindings(), b.bindings()))
 }
 
 func (a Address) Equivalent(b Address) bool {
@@ -167,16 +170,15 @@ func (o *Observer) Observe(state State, now time.Time) (Snapshot, bool) {
 	}
 	generation := o.current.generation + 1
 	egress := generation
-	exitsChanged := !o.current.state.sameExits(state)
 	if o.current.state.egressView().SameNetwork(state.egressView()) {
 		egress = o.current.egressGeneration
 		slog.Debug("network_egress_retained", "observation", generation, "egress_generation", egress)
-	} else if !slices.Equal(o.current.state.Routes, state.Routes) || exitsChanged {
+	} else if !slices.Equal(o.current.state.Routes, state.Routes) || !slices.Equal(o.current.state.exits, state.exits) {
 		// Route preference can change without adding an address or a gateway.
 		// Log only settled transitions, without exposing local IPs.
 		slog.Debug("network_routes_changed", "observation", generation, "previous_egress_generation", o.current.egressGeneration,
 			"previous_routes", len(o.current.state.Routes), "routes", len(state.Routes),
-			"explicit_exits_changed", exitsChanged)
+			"forwarding_changed", !slices.Equal(o.current.state.forwarding(), state.forwarding()))
 	}
 	o.current = Snapshot{generation: generation, egressGeneration: egress, state: state}
 	o.pendingSet = false

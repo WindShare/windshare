@@ -30,7 +30,7 @@ func linuxNetworkState(ctx context.Context, messages []syscall.NetlinkMessage, a
 		ipv4  bool
 	}
 	policies := make(map[egress][]linuxDefaultRoute)
-	var main linuxMainTable
+	var main mainTable
 	for _, message := range messages {
 		entry, coverage, err := parseLinuxRoute(message)
 		if err != nil {
@@ -49,7 +49,13 @@ func linuxNetworkState(ctx context.Context, messages []syscall.NetlinkMessage, a
 		key := egress{entry.InterfaceIndex, entry.Family == 4}
 		policies[key] = append(policies[key], entry)
 	}
-	state.Routes, state.exits = main.resolve(addresses)
+	// Pairing and source binding discard the original prefix competition.
+	// Keep its result only when ordinary defaults cannot reproduce it.
+	if len(main.lower) != 0 || len(main.upper) != 0 || len(policies) != 0 ||
+		slices.ContainsFunc(main.defaults, func(r Route) bool { return r.Source.IsValid() }) {
+		state.exits = main.exits(addresses)
+	}
+	state.Routes = main.candidateDefaults()
 	if len(policies) == 0 {
 		return state, ctx.Err()
 	}

@@ -167,6 +167,62 @@ func testLinuxIPv4Pair(index, cost uint32) []syscall.NetlinkMessage {
 	return pair
 }
 
+type LinuxRouteTransition struct {
+	Name          string
+	Before, After State
+}
+
+// LinuxStableTransitions feeds the real netlink decoder into the live ICE tests.
+func LinuxStableTransitions(t *testing.T) []LinuxRouteTransition {
+	t.Helper()
+	active := map[int]net.Interface{2: {Index: 2}, 3: {Index: 3}, 4: {Index: 4}}
+	v4 := []Address{address("192.168.1.10", 2), address("10.8.0.2", 3), address("10.9.0.2", 4)}
+	v6 := address("2001:db8:1::10", 2)
+	dual := []Address{v4[0], v4[1], v6}
+	oif := func(i uint32) []byte { return testNetlinkAttrUint32(unix.RTA_OIF, i) }
+	metric := func(m uint32) []byte { return testNetlinkAttrUint32(unix.RTA_PRIORITY, m) }
+	half := func(index uint32, dst, source string) syscall.NetlinkMessage {
+		attrs := [][]byte{oif(index)}
+		if source != "" {
+			attrs = append(attrs, testNetlinkAttrBytes(unix.RTA_SRC, netip.MustParseAddr(source).AsSlice()))
+		}
+		msg := testNetlinkSplitRouteMessage(unix.AF_INET6, dst, testRouteOpts{table: unix.RT_TABLE_MAIN}, attrs...)
+		if source != "" {
+			msg.Data[2] = 64
+		}
+		return msg
+	}
+	lan := testNetlinkRouteMessage(unix.AF_INET, oif(2), metric(10))
+	state := func(addrs []Address, rows ...syscall.NetlinkMessage) State {
+		t.Helper()
+		s, err := linuxNetworkState(t.Context(), append([]syscall.NetlinkMessage{lan}, rows...), active, addrs, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	ranked := func(cost uint32, extra ...syscall.NetlinkMessage) State {
+		rows := []syscall.NetlinkMessage{
+			testNetlinkRouteMessage(unix.AF_INET, oif(3), metric(cost)),
+			testNetlinkRouteMessage(unix.AF_INET, oif(4), metric(30)),
+		}
+		return state(v4, append(rows, extra...)...)
+	}
+	full := testNetlinkRouteMessage(unix.AF_INET6, oif(2))
+	lower := half(2, "::", "2001:db8:1::")
+	unused := half(3, "::", "")
+	plain, redundant, reordered := ranked(20), ranked(20, testLinuxIPv4Pair(2, 10)[0]), ranked(40)
+	return []LinuxRouteTransition{
+		{"IPv4 only", plain, ranked(20, unused)},
+		{"unmatched source", state(dual, full), state(dual, full, half(2, "::", "2001:db8:9::"), half(2, "8000::", "2001:db8:9::"))},
+		{"same hop for matched source", state(dual, full), state(dual, full, lower, half(2, "8000::", "2001:db8:1::"))},
+		{"masked for every local source", state(dual, full, lower), state(dual, full, lower, unused)},
+		{"redundant half", plain, redundant},
+		{"backup reorder with half", redundant, reordered},
+		{"backup reorder without half", plain, reordered},
+	}
+}
+
 func TestLinuxCompetingPairsRankIndependentlyOfUnderlyingDefaults(t *testing.T) {
 	active := map[int]net.Interface{2: {Index: 2}, 3: {Index: 3}}
 	addrs := []Address{address("10.8.0.2", 2), address("10.9.0.2", 3)}
@@ -218,6 +274,7 @@ func TestLinuxCompetingPairsRankIndependentlyOfUnderlyingDefaults(t *testing.T) 
 
 func TestLinuxOneHalfLeavesOtherDestinationsAndFamiliesIndependent(t *testing.T) {
 	active := map[int]net.Interface{2: {Index: 2}, 3: {Index: 3}}
+	addrs := []Address{address("192.168.1.2", 2), address("2001:db8::2", 2)}
 	var observer Observer
 	observe := func(v4Cost, v6Cost uint32, halves ...syscall.NetlinkMessage) Snapshot {
 		t.Helper()
@@ -228,7 +285,7 @@ func TestLinuxOneHalfLeavesOtherDestinationsAndFamiliesIndependent(t *testing.T)
 			ordinary(unix.AF_INET, 2, 50), ordinary(unix.AF_INET, 3, v4Cost),
 			ordinary(unix.AF_INET6, 2, 50), ordinary(unix.AF_INET6, 3, v6Cost),
 		}
-		state, err := linuxNetworkState(t.Context(), append(defaults, halves...), active, nil, nil)
+		state, err := linuxNetworkState(t.Context(), append(defaults, halves...), active, addrs, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
