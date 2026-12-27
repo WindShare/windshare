@@ -19,6 +19,7 @@ const (
 // Route describes a default egress. In raw State, Source can be a prefix
 // from the main table. Snapshot resolves it to a single local IP or leaves
 // it unset for an interface-wide default. A policy lookup proves one IP.
+// Gateway is the forwarding next hop, which can belong to another family.
 type Route struct {
 	Source         netip.Prefix
 	Origin         RouteOrigin
@@ -26,15 +27,9 @@ type Route struct {
 	Gateway        netip.Addr
 	Family         int
 	Metric         uint32
-	// Metric ranks whole-interface candidates. A change of exit for
-	// just one destination half must also invalidate the live plan.
-	split splitPreference
-}
-
-type halfPreference uint8
-
-type splitPreference struct {
-	lower, upper halfPreference
+	// A pair of /1s has a synthetic ICE metric. It never competes with
+	// a literal /0 on cost, even when they match the same source.
+	destinationBits uint8
 }
 
 func (r Route) AppliesTo(index int, ip netip.Addr) bool {
@@ -64,33 +59,22 @@ func normalizeRoutes(routes []Route, addresses []Address) []Route {
 	if len(normalized) == 0 {
 		return nil
 	}
-	slices.SortFunc(normalized, func(a, b Route) int {
-		if n := cmp.Compare(a.Family, b.Family); n != 0 {
-			return n
-		}
-		if n := cmp.Or(cmp.Compare(a.Origin, b.Origin), cmp.Compare(a.Metric, b.Metric)); n != 0 {
-			return n
-		}
-		if n := cmp.Compare(a.InterfaceIndex, b.InterfaceIndex); n != 0 {
-			return n
-		}
-		return cmp.Or(a.Gateway.Compare(b.Gateway), a.Source.Compare(b.Source),
-			cmp.Compare(a.split.lower, b.split.lower), cmp.Compare(a.split.upper, b.split.upper))
-	})
+	slices.SortFunc(normalized, compareRoutes)
 	return slices.Compact(normalized)
+}
+
+func compareRoutes(a, b Route) int {
+	if n := cmp.Or(cmp.Compare(a.Family, b.Family), cmp.Compare(a.Origin, b.Origin),
+		cmp.Compare(a.Metric, b.Metric), cmp.Compare(a.InterfaceIndex, b.InterfaceIndex)); n != 0 {
+		return n
+	}
+	return cmp.Or(a.Gateway.Compare(b.Gateway), a.Source.Compare(b.Source), cmp.Compare(a.destinationBits, b.destinationBits))
 }
 
 // Destination specificity takes precedence over source specificity. A
 // source-specific /0 cannot hide an applicable pair of /1s on the link.
-func (r Route) destinationBits() int {
-	if r.split == (splitPreference{}) {
-		return 0
-	}
-	return 1
-}
-
 func (r Route) compareSpecificity(other Route) int {
-	return cmp.Or(cmp.Compare(r.destinationBits(), other.destinationBits()), cmp.Compare(r.Source.Bits(), other.Source.Bits()))
+	return cmp.Or(cmp.Compare(r.destinationBits, other.destinationBits), cmp.Compare(r.Source.Bits(), other.Source.Bits()))
 }
 
 // Only prefixes in the same table compete for specificity. Keep policy

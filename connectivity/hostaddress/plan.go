@@ -42,7 +42,7 @@ func PlanFor(snapshot networkstate.Snapshot) Plan {
 }
 
 func (p Plan) sameRequired(other Plan) bool {
-	return slices.Equal(p.Primary, other.Primary) && p.required.Equivalent(other.required)
+	return slices.Equal(p.Primary, other.Primary) && p.required.SameNetwork(other.required)
 }
 
 func (p Plan) sameStandby(other Plan, ip netip.Addr) bool {

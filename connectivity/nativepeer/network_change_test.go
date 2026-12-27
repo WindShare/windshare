@@ -60,6 +60,49 @@ func TestNetworkReplacementRecoversBothReceiversWithoutRetryingAccelerator(t *te
 	secondRetry.Close()
 }
 
+func TestMetricRefreshPreservesAdmittedPathUntilExitChanges(t *testing.T) {
+	_, _, makeNative := newAdmissionFixture(t, 0)
+	n := makeNative()
+	monitor := n.config.Monitor.(*testMonitor)
+	monitor.state.Routes = []networkstate.Route{{Family: 4, InterfaceIndex: 1, Gateway: netip.MustParseAddr("192.0.2.254"), Metric: 20}}
+	req := request(1)
+	prepared, err := n.PrepareAttempt(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc, err := prepared.Start(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	n.SetAdmitted(req.ProtocolSessionID, req.Binding, true)
+	changes, err := n.SetDemand(req.ProtocolSessionID, req.Binding.PeerPathID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease := prepared.path.lease
+	monitor.state.Routes[0].Metric = 40
+	n.Maintain(t.Context())
+	if prepared.ctx.Err() != nil || n.NetworkGeneration() != lease.GenerationID() || prepared.path.lease != lease {
+		t.Fatal("cost update retired a healthy provider or changed its allocation")
+	}
+	select {
+	case change := <-changes:
+		t.Fatalf("spurious peer restart: %+v", change)
+	default:
+	}
+	monitor.state.Routes[0].Gateway = netip.MustParseAddr("192.0.2.253")
+	n.Maintain(t.Context())
+	select {
+	case change := <-changes:
+		if !change.LocalNetworkChanged || change.NetworkGenerationID != n.NetworkGeneration() || prepared.ctx.Err() == nil {
+			t.Fatalf("new next hop did not replace the provider: %+v", change)
+		}
+	default:
+		t.Fatal("missed next hop replacement")
+	}
+}
+
 func TestUnselectedIPv6RotationKeepsAdmittedProviderAndLease(t *testing.T) {
 	_, clock, makeNative := newAdmissionFixture(t, 0)
 	n := makeNative()

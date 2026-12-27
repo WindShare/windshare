@@ -310,7 +310,6 @@ func testNetlinkSplitRouteMessage(family byte, dst string, opts testRouteOpts, a
 }
 
 func TestLinuxSplitDefaultRoutes(t *testing.T) {
-	leading := splitPreference{preferredHalf, preferredHalf}
 	active := linuxActiveInterfaces([]net.Interface{
 		{Index: 1, Name: "lo", Flags: net.FlagUp | net.FlagLoopback},
 		{Index: 2, Name: "eth0", Flags: net.FlagUp},
@@ -351,10 +350,10 @@ func TestLinuxSplitDefaultRoutes(t *testing.T) {
 		var obs Observer
 		snap, _ := obs.Observe(state, time.Unix(1000, 0))
 		want := []Route{
-			{InterfaceIndex: 3, Family: 4, Metric: 0, split: leading},
+			{InterfaceIndex: 3, Family: 4, Metric: 0, destinationBits: 1},
 			{InterfaceIndex: 2, Gateway: netip.MustParseAddr("192.168.1.1"), Family: 4, Metric: 100},
 			{InterfaceIndex: 2, Gateway: netip.MustParseAddr("fe80::1%2"), Family: 6, Metric: 100},
-			{InterfaceIndex: 3, Family: 6, Metric: 1024, split: leading},
+			{InterfaceIndex: 3, Family: 6, Metric: 1024, destinationBits: 1},
 		}
 		if got := snap.Routes(); !slices.Equal(got, want) {
 			t.Fatalf("Routes() = %+v, want %+v", got, want)
@@ -384,8 +383,8 @@ func TestLinuxSplitDefaultRoutes(t *testing.T) {
 		}
 		snap, _ := (&Observer{}).Observe(state, time.Unix(1000, 0))
 		want := []Route{
-			{InterfaceIndex: 3, Gateway: netip.MustParseAddr("10.8.0.1"), Family: 4, Metric: 50, split: leading},
-			{InterfaceIndex: 3, Gateway: netip.MustParseAddr("fe80::1%3"), Family: 6, Metric: 20, split: leading},
+			{InterfaceIndex: 3, Gateway: netip.MustParseAddr("10.8.0.1"), Family: 4, Metric: 50, destinationBits: 1},
+			{InterfaceIndex: 3, Gateway: netip.MustParseAddr("fe80::1%3"), Family: 6, Metric: 20, destinationBits: 1},
 		}
 		if got := snap.Routes(); !slices.Equal(got, want) {
 			t.Fatalf("Routes() = %+v, want %+v", got, want)
@@ -441,10 +440,10 @@ func TestLinuxSplitDefaultRoutes(t *testing.T) {
 			t.Fatal(err)
 		}
 		want := []Route{{
-			Source:         netip.MustParsePrefix("2001:db8:2::/64"),
-			InterfaceIndex: 3,
-			Family:         6,
-			split:          leading,
+			Source:          netip.MustParsePrefix("2001:db8:2::/64"),
+			InterfaceIndex:  3,
+			Family:          6,
+			destinationBits: 1,
 		}}
 		if !slices.Equal(state.Routes, want) {
 			t.Fatalf("Routes = %+v, want %+v", state.Routes, want)

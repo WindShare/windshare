@@ -163,7 +163,7 @@ func TestSystemSourceReadOnly(t *testing.T) {
 			t.Fatalf("system snapshot emitted invalid route: %+v", r)
 		}
 		if r.Gateway.IsValid() {
-			if r.Gateway.IsUnspecified() || r.Gateway.IsLoopback() || r.Gateway.IsMulticast() || r.Gateway.Is4In6() || r.Gateway.Is4() != (r.Family == 4) {
+			if r.Gateway.IsUnspecified() || r.Gateway.IsLoopback() || r.Gateway.IsMulticast() || r.Gateway.Is4In6() {
 				t.Fatalf("system snapshot emitted invalid route gateway: %+v", r)
 			}
 			if r.Gateway.Is6() && r.Gateway.IsLinkLocalUnicast() && r.Gateway.Zone() == "" {

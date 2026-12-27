@@ -37,6 +37,29 @@ func TestEgressUsesDefaultsForTheSpecificIPv6Source(t *testing.T) {
 	}
 }
 
+func TestEgressTracksDefaultOrderAndTiesIndependentlyOfMetricValues(t *testing.T) {
+	var observer Observer
+	observe := func(first, second uint32) Snapshot {
+		state := State{Routes: []Route{
+			{InterfaceIndex: 2, Family: 4, Metric: first},
+			{InterfaceIndex: 3, Family: 4, Metric: second},
+		}}
+		snap, _ := observer.Observe(state, time.Now())
+		return snap
+	}
+	base, adjusted := observe(10, 20), observe(30, 40)
+	if base.GenerationID() == adjusted.GenerationID() || !base.State().SameNetwork(adjusted.State()) ||
+		base.EgressGenerationID() != adjusted.EgressGenerationID() {
+		t.Fatal("metric values changed but the same exit still wins")
+	}
+	tied, untied, reversed := observe(30, 30), observe(30, 40), observe(40, 30)
+	for _, snap := range []Snapshot{tied, untied, reversed} {
+		if snap.GenerationID() != snap.EgressGenerationID() {
+			t.Fatalf("lost a change to preferred exits: %+v", snap.Routes())
+		}
+	}
+}
+
 func TestEgressSubscriptionSkipsOnlyUnroutedGlobalIPv6(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		source := &fakeSource{state: State{Addresses: []Address{address("2001:db8::1", 1)}}}

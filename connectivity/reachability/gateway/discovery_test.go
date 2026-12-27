@@ -174,6 +174,31 @@ func TestDefaultsSelectScopedDiscoveryPerEgress(t *testing.T) {
 	}
 }
 
+func TestCrossFamilyNextHopDoesNotAuthorizeMapping(t *testing.T) {
+	v4 := netip.MustParseAddr("192.168.1.2")
+	v6 := netip.MustParseAddr("2001:db8::2")
+	router := netip.MustParseAddr("fe80::1%7")
+	state := networkstate.State{
+		Addresses: []networkstate.Address{{InterfaceIndex: 7, IP: v4}, {InterfaceIndex: 7, IP: v6}},
+		Routes:    []networkstate.Route{{InterfaceIndex: 7, Family: 4, Gateway: router, Source: netip.PrefixFrom(v4, 32)}},
+	}
+	var observer networkstate.Observer
+	first, _ := observer.Observe(state, time.Now())
+	if len(first.Routes()) != 1 || len(Defaults(first, nil)) != 0 {
+		t.Fatalf("IPv4 forwarding via IPv6 cannot grant mappings: %+v", first.Routes())
+	}
+	state.Routes = append(state.Routes, networkstate.Route{InterfaceIndex: 7, Family: 6, Gateway: router})
+	second, _ := observer.Observe(state, time.Now())
+	gateways := Defaults(second, nil)
+	if len(gateways) != 1 {
+		t.Fatalf("missing independent IPv6 router: %v", gateways)
+	}
+	pcp, ok := gateways[0].(*PCP)
+	if !ok || !pcp.Sources.Allows(v6) {
+		t.Fatalf("IPv4 selector leaked into IPv6 mapping: %+v", gateways[0])
+	}
+}
+
 func TestDefaultsPreservesRouteMetricOrderAndStrictFamilyApplicability(t *testing.T) {
 	observer := networkstate.Observer{}
 	snapshot, _ := observer.Observe(networkstate.State{

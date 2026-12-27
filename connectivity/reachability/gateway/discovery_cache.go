@@ -178,7 +178,7 @@ func (d *Discovery) acquire(ctx context.Context, key discoveryKey, address netwo
 func (d *Discovery) publishChanges(key discoveryKey, catalog pcpCatalog) {
 	var changed []r.GatewayNetwork
 	for _, route := range d.routes {
-		if route.InterfaceIndex != key.index || !catalog.hasAlternativeTo(route.Gateway) {
+		if route.InterfaceIndex != key.index || !mappingRouter(route) || !catalog.hasAlternativeTo(route.Gateway) {
 			continue
 		}
 		network := r.NewGatewayNetwork(key.generation, EgressID(key.index), route.Gateway)

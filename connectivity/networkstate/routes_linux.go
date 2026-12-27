@@ -53,7 +53,7 @@ func linuxNetworkState(ctx context.Context, messages []syscall.NetlinkMessage, a
 		key := egress{entry.InterfaceIndex, entry.Family == 4}
 		policies[key] = append(policies[key], entry)
 	}
-	state.Routes = splits.resolve(state.Routes)
+	splits.resolve(&state)
 	if len(policies) == 0 {
 		return state, ctx.Err()
 	}
@@ -104,13 +104,8 @@ func parseLinuxRoute(message syscall.NetlinkMessage) (linuxDefaultRoute, routeCo
 	if header.Tos != 0 || header.Type != unix.RTN_UNICAST || header.Flags&linuxRouteDisallowedFlags != 0 {
 		return linuxDefaultRoute{}, 0, nil
 	}
-	entry := linuxDefaultRoute{table: uint32(header.Table)}
-	switch header.Family {
-	case unix.AF_INET:
-		entry.Family = 4
-	case unix.AF_INET6:
-		entry.Family = 6
-	default:
+	entry := linuxDefaultRoute{table: uint32(header.Table), Family: linuxIPFamily(uint16(header.Family))}
+	if entry.Family == 0 {
 		return linuxDefaultRoute{}, 0, nil
 	}
 	attrs, err := syscall.ParseNetlinkRouteAttr(&message)
@@ -124,6 +119,17 @@ func parseLinuxRoute(message syscall.NetlinkMessage) (linuxDefaultRoute, routeCo
 	}
 	entry.Gateway = linuxAddressZone(entry.Gateway, entry.InterfaceIndex)
 	return entry, coverage, nil
+}
+
+func linuxIPFamily(family uint16) int {
+	switch family {
+	case unix.AF_INET:
+		return 4
+	case unix.AF_INET6:
+		return 6
+	default:
+		return 0
+	}
 }
 
 func (e *linuxDefaultRoute) decodeAttributes(header unix.RtMsg, attrs []syscall.NetlinkRouteAttr) routeCoverage {
@@ -163,13 +169,21 @@ func (e *linuxDefaultRoute) decodeAttributes(header unix.RtMsg, attrs []syscall.
 
 func (e *linuxDefaultRoute) applyAttribute(kind uint16, value []byte) bool {
 	switch kind {
-	case unix.RTA_VIA:
-		// A cross-family next hop cannot be represented as an on-link
-		// route or used as a same-family mapping gateway.
-		return false
-	case unix.RTA_GATEWAY:
+	case unix.RTA_VIA, unix.RTA_GATEWAY:
+		// rtvia carries the next hop's own family. An IPv4 default via
+		// IPv6 still identifies the outbound link and its real next hop.
+		family := e.Family
+		if kind == unix.RTA_VIA {
+			const familySize = 2 // struct rtvia.rtvia_family
+			if len(value) < familySize {
+				return false
+			}
+			family = linuxIPFamily(binary.NativeEndian.Uint16(value))
+			value = value[familySize:]
+		}
 		gateway, ok := netip.AddrFromSlice(value)
-		if !ok || gateway.IsLoopback() || gateway.IsMulticast() {
+		if !ok || e.Gateway.IsValid() || family == 0 || gateway.Is4() != (family == 4) || gateway.Is4In6() ||
+			gateway.IsUnspecified() || gateway.IsLoopback() || gateway.IsMulticast() {
 			return false
 		}
 		e.Gateway = gateway

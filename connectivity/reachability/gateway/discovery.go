@@ -11,6 +11,13 @@ import (
 
 func EgressID(index int) string { return strconv.Itoa(index) }
 
+// A next hop for another address family proves forwarding, but cannot
+// authorize a mapping for either family. DHCP-provided PCP is independent.
+func mappingRouter(route networkstate.Route) bool {
+	return route.Gateway.IsValid() && !route.Gateway.IsUnspecified() &&
+		route.Gateway.Is4() == (route.Family == 4)
+}
+
 // Defaults uses only OS-reported default routers. DHCP/configured PCP groups
 // can replace this fallback using DiscoverPCP; nothing scans guessed subnets.
 //
@@ -25,7 +32,7 @@ func Defaults(snapshot networkstate.Snapshot, observe func(r.Event)) []r.Gateway
 	seen := make(map[router]bool)
 	var gateways []r.Gateway
 	for _, route := range routes {
-		if !route.Gateway.IsValid() || route.Gateway.IsUnspecified() {
+		if !mappingRouter(route) {
 			continue
 		}
 		key := router{route.InterfaceIndex, route.Gateway}
@@ -79,7 +86,7 @@ func routerSources(routes []networkstate.Route) map[router]r.GatewaySources {
 	}
 	bindings := make(map[router]r.GatewaySources)
 	for _, route := range routes {
-		if !route.Source.IsSingleIP() || !route.Gateway.IsValid() {
+		if !route.Source.IsSingleIP() || !mappingRouter(route) {
 			continue
 		}
 		key := router{route.InterfaceIndex, route.Gateway}

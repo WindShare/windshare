@@ -7,12 +7,6 @@ import (
 	"slices"
 )
 
-const (
-	secondaryHalf halfPreference = 1 + iota
-	sharedHalf
-	preferredHalf
-)
-
 type linuxSplitMetrics struct {
 	coverage, tied routeCoverage
 	lower, upper   uint32
@@ -42,8 +36,8 @@ type linuxNextHop struct {
 	gateway netip.Addr
 }
 
-// OpenVPN def1 and similar redirects leave /0 installed. Only an exact
-// next-hop match proves full coverage for a given family and source.
+// Only identical next hops can jointly establish a default. A single half
+// can still win traffic and must participate in the forwarding decision.
 type linuxSplitCollector map[linuxSplitScope]linuxSplitHops
 type linuxSplitHops map[linuxNextHop]linuxSplitMetrics
 
@@ -63,84 +57,87 @@ func (c *linuxSplitCollector) add(route Route, half routeCoverage) {
 	hops[hop] = metrics
 }
 
-// Compare distinct next hops only. A duplicate row in the dump cannot
-// introduce a tie, but an unpaired competing prefix can change the exit.
-func (hops linuxSplitHops) best() (linuxSplitMetrics, int) {
+// Aggregate only after duplicate rows for each hop have been collapsed.
+func (hops linuxSplitHops) best() linuxSplitMetrics {
 	var best linuxSplitMetrics
-	pairs := 0
-	for _, metrics := range hops {
-		if metrics.coverage == splitDefault {
-			pairs++
+	for _, m := range hops {
+		if m.coverage&lowerHalf != 0 {
+			best.record(lowerHalf, m.lower)
 		}
-		if metrics.coverage&lowerHalf != 0 {
-			best.record(lowerHalf, metrics.lower)
-		}
-		if metrics.coverage&upperHalf != 0 {
-			best.record(upperHalf, metrics.upper)
+		if m.coverage&upperHalf != 0 {
+			best.record(upperHalf, m.upper)
 		}
 	}
-	return best, pairs
+	return best
 }
 
-func halfRank(metric, best uint32, tied bool) halfPreference {
-	if metric != best {
-		return secondaryHalf
+func (m linuxSplitMetrics) winningHalves(best linuxSplitMetrics) routeCoverage {
+	var won routeCoverage
+	if m.coverage&lowerHalf != 0 && m.lower == best.lower {
+		won |= lowerHalf
 	}
-	if tied {
-		return sharedHalf
+	if m.coverage&upperHalf != 0 && m.upper == best.upper {
+		won |= upperHalf
 	}
-	return preferredHalf
+	return won
 }
 
-func (c linuxSplitCollector) resolve(defaults []Route) []Route {
-	if len(c) == 0 {
-		return defaults
-	}
+func (c linuxSplitCollector) resolve(state *State) {
 	var pairs []Route
 	for scope, hops := range c {
-		best, count := hops.best()
-		for hop, metrics := range hops {
-			if metrics.coverage != splitDefault {
+		best := hops.best()
+		fallback := scope.implicitExit(state.Routes, hops)
+		for hop, m := range hops {
+			won := m.winningHalves(best)
+			if hop == fallback && won == splitDefault && best.tied == 0 {
 				continue
 			}
-			route := Route{Family: scope.family, Source: scope.source, InterfaceIndex: hop.index, Gateway: hop.gateway}
-			// ICE needs a conservative rank across both halves. Keep each
-			// half's independent preference for network generation changes.
-			route.Metric = max(metrics.lower, metrics.upper)
-			route.split = splitPreference{
-				lower: halfRank(metrics.lower, best.lower, best.tied&lowerHalf != 0),
-				upper: halfRank(metrics.upper, best.upper, best.tied&upperHalf != 0),
+			// A lone half on the fallback only adds information in a tie.
+			// A competing full pair needs its own ICE cost even on that link.
+			if hop == fallback && m.coverage != splitDefault {
+				won &= best.tied
 			}
-			if count == 1 && route.split == (splitPreference{preferredHalf, preferredHalf}) && alreadyPreferred(defaults, route) {
+			if won != 0 {
+				state.redirects = append(state.redirects, routeRedirect{
+					family: scope.family, source: scope.source, coverage: won,
+					index: hop.index, gateway: hop.gateway,
+				})
+			}
+			if m.coverage != splitDefault {
 				continue
 			}
-			pairs = append(pairs, route)
+			// ICE ranks a whole link. Its conservative metric cannot tell
+			// which next hop actually won either destination half.
+			pairs = append(pairs, Route{
+				Family: scope.family, Source: scope.source, InterfaceIndex: hop.index, Gateway: hop.gateway,
+				Metric: max(m.lower, m.upper), destinationBits: 1,
+			})
 		}
 	}
 	if len(pairs) == 0 {
-		return defaults
+		return
 	}
-	// An interface-wide pair supersedes all /0 gateways on that link.
-	// Scoped pairs compete only after binding to eligible local addresses.
-	defaults = slices.DeleteFunc(defaults, func(r Route) bool {
+	// Source-specific pairs compete with /0 only when binding local addresses.
+	state.Routes = slices.DeleteFunc(state.Routes, func(r Route) bool {
 		return slices.ContainsFunc(pairs, func(pair Route) bool {
 			return !pair.Source.IsValid() && r.Family == pair.Family && r.InterfaceIndex == pair.InterfaceIndex
 		})
 	})
-	return append(defaults, pairs...)
+	state.Routes = append(state.Routes, pairs...)
 }
 
-// A redundant redirect on the current sole best /0 must not retire
-// healthy ICE sockets. Equal-cost alternatives make a takeover observable.
-func alreadyPreferred(defaults []Route, hop Route) bool {
+// Only a unique, unambiguous /0 can supply the same implicit exit across
+// the entire source scope. A pair on the same link via a different router
+// supersedes that /0 and would otherwise hide its next hop from the plan.
+func (scope linuxSplitScope) implicitExit(defaults []Route, hops linuxSplitHops) linuxNextHop {
 	var best Route
 	tied := false
 	for _, route := range defaults {
-		if route.Family != hop.Family {
+		if route.Family != scope.family {
 			continue
 		}
-		if route.Source != hop.Source {
-			return false
+		if route.Source != scope.source {
+			return linuxNextHop{}
 		}
 		switch {
 		case best.InterfaceIndex == 0 || route.Metric < best.Metric:
@@ -149,5 +146,13 @@ func alreadyPreferred(defaults []Route, hop Route) bool {
 			tied = true
 		}
 	}
-	return !tied && hop.InterfaceIndex == best.InterfaceIndex && hop.Gateway == best.Gateway
+	if tied {
+		return linuxNextHop{}
+	}
+	for hop, m := range hops {
+		if m.coverage == splitDefault && hop.index == best.InterfaceIndex && hop.gateway != best.Gateway {
+			return linuxNextHop{}
+		}
+	}
+	return linuxNextHop{best.InterfaceIndex, best.Gateway}
 }
