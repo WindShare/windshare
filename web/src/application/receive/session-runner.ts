@@ -141,6 +141,12 @@ export class ReceiveSessionRunner {
         rootPath,
         ...(discoveryPathHints === undefined ? {} : { discoveryPathHints }),
         onProgress: progress => this.#observeProgress(progress),
+        onPipelineDrained: (jobId, stats) => emitOutputTrace(this.#outputTrace, 'file_pipeline', {
+          task_id: session.taskId, transfer_job_id: jobId, transition: 'drained',
+          preparation_limit: stats.preparationLimit, writer_limit: stats.writerLimit,
+          peak_preparing: stats.peakPreparing, peak_writers: stats.peakWriters,
+          preparation_waits: stats.preparationWaits, writer_waits: stats.writerWaits,
+        }),
         onUncheckpointedWrite: () => this.#disconnectGuard?.invalidate(),
       })
       if (!this.#execution.attachRunningJob(transferToken, job)) {

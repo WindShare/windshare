@@ -6,6 +6,7 @@ export type OutputDiagnosticBackend = 'file_system_access' | 'origin_private' | 
 export interface OutputTraceEvent {
   readonly eventName:
     | 'output_reservation'
+    | 'file_pipeline'
     | 'output_write'
     | 'checkpoint'
     | 'settlement'

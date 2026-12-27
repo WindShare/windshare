@@ -6,12 +6,13 @@ import {
   RemoteOperationError,
   RevisionCapacityBusyError,
   RevisionLeaseExpiredError,
+  type RevisionReader,
 } from '../../src/content/session-services'
 import { encodeBase64Url } from '../../src/crypto/bytes'
 import { createReceivedProtocolError } from '../../src/session/diagnostics'
 import { createProtocolOperationIdentity, createProtocolSessionIdentity } from '../../src/session/identities'
 import { TransferJob } from '../../src/transfer/job'
-import { id, makeShareFixture, outputFile } from './share-fixture'
+import { gate, id, makeShareFixture, outputFile } from './share-fixture'
 
 const selection = new SelectionPolicy(true).snapshot()
 
@@ -48,6 +49,39 @@ function leaseOperationError(code: number): RemoteOperationError {
 }
 
 describe('TransferJob recoverable remote budget exhaustion', () => {
+  it('holds preparation capacity during sender backoff and cancels the wait on stop', async () => {
+    vi.useFakeTimers()
+    const write = gate()
+    try {
+      const fixture = makeShareFixture([10, 11, 12].map(seed => ({
+        seed, name: String(seed), bytes: new Uint8Array(4),
+      })))
+      const open = vi.fn<RevisionReader['open']>(async (fileId, signal) => {
+        if (fileId[0] === 11) throw capacityBusyError()
+        return fixture.revisions.open(fileId, signal)
+      })
+      const job = new TransferJob({
+        ...fixture, selection, revisions: { open },
+        output: {
+          sessionId: 'capacity', capabilities: { maxConcurrentFiles: 1, resumable: true, partialOutput: true },
+          openFile: async () => outputFile({ writeAt: () => write.promise }),
+        },
+      })
+      const run = job.run()
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(job.progress().capacityWaitingFiles).toBe(1)
+      expect(open).toHaveBeenCalledTimes(2)
+      job.stop()
+      write.resolve()
+      expect(await run).toMatchObject({ status: 'stopped', failedFiles: 0n })
+      expect(job.progress().capacityWaitingFiles).toBe(0)
+      expect(open).toHaveBeenCalledTimes(2)
+    } finally {
+      write.resolve()
+      vi.useRealTimers()
+    }
+  })
+
   it('pauses resumable transfers without file errors when sender capacity wait exhausts its budget', async () => {
     vi.useFakeTimers()
     try {

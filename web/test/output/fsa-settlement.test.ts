@@ -19,7 +19,7 @@ import { summarizeStoredTaskFiles, type ReceiveFileRecord } from '../../src/outp
 import { FileDestinationConflictError, OutputFaultCode } from '../../src/transfer/fault'
 import { TransferJob, type SettledTransferJobResult, type TransferJobFacts } from '../../src/transfer/job'
 import { initialReceiveState, type ReceivePartialReason } from '../../src/transfer/state'
-import { mockDiscoveryCatalog } from '../transfer/share-fixture'
+import { gate, mockDiscoveryCatalog } from '../transfer/share-fixture'
 import { FakeDirectoryHandle, FakeFileHandle, MemoryReceiveStore } from './fsa-fixture'
 
 const SIGNAL = new AbortController().signal
@@ -477,10 +477,13 @@ describe('TransferJob partialReason and FSA terminal directory cleanup', () => {
       store: stopMem as unknown as ReceiveStore,
     })
     const jobRef: { current?: TransferJob } = {}
+    const siblingsSettled = gate()
     const stopRevisions: RevisionReader = {
       open: async fileId => {
         if (fileId[0] === fileFailId[0]) throw new Error('permanent failure')
         if (fileId[0] === filePendingId[0]) {
+          // Opening a sibling no longer implies the preceding writer has committed.
+          await siblingsSettled.promise
           jobRef.current?.stop()
           throw new DOMException('stopped', 'AbortError')
         }
@@ -496,9 +499,9 @@ describe('TransferJob partialReason and FSA terminal directory cleanup', () => {
       selection: new SelectionPolicy(true).snapshot(),
       revisions: stopRevisions,
       broker,
-      output: {
-        ...stopSession.transferOutput,
-        capabilities: Object.freeze({ ...stopSession.transferOutput.capabilities, maxConcurrentFiles: 1 }),
+      output: stopSession.transferOutput,
+      onProgress: progress => {
+        if (progress.completedFiles === 1 && progress.fileErrors === 1) siblingsSettled.resolve()
       },
     })
     jobRef.current = stopJob

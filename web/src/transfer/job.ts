@@ -12,6 +12,7 @@ import {
   type MissingSelectionTarget,
 } from './discovery'
 import type { ActiveFileWrite } from './active-file-write'
+import { FilePipeline } from './file-pipeline'
 import type { CheckpointScopes } from './recovery-scope'
 import {
   FaultScope, FileDestinationConflictError, TransferFaultError, catalogCapacityReason,
@@ -56,6 +57,7 @@ export interface TransferJobOptions {
   readonly discoveryPathHints?: readonly DiscoveryPathHint[]
   readonly onUncheckpointedWrite?: () => void
   readonly onProgress?: (progress: TransferProgress) => void
+  readonly onPipelineDrained?: (jobId: string, stats: FilePipeline['stats']) => void
 }
 
 type NonPartialSettledStatus =
@@ -108,6 +110,7 @@ export class TransferJob {
   readonly transferJobId: string
   readonly #options: TransferJobOptions
   readonly #abort = new AbortController()
+  readonly #pipeline: FilePipeline
   readonly #tracker: TransferProgressTracker
   #interruptedOutput: InterruptedOutput | undefined
   #exit: TransferExit | undefined
@@ -145,6 +148,7 @@ export class TransferJob {
   constructor(options: TransferJobOptions) {
     this.transferJobId = options.transferJobId ?? createTaskId()
     this.#options = options
+    this.#pipeline = new FilePipeline(options.output.capabilities, this.#abort.signal)
     this.#tracker = new TransferProgressTracker(
       this.transferJobId,
       progress => options.onProgress?.(progress),
@@ -254,11 +258,9 @@ export class TransferJob {
     if (externalSignal?.aborted) this.stop()
     externalSignal?.addEventListener('abort', onExternalAbort, { once: true })
     const unsubscribeBandwidth = this.#observeLanes()
-    const maxWorkers = Math.max(1, this.#options.output.capabilities.maxConcurrentFiles)
-    const active = new Set<Promise<void>>()
 
     try {
-      await this.#runDiscoveryLoop(active, maxWorkers)
+      await this.#runDiscoveryLoop()
       this.#finalizeDiscovery()
       if (this.#discoveryComplete && this.#unmatchedTargets.length > 0) {
         await this.#verifyUnmatchedTargets(this.#unmatchedTargets)
@@ -266,7 +268,7 @@ export class TransferJob {
     } catch (error) {
       this.#handleDiscoveryError(error)
     } finally {
-      await Promise.allSettled(active)
+      await this.#pipeline.drain()
       this.#finished = true
       unsubscribeBandwidth?.()
       externalSignal?.removeEventListener('abort', onExternalAbort)
@@ -277,7 +279,10 @@ export class TransferJob {
     if (this.#exit === undefined && this.#deferredSourceFiles > 0n) {
       this.#exit = { kind: 'paused', reason: 'interrupted' }
     }
-    return this.#buildResult()
+    const result = this.#buildResult()
+    try { this.#options.onPipelineDrained?.(this.transferJobId, this.#pipeline.stats) }
+    catch { /* Diagnostics cannot change settlement. */ }
+    return result
   }
 
   #observeLanes(): (() => void) | undefined {
@@ -289,7 +294,7 @@ export class TransferJob {
     })
   }
 
-  async #runDiscoveryLoop(active: Set<Promise<void>>, maxWorkers: number): Promise<void> {
+  async #runDiscoveryLoop(): Promise<void> {
     const items = discoverSelection(
       this.#options.descriptor,
       this.#options.catalog,
@@ -323,12 +328,7 @@ export class TransferJob {
         await this.#ensureDirectory(item)
         continue
       }
-      while (active.size >= maxWorkers && !this.#abort.signal.aborted) {
-        await Promise.race(active)
-      }
-      if (this.#abort.signal.aborted) break
-      const task = this.#runFile(item).finally(() => active.delete(task))
-      active.add(task)
+      await this.#pipeline.schedule(() => this.#runFile(item).catch(error => this.#failJob(error)))
     }
   }
 
@@ -446,6 +446,7 @@ export class TransferJob {
       if (next !== undefined) this.#activeWrites.add(next)
     }
     const context: FileTransferContext = {
+      pipeline: this.#pipeline,
       revisions: this.#options.revisions,
       broker: this.#options.broker,
       output: this.#options.output,

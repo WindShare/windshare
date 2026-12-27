@@ -15,6 +15,7 @@ import type { ReceiveStore } from '../../src/output/store/database'
 import type { ReceiveFileRecord } from '../../src/output/store/types'
 import { inspectSelectionShape } from '../../src/transfer/discovery'
 import { transferSingleFile } from '../../src/transfer/file-transfer'
+import { FilePipeline } from '../../src/transfer/file-pipeline'
 import { TransferJob } from '../../src/transfer/job'
 import { artifactRootPath, selectionKey, selectionSpecFromPolicy } from '../../src/transfer/selection'
 import { initialReceiveState } from '../../src/transfer/state'
@@ -194,11 +195,13 @@ describe('FSA backend safety boundaries', () => {
       },
     }
 
+    const signal = new AbortController().signal
     const outcome = await transferSingleFile({
+      pipeline: new FilePipeline(session.transferOutput.capabilities, signal),
       revisions,
       broker,
       output: session.transferOutput,
-      signal: new AbortController().signal,
+      signal,
       getExit: () => undefined,
     }, {
       kind: 'file',

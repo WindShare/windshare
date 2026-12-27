@@ -204,8 +204,11 @@ upgrades (`pnpm --dir web run test:browser:interop --project chrome --headed` se
 
 ## Browser folder saving
 
-Direct folder saving writes up to four files concurrently into the chosen folder under per-task
-Web Locks and IndexedDB checkpoints. Compare runs across the same completion boundary: handing a
+Folder and browser-workspace downloads can prepare up to four revisions alongside four writers.
+Single-block files yield preparation capacity on writer admission, streams after their last read.
+Only writers fetch content. The browser's `file_pipeline` trace summarizes peak occupancy and waits.
+Direct folder saving uses per-task Web Locks and IndexedDB checkpoints.
+Compare runs across the same completion boundary: handing a
 ZIP or browser-workspace file to the browser download manager is not equivalent to a folder
 confirmed saved on disk.
 

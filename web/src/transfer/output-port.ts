@@ -52,6 +52,7 @@ export interface PeriodicCheckpointPolicy {
 }
 
 export interface TransferOutputCapabilities {
+  /** Concurrent local files, from openFile through commit, pause or abort. */
   readonly maxConcurrentFiles: number
   /**
    * True when `checkpoint()` durably persists progress across file reopens

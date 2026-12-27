@@ -1,0 +1,169 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { SelectionPolicy } from '../../src/catalog/selection'
+import type { RevisionReader } from '../../src/content/session-services'
+import { RetryableFilePublishError } from '../../src/transfer/fault'
+import { TransferJob } from '../../src/transfer/job'
+import type { TransferOutputSession } from '../../src/transfer/output-port'
+import { gate, makeShareFixture, outputFile } from './share-fixture'
+
+const selection = new SelectionPolicy(true).snapshot()
+const flush = () => vi.advanceTimersByTimeAsync(0)
+
+function fixture(count: number, size = 4) {
+  const share = makeShareFixture(Array.from({ length: count }, (_, i) => ({
+    seed: i + 10, name: String(i), bytes: new Uint8Array(size),
+  })))
+  const releases: number[] = []
+  const revisions: RevisionReader = {
+    open: async (fileId, signal) => {
+      const opened = await share.revisions.open(fileId, signal)
+      const index = releases.push(0) - 1
+      return { ...opened, release: async () => { releases[index] = releases[index]! + 1 } }
+    },
+  }
+  return { ...share, revisions, releases, selection }
+}
+
+function destination(maxConcurrentFiles: number, openFile: TransferOutputSession['openFile']): TransferOutputSession {
+  return {
+    sessionId: 'output', openFile,
+    capabilities: { maxConcurrentFiles, partialOutput: true, resumable: true },
+  }
+}
+
+describe('file pipeline', () => {
+  beforeEach(() => { vi.useFakeTimers() })
+  afterEach(() => { vi.useRealTimers() })
+
+  it('bounds prepared leases and does not fetch or touch the next destination before commit', async () => {
+    const share = fixture(17)
+    const write = gate(), commit = gate()
+    const openFile = vi.fn(async () => outputFile({
+      writeAt: () => write.promise, commit: () => commit.promise,
+    }))
+    const drained = vi.fn()
+    const job = new TransferJob({
+      ...share, output: destination(4, openFile), onPipelineDrained: drained,
+    })
+    const run = job.run()
+    await flush()
+    expect(share.openedFileIds).toHaveLength(8)
+    expect(share.readRanges).toHaveLength(4)
+    expect(openFile).toHaveBeenCalledTimes(4)
+    expect(share.releases).toEqual(Array(8).fill(0))
+
+    write.resolve()
+    await flush()
+    expect(share.releases).toEqual([1, 1, 1, 1, 0, 0, 0, 0])
+    expect(openFile).toHaveBeenCalledTimes(4)
+    expect(job.progress()).toMatchObject({ completedFiles: 0, materializedBytes: 16n })
+    expect(drained).not.toHaveBeenCalled()
+    commit.resolve()
+    expect(await run).toMatchObject({ status: 'completed', completedFiles: 17n, completedBytes: 68n })
+    expect(share.releases).toEqual(Array(17).fill(1))
+    expect(drained).toHaveBeenCalledWith(job.transferJobId, expect.objectContaining({
+      peakPreparing: 4, peakWriters: 4,
+    }))
+    expect(drained.mock.calls[0]![1].writerWaits).toBeGreaterThan(0)
+  })
+
+  it('keeps preparation capacity behind multi-block reads but overlaps publication', async () => {
+    const share = fixture(3, 16)
+    const write = gate(), commit = gate()
+    const openFile = vi.fn(async () => outputFile({
+      writeAt: () => write.promise, commit: () => commit.promise,
+    }))
+    const job = new TransferJob({ ...share, output: destination(1, openFile) })
+    const run = job.run()
+    await flush()
+    expect(share.openedFileIds).toHaveLength(1)
+    write.resolve()
+    await flush()
+    expect(share.releases).toEqual([1, 0])
+    expect(openFile).toHaveBeenCalledOnce()
+    commit.resolve()
+    expect(await run).toMatchObject({ status: 'completed', completedBytes: 48n })
+    expect(share.releases).toEqual([1, 1, 1])
+  })
+
+  it('reuses a settled writer while the job still owns a pending lease retirement', async () => {
+    const share = fixture(2)
+    const retiring = gate()
+    const commit = vi.fn(async () => undefined)
+    const drained = vi.fn()
+    const job = new TransferJob({
+      ...share, onPipelineDrained: drained,
+      revisions: { open: async (...args) => {
+        const opened = await share.revisions.open(...args)
+        if (share.openedFileIds.length !== 1) return opened
+        return { ...opened, release: async () => { await retiring.promise; await opened.release() } }
+      } },
+      output: destination(1, async () => outputFile({ commit })),
+    })
+    const run = job.run()
+    await flush()
+    expect(commit).toHaveBeenCalledTimes(2)
+    expect(share.releases).toEqual([0, 1])
+    expect(drained).not.toHaveBeenCalled()
+    retiring.resolve()
+    expect(await run).toMatchObject({ status: 'completed', completedFiles: 2n })
+    expect(share.releases).toEqual([1, 1])
+    expect(drained).toHaveBeenCalledOnce()
+  })
+
+  it.each(['pause', 'stop', 'detach'] as const)('retires prepared leases on %s while the writer is blocked', async exit => {
+    const share = fixture(5)
+    const write = gate()
+    const openFile = vi.fn(async () => outputFile({ writeAt: () => write.promise }))
+    const job = new TransferJob({ ...share, output: destination(1, openFile) })
+    const run = job.run()
+    await flush()
+    expect(share.releases).toEqual([0, 0])
+    job[exit]()
+    await flush()
+    expect(share.releases).toEqual([0, 1])
+    write.resolve()
+    const status = { pause: 'paused', stop: 'stopped', detach: 'detached' }[exit]
+    expect(await run).toMatchObject({ status, failedFiles: 0n })
+    expect(openFile).toHaveBeenCalledOnce()
+    expect(share.releases).toEqual([1, 1])
+  })
+
+  it('returns both slots before retrying a discarded publication with a prepared sibling', async () => {
+    const share = fixture(2)
+    const commit = gate()
+    const order: string[] = []
+    const output = destination(1, async request => {
+      order.push(request.path.at(-1)!)
+      if (order.length > 1) return outputFile({})
+      return outputFile({ commit: async () => {
+        await commit.promise
+        throw new RetryableFilePublishError(new Error('discarded'))
+      } })
+    })
+    const run = new TransferJob({ ...share, output }).run()
+    await flush()
+    expect(share.releases).toEqual([1, 0])
+    commit.resolve()
+    expect(await run).toMatchObject({ status: 'completed', completedFiles: 2n, completedBytes: 8n })
+    expect(order).toEqual(['0', '1', '0'])
+    expect(share.releases).toEqual([1, 1, 1])
+  })
+
+  it('does not speculate past an all-or-nothing writer that fails at commit', async () => {
+    const share = fixture(3)
+    const commit = gate()
+    const cause = new Error('publication failed')
+    const output: TransferOutputSession = {
+      sessionId: 'portable',
+      capabilities: { maxConcurrentFiles: 1, partialOutput: false, resumable: false },
+      openFile: async () => outputFile({ commit: async () => { await commit.promise; throw cause } }),
+    }
+    const run = new TransferJob({ ...share, output }).run()
+    await flush()
+    expect(share.releases).toEqual([1])
+    commit.resolve()
+    expect(await run).toMatchObject({ status: 'failed', error: cause })
+    expect(share.openedFileIds).toHaveLength(1)
+  })
+})

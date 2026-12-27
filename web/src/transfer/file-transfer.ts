@@ -13,6 +13,7 @@ import {
 import { encodeBase64Url } from '../crypto/bytes'
 import { ActiveFileWrite } from './active-file-write'
 import type { DiscoveredFile } from './discovery'
+import type { FileAdmission, FilePipeline } from './file-pipeline'
 import {
   FaultScope,
   RetryableFilePublishError,
@@ -37,6 +38,7 @@ const MAX_LEASE_RETRIES = 3
 const MAX_STALLED_REOPEN_RETRIES = 1
 
 export interface FileTransferContext {
+  readonly pipeline: FilePipeline
   readonly revisions: RevisionReader
   readonly broker: BlockRangeReader
   readonly output: TransferOutputSession
@@ -129,7 +131,10 @@ async function attemptSingleFileTransfer(
   let initialBytes = 0n
   let active: ActiveFileWrite | undefined
   let release: Promise<void> | undefined
+  let admission: FileAdmission | undefined
   try {
+    admission = await ctx.pipeline.prepare()
+    ctx.signal.throwIfAborted()
     const completed = await checkAlreadyCompleted(ctx, file, state.attemptIndex)
     if (completed !== undefined) {
       ctx.onInitialCoverage?.(completed.size)
@@ -141,6 +146,8 @@ async function attemptSingleFileTransfer(
 
     const desc = opened.descriptor
     const revisionText = encodeBase64Url(desc.fileRevision)
+    await admission.beginOutput(desc.geometry)
+    ctx.signal.throwIfAborted()
     writer = await openOutputFile(ctx, file, opened, revisionText)
 
     verifySavedRevision(writer, opened, revisionText)
@@ -151,7 +158,7 @@ async function attemptSingleFileTransfer(
     if (state.attemptIndex === 0 && initialBytes > 0n) ctx.onInitialCoverage?.(initialBytes)
 
     await streamMissingRanges(ctx, opened, active)
-    release = releaseLease(opened)
+    release = releaseLease(opened, admission)
     ctx.onUncheckpointedWrite?.()
     try {
       await active.commit()
@@ -165,7 +172,9 @@ async function attemptSingleFileTransfer(
     return await handleFileError(ctx, writer, active, initialBytes, active?.failure ?? error, state)
   } finally {
     active?.unlinkCancellation()
-    await (release ?? releaseLease(opened))
+    // A shared read can delay lease retirement after the writer is settled.
+    admission?.finishOutput()
+    await (release ?? releaseLease(opened, admission))
   }
 }
 
@@ -196,8 +205,9 @@ function retryDiscardedPublication(
   }
 }
 
-async function releaseLease(opened: OpenedRevision | undefined): Promise<void> {
+async function releaseLease(opened: OpenedRevision | undefined, admission: FileAdmission | undefined): Promise<void> {
   try { await opened?.release() } catch { /* Received bytes can be committed independently of the sender. */ }
+  admission?.finishPreparation()
 }
 
 function checkAlreadyCompleted(
