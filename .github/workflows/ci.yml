@@ -459,9 +459,9 @@ jobs:
             -AssetsDir dist/desktop -Channel development -RegistrationMode sparse-msix -Profile debug -Arch amd64
 
   desktop-macos:
-    name: Rust desktop (macos-15)
+    name: Rust desktop (macos-26)
     if: *ci-run
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7

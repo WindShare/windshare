@@ -251,9 +251,9 @@ jobs:
       matrix: &macos-runners
         include:
           - arch: arm64
-            runner: macos-15
+            runner: macos-26
           - arch: amd64
-            runner: macos-15-intel
+            runner: macos-26-intel
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     concurrency:
