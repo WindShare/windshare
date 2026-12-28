@@ -22,6 +22,12 @@ export interface NetworkNode {
 }
 export interface PublicSTUN { readonly target: STUNTarget; readonly region: string; readonly provider: string; readonly failureDomain: string }
 export interface DirectoryCursor { readonly generation: number; readonly serial: number; readonly digest: string }
+
+/**
+ * Immutable within the verifying context. Structured cloning loses both frozen state
+ * and STUNTarget instances. For storage or worker messages, pass the signed envelope
+ * and rebuild the snapshot with verifyDirectory.
+ */
 export interface NetworkSnapshot {
   readonly cursor: DirectoryCursor; readonly nodes: readonly NetworkNode[]; readonly publicSTUN: readonly PublicSTUN[]
   readonly notBefore: number; readonly trustedUntil: number; readonly envelope: string

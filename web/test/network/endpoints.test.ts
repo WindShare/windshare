@@ -1,6 +1,11 @@
-import { expect, it } from 'vitest'
-import { canonicalSTUN } from '../../src/network/contracts/stun-endpoint'
+import { expect, expectTypeOf, it } from 'vitest'
+import { canonicalSTUN, STUNTarget } from '../../src/network/contracts/stun-endpoint'
 import { strictJSON, timestamp } from '../../src/network/contracts/strict-json'
+
+it('requires a constructed STUN target even when all public fields are copied', () => {
+  const target = new STUNTarget('stun:example.com:3478')
+  expectTypeOf({ ...target }).not.toExtend<STUNTarget>()
+})
 
 it('rejects STUN credentials, numeric aliases and non-UDP transports', () => {
   for (const raw of ['stun:127.1:3478', 'stun:2130706433:3478', 'turn:host:3478', 'stun:user@host:3478', 'stun:host:0',

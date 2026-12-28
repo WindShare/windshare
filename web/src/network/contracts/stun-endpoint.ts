@@ -3,6 +3,8 @@ import { canonicalNetworkHost } from './relay-endpoint'
 const IPV4_LITERAL = /^\d+\.\d+\.\d+\.\d+$/u
 
 export class STUNTarget {
+  // ICE pools rely on the constructor deriving the family from the canonical URL.
+  declare private readonly canonicalTarget: void
   readonly url: string
   readonly family: 'ipv4' | 'ipv6' | 'any'
 
