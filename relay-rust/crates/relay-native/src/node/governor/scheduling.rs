@@ -45,7 +45,7 @@ struct Lane {
 }
 
 impl Lane {
-    const fn is_active(&self) -> bool {
+    fn is_active(&self) -> bool {
         !self.heads.is_empty() || self.unclaimed != 0
     }
 }
