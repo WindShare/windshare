@@ -225,7 +225,7 @@ describe('v2 browser gateway connectivity injection', () => {
       const clock = { now: () => 0, sleep: () => new Promise<void>(() => {}) }
       const prepared = await planner.prepare(clock, new AbortController().signal, ICE_PREPARATION_BUDGET_MS)
       expect(prepared).toBe('ready')
-      const signed = seed.nodes.flatMap(node => node.stun)
+      const signed = seed.nodes.flatMap(node => node.stun.map(target => target.url))
       expect(signed).toContain(planner.select(1, 1, 0).urls[0])
       expect(fetch).toHaveBeenCalledOnce()
       await joined.close()
@@ -253,7 +253,7 @@ describe('v2 browser gateway connectivity injection', () => {
       const joined = await gateway.join('https://receiver.test/s/share#key', 'https://receiver.test/s/share')
       const peer = captured.supervisorOptions.at(-1)?.peerRecovery as PeerRecoveryDependencies
       const planner = new PeerProfilePlanner(peer.endpoints)
-      expect(fresh.nodes.flatMap(node => node.stun)).toContain(planner.select(1, 1, 0).urls[0])
+      expect(fresh.nodes.flatMap(node => node.stun.map(target => target.url))).toContain(planner.select(1, 1, 0).urls[0])
       expect(fetch).toHaveBeenCalledOnce()
       await joined.close()
     } finally { network.close() }

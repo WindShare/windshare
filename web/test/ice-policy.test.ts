@@ -1,7 +1,9 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
+import release from '../../deploy/network/release.json'
+import { BuiltinNetwork } from '../src/application/network/builtin'
 import { CandidateBudget } from '../src/connectivity/ice-policy/candidates'
-import { ICEEndpointPool, selectAttemptProfile, type ICEEndpoint, type SelectionRequest } from '../src/connectivity/ice-policy/endpoints'
+import { ICEEndpointPool, MAXIMUM_CATALOG_ENDPOINTS, selectAttemptProfile, type ICEEndpoint, type SelectionRequest } from '../src/connectivity/ice-policy/endpoints'
 import { ICEFactStore } from '../src/connectivity/ice-policy/facts'
 import {
  CLOUDFLARE_STUN_SERVER,
@@ -14,12 +16,13 @@ import {
  defaultICEEndpointPool,
  directoryICEEndpointPool,
 } from '../src/connectivity/ice-policy/defaults'
-import type { NetworkSnapshot } from '../src/network/contracts/node-directory'
-import { canonicalSTUN } from '../src/network/contracts/stun-endpoint'
+import { verifyDirectory, type NetworkSnapshot } from '../src/network/contracts/node-directory'
+import { canonicalSTUN, STUNTarget } from '../src/network/contracts/stun-endpoint'
+import { MemoryDirectoryCache } from '../src/network/directory-cache'
 
 const request: SelectionRequest = {
  networkGenerationID: 'network', waveID: 'wave', sequence: 1, nowMs: 100_000,
- usedEndpointIDs: [], ipv4: true, ipv6: true,
+ usedURLs: [], ipv4: true, ipv6: true,
 }
 function pool(): ICEEndpointPool {
  return new ICEEndpointPool(Array.from({ length: 6 }, (_, i): ICEEndpoint => ({
@@ -35,9 +38,9 @@ describe('trusted ICE policy', () => {
   expect(first.endpointIDs).toEqual(vector.endpointIDs)
   expect(first.id).toBe(vector.profileID)
   expect(Object.isFrozen(first.urls)).toBe(true)
-  const second = selectAttemptProfile(directory, { ...request, sequence: 2, usedEndpointIDs: first.endpointIDs, usedFailureDomains: first.failureDomains })
+  const second = selectAttemptProfile(directory, { ...request, sequence: 2, usedURLs: first.urls, usedFailureDomains: first.failureDomains })
   expect(second.endpointIDs).toEqual(['2', '3'])
-  expect(selectAttemptProfile(directory, { ...request, usedEndpointIDs: [...first.endpointIDs, ...second.endpointIDs] }).urls).toEqual([])
+  expect(selectAttemptProfile(directory, { ...request, usedURLs: [...first.urls, ...second.urls] }).urls).toEqual([])
   const defaults = selectAttemptProfile(defaultICEEndpointPool(), request)
   expect(defaults.urls).toHaveLength(2)
   expect(new Set(defaults.failureDomains).size).toBe(2)
@@ -47,13 +50,13 @@ describe('trusted ICE policy', () => {
   const first = selectAttemptProfile(directory, request)
   const facts = new ICEFactStore('network')
   expect(facts.recordEndpointFailure(first, 'unknown', request.nowMs)).toBe(false)
-  expect(facts.recordEndpointFailure(first, '0', request.nowMs)).toBe(true)
+  expect(facts.recordEndpointFailure(first, first.urls[0]!, request.nowMs)).toBe(true)
   facts.recordProfile(first, true, request.nowMs)
   expect(selectAttemptProfile(directory, request, facts.snapshot()).endpointIDs[0]).toBe('1')
   facts.setGeneration('next')
   expect(facts.snapshot().endpoints).toEqual([])
   expect(facts.snapshot().profiles).toEqual([])
-  expect(facts.recordEndpointFailure(first, '0', request.nowMs)).toBe(false)
+  expect(facts.recordEndpointFailure(first, first.urls[0]!, request.nowMs)).toBe(false)
   expect(selectAttemptProfile(directory, request, facts.snapshot()).endpointIDs[0]).toBe('0')
  })
  it('rejects untrusted or malformed enabled endpoints without networking', () => {
@@ -125,13 +128,13 @@ describe('trusted ICE policy', () => {
   const snapshot: NetworkSnapshot = {
    cursor: { generation: 1, serial: 3, digest: 'digest' },
    nodes: [
-    { alias: 'cn1', nodeKey: 'key-cn1', relay: 'https://cn1.example', identity: 'https://cn1.example', stun: ['stun:cn1.example:3478'], roles: ['relay', 'stun'], zone: 'cn', region: 'cn-wuhan', provider: 'aliyun', operator: 'official', capacityMbps: 200, status: 'active' },
-    { alias: 'us1', nodeKey: 'key-us1', relay: 'https://us1.example', identity: 'https://us1.example', stun: ['stun:us1.example:3478'], roles: ['relay', 'stun'], zone: 'global', region: 'us-los-angeles', provider: 'quickpacket', operator: 'official', capacityMbps: 100, status: 'draining' },
-    { alias: 'relay-only', nodeKey: 'key-ro', relay: 'https://ro.example', identity: 'https://ro.example', stun: ['stun:ignored.example:3478'], roles: ['relay'], zone: 'global', region: 'de-frankfurt', provider: 'other', operator: 'official', capacityMbps: 50, status: 'active' },
+    { alias: 'cn1', nodeKey: 'key-cn1', relay: 'https://cn1.example', identity: 'https://cn1.example', stun: [new STUNTarget('stun:cn1.example:3478')], roles: ['relay', 'stun'], zone: 'cn', region: 'cn-wuhan', provider: 'aliyun', operator: 'official', capacityMbps: 200, status: 'active' },
+    { alias: 'us1', nodeKey: 'key-us1', relay: 'https://us1.example', identity: 'https://us1.example', stun: [new STUNTarget('stun:us1.example:3478')], roles: ['relay', 'stun'], zone: 'global', region: 'us-los-angeles', provider: 'quickpacket', operator: 'official', capacityMbps: 100, status: 'draining' },
+    { alias: 'relay-only', nodeKey: 'key-ro', relay: 'https://ro.example', identity: 'https://ro.example', stun: [new STUNTarget('stun:ignored.example:3478')], roles: ['relay'], zone: 'global', region: 'de-frankfurt', provider: 'other', operator: 'official', capacityMbps: 50, status: 'active' },
    ],
    publicSTUN: [
-    { url: CLOUDFLARE_STUN_SERVER, region: 'global', provider: 'cloudflare', failureDomain: 'directory-cloudflare' },
-    { url: 'stun:cn-public.example:3478', region: 'cn', provider: 'tencent', failureDomain: 'tencent-stun' },
+    { target: new STUNTarget(CLOUDFLARE_STUN_SERVER), region: 'global', provider: 'cloudflare', failureDomain: 'directory-cloudflare' },
+    { target: new STUNTarget('stun:cn-public.example:3478'), region: 'cn', provider: 'tencent', failureDomain: 'tencent-stun' },
    ],
    notBefore: 0,
    trustedUntil: 1_000_000,
@@ -155,7 +158,7 @@ describe('trusted ICE policy', () => {
    expect(new Set(primary.urls)).toEqual(new Set(['stun:cn1.example:3478', 'stun:us1.example:3478']))
    const backup = selectAttemptProfile(directoryPool, {
     ...waveRequest, sequence: waveRequest.sequence + 1,
-    usedEndpointIDs: primary.endpointIDs, usedFailureDomains: primary.failureDomains,
+    usedURLs: primary.urls, usedFailureDomains: primary.failureDomains,
    })
    expect(new Set(backup.urls)).toEqual(new Set(['stun:cn-public.example:3478', CLOUDFLARE_STUN_SERVER]))
   }
@@ -163,7 +166,7 @@ describe('trusted ICE policy', () => {
   const primary = selectAttemptProfile(directoryPool, request)
   const backup = selectAttemptProfile(directoryPool, {
    ...request, sequence: request.sequence + 1,
-   usedEndpointIDs: primary.endpointIDs, usedFailureDomains: primary.failureDomains,
+   usedURLs: primary.urls, usedFailureDomains: primary.failureDomains,
   })
   facts.recordProfile(backup, true, request.nowMs)
   expect(selectAttemptProfile(directoryPool, request, facts.snapshot()).urls).toEqual(backup.urls)
@@ -172,9 +175,9 @@ describe('trusted ICE policy', () => {
   const threeNode = directoryICEEndpointPool({
    cursor: { generation: 1, serial: 4, digest: 'digest' },
    nodes: [
-    { alias: 'cn1', nodeKey: 'key-cn1', relay: 'https://cn1.example', identity: 'https://cn1.example', stun: ['stun:cn1.example:3478'], roles: ['relay', 'stun'], zone: 'cn', region: 'cn-wuhan', provider: 'aliyun', operator: 'official', capacityMbps: 200, status: 'active' },
-    { alias: 'us1', nodeKey: 'key-us1', relay: 'https://us1.example', identity: 'https://us1.example', stun: ['stun:us1.example:3478'], roles: ['relay', 'stun'], zone: 'global', region: 'us-los-angeles', provider: 'quickpacket', operator: 'official', capacityMbps: 100, status: 'draining' },
-    { alias: 'eu1', nodeKey: 'key-eu1', relay: 'https://eu1.example', identity: 'https://eu1.example', stun: ['stun:eu1.example:3478'], roles: ['relay', 'stun'], zone: 'global', region: 'eu-frankfurt', provider: 'gtt', operator: 'official', capacityMbps: 300, status: 'active' },
+    { alias: 'cn1', nodeKey: 'key-cn1', relay: 'https://cn1.example', identity: 'https://cn1.example', stun: [new STUNTarget('stun:cn1.example:3478')], roles: ['relay', 'stun'], zone: 'cn', region: 'cn-wuhan', provider: 'aliyun', operator: 'official', capacityMbps: 200, status: 'active' },
+    { alias: 'us1', nodeKey: 'key-us1', relay: 'https://us1.example', identity: 'https://us1.example', stun: [new STUNTarget('stun:us1.example:3478')], roles: ['relay', 'stun'], zone: 'global', region: 'us-los-angeles', provider: 'quickpacket', operator: 'official', capacityMbps: 100, status: 'draining' },
+    { alias: 'eu1', nodeKey: 'key-eu1', relay: 'https://eu1.example', identity: 'https://eu1.example', stun: [new STUNTarget('stun:eu1.example:3478')], roles: ['relay', 'stun'], zone: 'global', region: 'eu-frankfurt', provider: 'gtt', operator: 'official', capacityMbps: 300, status: 'active' },
    ],
    publicSTUN: [],
    notBefore: 0,
@@ -187,7 +190,7 @@ describe('trusted ICE policy', () => {
    expect(new Set(primary.urls)).toEqual(new Set(['stun:cn1.example:3478', 'stun:eu1.example:3478']))
    const backup = selectAttemptProfile(threeNode, {
     ...waveRequest, sequence: waveRequest.sequence + 1,
-    usedEndpointIDs: primary.endpointIDs, usedFailureDomains: primary.failureDomains,
+    usedURLs: primary.urls, usedFailureDomains: primary.failureDomains,
    })
    expect(backup.urls).toHaveLength(2)
    expect(backup.urls[0]).toBe('stun:us1.example:3478')
@@ -196,12 +199,12 @@ describe('trusted ICE policy', () => {
   const mixed = directoryICEEndpointPool({
    cursor: { generation: 1, serial: 5, digest: 'digest' },
    nodes: [
-    { alias: 'cn1', nodeKey: 'key-cn1', relay: 'https://cn1.example', identity: 'https://cn1.example', stun: ['stun:cn1.example:3478'], roles: ['relay', 'stun'], zone: 'cn', region: 'cn-wuhan', provider: 'aliyun', operator: 'official', capacityMbps: 200, status: 'active' },
-    { alias: 'jp1', nodeKey: 'key-jp1', relay: 'https://jp1.example', identity: 'https://jp1.example', stun: ['stun:jp1.example:3478'], roles: ['relay', 'stun'], zone: 'global', region: 'jp-tokyo', provider: 'vultr', operator: 'official', capacityMbps: 150, status: 'canary' },
-    { alias: 'us1', nodeKey: 'key-us1', relay: 'https://us1.example', identity: 'https://us1.example', stun: ['stun:us1.example:3478'], roles: ['relay', 'stun'], zone: 'global', region: 'us-los-angeles', provider: 'quickpacket', operator: 'official', capacityMbps: 100, status: 'draining' },
+    { alias: 'cn1', nodeKey: 'key-cn1', relay: 'https://cn1.example', identity: 'https://cn1.example', stun: [new STUNTarget('stun:cn1.example:3478')], roles: ['relay', 'stun'], zone: 'cn', region: 'cn-wuhan', provider: 'aliyun', operator: 'official', capacityMbps: 200, status: 'active' },
+    { alias: 'jp1', nodeKey: 'key-jp1', relay: 'https://jp1.example', identity: 'https://jp1.example', stun: [new STUNTarget('stun:jp1.example:3478')], roles: ['relay', 'stun'], zone: 'global', region: 'jp-tokyo', provider: 'vultr', operator: 'official', capacityMbps: 150, status: 'canary' },
+    { alias: 'us1', nodeKey: 'key-us1', relay: 'https://us1.example', identity: 'https://us1.example', stun: [new STUNTarget('stun:us1.example:3478')], roles: ['relay', 'stun'], zone: 'global', region: 'us-los-angeles', provider: 'quickpacket', operator: 'official', capacityMbps: 100, status: 'draining' },
    ],
    publicSTUN: [
-    { url: 'stun:cn-public.example:3478', region: 'cn', provider: 'tencent', failureDomain: 'tencent-stun' },
+    { target: new STUNTarget('stun:cn-public.example:3478'), region: 'cn', provider: 'tencent', failureDomain: 'tencent-stun' },
    ],
    notBefore: 0,
    trustedUntil: 1_000_000,
@@ -218,9 +221,154 @@ describe('trusted ICE policy', () => {
    expect(primary.urls).toEqual(['stun:cn1.example:3478', 'stun:jp1.example:3478'])
    const backup = selectAttemptProfile(mixed, {
     ...waveRequest, sequence: waveRequest.sequence + 1,
-    usedEndpointIDs: primary.endpointIDs, usedFailureDomains: primary.failureDomains,
+    usedURLs: primary.urls, usedFailureDomains: primary.failureDomains,
    })
    expect(backup.urls).toEqual(['stun:us1.example:3478', 'stun:cn-public.example:3478'])
+  }
+ })
+ it('keeps reviewed endpoints ahead of lower-trust local endpoints during diversity selection', () => {
+  const mixedTrust = new ICEEndpointPool([
+   { id: 'rev-a', url: 'stun:rev-a.test:3478', region: 'east', failureDomain: 'dom-a', provider: 'same-provider', family: 'any', trust: 'reviewed', priority: 4, enabled: true },
+   { id: 'rev-b', url: 'stun:rev-b.test:3478', region: 'east', failureDomain: 'dom-b', provider: 'same-provider', family: 'any', trust: 'reviewed', priority: 4, enabled: true },
+   { id: 'loc-c', url: 'stun:loc-c.test:3478', region: 'west', failureDomain: 'dom-c', provider: 'other-provider', family: 'any', trust: 'local', priority: 4, enabled: true },
+  ])
+  const selected = selectAttemptProfile(mixedTrust, request)
+  expect(new Set(selected.endpointIDs)).toEqual(new Set(['rev-a', 'rev-b']))
+ })
+ it('preserves the full catalog across rebuilds while selecting one policy per reachable URL', () => {
+  const base = pool().endpoints[0]!
+  const v4: ICEEndpoint = { ...base, id: 'v4', url: 'stun:HOST.test:03478', family: 'ipv4', priority: 1 }
+  const v6: ICEEndpoint = { ...base, id: 'v6', url: 'stun:host.test:3478', family: 'ipv6', priority: 10, trust: 'local' }
+  const disabled = { ...base, id: 'disabled', url: v6.url, enabled: false }
+  for (const entries of [[disabled, v6, v4], [v4, v6, disabled]]) {
+   const directory = new ICEEndpointPool(entries)
+   expect(directory.endpoints).toEqual(entries.map(entry => ({ ...entry, url: v6.url })))
+   expect(Object.isFrozen(directory.endpoints)).toBe(true)
+   for (const catalog of [directory, new ICEEndpointPool(directory.endpoints)]) {
+    expect(selectAttemptProfile(catalog, request).endpointIDs).toEqual(['v4'])
+    expect(selectAttemptProfile(catalog, { ...request, ipv6: false }).endpointIDs).toEqual(['v4'])
+    expect(selectAttemptProfile(catalog, { ...request, ipv4: false }).endpointIDs).toEqual(['v6'])
+    expect(selectAttemptProfile(catalog, { ...request, ipv4: false, ipv6: false }).urls).toEqual([])
+   }
+  }
+ })
+ it('constrains literal IP STUN endpoints to their address family and rejects contradictions', () => {
+  const entries: ICEEndpoint[] = [
+   { id: 'v4', url: 'stun:192.0.2.1:3478', region: '', failureDomain: 'd4', provider: 'p4', family: 'any', trust: 'local', priority: 1, enabled: true },
+   { id: 'v6', url: 'stun:[2001:db8::1]:3478', region: '', failureDomain: 'd6', provider: 'p6', family: 'any', trust: 'local', priority: 1, enabled: true },
+   { id: 'mapped', url: 'stun:[::ffff:198.51.100.1]:3478', region: '', failureDomain: 'dm', provider: 'pm', family: 'any', trust: 'local', priority: 0, enabled: true },
+  ]
+  const literalPool = new ICEEndpointPool(entries)
+  expect(entries[0]!.family).toBe('any')
+  expect(entries[1]!.family).toBe('any')
+  expect(entries[2]!.family).toBe('any')
+  expect(literalPool.endpoints.map(endpoint => [endpoint.id, endpoint.url, endpoint.family])).toEqual([
+   ['v4', 'stun:192.0.2.1:3478', 'ipv4'],
+   ['v6', 'stun:[2001:db8::1]:3478', 'ipv6'],
+   ['mapped', 'stun:198.51.100.1:3478', 'ipv4'],
+  ])
+  expect(selectAttemptProfile(literalPool, { ...request, ipv4: true, ipv6: false }).endpointIDs).toEqual(['v4', 'mapped'])
+  expect(selectAttemptProfile(literalPool, { ...request, ipv4: false, ipv6: true }).endpointIDs).toEqual(['v6'])
+  expect(() => new ICEEndpointPool([{ ...entries[0]!, family: 'ipv6' }])).toThrow()
+  expect(() => new ICEEndpointPool([{ ...entries[1]!, family: 'ipv4' }])).toThrow()
+  expect(() => new ICEEndpointPool([{ ...entries[2]!, family: 'ipv6' }])).toThrow()
+ })
+ it('canonicalizes STUN URLs and rejects malformed STUN hosts in ICEEndpointPool', () => {
+  const base = pool().endpoints[0]!
+  for (const url of [
+   'stun:[not-an-ip]:3478',
+   'stun:[192.0.2.1]:3478',
+   'stun:host_name:3478',
+   'stun:%68ost:3478',
+   'stun:host\\other:3478',
+   'stun:0177.0.0.1:3478',
+  ]) {
+   expect(() => new ICEEndpointPool([{ ...base, url }])).toThrow()
+  }
+  const canonicalPool = new ICEEndpointPool([
+   { ...base, id: 'upper', url: 'stun:STUN.Example:03478' },
+   { ...base, id: 'v6', url: 'stun:[2001:db8:0:0::1]:3478' },
+   { ...base, id: 'mapped', url: 'stun:[::ffff:192.0.2.1]:3478' },
+  ])
+  expect(canonicalPool.endpoints.map(endpoint => endpoint.url)).toEqual([
+   'stun:stun.example:3478',
+   'stun:[2001:db8::1]:3478',
+   'stun:192.0.2.1:3478',
+  ])
+ })
+})
+
+describe('directory STUN catalog', () => {
+ const active = {
+  alias: 'active', nodeKey: 'key-a', relay: 'https://active.example', identity: 'https://active.example',
+  stun: [new STUNTarget('stun:TEST.EXAMPLE:03478'), new STUNTarget('stun:STUN.CLOUDFLARE.COM:03478')],
+  roles: ['relay', 'stun'], zone: 'global' as const, region: 'east', provider: 'primary', operator: 'current',
+  capacityMbps: 200, status: 'active' as const,
+ }
+ const draining = {
+  ...active, alias: 'draining', status: 'draining' as const, region: 'west', provider: 'retired', operator: 'old',
+  stun: [new STUNTarget('stun:test.example:3478')],
+ }
+ function project(nodes: NetworkSnapshot['nodes']): readonly ICEEndpoint[] {
+  return directoryICEEndpointPool({
+   cursor: { generation: 1, serial: 6, digest: 'digest' }, nodes, publicSTUN: [],
+   notBefore: 0, trustedUntil: 1_000_000, envelope: '{}',
+  }).endpoints
+ }
+
+ it('keeps the first highest-priority source per canonical URL, including fallback collisions', () => {
+  const tied = { ...active, alias: 'tied', region: 'south' }
+  for (const nodes of [[draining, active, tied], [active, tied, draining]]) {
+   const endpoints = project(nodes)
+   for (const url of ['stun:test.example:3478', CLOUDFLARE_STUN_SERVER]) {
+    expect(endpoints.filter(endpoint => endpoint.url === url)).toEqual([{
+     id: `directory:${url}`, url, region: active.region, provider: active.provider, failureDomain: 'current:primary:east',
+     family: 'any', trust: 'reviewed', priority: DIRECTORY_NODE_STUN_PRIORITY, enabled: true,
+    }])
+   }
+  }
+ })
+
+ it('allows metadata upgrades at capacity without admitting additional targets', () => {
+  const targetsPerNode = 4
+  const fullDraining = Array.from({ length: MAXIMUM_CATALOG_ENDPOINTS / targetsPerNode }, (_, node) => ({
+   ...draining,
+   alias: `old${node}`,
+   stun: Array.from({ length: targetsPerNode }, (_, index) => new STUNTarget(`stun:node${node * targetsPerNode + index}.example:3478`)),
+  }))
+  const endpoints = project([
+   ...fullDraining,
+   { ...active, stun: [new STUNTarget('stun:overflow.example:3478'), new STUNTarget('stun:NODE0.EXAMPLE:03478')] },
+  ])
+  expect(endpoints).toHaveLength(MAXIMUM_CATALOG_ENDPOINTS)
+  expect(endpoints[0]).toMatchObject({
+   id: 'directory:stun:node0.example:3478',
+   url: 'stun:node0.example:3478',
+   priority: DIRECTORY_NODE_STUN_PRIORITY,
+   provider: 'primary',
+   region: 'east',
+  })
+
+  expect(endpoints.some(endpoint => endpoint.url === 'stun:overflow.example:3478')).toBe(false)
+ })
+ it('reuses a verified pool only while the source snapshot is trusted', async () => {
+  const seed = await verifyDirectory(JSON.stringify(release.snapshot), release.network, release.roots)
+  let now = seed.trustedUntil - 1
+  const network = new BuiltinNetwork(undefined, {
+   release: { ...release, mirrors: [] },
+   directory: { cache: new MemoryDirectoryCache(), now: () => now },
+  })
+  try {
+   const source = network.iceEndpoints()
+   if (!('current' in source)) throw new Error('Missing directory endpoint source')
+   await source.localVerification
+   const fresh = source.current()
+   expect(fresh.endpoints.some(endpoint => endpoint.priority > FALLBACK_STUN_PRIORITY)).toBe(true)
+   expect(source.current()).toBe(fresh)
+   now = seed.trustedUntil
+   expect(source.current().endpoints).toEqual(defaultICEEndpointPool().endpoints)
+  } finally {
+   network.close()
   }
  })
 })
