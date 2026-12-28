@@ -190,7 +190,7 @@ ${isSparseMsix ? '#define SparsePackage' : ''}
 
 [Tasks]
 Name: "contextmenu"; Description: "{cm:${contextMenuMessage}}"; Check: CanOfferContextMenu
-Name: "firewall"; Description: "{cm:AddFirewallRules}"; Flags: unchecked
+Name: "firewall"; Description: "{cm:AddFirewallRules}"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]

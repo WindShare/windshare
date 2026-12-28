@@ -38,19 +38,14 @@ procedure ShowInstallOptions;
 var
   Delta: Integer;
 begin
-  // Returning from the location picker must preserve both choices. Inno can
-  // restore a previous task even when it is unchecked in a fresh installer.
+  // Override Inno's saved choices once so returning from the location picker
+  // preserves any changes the user made during this run.
   if not TaskDefaultsApplied then
   begin
     TaskDefaultsApplied := True;
     InitializeDesktopTask(TaskSpecified(DesktopTask));
     if not TaskSpecified(FirewallTask) then
-    begin
-      if NeverPublished(InspectDirectory) then
-        WizardSelectTasks(FirewallTask)
-      else
-        WizardSelectTasks('!' + FirewallTask);
-    end;
+      WizardSelectTasks(FirewallTask);
   end;
   WizardForm.BackButton.Caption := CustomMessage('ChangeFolder');
   WizardForm.SelectTasksLabel.ShowAccelChar := False;

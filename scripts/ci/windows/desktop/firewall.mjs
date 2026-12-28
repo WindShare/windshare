@@ -116,28 +116,35 @@ export function verifyFirewall(t) {
   unlinkSync(external);
   unlinkSync(policy);
 
-  const first = interactive(setup, 0, selected);
-  assert.match(first, /event=desktop_firewall_result\b.*outcome=applied\b/u);
-  assert.deepEqual(readFileSync(policy, 'utf8').trim().split(/\r?\n/u).sort(),
-    ['TCP', 'UDP'].map(protocol => protocol + ' Inbound Allow Any ' + launcher));
-  const repeated = interactive(setup, 0, selected);
+  const expectedRules = ['TCP', 'UDP'].map(protocol => protocol + ' Inbound Allow Any ' + launcher);
+  const installedRules = () => readFileSync(policy, 'utf8').trim().split(/\r?\n/u).sort();
+  const repair = interactive(setup);
+  assert.match(repair, /action=repair\b.*intent=add_missing outcome=applied\b/u);
+  assert.deepEqual(installedRules(), expectedRules);
+  const repeated = interactive(setup);
   assert.match(repeated, /event=desktop_firewall_result\b.*outcome=unchanged\b/u);
   assert.ok(!existsSync(removed));
   unlinkSync(policy);
 
-  assert.match(interactive(setup), /outcome=skipped reason=unselected/u);
+  assert.match(interactive(setup, 0, '/TASKS=contextmenu'), /outcome=skipped reason=unselected/u);
   assert.match(install(setup, 0, selected), /outcome=skipped reason=silent/u);
+  assert.ok(!existsSync(policy));
   // Previous installers have no record of this task in either preference list.
   for (const [field, value] of [['Selected', 'contextmenu'], ['Deselected', 'desktopicon']]) {
     execFileSync('reg.exe', ['add', uninstallKey, '/v', 'Inno Setup: ' + field + ' Tasks', '/d', value, '/f', '/reg:64'], quiet);
   }
   const upgrade = build('2.0.0.0', 'valid');
-  assert.match(interactive(upgrade), /action=upgrade\b.*outcome=skipped reason=unselected/u);
+  writeFileSync(policy, expectedRules[0] + '\r\n');
+  assert.match(interactive(upgrade), /action=upgrade\b.*intent=add_missing outcome=applied\b/u);
+  assert.deepEqual(installedRules(), expectedRules);
+  assert.ok(!existsSync(removed));
+  unlinkSync(policy);
   assert.match(interactive(upgrade, 0, '/MERGETASKS=!firewall'), /outcome=skipped reason=unselected/u);
   assert.ok(!existsSync(policy));
 
+  // A previous opt-out must not suppress the default on the next run.
   writeFileSync(join(root, 'policy.decline'), '');
-  const declined = interactive(upgrade, 0, selected);
+  const declined = interactive(upgrade);
   assert.match(declined, /event=desktop_firewall_result\b.*outcome=declined\b.*child_exit=1223/u);
   assert.doesNotMatch(declined, /event=desktop_firewall_warning/u);
   assert.match(declined, /event=desktop_completed\b.*outcome=success exit=0/u);

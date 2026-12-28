@@ -7,8 +7,8 @@ Official desktop builds check GitHub daily and retry after an hour if a check fa
 Download `windshare-desktop-vX.Y.Z-windows-amd64.exe` from GitHub Releases, verify it against `SHA256SUMS`, and run the installer.
 
 - Installs under `%LOCALAPPDATA%\Programs\WindShare Desktop` for the current user. Use **Location** to choose an empty folder on another drive. Updates reuse your folder.
-- Setup preselects firewall access on first install. It checks TCP and UDP separately and adds an all-network inbound rule only if this `windshare.exe` has no applicable rule for that protocol. You can decline administrator permission and still install Desktop.
-- Updates and repairs leave the option unchecked. When uninstalling, you can remove this installation’s rules with administrator permission. Silent installs and uninstalls leave rules unchanged.
+- Setup preselects **Add missing firewall rules** for installs, updates and repairs. It adds an all-network inbound rule for TCP or UDP only if this `windshare.exe` has no applicable rule for that protocol. You can uncheck the option or decline administrator permission and still install Desktop.
+- When uninstalling, you can remove this installation’s rules with administrator permission. Silent installs and uninstalls leave rules unchanged.
 - For manual cleanup, open [Windows Firewall](https://learn.microsoft.com/en-us/windows/security/operating-system-security/network-security/windows-firewall/tools) (`wf.msc`) → **Inbound Rules**. Delete only **WindShare direct connections** entries for this installation’s `windshare.exe` path.
 - Install the [CLI](#release-archives) separately. Both apps share account and relay settings by default. Updating or uninstalling Desktop leaves the CLI and PATH intact.
 - On x64 Windows, Classic enables **Share with WindShare** for files, folders, and mixed selections by default. Find it in the right-click menu on Windows 10 or under **Show more options** on Windows 11.
