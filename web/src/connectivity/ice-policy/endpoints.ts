@@ -46,7 +46,7 @@ function uniqueTargets(entries: readonly ICEEndpoint[]): readonly ICEEndpoint[] 
   const current = byURL.get(entry.url)
   if (!current || preferredSource(entry, current)) byURL.set(entry.url, entry)
  }
- return Object.freeze([...byURL.values()])
+ return Object.freeze(byURL.size === entries.length ? entries : [...byURL.values()])
 }
 
 function preferredSource(a: ICEEndpoint, b: ICEEndpoint): boolean {
@@ -58,7 +58,9 @@ function preferredSource(a: ICEEndpoint, b: ICEEndpoint): boolean {
 // Only trusted build/deployment/local configuration can supply endpoints.
 // Each network view has one policy per URL, even for split-family DNS aliases.
 export class ICEEndpointPool {
+ /** Complete normalized configuration, including aliases and disabled entries. */
  readonly endpoints: readonly ICEEndpoint[]
+ readonly #dualStack: readonly ICEEndpoint[]
  readonly #ipv4: readonly ICEEndpoint[]
  readonly #ipv6: readonly ICEEndpoint[]
  constructor(entries: readonly (ICEEndpoint | CatalogEndpoint)[] = []) {
@@ -73,15 +75,16 @@ export class ICEEndpointPool {
    seen.add(endpoint.id)
    return normalizeEndpoint(endpoint)
   })
-  this.endpoints = uniqueTargets(normalized)
+  this.endpoints = Object.freeze(normalized)
+  this.#dualStack = uniqueTargets(normalized)
   this.#ipv4 = normalized.some(entry => entry.family === 'ipv6')
-   ? uniqueTargets(normalized.filter(entry => entry.family !== 'ipv6')) : this.endpoints
+   ? uniqueTargets(normalized.filter(entry => entry.family !== 'ipv6')) : this.#dualStack
   this.#ipv6 = normalized.some(entry => entry.family === 'ipv4')
-   ? uniqueTargets(normalized.filter(entry => entry.family !== 'ipv4')) : this.endpoints
+   ? uniqueTargets(normalized.filter(entry => entry.family !== 'ipv4')) : this.#dualStack
   Object.freeze(this)
  }
  forFamilies({ ipv4, ipv6 }: Pick<SelectionRequest, 'ipv4' | 'ipv6'>): readonly ICEEndpoint[] {
-  if (ipv4 && ipv6) return this.endpoints
+  if (ipv4 && ipv6) return this.#dualStack
   if (ipv4) return this.#ipv4
   return ipv6 ? this.#ipv6 : []
  }

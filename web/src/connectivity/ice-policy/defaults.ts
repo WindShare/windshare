@@ -56,26 +56,26 @@ export function directoryICEEndpointPool(snapshot: NetworkSnapshot | undefined):
 
 function buildDirectoryPool(snapshot: NetworkSnapshot): ICEEndpointPool {
  const entries = new Map<string, CatalogEndpoint>()
- const add = (entry: Omit<CatalogEndpoint, 'id' | 'trust' | 'enabled'>) => {
+ const add = (entry: CatalogEndpoint) => {
   const url = entry.target.url
   const previous = entries.get(url)
-  if (previous && previous.priority >= entry.priority) return
-  if (!previous && entries.size >= MAXIMUM_CATALOG_ENDPOINTS) return
-  entries.set(url, { ...entry, id: `directory:${url}`, trust: 'reviewed', enabled: true })
+  // Capacity limits distinct targets, so a metadata upgrade never needs a free slot.
+  if (previous ? entry.priority > previous.priority : entries.size < MAXIMUM_CATALOG_ENDPOINTS) {
+   entries.set(url, entry)
+  }
  }
+ const addSigned = (entry: Omit<CatalogEndpoint, 'id' | 'trust' | 'enabled'>) =>
+  add({ ...entry, id: `directory:${entry.target.url}`, trust: 'reviewed', enabled: true })
  for (const node of snapshot.nodes) {
   if (!node.roles.includes('stun')) continue
   const priority = directoryNodeSTUNPriority(node.status)
   const failureDomain = `${node.operator}:${node.provider}:${node.region}`
   for (const target of node.stun) {
-   add({ target, region: node.region, provider: node.provider, failureDomain, priority })
+   addSigned({ target, region: node.region, provider: node.provider, failureDomain, priority })
   }
  }
- for (const endpoint of snapshot.publicSTUN) add({ ...endpoint, priority: DIRECTORY_PUBLIC_STUN_PRIORITY })
+ for (const endpoint of snapshot.publicSTUN) addSigned({ ...endpoint, priority: DIRECTORY_PUBLIC_STUN_PRIORITY })
  if (entries.size === 0) return defaultPool
- for (const fallback of fallbacks) {
-  const url = fallback.target.url
-  if (entries.size < MAXIMUM_CATALOG_ENDPOINTS && !entries.has(url)) entries.set(url, fallback)
- }
+ for (const fallback of fallbacks) add(fallback)
  return new ICEEndpointPool([...entries.values()])
 }

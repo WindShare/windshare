@@ -61,6 +61,31 @@ it('cannot rediscover the same target as a backup or expand a settled wave by re
   expect(planner.select(2, 4, 3000).urls).toEqual([second.url])
 })
 
+it('reuses only eligible primaries while all backup targets are cooling down', () => {
+  const planner = new PeerProfilePlanner(new ICEEndpointPool([reviewed, second, local]))
+  const primary = planner.select(1, 1, 0)
+  planner.observe(primary, { kind: 'ice-error', endpoint: second.url, code: 701 }, 1)
+  const backup = planner.select(1, 2, 1000)
+  expect(backup.urls).toEqual([local.url])
+  planner.observe(backup, { kind: 'ice-error', endpoint: local.url, code: 701 }, 1001)
+  expect(planner.select(1, 3, 2000).urls).toEqual([reviewed.url])
+  expect(planner.select(1, 4, 1001 + ENDPOINT_FAILURE_COOLDOWN_MS).urls).toEqual([local.url])
+})
+
+it('prefers surviving backups and rechecks primary URLs against the current directory', () => {
+  const other = { ...local, id: 'other', url: 'stun:other.test:3478', failureDomain: 'other' }
+  let pool = new ICEEndpointPool([reviewed, second, local, other])
+  const planner = new PeerProfilePlanner({ localVerification: Promise.resolve(), current: () => pool })
+  planner.select(1, 1, 0)
+  expect(new Set(planner.select(1, 2, 1000).urls)).toEqual(new Set([local.url, other.url]))
+  pool = new ICEEndpointPool([reviewed, second, other])
+  expect(planner.select(1, 3, 2000).urls).toEqual([other.url])
+  pool = new ICEEndpointPool([{ ...reviewed, id: 'renamed' }, { ...second, url: 'stun:new.test:3478' }])
+  const retry = planner.select(1, 4, 3000)
+  expect(retry.urls).toEqual([reviewed.url])
+  expect(retry.endpointIDs).toEqual(['renamed'])
+})
+
 it('retains singleton primary STUN across every later fresh attempt', () => {
   const planner = singletonPlanner()
   const primary = planner.select(1, 1, 0)

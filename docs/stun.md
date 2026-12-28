@@ -19,7 +19,8 @@ remain catalog-only.
 An attempt uses at most two targets. A recovery wave contacts at most four,
 using distinct known failure domains for the backup. Trust outranks profile
 success and diversity. The browser counts canonical STUN URLs across aliases
-and cools a failed URL for 30 seconds on the current network. Unattributable
+and cools a failed URL for 30 seconds on the current network. If every backup
+becomes unavailable, retries reuse eligible primary URLs. Unattributable
 observations remain profile-level. Selection performs no DNS or network requests.
 Local candidate pruning preserves slots for late path classes; remote signaling
 limits remain enforced.

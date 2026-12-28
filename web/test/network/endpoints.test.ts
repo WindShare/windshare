@@ -9,6 +9,13 @@ it('rejects STUN credentials, numeric aliases and non-UDP transports', () => {
   expect(canonicalSTUN('stun:[2001:db8:0:0::1]:3478')).toBe('stun:[2001:db8::1]:3478')
   expect(canonicalSTUN('stun:[::ffff:192.0.2.1]:3478')).toBe('stun:192.0.2.1:3478')
 })
+it('rejects malformed STUN authorities before URL parsing can silently discard input', () => {
+  for (const raw of [
+    'stun:[name@[::1]:3478',
+    'stun:[name@[::ffff:192.0.2.1]:3478',
+    'stun:host.test\u0001:3478',
+  ]) expect(() => canonicalSTUN(raw), raw).toThrow()
+})
 it('bounds JSON nesting and distinguishes escaped duplicate names from string content', () => {
   expect(() => strictJSON('{"name":1,"\\u006eame":2}')).toThrow()
   expect(() => strictJSON('['.repeat(17) + '0' + ']'.repeat(17))).toThrow()
