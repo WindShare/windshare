@@ -1,18 +1,26 @@
 import { MAXIMUM_CHUNK_BYTES } from '../../catalog/records'
+import { bigintToSafeNumber, type FileGeometry } from '../geometry'
 import type { BlockRecord } from '../records'
 import type { ContentPriority } from './selection'
 
 export const RANGE_READ_AHEAD_FACTOR = 4
 
+export interface OutputPosition {
+  readonly distance: bigint
+  readonly followingBytes: number
+}
+
+export const IMMEDIATE_OUTPUT: OutputPosition = { distance: 0n, followingBytes: 0 }
+
 export interface BlockConsumer {
   readonly lastServed: () => number
-  readonly distance: () => bigint
+  readonly position: OutputPosition
   readonly readiness: () => 'ready' | 'network' | 'consumer'
   readonly acquire: () => (() => void) | undefined
   readonly ready: (signal: AbortSignal) => Promise<void>
 }
 export const IMMEDIATE_BLOCK_CONSUMER: BlockConsumer = {
-  lastServed: () => 0, distance: () => 0n, readiness: () => 'ready', acquire: () => () => undefined,
+  lastServed: () => 0, position: IMMEDIATE_OUTPUT, readiness: () => 'ready', acquire: () => () => undefined,
   ready: async signal => { signal.throwIfAborted() },
 }
 
@@ -66,7 +74,7 @@ interface BlockWindowOptions {
   readonly parallel: number
   readonly priority: ContentPriority
   readonly budget: RangeBufferBudget
-  readonly bytes: (index: bigint) => number
+  readonly geometry: FileGeometry
   readonly read: (index: bigint, consumer: BlockConsumer) => Promise<BlockRecord>
 }
 
@@ -79,6 +87,7 @@ interface BufferedBlock {
 export class OrderedBlockWindow {
   readonly #pending = new Map<bigint, BufferedBlock>()
   readonly #options: BlockWindowOptions
+  readonly #deliveryEnd: bigint
   #scheduled: bigint
   #emitted: bigint
   #admitting: bigint
@@ -88,6 +97,7 @@ export class OrderedBlockWindow {
 
   constructor(options: BlockWindowOptions) {
     this.#options = options
+    this.#deliveryEnd = options.end > options.first ? options.geometry.blockPlaintext(options.end - 1n).end : 0n
     this.#scheduled = options.first
     this.#emitted = options.first
     this.#admitting = options.first
@@ -120,7 +130,8 @@ export class OrderedBlockWindow {
     while (!this.#closed && this.#scheduled < this.#options.end &&
       this.#pending.size < this.#options.parallel * RANGE_READ_AHEAD_FACTOR) {
       const index = this.#scheduled++
-      const bytes = this.#options.bytes(index)
+      const block = this.#options.geometry.blockPlaintext(index)
+      const bytes = bigintToSafeNumber(block.end - block.start, 'buffered block bytes')
       // Reject impossible geometry before publishing a descriptor that could
       // otherwise wait forever for capacity.
       this.#options.budget.available(bytes, this.#options.priority)
@@ -136,9 +147,15 @@ export class OrderedBlockWindow {
         this.#options.budget.wake()
         return true
       }
+      // Only blocks requested by this reader can amortize a trial. The rest
+      // of a file may already be on disk or outside a preview's range.
+      const distance = () => index > this.#emitted ? index - this.#emitted : 0n
       const consumer: BlockConsumer = {
         lastServed: () => this.#lastServed,
-        distance: () => index > this.#emitted ? index - this.#emitted : 0n,
+        position: {
+          get distance() { return distance() },
+          followingBytes: Number(this.#deliveryEnd - block.end),
+        },
         readiness: () => {
           if (release === undefined && (index !== this.#admitting ||
             !this.#options.budget.available(bytes, this.#options.priority))) return 'consumer'

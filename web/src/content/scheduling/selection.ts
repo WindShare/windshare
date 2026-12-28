@@ -1,17 +1,19 @@
 import type { BlockDemand, BlockLane } from '../lane-set'
 import type { BlockReceiveWindow } from './receive-window'
+import type { OutputPosition } from './range-window'
 import type { CreditWaitTrace, RescueTrace } from './observation'
 import type { BlockRouteEligibility, BlockTransportRoute } from '../route-policy'
 import { LanePerformance } from './performance'
 import { LaneSampling } from './sampling'
 import {
-  INITIAL_BLOCK_MILLISECONDS, compareDelivery, completionCost, conservativeDeliveryMilliseconds, estimateForRanking,
+  compareDelivery, completionCost, conservativeDeliveryMilliseconds, estimateForRanking,
   extrapolatesResponse, extrapolatesSize, fitsReadAhead, type DeliveryLoad,
 } from './completion'
 import {
-  PROBE_INTERVAL_MILLISECONDS, compareFrontier, isExploratoryDispatch, preferCurrent,
-  prefixSupportsForecast, type DispatchPurpose, type FrontierComparison, type OutputDemand, type RescueReason,
-} from './exploration'
+  awaitingPair, compareFrontier, evidenceDeadline, preferCurrent, probeWorthwhile,
+  prefixSupportsForecast, type FrontierComparison, type OutputDemand,
+} from './frontier'
+import { PROBE_INTERVAL_MILLISECONDS, isExploratoryDispatch, type DispatchPurpose, type RescueReason } from './exploration'
 
 export interface ContentLane {
   readonly lane: BlockLane
@@ -40,8 +42,7 @@ export interface ContentWork {
   readonly routes: BlockRouteEligibility
   readonly signal: AbortSignal
   readonly priority: ContentPriority
-  /** Zero identifies a consumer's output frontier; positive distance is bounded read-ahead. */
-  readonly distance: () => bigint
+  readonly position: () => OutputPosition
 }
 export type FrontierOverride = FrontierComparison & { readonly rankedLaneId: number; readonly rankedLaneEpoch: number }
 type LaneChoice = {
@@ -101,12 +102,6 @@ export function selectRescue(
   return undefined
 }
 
-// Overlap can confirm that a lane accepts more work even when staggered
-// dispatch makes the interval unusable for predicting bulk throughput.
-function awaitingPair(sample: DeliveryLoad['sample']): boolean {
-  return sample.kind === 'response' && !sample.replyPair && !sample.overlap
-}
-
 function awaitingSmallReply(lane: ContentLane, bytes: number, now: number): boolean {
   if (!lane.receive.unfinishedBytes || !extrapolatesSize(lane.performance.pendingBytes, bytes)) return false
   const { sample } = lane.receive.load(now)
@@ -115,13 +110,10 @@ function awaitingSmallReply(lane: ContentLane, bytes: number, now: number): bool
 
 const NEXT_OUTPUT_BLOCK = 1n
 
-// Deeper reads and nonterminal read-ahead remain available for exploration.
-function outputDemand(item: ContentWork): OutputDemand | undefined {
-  const distance = item.distance()
-  if (distance === 0n) return { position: 'frontier', bytes: demandBytes(item.demand) }
-  if (distance === NEXT_OUTPUT_BLOCK && item.demand.localBlockIndex + 1n === item.demand.descriptor.geometry.blockCount) {
-    return { position: 'tail', bytes: demandBytes(item.demand) }
-  }
+function outputDemand(item: ContentWork): OutputDemand {
+  const bytes = demandBytes(item.demand)
+  const { distance, followingBytes } = item.position()
+  return distance === 0n ? { position: 'frontier', bytes } : { position: 'read-ahead', bytes, followingBytes }
 }
 
 function frontierOverride(
@@ -138,23 +130,11 @@ function frontierOverride(
   }
 }
 
-function evidenceDeadline(load: DeliveryLoad, other: DeliveryLoad, bytes: number): number {
-  // A commit may reveal a much larger frontier just before a short stream
-  // or a reply pair yields a measurement. Never restart the wait on wakeup.
-  if (load.sample.kind !== 'response' || load.prefixMillisecondsPerByte || other.pendingStreamStarted === undefined ||
-    !extrapolatesSize(other.remainingBytes, bytes) || !extrapolatesResponse(other.sample, bytes)) return Infinity
-  const pair = load.sample.replyPair
-  const pendingPair = awaitingPair(load.sample) && load.remainingBytes > 0
-  const slowTrial = pair?.kind === 'timed' && pair.millisecondsPerByte * bytes > INITIAL_BLOCK_MILLISECONDS
-  return pendingPair || (slowTrial && !other.prefixMillisecondsPerByte)
-    ? other.pendingStreamStarted + INITIAL_BLOCK_MILLISECONDS : Infinity
-}
-
 function primaryLane(ordered: readonly ContentLane[], item: ContentWork, now: number): LaneChoice | SelectionDeadline | undefined {
   const first = ordered[0]
   if (!first) return
-  const demand = ordered.length > 1 ? outputDemand(item) : undefined
-  if (!demand) return { lane: first }
+  if (ordered.length === 1) return { lane: first }
+  const demand = outputDemand(item)
   const { bytes } = demand
   const load = first.receive.load(now)
   if (!extrapolatesResponse(load.sample, bytes)) return { lane: first }
@@ -169,10 +149,11 @@ function primaryLane(ordered: readonly ContentLane[], item: ContentWork, now: nu
     if (lane === first || lane.failed !== first.failed) continue
     const other = lane.receive.load(now)
     const costs = frontierOverride(first, load, lane, other, demand)
-    if (costs) {
+    const at = evidenceDeadline(load, other, demand, costs, now)
+    if (at !== undefined) deadline = Math.min(deadline, at)
+    else if (costs) {
       return { lane, frontier: { ...costs, rankedLaneId: first.lane.id, rankedLaneEpoch: first.laneEpoch } }
     }
-    deadline = Math.min(deadline, evidenceDeadline(load, other, bytes))
   }
   if (deadline > now && Number.isFinite(deadline)) return { kind: 'deadline', at: deadline }
   return { lane: first }
@@ -183,11 +164,11 @@ function primaryLane(ordered: readonly ContentLane[], item: ContentWork, now: nu
 function waitingFrontierBytes<T extends ContentWork>(
   work: readonly T[], item: T, primary: ContentLane, eligible: (lane: ContentLane, work: T) => boolean,
 ): number {
-  if (primary.receive.available || item.distance() !== 0n) return 0
+  if (primary.receive.available || item.position().distance !== 0n) return 0
   let bytes = 0
   for (const earlier of work) {
     if (earlier === item) break
-    if (earlier.distance() === 0n && earlier.routes.allows(primary.route) && eligible(primary, earlier)) {
+    if (earlier.position().distance === 0n && earlier.routes.allows(primary.route) && eligible(primary, earlier)) {
       bytes += demandBytes(earlier.demand)
     }
   }
@@ -198,18 +179,10 @@ function probeCandidates(
   lanes: readonly ContentLane[], primary: ContentLane, item: ContentWork, now: number, queuedBytes: number,
 ): ContentLane[] {
   const demand = outputDemand(item)
-  const load = demand && primary.receive.load(now)
+  const load = primary.receive.load(now)
   return lanes.filter(lane => {
     if (lane === primary || !lane.receive.available || lane.failed || lane.performance.pendingBytes !== 0) return false
-    if (!demand || !load) return true
-    // Only timed replies can compete on projected queue cost. A lone reply
-    // still needs a head start backed by bytes already assigned to the stream.
-    const alternative = lane.receive.load(now)
-    const stream = queuedBytes > 0 && 'replyPair' in alternative.sample && alternative.sample.replyPair?.kind === 'timed'
-      ? { ...load, remainingBytes: load.remainingBytes + queuedBytes } : load
-    const comparison = compareFrontier(stream, alternative, demand)
-    if (comparison?.basis === 'measured-queue') return false
-    return comparison?.basis !== 'reply-spacing' || !preferCurrent(comparison, primary.route, lane.route)
+    return probeWorthwhile(load, lane.receive.load(now), demand, queuedBytes, primary.route, lane.route)
   }).sort((left, right) => (left.performance.lastAttempt ?? -Infinity) - (right.performance.lastAttempt ?? -Infinity))
 }
 
@@ -225,7 +198,7 @@ function probeOpportunity(lane: ContentLane, primary: ContentLane, item: Content
     const { sample } = lane.receive.load()
     if ('response' in sample && sample.response && extrapolatesResponse(sample, bytes)) return { at: globalDue, purpose: 'probe' }
     // Only later reads can absorb a new trial without risking the next output.
-    if (item.distance() > NEXT_OUTPUT_BLOCK) previous = lane.receive.probeCooldownStart
+    if (item.position().distance > NEXT_OUTPUT_BLOCK) previous = lane.receive.probeCooldownStart
   }
   const laneDue = previous === undefined ? now : previous + PROBE_INTERVAL_MILLISECONDS
   return { at: Math.max(globalDue, laneDue), purpose: 'probe' }
@@ -238,9 +211,9 @@ function exploratoryWork<T extends ContentWork>(work: readonly T[], active: Iter
   // independent frontiers for normal allocation; later readers can sample a
   // path even when a sustained file batch replenishes its queue one at a time.
   const frontiers = [...active, ...work].filter(item =>
-    item.priority === work[0]?.priority && item.distance() === 0n)
+    item.priority === work[0]?.priority && item.position().distance === 0n)
   const reserved = new Set(frontiers.slice(0, PRIMARY_FRONTIER_RESERVE))
-  return work.map((item, index) => ({ item, index, distance: item.distance() }))
+  return work.map((item, index) => ({ item, index, distance: item.position().distance }))
     .filter(({ item, distance }) => distance > 0n || (item.priority !== 'preview' && !reserved.has(item)))
     .sort((left, right) => {
       if (left.distance === right.distance) return right.index - left.index
@@ -262,7 +235,7 @@ export class ContentAllocation {
       const ordered = orderedContentLanes(lanes, item).filter(lane => eligible(lane, item))
       const primary = primaryLane(ordered, item, now)
       if (!primary || 'kind' in primary || primary.lane.receive.available) return primary
-      if (item.distance() === 0n) {
+      if (item.position().distance === 0n) {
         item.creditWaitTrace?.observe(now, ordered, primary.lane, primary.frontier)
         return primary
       }
@@ -271,7 +244,7 @@ export class ContentAllocation {
         return rate + (sample.kind === 'service' ? sample.bytesPerSecond : 0)
       }, 0)
       const spare = ordered.find(lane => lane.receive.available &&
-        fitsReadAhead(lane.receive.estimateCompletion(demandBytes(item.demand)), demandBytes(item.demand), item.distance(), aggregateRate))
+        fitsReadAhead(lane.receive.estimateCompletion(demandBytes(item.demand)), demandBytes(item.demand), item.position().distance, aggregateRate))
       return spare ? { lane: spare } : primary
     }
     const probe = this.#probe(work, lanes, now, eligible)

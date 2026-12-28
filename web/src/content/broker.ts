@@ -1,5 +1,6 @@
 import { linkAbortSignals, withAbortSignals } from '../contracts/cancellation'
-import { OrderedBlockWindow, RangeBufferBudget, IMMEDIATE_BLOCK_CONSUMER, type BlockConsumer } from './scheduling/range-window'
+import { OrderedBlockWindow, RangeBufferBudget, IMMEDIATE_BLOCK_CONSUMER, IMMEDIATE_OUTPUT,
+  type BlockConsumer, type OutputPosition } from './scheduling/range-window'
 import type { ContentCapacity, ContentPriority as BlockPriority } from './scheduling/selection'
 import { bigintToSafeNumber, byteRange, type ByteRange } from './geometry'
 import type { BlockRecord, FileRevisionDescriptor } from './records'
@@ -61,7 +62,7 @@ interface SharedBlockLoad {
   readonly demand: BlockDemand
   readonly signal: AbortSignal
   readonly consumers: Set<ObservedBlockConsumer>
-  readonly distance: () => bigint
+  readonly position: () => OutputPosition
   readonly routes: SharedBlockRouteEligibility
   readonly sequence: number
   readonly onReceive: (objectBytes: number) => void
@@ -274,10 +275,7 @@ export class BlockBroker implements RouteAuthorizedBlockRangeReader {
     const window = new OrderedBlockWindow({
       first: plan.blocks.first, end: plan.blocks.end, parallel: maximumParallel, budget: this.#rangeBudget,
       priority: options.priority ?? 'download',
-      bytes: index => {
-        const block = descriptor.geometry.blockPlaintext(index)
-        return bigintToSafeNumber(block.end - block.start, 'buffered block bytes')
-      },
+      geometry: descriptor.geometry,
       read: (localBlockIndex, consumer) => this.readBlock({ descriptor, leaseId, localBlockIndex }, {
         routes: options.routes, signal: controller.signal, priority: options.priority ?? 'download', consumer,
         ...(options.onReceive === undefined ? {} : { onReceive: options.onReceive }),
@@ -409,10 +407,17 @@ export class BlockBroker implements RouteAuthorizedBlockRangeReader {
           try { observe?.(bytes) } catch { /* Receipt observations cannot settle shared content. */ }
         }
       },
-      distance: () => [...consumers].filter(consumer => consumer.priority === load.priority).reduce((distance, consumer) => {
-        const current = consumer.distance()
-        return current < distance ? current : distance
-      }, BigInt(Number.MAX_SAFE_INTEGER)),
+      position: () => {
+        // A longer reader must not lend its speculative budget to a shorter
+        // one waiting for the same block at equal priority and distance.
+        let nearest: OutputPosition | undefined
+        for (const { priority, position, signal } of consumers) {
+          if (priority !== load.priority || signal?.aborted) continue
+          if (!nearest || position.distance < nearest.distance ||
+            (position.distance === nearest.distance && position.followingBytes < nearest.followingBytes)) nearest = position
+        }
+        return nearest ?? IMMEDIATE_OUTPUT
+      },
       demand,
       routes: new SharedBlockRouteEligibility(),
       sequence: this.#loadSequence++,

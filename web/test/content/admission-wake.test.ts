@@ -21,7 +21,7 @@ function work(index: number, signal: AbortSignal): ContentWork {
         geometry: new FileGeometry(BigInt(16 * BLOCK_BYTES), BigInt(BLOCK_BYTES)) },
       leaseId: new Uint8Array(16), localBlockIndex: BigInt(index),
     },
-    routes, signal, priority: 'download', distance: () => BigInt(index),
+    routes, signal, priority: 'download', position: () => ({ distance: BigInt(index), followingBytes: 0 }),
   }
 }
 function lane(id: number, route: ContentLane['route'], rate: number): ContentLane {
@@ -82,7 +82,7 @@ describe('admission wake ownership', () => {
     const primary = await request(work(0, controller.signal))
     lanes[1]!.sampling.start(Date.now())
     let candidate: ContentWork = work(1, controller.signal)
-    if (constraint === 'preview') candidate = { ...candidate, priority: 'preview', distance: () => 0n }
+    if (constraint === 'preview') candidate = { ...candidate, priority: 'preview', position: () => ({ distance: 0n, followingBytes: 0 }) }
     if (constraint === 'route') candidate = { ...candidate, routes: { ...routes, allows: route => route === 'direct' } }
     if (constraint === 'consumer') candidate = { ...candidate, capacity: {
       readiness: () => 'consumer', lastServed: () => 0, acquire: () => { throw new Error('Blocked consumer acquired capacity') },

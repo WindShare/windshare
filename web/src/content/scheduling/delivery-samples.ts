@@ -8,6 +8,8 @@ const SAMPLE_WEIGHT = 0.25
 // Require half a fragment of timed payload across bursts. A single
 // framing-sized tail is too sensitive to callback scheduling.
 const MINIMUM_FRAGMENT_FRACTION = 0.5
+// Require at least one full clock tick even after endpoint rounding.
+const TIMED_PAIR_MILLISECONDS = 2 * MINIMUM_SAMPLE_MILLISECONDS
 type TimedResponse = ResponseSample & { readonly started: number; readonly at: number }
 
 // Concurrent replies grow receive credit even when their spacing says nothing
@@ -22,7 +24,7 @@ function measurePair(
   // the full spacing would turn a scheduling gap into a slow link.
   const extraDelay = reply.milliseconds - previous.milliseconds
   if (firstReceiptAt === previous.at || extraDelay <= 0 || extraDelay < reply.started - previous.started) return
-  return { kind: 'timed', millisecondsPerByte: spacing / reply.bytes }
+  return { kind: spacing < TIMED_PAIR_MILLISECONDS ? 'quantized' : 'timed', millisecondsPerByte: spacing / reply.bytes }
 }
 
 /** One physical lane shares a service clock, even when responses interleave. */
@@ -31,7 +33,7 @@ export class DeliverySamples {
   #recentDelay = 0
   #firstReceipt: ResponseSample | undefined
   #run: { creditBytes: number; creditStep: number; spacingMilliseconds: number; extraMilliseconds: number } | undefined
-  #timedPair: { reply: TimedResponse; evidence: Extract<ReplyPair, { kind: 'timed' }> } | undefined
+  #timedPair: { reply: TimedResponse; evidence: Exclude<ReplyPair, { kind: 'coalesced' }> } | undefined
   #coalescedAt: number | undefined
   #largest: TimedResponse | undefined
   #latest: TimedResponse | undefined
@@ -86,7 +88,7 @@ export class DeliverySamples {
     if (this.#coalescedAt !== undefined && now - this.#coalescedAt <= this.#lifetime) return { kind: 'coalesced' }
     // Expiry must not make a slow idle path cheaper while a frontier waits
     // for credit. Only the final timed reply can price a stale revalidation.
-    if (pair && pair.reply === this.#latest && pair.reply.at === this.#lastReceipt) return pair.evidence
+    if (pair?.evidence.kind === 'timed' && pair.reply === this.#latest && pair.reply.at === this.#lastReceipt) return pair.evidence
   }
 
   #response(now: number): ResponseSample | undefined {
@@ -108,8 +110,10 @@ export class DeliverySamples {
       const evidence = measurePair(this.#latest, reply, firstReceiptAt, this.#bytesSinceReply)
       // Faster publication can interleave tiny replies with a measured pair.
       // An unmeasurable interval cannot erase or renew a fresh pace.
-      if (evidence?.kind === 'timed') this.#timedPair = { reply, evidence }
       if (evidence?.kind === 'coalesced') this.#coalescedAt = now
+      else if (evidence && (evidence.kind === 'timed' || this.#frontierPair(now)?.kind !== 'timed')) {
+        this.#timedPair = { reply, evidence }
+      }
     } else {
       this.#run = undefined
     }

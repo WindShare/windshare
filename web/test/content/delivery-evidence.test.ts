@@ -9,7 +9,8 @@ import {
   EVIDENCE_LIFETIME_MILLISECONDS, INITIAL_BLOCK_MILLISECONDS, estimateForRanking, requestCost,
 } from '../../src/content/scheduling/completion'
 import { ContentAllocation, orderedContentLanes, selectRescue, type ContentLane, type ContentWork } from '../../src/content/scheduling/selection'
-import { compareFrontier, rescueDecision } from '../../src/content/scheduling/exploration'
+import { compareFrontier } from '../../src/content/scheduling/frontier'
+import { rescueDecision } from '../../src/content/scheduling/exploration'
 import { LanePerformance } from '../../src/content/scheduling/performance'
 import { LaneSampling } from '../../src/content/scheduling/sampling'
 
@@ -22,7 +23,7 @@ const descriptor = {
 const work: ContentWork = {
   demand: { descriptor, leaseId: new Uint8Array(16), localBlockIndex: 0n },
   routes: { active: true, allows: () => true, assertActive() {}, subscribe: () => () => {} },
-  signal: new AbortController().signal, priority: 'download', distance: () => 0n,
+  signal: new AbortController().signal, priority: 'download', position: () => ({ distance: 0n, followingBytes: 0 }),
 }
 function lane(id: number, route: ContentLane['route'], now: () => number): ContentLane {
   return { lane: { id, async fetchBlock() { throw new Error('Selection cannot fetch') } }, laneEpoch: 0, route,
@@ -84,7 +85,7 @@ describe('delivery scenarios shared with native receivers', () => {
     const active = await admissions.request(work, work.signal, path => path === direct)
     now += 10; active.permit.receive(MIB / 4)
     now += 10; active.permit.receive(MIB / 4)
-    const later = { ...work, distance: () => 2n, demand: { ...work.demand, localBlockIndex: 2n } }
+    const later = { ...work, position: () => ({ distance: 2n, followingBytes: MIB * 13 }), demand: { ...work.demand, localBlockIndex: 2n } }
     const next = await admissions.request(later, work.signal, () => true)
     expect(next.purpose).toBe(purpose)
     next.close('cancelled')
@@ -161,9 +162,11 @@ describe('delivery scenarios shared with native receivers', () => {
     const active = fast.receive.tryAcquire(r.blockBytes)!
     fast.inflight++
     allocator.started(work, 'content', now)
-    const later = { ...work, demand: { ...work.demand, localBlockIndex: 1n }, distance: () => 1n }
-    const tail = { ...later, demand: { ...work.demand, localBlockIndex: descriptor.geometry.blockCount - 1n } }
+    const later = { ...work, demand: { ...work.demand, localBlockIndex: 1n },
+      position: () => ({ distance: 1n, followingBytes: MIB * 14 }) }
+    const tail = { ...later, position: () => ({ distance: 1n, followingBytes: 0 }) }
     expect(choose(fast, tail)).toEqual([4, 'content'])
+    expect(choose(fast, { ...tail, position: () => ({ distance: 1n, followingBytes: 1 }) })).toEqual([4, 'content'])
     expect(choose(fast, later)).toEqual([2, 'probe'])
     allocator.started(later, 'probe', now)
     allocator.completed(later)
@@ -190,7 +193,7 @@ describe('delivery scenarios shared with native receivers', () => {
       const selected = allocator.select([task], [direct, relay], now, () => true)
       return selected.kind === 'dispatch' && selected.assignment.lane
     }
-    expect(choose({ ...work, distance: () => 1n })).toBe(direct)
+    expect(choose({ ...work, position: () => ({ distance: 1n, followingBytes: MIB * 14 }) })).toBe(direct)
     expect(choose(work)).toBe(relay)
     now = measured + EVIDENCE_LIFETIME_MILLISECONDS + 1
     expect(choose(work)).toBe(direct)
@@ -267,6 +270,9 @@ describe('response timing and queue comparisons', () => {
     }
     deliver(0, 40, 4096)
     deliver(0, 48, 4096)
+    // A later one-tick interval may neither replace nor renew this rate.
+    deliver(0, 49, 200)
+    expect(pairAt(49)).toEqual({ kind: 'timed', millisecondsPerByte: 8 / 4096 })
     // The next reply began later, so dispatch alone explains its spacing.
     deliver(40, 81, 1024)
     expect(pairAt(81)).toEqual({ kind: 'timed', millisecondsPerByte: 8 / 4096 })
@@ -378,8 +384,8 @@ describe('response timing and queue comparisons', () => {
     now = 50; older.receive(MIB / 4)
     const initial = window.estimateCompletion(MIB)
     const next = window.tryAcquire(MIB)!
-    const decide = () => rescueDecision(next.progress(), initial,
-      { evidence: 'response', milliseconds: INITIAL_BLOCK_MILLISECONDS, unfinishedBytes: 0 })
+    const reservation = { evidence: 'response', milliseconds: INITIAL_BLOCK_MILLISECONDS } as const
+    const decide = () => rescueDecision(next.progress(), initial, { reservation, forecast: reservation, unfinishedBytes: 0 })
 
     now += INITIAL_BLOCK_MILLISECONDS; older.receive(MIB / 4)
     expect(decide()).toBeUndefined()

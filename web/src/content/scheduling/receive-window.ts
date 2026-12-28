@@ -3,11 +3,13 @@ import { DeliverySamples } from './delivery-samples'
 import type { SamplingOutcome } from './sampling'
 import {
   estimateCompletion, estimateForRanking, estimateQueueMilliseconds, finishAfter, isStale, MINIMUM_SAMPLE_MILLISECONDS,
-  queuedEstimate, requestCost,
+  queuedEstimate, requestCost, trialEstimate,
   type DeliveryCost, type DeliveryEstimate, type DeliveryLoad, type DeliveryProgress,
 } from './completion'
 
-export interface RescueCandidate extends DeliveryEstimate {
+export interface RescueCandidate {
+  readonly reservation: DeliveryEstimate
+  readonly forecast: DeliveryEstimate
   readonly unfinishedBytes: number
 }
 
@@ -140,7 +142,11 @@ export class BlockReceiveWindow {
   estimateCompletion(bytes: number): DeliveryEstimate { return estimateCompletion(this.load(), bytes) }
   rescueCandidate(bytes: number): RescueCandidate {
     const load = this.load()
-    return { ...estimateCompletion(load, bytes), unfinishedBytes: load.remainingBytes }
+    const reservation = estimateCompletion(load, bytes)
+    const trial = trialEstimate(load, bytes)
+    // Optimism can justify sampling new content, never racing existing bytes.
+    return { reservation, forecast: trial.milliseconds > reservation.milliseconds ? trial : reservation,
+      unfinishedBytes: load.remainingBytes }
   }
 
   estimateQueueMilliseconds(): number { return estimateQueueMilliseconds(this.load()) }

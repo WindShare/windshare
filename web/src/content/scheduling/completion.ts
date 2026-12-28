@@ -10,6 +10,7 @@ const STALE_EVIDENCE_COST_FACTOR = 2
 export type ResponseSample = Readonly<{ bytes: number; milliseconds: number }>
 export type ReplyPair =
   | { readonly kind: 'timed'; readonly millisecondsPerByte: number }
+  | { readonly kind: 'quantized'; readonly millisecondsPerByte: number }
   | { readonly kind: 'coalesced' }
 type PartialService = Readonly<{ bytesPerSecond: number; firstReceiptMilliseconds: number; fraction: number }>
 type ResponseEvidence = Readonly<{
@@ -127,6 +128,20 @@ export function estimateQueueMilliseconds(load: DeliveryLoad): number {
 
 export function estimateCompletion(load: DeliveryLoad, bytes: number): DeliveryEstimate {
   return queuedEstimate(load, requestCost(load.sample, bytes))
+}
+
+// The admission reservation is capped so one cold request cannot monopolize
+// a lane. Only an independently timed interval can justify a longer forecast.
+export function trialEstimate(load: DeliveryLoad, bytes: number, rateFactor = 1): DeliveryEstimate {
+  const { sample } = load
+  if (!('response' in sample) || !extrapolatesResponse(sample, bytes)) return estimateCompletion(load, bytes)
+  const pair = sample.replyPair
+  if (!pair || pair.kind === 'coalesced') return estimateCompletion(load, bytes)
+  const duration = projectPace(load, bytes, pair.millisecondsPerByte / rateFactor, sample.firstReceiptMilliseconds)
+  // Adjacent ticks can be arbitrarily close in real time. They can support
+  // trying a fast lane, but cannot prove that a small reply serialized slowly.
+  const milliseconds = pair.kind === 'quantized' ? Math.min(duration, estimateForRanking(load, bytes).milliseconds) : duration
+  return { evidence: sample.kind, milliseconds }
 }
 
 // A provisional pace can reveal a hidden backlog, but cannot retire a frozen reservation.

@@ -211,7 +211,7 @@ describe('receiver content allocation', () => {
     lanes.add(relay, 'application-relay')
     let busy = false
     const read = lanes.fetchWork({
-      demand: demand(), routes, signal: new AbortController().signal, priority: 'download', distance: () => 0n,
+      demand: demand(), routes, signal: new AbortController().signal, priority: 'download', position: () => ({ distance: 0n, followingBytes: 0 }),
       capacity: {
         lastServed: () => 0, readiness: () => busy ? 'consumer' : 'ready',
         acquire: () => { busy = true; return () => { busy = false } },

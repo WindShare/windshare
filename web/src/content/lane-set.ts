@@ -5,6 +5,7 @@ import { BlockAttempts, type BlockRetryDecision } from './scheduling/attempts'
 import { LanePerformance } from './scheduling/performance'
 import { LaneSampling, type SamplingEvidence, type SamplingOutcome } from './scheduling/sampling'
 import { BlockReceiveWindow, type BlockReceiveAdmission } from './scheduling/receive-window'
+import { IMMEDIATE_OUTPUT } from './scheduling/range-window'
 import { ContentAdmissions, type ContentAdmission } from './scheduling/admission'
 import { SchedulingDiagnostics, type SchedulingObservers, type RescueTrace, type CreditWait, type RescueBlocker } from './scheduling/observation'
 import type { ContentAdmissionOutcome } from './scheduling/capacity-backoff'
@@ -352,7 +353,7 @@ export class LaneSet {
   }
 
   async fetch(demand: BlockDemand, routes: BlockRouteEligibility, signal: AbortSignal): Promise<BlockRecord> {
-    return this.fetchWork({ demand, routes, signal, priority: 'download', distance: () => 0n })
+    return this.fetchWork({ demand, routes, signal, priority: 'download', position: () => IMMEDIATE_OUTPUT })
   }
 
   wakeContent(): void {
@@ -430,10 +431,10 @@ export class LaneSet {
   #rescue(
     work: ContentWork, attempts: BlockAttempts, primary: ContentAdmission, signal: AbortSignal,
   ): Promise<() => Promise<FetchedBlock>> | undefined {
-    if (work.distance() > 0n) return undefined
+    if (work.position().distance > 0n) return undefined
     work.routes.assertActive()
     const eligible = (lane: ContentLane) => attempts.allows(lane)
-    const decide = (lane: ContentLane) => work.distance() > 0n ? undefined
+    const decide = (lane: ContentLane) => work.position().distance > 0n ? undefined
       : rescueDecision(
           { ...primary.permit.progress(), carrierRetired: !this.#isActiveLane(primary.lane) },
           primary.expected,
