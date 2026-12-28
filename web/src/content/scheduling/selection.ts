@@ -9,7 +9,7 @@ import {
   extrapolatesResponse, extrapolatesSize, fitsReadAhead,
 } from './completion'
 import {
-  PROBE_INTERVAL_MILLISECONDS, blocksFrontierProbe, compareFrontier, isExploratoryDispatch, preferCurrent,
+  PROBE_INTERVAL_MILLISECONDS, compareFrontier, isExploratoryDispatch, preferCurrent,
   prefixSupportsForecast, type DispatchPurpose, type FrontierComparison, type RescueReason,
 } from './exploration'
 
@@ -103,8 +103,7 @@ export function selectRescue(
 function awaitingSmallReply(lane: ContentLane, bytes: number, now: number): boolean {
   if (!lane.receive.unfinishedBytes || !extrapolatesSize(lane.performance.pendingBytes, bytes)) return false
   const { sample } = lane.receive.load(now)
-  return sample.kind === 'unknown' || (sample.kind === 'response' && !sample.overlap &&
-    !sample.replyMillisecondsPerByte && extrapolatesResponse(sample, bytes))
+  return sample.kind === 'unknown' || (sample.kind === 'response' && !sample.replyPair && extrapolatesResponse(sample, bytes))
 }
 
 // Compare before checking dispatch credit. Even a live prefix can beat
@@ -133,12 +132,37 @@ function primaryLane(ordered: readonly ContentLane[], item: ContentWork, now: nu
 
 const NEXT_OUTPUT_BLOCK = 1n
 
-function probeCandidates(lanes: readonly ContentLane[], primary: ContentLane, item: ContentWork, now: number): ContentLane[] {
+// Earlier frontiers can be waiting outside a full receive window. Only their
+// eligible work can delay this file if it waits for the same lane.
+function waitingFrontierBytes<T extends ContentWork>(
+  work: readonly T[], item: T, primary: ContentLane, eligible: (lane: ContentLane, work: T) => boolean,
+): number {
+  if (primary.receive.available || item.distance() !== 0n) return 0
+  let bytes = 0
+  for (const earlier of work) {
+    if (earlier === item) break
+    if (earlier.distance() === 0n && earlier.routes.allows(primary.route) && eligible(primary, earlier)) {
+      bytes += demandBytes(earlier.demand)
+    }
+  }
+  return bytes
+}
+
+function probeCandidates(
+  lanes: readonly ContentLane[], primary: ContentLane, item: ContentWork, now: number, queuedBytes: number,
+): ContentLane[] {
+  const load = item.distance() === 0n ? primary.receive.load(now) : undefined
   return lanes.filter(lane => {
     if (lane === primary || !lane.receive.available || lane.failed || lane.performance.pendingBytes !== 0) return false
-    if (item.distance() !== 0n) return true
-    const comparison = compareFrontier(primary.receive.load(now), lane.receive.load(now), demandBytes(item.demand))
-    return !blocksFrontierProbe(comparison, primary.receive.available, primary.route, lane.route)
+    if (!load) return true
+    // Only timed replies can compete on projected queue cost. A lone reply
+    // still needs a head start backed by bytes already assigned to the stream.
+    const alternative = lane.receive.load(now)
+    const stream = queuedBytes > 0 && 'replyPair' in alternative.sample && alternative.sample.replyPair?.kind === 'timed'
+      ? { ...load, remainingBytes: load.remainingBytes + queuedBytes } : load
+    const comparison = compareFrontier(stream, alternative, demandBytes(item.demand))
+    if (comparison?.basis === 'measured-queue') return false
+    return comparison?.basis !== 'reply-spacing' || !preferCurrent(comparison, primary.route, lane.route)
   }).sort((left, right) => (left.performance.lastAttempt ?? -Infinity) - (right.performance.lastAttempt ?? -Infinity))
 }
 
@@ -225,7 +249,8 @@ export class ContentAllocation {
       const candidates = orderedContentLanes(lanes, item).filter(lane => eligible(lane, item))
       const primary = primaryLane(candidates, item, now)?.lane
       if (!primary) continue
-      for (const lane of probeCandidates(candidates, primary, item, now)) {
+      const queuedBytes = waitingFrontierBytes(work, item, primary, eligible)
+      for (const lane of probeCandidates(candidates, primary, item, now, queuedBytes)) {
         const opportunity = probeOpportunity(lane, primary, item, work[0]?.priority, now, globalDue)
         if (opportunity.at <= now) return { kind: 'dispatch', assignment: { work: item, lane, purpose: opportunity.purpose } }
         nextDue = Math.min(nextDue, opportunity.at)

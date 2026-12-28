@@ -77,15 +77,6 @@ export function preferCurrent(comparison: FrontierComparison, current: BlockTran
     completionCost(comparison.current, current) <= completionCost(comparison.trial, trial)
 }
 
-// Reply spacing can rule out a slower probe when the stream can take the
-// block now. Without credit, another file can still benefit from parallelism.
-export function blocksFrontierProbe(
-  comparison: FrontierComparison | undefined, currentHasCredit: boolean, current: BlockTransportRoute, trial: BlockTransportRoute,
-): boolean {
-  return comparison?.basis === 'measured-queue' ||
-    (comparison?.basis === 'reply-spacing' && currentHasCredit && preferCurrent(comparison, current, trial))
-}
-
 function forecastDeadline(initial: DeliveryEstimate): number {
   return HEDGE_DELAY_FACTOR * Math.max(initial.milliseconds, INITIAL_BLOCK_MILLISECONDS)
 }
@@ -102,7 +93,7 @@ export function prefixSupportsForecast(load: DeliveryLoad, bytes: number): boole
 export function compareFrontier(stream: DeliveryLoad, alternative: DeliveryLoad, bytes: number): FrontierComparison | undefined {
   const { sample } = alternative
   if (!('response' in sample) || !extrapolatesResponse(sample, bytes)) return
-  const pace = sample.replyMillisecondsPerByte
+  const pace = sample.replyPair?.kind === 'timed' ? sample.replyPair.millisecondsPerByte : undefined
   const trialDuration = (millisecondsPerByte: number) => conservativeDeliveryMilliseconds({
     evidence: sample.kind, milliseconds: projectPace(alternative, bytes, millisecondsPerByte, sample.firstReceiptMilliseconds),
   })
@@ -119,11 +110,11 @@ export function compareFrontier(stream: DeliveryLoad, alternative: DeliveryLoad,
   // not give a lone reply more authority than no tail at all.
   if (alternative.prefixMillisecondsPerByte || (sample.partial?.bytesPerSecond ?? 0) > stream.sample.bytesPerSecond) return
   const queue = estimateQueueMilliseconds(stream)
-  if (!sample.overlap) {
+  if (!sample.replyPair) {
     // The reservation cap can hide the entire observed latency. A trial
     // needs room for both that delay and the unobserved payload.
-    const trial = estimateForRanking(alternative, bytes)
-    const required = Math.max(stream.sample.firstReceiptMilliseconds, sample.incompleteStartupMilliseconds ?? 0, trial.milliseconds)
+    const trial = conservativeDeliveryMilliseconds(estimateForRanking(alternative, bytes))
+    const required = Math.max(stream.sample.firstReceiptMilliseconds, sample.incompleteStartupMilliseconds ?? 0, trial)
     if (queue <= required) {
       return { basis: 'measured-queue', current }
     }

@@ -8,6 +8,9 @@ const RELAY_COST_FACTOR = 1.1
 const STALE_EVIDENCE_COST_FACTOR = 2
 
 export type ResponseSample = Readonly<{ bytes: number; milliseconds: number }>
+export type ReplyPair =
+  | { readonly kind: 'timed'; readonly millisecondsPerByte: number }
+  | { readonly kind: 'coalesced' }
 type PartialService = Readonly<{ bytesPerSecond: number; firstReceiptMilliseconds: number; fraction: number }>
 type ResponseEvidence = Readonly<{
   kind: 'response' | 'stale-response'
@@ -15,7 +18,7 @@ type ResponseEvidence = Readonly<{
   incompleteStartupMilliseconds?: number
   firstReceiptMilliseconds: number
   overlap: Readonly<{ baseMilliseconds: number; extraMilliseconds: number; bytes: number }> | undefined
-  replyMillisecondsPerByte?: number
+  replyPair?: ReplyPair
   partial?: PartialService
 }>
 export type DeliverySample =

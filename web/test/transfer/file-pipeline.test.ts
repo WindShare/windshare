@@ -175,7 +175,7 @@ describe('file pipeline', () => {
     expect(drained).toHaveBeenCalledWith(job.transferJobId, expect.objectContaining({
       revisionWindow: 4, peakOpening: 4, peakWriters: 4,
     }))
-    expect(drained.mock.calls[0]![1].writerWaits).toBeGreaterThan(0)
+    expect(drained.mock.calls[0]![1].admissionWaits).toBeGreaterThan(0)
   })
 
   it('keeps the revision window behind multi-block reads but overlaps publication', async () => {

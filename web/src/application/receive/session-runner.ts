@@ -146,7 +146,7 @@ export class ReceiveSessionRunner {
           file_limit: stats.fileLimit, revision_window: stats.revisionWindow,
           reader_limit: stats.readerLimit, writer_limit: stats.writerLimit,
           peak_opening: stats.peakOpening, peak_readers: stats.peakReaders, peak_writers: stats.peakWriters,
-          window_waits: stats.windowWaits, writer_waits: stats.writerWaits,
+          window_waits: stats.windowWaits, admission_waits: stats.admissionWaits,
           lookahead_opens: stats.lookaheadOpens, capacity_deferrals: stats.capacityDeferrals,
           demand_refusals: stats.demandRefusals,
           capacity_wait_ms: stats.capacityAccumulatedWaitMilliseconds,

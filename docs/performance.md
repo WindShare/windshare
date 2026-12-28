@@ -136,11 +136,13 @@ includes observed latency beyond the reservation cap. A slower partial sample
 does not bypass this rule. This also applies to probes. Overlapping replies grow credit
 by at most the smaller payload. Only an ordered reply accounting for the entire
 interval's payload can price pending and new work against a measured stream or live prefix.
-Isolated replies end overlap credit without renewing spacing. The last timed pair
-on an idle path can price one revalidation at a penalty.
+Web tracks timed and coalesced replies independently of receive credit. Tiny replies
+cannot reset stream startup estimates. The last timed pair on an idle path can
+price one revalidation at a penalty.
 Probes use read-ahead or another file's frontier, reserving the two oldest frontiers per priority
-for normal allocation. Preview frontiers never become probes. When reply spacing favors
-a measured stream, probes respect that choice while the stream has receive credit.
+for normal allocation. Preview frontiers never become probes. When a measured stream
+is out of credit, Web includes earlier eligible frontiers in the cost of waiting
+before probing a path with timed replies.
 Only one exploratory allocation can be active. Ordinary probes share a five-second interval.
 If a competing request wins before first receipt, the losing lane may retry sooner on a measured
 stream's read-ahead beyond the next output block. The shared interval still applies.
@@ -223,7 +225,8 @@ backed-off probe and a 60-second budget including probe latency. Local backoff
 can shorten once to fit a final round trip, respecting the sender's retry delay.
 A usable lease suspends the clock. New bytes or a file commit reset the budget. On timeout,
 resumable downloads pause and Portable fails. The `file_pipeline` trace reports
-concurrency, capacity wait time, probes and timeouts.
+concurrency, capacity wait time, probes and timeouts. `admission_waits` counts
+waits for joint read and writer admission, including FIFO blocking.
 Direct folder saving uses per-task Web Locks and IndexedDB checkpoints.
 Compare runs across the same completion boundary: handing a
 ZIP or browser-workspace file to the browser download manager is not equivalent to a folder

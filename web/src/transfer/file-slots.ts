@@ -125,7 +125,7 @@ export class FileWriters {
   get stats() {
     return {
       readerLimit: this.readerLimit, writerLimit: this.writerLimit,
-      peakReaders: this.#peakReaders, peakWriters: this.#peakWriters, writerWaits: this.#queue.waits,
+      peakReaders: this.#peakReaders, peakWriters: this.#peakWriters, admissionWaits: this.#queue.waits,
     }
   }
 }

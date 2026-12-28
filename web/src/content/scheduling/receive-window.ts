@@ -214,7 +214,8 @@ export class BlockReceiveWindow {
         this.#samples.first(now, response.started, received, this.#receiving > 0)
         response.firstReceiptAt ??= now
       } else {
-        this.#samples.continuation(now, received, response.remaining === 0 && this.#receiving === 1)
+        const endOfBurst = response.remaining === 0 && this.#receiving === 1
+        this.#samples.continuation(now, received, response.firstReceiptAt - started, endOfBurst)
       }
       if (response.remaining > 0 && !receiving) { receiving = true; this.#receiving += 1 }
       if (response.remaining === 0) {
