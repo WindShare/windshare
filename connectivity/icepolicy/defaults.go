@@ -49,11 +49,7 @@ func (pool ICEEndpointPool) WithCommunity(entries []Endpoint) ICEEndpointPool {
 	seenURL := make(map[string]bool, len(pool.endpoints))
 	seenID := make(map[string]bool, len(pool.endpoints))
 	for _, e := range pool.endpoints {
-		if canonical, ok := e.normalize(); ok {
-			seenURL[canonical] = true
-		} else {
-			seenURL[e.URL] = true
-		}
+		seenURL[e.URL] = true
 		seenID[e.ID] = true
 	}
 	all := make([]Endpoint, len(pool.endpoints), min(MaximumCatalogEndpoints, len(pool.endpoints)+len(entries)))
@@ -65,12 +61,11 @@ func (pool ICEEndpointPool) WithCommunity(entries []Endpoint) ICEEndpointPool {
 		if e.Trust != "community" || seenID[e.ID] {
 			continue
 		}
-		canonical, ok := e.normalize()
-		if !ok || seenURL[canonical] {
+		if !e.normalize() || seenURL[e.URL] {
 			continue
 		}
 		all = append(all, e)
-		seenURL[canonical] = true
+		seenURL[e.URL] = true
 		seenID[e.ID] = true
 	}
 	if len(all) == len(pool.endpoints) {
@@ -80,57 +75,67 @@ func (pool ICEEndpointPool) WithCommunity(entries []Endpoint) ICEEndpointPool {
 }
 
 // DirectoryPool consumes only an application's currently trusted snapshot.
-// Directory entries are deduplicated ahead of fallbacks so signed metadata and
-// priority win when a URL also appears in the embedded fallback set.
+// A shared target inherits all metadata from its highest-priority source.
+// Directory order breaks ties, including when the catalog is full.
 func DirectoryPool(directory nodedirectory.Payload) ICEEndpointPool {
-	if len(directory.Nodes) == 0 && len(directory.PublicSTUN) == 0 {
-		return DefaultPool()
+	fallbacks := DefaultPool()
+	targets := len(directory.PublicSTUN)
+	for i := range directory.Nodes {
+		targets += len(directory.Nodes[i].STUN)
 	}
-	var entries []Endpoint
-	seen := map[string]bool{}
-	add := func(entry Endpoint) {
-		if len(entries) >= MaximumCatalogEndpoints {
-			return
+	if targets == 0 {
+		return fallbacks
+	}
+	entries := make([]Endpoint, 0, min(MaximumCatalogEndpoints, targets+len(fallbacks.endpoints)))
+	byURL := make(map[string]int, min(MaximumCatalogEndpoints, targets))
+	add := func(entry Endpoint) bool {
+		entry.Origin = OriginDirectory
+		entry.Trust = "reviewed"
+		entry.Enabled = true
+		entry.Family = "any"
+		if !entry.normalizeTarget() {
+			// Overflow cannot invalidate an already complete catalog.
+			return len(entries) == MaximumCatalogEndpoints
 		}
-		key := entry.URL
-		if canonical, ok := entry.normalize(); ok {
-			key = canonical
-			if entry.Origin == OriginDirectory {
-				entry.ID = "directory:" + canonical
+		if i, found := byURL[entry.URL]; found {
+			if entry.Priority > entries[i].Priority {
+				entry.ID = entries[i].ID
+				entries[i] = entry
 			}
+		} else if len(entries) < MaximumCatalogEndpoints {
+			entry.ID = "directory:" + entry.URL
+			byURL[entry.URL] = len(entries)
+			entries = append(entries, entry)
 		}
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		entries = append(entries, entry)
+		return true
 	}
 	for _, node := range directory.Nodes {
 		if !node.HasRole("stun") {
 			continue
 		}
 		priority := directoryNodeSTUNPriority(node.Status)
+		domain := node.Operator + ":" + node.Provider + ":" + node.Region
 		for _, url := range node.STUN {
-			add(Endpoint{
-				Origin: OriginDirectory, ID: "directory:" + url, URL: url, Region: node.Region, Provider: node.Provider,
-				FailureDomain: node.Operator + ":" + node.Provider + ":" + node.Region,
-				Family:        "any", Trust: "reviewed", Priority: priority, Enabled: true,
-			})
+			if !add(Endpoint{
+				URL: url, Region: node.Region, Provider: node.Provider,
+				FailureDomain: domain, Priority: priority,
+			}) {
+				return fallbacks
+			}
 		}
 	}
 	for _, endpoint := range directory.PublicSTUN {
-		add(Endpoint{
-			Origin: OriginDirectory, ID: "directory:" + endpoint.URL, URL: endpoint.URL, Region: endpoint.Region, Provider: endpoint.Provider,
-			FailureDomain: endpoint.FailureDomain, Family: "any", Trust: "reviewed",
-			Priority: DirectoryPublicSTUNPriority, Enabled: true,
-		})
+		if !add(Endpoint{
+			URL: endpoint.URL, Region: endpoint.Region, Provider: endpoint.Provider,
+			FailureDomain: endpoint.FailureDomain, Priority: DirectoryPublicSTUNPriority,
+		}) {
+			return fallbacks
+		}
 	}
-	for _, fallback := range DefaultPool().endpoints {
-		add(fallback)
+	for _, fallback := range fallbacks.endpoints {
+		if _, found := byURL[fallback.URL]; !found && len(entries) < MaximumCatalogEndpoints {
+			entries = append(entries, fallback)
+		}
 	}
-	pool, err := NewICEEndpointPool(entries)
-	if err != nil {
-		return DefaultPool()
-	}
-	return pool
+	return ICEEndpointPool{endpoints: entries}
 }

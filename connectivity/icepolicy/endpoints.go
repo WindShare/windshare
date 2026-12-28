@@ -63,7 +63,8 @@ func (e Endpoint) SupportsFamilies(ipv4, ipv6 bool) bool {
 	}
 }
 
-// ICEEndpointPool keeps catalog entries separate from enabled trusted endpoints.
+// ICEEndpointPool owns its entries. Every URL is canonical and literal addresses
+// are restricted to their matching family, including disabled catalog entries.
 type ICEEndpointPool struct{ endpoints []Endpoint }
 
 func NewICEEndpointPool(entries []Endpoint) (ICEEndpointPool, error) {
@@ -74,7 +75,7 @@ func NewICEEndpointPool(entries []Endpoint) (ICEEndpointPool, error) {
 	normalized := slices.Clone(entries)
 	for i := range normalized {
 		endpoint := &normalized[i]
-		if _, ok := endpoint.normalize(); !ok || seen[endpoint.ID] {
+		if seen[endpoint.ID] || !endpoint.normalize() {
 			return ICEEndpointPool{}, ErrConfiguration
 		}
 		seen[endpoint.ID] = true
@@ -91,23 +92,32 @@ func ParseLocalConfiguration(data []byte) (ICEEndpointPool, error) {
 	return NewICEEndpointPool(entries)
 }
 
-func (endpoint *Endpoint) normalize() (string, bool) {
+func (endpoint *Endpoint) normalize() bool {
 	if endpoint.ID == "" || endpoint.Priority < 0 {
-		return "", false
+		return false
 	}
+	switch endpoint.Trust {
+	case "reviewed", "local", "community":
+		return endpoint.normalizeTarget()
+	case "unreviewed":
+		return !endpoint.Enabled && endpoint.normalizeTarget()
+	default:
+		return false
+	}
+}
+
+// Directory IDs depend on the canonical target, while local catalogs supply IDs.
+func (endpoint *Endpoint) normalizeTarget() bool {
 	canonical, err := networkendpoint.NormalizeSTUN(endpoint.URL)
-	if err != nil {
-		return "", false
-	}
-	if !endpoint.SupportsFamilies(true, true) {
-		return "", false
+	if err != nil || !endpoint.SupportsFamilies(true, true) {
+		return false
 	}
 	// A catalog can leave DNS names unconstrained. A literal only works on
 	// its own family, even when signed metadata carries no family hint.
 	if target, err := netip.ParseAddrPort(strings.TrimPrefix(canonical, "stun:")); err == nil {
 		ip := target.Addr().Unmap()
 		if !endpoint.SupportsFamilies(ip.Is4(), ip.Is6()) {
-			return "", false
+			return false
 		}
 		if ip.Is4() {
 			endpoint.Family = "ipv4"
@@ -115,19 +125,8 @@ func (endpoint *Endpoint) normalize() (string, bool) {
 			endpoint.Family = "ipv6"
 		}
 	}
-	switch endpoint.Trust {
-	case "reviewed", "local", "community":
-		endpoint.URL = canonical
-		return canonical, true
-	case "unreviewed":
-		if endpoint.Enabled {
-			return "", false
-		}
-		endpoint.URL = canonical
-		return canonical, true
-	default:
-		return "", false
-	}
+	endpoint.URL = canonical
+	return true
 }
 
 type SelectionRequest struct {

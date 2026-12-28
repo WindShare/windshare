@@ -608,13 +608,58 @@ func TestDirectoryPoolCanonicalizesAndDeduplicatesSTUNURLs(t *testing.T) {
 		t.Errorf("DirectoryPool len = %d, want 4 (2 directory + 2 remaining fallbacks): %+v", len(pool.endpoints), pool.endpoints)
 	}
 
-	// An invalid directory STUN entry still falls back to DefaultPool.
+	// Invalid entries must discard even the valid prefix of a directory.
 	fallback := DirectoryPool(nodedirectory.Payload{
 		Nodes: []nodedirectory.Node{
-			{Alias: "bad", Status: nodedirectory.Active, Roles: []string{"stun"}, STUN: []string{"turn:bad.example:3478"}},
+			{Alias: "bad", Status: nodedirectory.Active, Roles: []string{"stun"}, STUN: []string{"stun:valid.example:3478", "turn:bad.example:3478"}},
 		},
 	})
 	if !reflect.DeepEqual(fallback.endpoints, DefaultPool().endpoints) {
 		t.Errorf("invalid directory STUN did not fall back to DefaultPool: %+v", fallback.endpoints)
+	}
+}
+
+func TestDirectoryPoolKeepsHighestPriorityMetadataForCanonicalURL(t *testing.T) {
+	active := nodedirectory.Node{
+		Status: nodedirectory.Active, Roles: []string{"stun"}, STUN: []string{"stun:TEST.example:03478"},
+		Operator: "current", Provider: "primary", Region: "east",
+	}
+	draining := nodedirectory.Node{
+		Status: nodedirectory.Draining, Roles: []string{"stun"}, STUN: []string{"stun:test.example:3478"},
+		Operator: "old", Provider: "retired", Region: "west",
+	}
+	tied := active
+	tied.Region = "south"
+	want := Endpoint{
+		Origin: OriginDirectory, ID: "directory:stun:test.example:3478", URL: "stun:test.example:3478",
+		Region: "east", Provider: "primary", FailureDomain: "current:primary:east",
+		Family: "any", Trust: "reviewed", Priority: DirectoryNodeSTUNPriority, Enabled: true,
+	}
+	for _, nodes := range [][]nodedirectory.Node{{draining, active, tied}, {active, tied, draining}} {
+		pool := DirectoryPool(nodedirectory.Payload{Nodes: nodes})
+		profile := SelectAttemptProfile(pool, selection(), GenerationFacts{})
+		if got := profile.Endpoints(); len(got) == 0 || got[0] != want {
+			t.Errorf("first node %s: primary = %+v, want %+v", nodes[0].Status, got, want)
+		}
+	}
+}
+
+func TestFullDirectoryPoolAllowsPriorityUpgradeWithoutAddingTargets(t *testing.T) {
+	node := nodedirectory.Node{Status: nodedirectory.Draining, Roles: []string{"stun"}}
+	for i := range MaximumCatalogEndpoints {
+		node.STUN = append(node.STUN, fmt.Sprintf("stun:node%d.example:3478", i))
+	}
+	pool := DirectoryPool(nodedirectory.Payload{Nodes: []nodedirectory.Node{
+		node,
+		{Status: nodedirectory.Active, Roles: []string{"stun"}, STUN: []string{
+			"stun:overflow.example:3478", "turn:invalid.example:3478", "stun:NODE0.EXAMPLE:03478",
+		}},
+	}})
+	if len(pool.endpoints) != MaximumCatalogEndpoints {
+		t.Fatalf("full catalog has %d entries", len(pool.endpoints))
+	}
+	profile := SelectAttemptProfile(pool, selection(), GenerationFacts{})
+	if got := profile.Endpoints(); len(got) == 0 || got[0].URL != node.STUN[0] || got[0].Priority != DirectoryNodeSTUNPriority {
+		t.Fatalf("late active node did not supersede draining metadata: %+v", got)
 	}
 }
