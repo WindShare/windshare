@@ -261,7 +261,7 @@ assert_relay_deploy_gate() {
 assert_contains "$cloudflare_relay" 'name: Deploy private relay'
 assert_contains "$cloudflare_relay_main" 'name: Deploy private relay (main source)'
 assert_relay_deploy_gate "$cloudflare_relay" deploy-release release
-assert_relay_deploy_gate "$cloudflare_relay_main" preflight-main main
+assert_relay_deploy_gate "$cloudflare_relay_main" preflight-main source
 for cf_deploy_workflow in "$cloudflare_relay" "$cloudflare_relay_main"; do
   assert_contains "$cf_deploy_workflow" 'workflow_dispatch:'
   assert_contains "$cf_deploy_workflow" 'push:'
@@ -301,7 +301,8 @@ awk '
 assert_not_contains "$cloudflare_relay" 'attestations: read'
 assert_contains "$cloudflare_relay" 'steps.fetch.outputs.lock_sha256'
 assert_contains "$cloudflare_relay" 'WINDSHARE_BUNDLE_SHA256: ${{ steps.fetch.outputs.bundle_sha256 }}'
-assert_contains "$cloudflare_relay" "steps.validate.outputs.unchanged != 'true'"
+assert_precedes "$cloudflare_relay" 'node scripts/deploy/cloudflare/queue.mjs' 'scripts/deploy/cloudflare/release/fetch.mjs fetch'
+assert_precedes "$cloudflare_relay_main" 'node scripts/deploy/cloudflare/queue.mjs' 'node scripts/deploy/cloudflare/run.mjs --validate'
 assert_contains "$cloudflare_relay" 'npm --prefix "$BUNDLE_DIR/relay-rust/crates/relay-cloudflare" ci'
 assert_contains "$cloudflare_relay" 'node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs"'
 

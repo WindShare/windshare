@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { releaseIsCurrent, releaseMessage } from './publication.mjs';
+import { applyRelayPlan, planRelease, releaseMessage } from './publication.mjs';
+import { CloudflareRequestError } from './cloudflare.mjs';
+import { turnKeyName } from './turn.mjs';
 import { deployRelay, readInputs, RELAY_BINDING, SECRET_BINDING, SHARE_BINDING, SHARE_CLASS, STATE_BINDING, ACCESS_BINDING, ACCESS_CLASS } from './deployment.mjs';
 
 const inputs = { accountId: 'a'.repeat(32), workerName: 'private-relay', route: { kind: 'workers-dev' }, ownerPassword: 'owner-password-test-value' };
@@ -54,28 +56,75 @@ test('release identity covers the verified archive and effective inputs without 
   for (const change of [
     { inputs: { ...inputs, ownerPassword: 'rotated-owner-password' } },
     { inputs: { ...inputs, route: { kind: 'custom-domain', hostname: 'share.example.com' } } },
-    { bundleSha256: 'b'.repeat(64) }, { mode: 'relay-only' }, { turnEnabled: false },
+    { bundleSha256: 'b'.repeat(64) }, { mode: 'relay-only' },
   ]) assert.notEqual(releaseMessage({ ...request, ...change }), message);
+  assert.equal(releaseMessage({ ...request, turnEnabled: false }), message);
   assert.throws(() => releaseMessage({ ...request, bundleSha256: 'missing' }), /digest/);
 });
-test('an automatic release can skip only a complete, owned relay and companion', async () => {
+function releaseHarness() {
   const h = harness();
   const { cloudflare, consoleCloudflare } = h.options;
   const client = name => name === inputs.workerName ? cloudflare : consoleCloudflare;
-  const current = () => releaseIsCurrent({ client, inputs, mode: 'full', message: 'verified', turnEnabled: true });
-  assert.equal(await current(), false);
-  await deployRelay(h.options);
   cloudflare.activeVersionMessage = consoleCloudflare.activeVersionMessage = async () => 'verified';
-  assert.equal(await current(), false, 'missing TURN binding');
+  h.plan = (turnEnabled = true) => planRelease({ client, inputs, mode: 'full', message: 'verified', turnEnabled });
+  h.sync = async (turnEnabled = true) => applyRelayPlan(await h.plan(turnEnabled), { ...h.options, turnEnabled });
+  return h;
+}
+test('only the companion is published when an owned release has a missing or stale console', async () => {
+  const h = releaseHarness();
+  const { consoleCloudflare } = h.options;
+  assert.equal((await h.plan()).kind, 'publish');
+  await deployRelay(h.options);
   h.remote.bindings.push({ name: 'TURN_KEY', type: 'secret_text' });
-  assert.equal(await current(), true);
+  assert.equal((await h.plan()).kind, 'unchanged');
+  const upload = h.options.deployConsole;
+  let repairs = 0;
+  h.options.deployConsole = async plan => { repairs++; await upload(plan); };
   consoleCloudflare.activeVersionMessage = async () => 'older';
-  assert.equal(await current(), false);
+  await h.sync();
   consoleCloudflare.activeVersionMessage = async () => 'verified';
   h.consoleRemote = null;
-  assert.equal(await current(), false);
+  await h.sync();
+  assert.equal((await h.plan()).kind, 'unchanged');
+  h.consoleRemote.bindings[1].service = 'foreign';
+  await assert.rejects(h.sync(), /authoritative relay/);
   h.remote.bindings[2].script_name = 'foreign';
-  await assert.rejects(current, /does not belong/);
+  await assert.rejects(h.sync(), /does not belong/);
+  assert.equal(h.plans.length, 1);
+  assert.equal(repairs, 2);
+});
+test('repeated Realtime denials and later recovery never republish Workers', async () => {
+  const h = releaseHarness();
+  const { cloudflare } = h.options;
+  cloudflare.turnKeys = async () => { throw new CloudflareRequestError(403, '10000'); };
+  assert.match((await h.sync()).warning, /Realtime/);
+  h.options.deployConsole = () => assert.fail('must not publish the console');
+  assert.match((await h.sync()).warning, /Realtime/);
+  cloudflare.turnKeys = async () => [];
+  cloudflare.createTURNKey = async name => ({ name, uid: 'uid', secret: 'secret' });
+  cloudflare.putSecret = async name => h.remote.bindings.push({ name, type: 'secret_text' });
+  assert.equal((await h.sync()).warning, undefined);
+  assert.equal((await h.plan()).kind, 'unchanged');
+  assert.equal(h.plans.length, 1);
+});
+test('disabling TURN retries orphan cleanup after the secret is already absent', async () => {
+  const h = releaseHarness();
+  const { state } = await deployRelay(h.options);
+  h.remote.bindings.push({ name: 'TURN_KEY', type: 'secret_text' });
+  const calls = [];
+  const { cloudflare } = h.options;
+  cloudflare.deleteSecret = async name => { calls.push(name); h.remote.bindings.pop(); };
+  cloudflare.turnKeys = async () => [{ uid: 'owned', name: turnKeyName(inputs.workerName, state.deploymentId) }];
+  cloudflare.deleteTURNKey = async uid => { calls.push(uid); throw new CloudflareRequestError(503, 'busy'); };
+  assert.match((await h.sync(false)).warning, /cleanup is incomplete/);
+  cloudflare.deleteTURNKey = async uid => calls.push(uid);
+  assert.equal((await h.sync(false)).warning, undefined);
+  assert.deepEqual(calls, ['TURN_KEY', 'owned', 'owned']);
+  cloudflare.turnKeys = async () => [{ uid: 'another', name: 'windshare-other-worker' }];
+  assert.equal((await h.plan(false)).kind, 'unchanged');
+  cloudflare.turnKeys = async () => { throw new CloudflareRequestError(403, '10000'); };
+  assert.equal((await h.plan(false)).kind, 'unchanged');
+  assert.equal(h.plans.length, 1);
 });
 test('password rotation preserves deployment identity and both storage namespaces', async () => {
   const h = harness(), before = await deployRelay(h.options);

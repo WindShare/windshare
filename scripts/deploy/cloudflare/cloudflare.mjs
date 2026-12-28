@@ -47,15 +47,24 @@ export function cloudflareClient({ accountId, workerName, apiToken, fetchImpl = 
     deleteSecret: name => request(`${workerPath}/secrets/${encodeURIComponent(name)}`, { method: 'DELETE' }),
     subdomain: async () => (await get(`${accountPath}/subdomain`)).subdomain,
     settings: () => get(`${workerPath}/settings`, true),
-    async activeVersionMessage() {
-      // The latest upload can be undeployed or rolled back. A split rollout has no single target.
+    async activeVersionMessage(isManagedChange) {
       const { deployments } = await get(`${workerPath}/deployments`);
-      const versions = deployments[0]?.versions;
-      if (versions?.length !== 1 || versions[0].percentage !== 100) return null;
-      const id = versions[0].version_id;
-      if (!id) return null;
-      const version = await get(`${workerPath}/versions/${encodeURIComponent(id)}`);
-      return version.annotations?.['workers/message'] ?? null;
+      let newer;
+      // Secret writes create versions of their own. Only trace back through proven
+      // adjacent secret changes, never across a rollback, split rollout or code change.
+      for (const { versions } of deployments) {
+        if (versions?.length !== 1 || versions[0].percentage !== 100 || !versions[0].version_id) return null;
+        const version = await get(`${workerPath}/versions/${encodeURIComponent(versions[0].version_id)}`);
+        if (newer) {
+          const etag = version.resources?.script?.etag;
+          if (!etag || etag !== newer.resources?.script?.etag || version.number + 1 !== newer.number ||
+              !isManagedChange(version.resources, newer.resources)) return null;
+        }
+        const message = version.annotations?.['workers/message'];
+        if (message || !isManagedChange || version.annotations?.['workers/triggered_by'] !== 'secret') return message ?? null;
+        newer = version;
+      }
+      return null;
     },
     route: () => get(`${workerPath}/subdomain`),
     zone: zoneId => get(`/zones/${zoneId}`),

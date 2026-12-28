@@ -1,4 +1,3 @@
-import { provisionTURN } from './turn.mjs';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { access, appendFile, mkdir, mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
@@ -18,9 +17,9 @@ import {
   resolveDeploymentMetadata,
 } from './configuration.mjs';
 import { deployFrontend } from './frontend.mjs';
-import { deployRelay, readValidatedHostConfig, SECRET_BINDING, STATE_BINDING } from './deployment.mjs';
+import { readValidatedHostConfig, SECRET_BINDING, STATE_BINDING } from './deployment.mjs';
 import { validateDeploymentInputs } from './preflight.mjs';
-import { releaseIsCurrent, releaseMessage } from './publication.mjs';
+import { applyRelayPlan, planRelease, releaseMessage } from './publication.mjs';
 import {
   deploymentReport,
   deploymentReporter,
@@ -116,19 +115,22 @@ async function main() {
   const client = workerName => cloudflareClient({ accountId: inputs.accountId, workerName, apiToken });
   const bundleSha256 = process.env.WINDSHARE_BUNDLE_SHA256;
   const message = prebuilt && bundleSha256 ? releaseMessage({ ...deployment, version, bundleSha256, apiToken }) : null;
-  if (validate) {
-    if (message && process.env.GITHUB_EVENT_NAME === 'push') {
-      failureEvent = 'deployment_check_failed';
-      reporter.log('deployment_check_started', { build, version, revision });
-      if (await releaseIsCurrent({ ...deployment, message, client })) {
-        await writeGithubOutputs({ mode, unchanged: true });
-        reporter.log('deployment_unchanged', { build, version, revision });
-        if (process.env.GITHUB_STEP_SUMMARY) {
-          await appendFile(process.env.GITHUB_STEP_SUMMARY, `WindShare ${version} (${mode}) is already deployed. No changes.\n`);
-        }
-        return;
-      }
+  const log = reporter.log;
+  let decision = { kind: 'publish' };
+  if (message && process.env.GITHUB_EVENT_NAME === 'push') {
+    // The preflight output schedules tools only. Recheck ownership before any repair
+    // instead of trusting a plan computed in another process.
+    failureEvent = 'deployment_check_failed';
+    decision = await planRelease({ ...deployment, message, client });
+    const { kind, reason, state } = decision;
+    log('deployment_planned', { kind, reason, deploymentId: state?.deploymentId, build, version, revision });
+    if (validate) await writeGithubOutputs({ mode, operation: kind });
+    if (kind === 'unchanged' && process.env.GITHUB_STEP_SUMMARY) {
+      await appendFile(process.env.GITHUB_STEP_SUMMARY, `WindShare ${version} (${mode}) is already deployed. No changes.\n`);
     }
+    if (validate || kind === 'unchanged') return;
+    failureEvent = 'deployment_failed';
+  } else if (validate) {
     await writeGithubOutputs({ mode });
     reporter.log('deployment_inputs_validated', {
       build,
@@ -165,11 +167,11 @@ async function main() {
     return;
   }
 
-  const host = readValidatedHostConfig(hostDirectory);
-  const log = reporter.log;
-  log('deployment_started', { workerName: inputs.workerName, build, revision, ...(version ? { version } : {}) });
-  const result = await deployRelay({
-    inputs, cloudflare: client(inputs.workerName), consoleCloudflare: client(inputs.workerName + '-console'), log,
+  const host = decision.kind === 'reconcile-turn' ? null : readValidatedHostConfig(hostDirectory);
+  log('deployment_started', { kind: decision.kind, build, revision, version, endpoint: decision.state?.endpoint,
+    consoleEndpoint: decision.state?.consoleEndpoint });
+  const { result, warning } = await applyRelayPlan(decision, {
+    inputs, turnEnabled, cloudflare: client(inputs.workerName), consoleCloudflare: client(inputs.workerName + '-console'), log,
     deploy: async plan => {
       if (mode === FULL_DEPLOYMENT && !prebuilt) {
         command('pnpm build', [], {
@@ -186,8 +188,14 @@ async function main() {
     },
     deployConsole: plan => publish(plan, consoleConfig(host, inputs, plan.state), { message }),
   });
-  const warning = await provisionTURN({ client: client(inputs.workerName), workerName: inputs.workerName, deploymentId: result.state.deploymentId, enabled: turnEnabled, log });
   if (warning && process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, warning + '\n\n');
+  if (!result) {
+    if (process.env.GITHUB_STEP_SUMMARY) {
+      const action = decision.kind === 'repair-console' ? 'Console repaired.' : 'Checked managed TURN.';
+      await appendFile(process.env.GITHUB_STEP_SUMMARY, `WindShare ${version} (${mode}) is already deployed. ${action}\n`);
+    }
+    return;
+  }
   const destination = process.env.WINDSHARE_DEPLOYMENT_OUTPUT || (githubActions ? undefined : join(tmpdir(), 'windshare-deployment'));
   const { file, summary } = deploymentReport(result, {
     githubActions,

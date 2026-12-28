@@ -69,7 +69,7 @@ test('run.mjs --validate validates preflight inputs, emits build metadata, masks
       env: cleanChildEnv({
         GITHUB_ACTIONS: 'true',
         GITHUB_OUTPUT: fullOutputPath,
-        CLOUDFLARE_AUTO_DEPLOY: 'main',
+        CLOUDFLARE_AUTO_DEPLOY: 'source',
         INPUT_VERSION: 'v01.0.0',
       }),
     });

@@ -59,8 +59,36 @@ export function turnKeyName(workerName, deploymentId) {
   return `${turnKeyPrefix(workerName)}${deploymentId.slice(0, TURN_KEY_ID_LENGTH)}`;
 }
 
-export function hasTURNBinding(settings) {
+function hasTURNBinding(settings) {
   return settings.bindings.some(binding => binding.name === SECRET && binding.type === 'secret_text');
+}
+
+export function changedTURNBinding(before, after) {
+  return Array.isArray(before.bindings) && Array.isArray(after.bindings) && hasTURNBinding(before) !== hasTURNBinding(after);
+}
+
+async function ownedKeys(client, name, optionalAccess) {
+  try {
+    return (await client.turnKeys()).filter(key => key.name === name);
+  } catch (error) {
+    // Opted-out Workers without a secret need no Realtime permission.
+    if (optionalAccess && error instanceof CloudflareRequestError && error.status === 403) return [];
+    throw error;
+  }
+}
+
+export async function turnRepairReason(client, settings, state, enabled) {
+  const bound = hasTURNBinding(settings);
+  if (enabled) return bound ? null : 'turn_missing';
+  if (bound) return 'turn_disabled';
+  // Secret removal can succeed before key deletion. Retry cleanup without a Worker upload.
+  try {
+    const keys = await ownedKeys(client, turnKeyName(state.workerName, state.deploymentId), true);
+    return keys.length ? 'turn_orphan' : null;
+  } catch {
+    // The apply phase retries and reports a sanitized warning if access still fails.
+    return 'turn_cleanup_unverified';
+  }
 }
 
 export async function provisionTURN({ client, workerName, deploymentId, enabled, log }) {
@@ -78,13 +106,9 @@ export async function provisionTURN({ client, workerName, deploymentId, enabled,
       return;
     }
     if (!enabled && bound) await client.deleteSecret(SECRET);
-    const keys = await client.turnKeys().catch(error => {
-      // An opted-out Worker without a secret needs no Realtime/Calls access to operate.
-      if (!enabled && !bound && error instanceof CloudflareRequestError && error.status === 403) return [];
-      throw error;
-    });
+    const keys = await ownedKeys(client, name, !enabled && !bound);
     // The secret is write-only. Once an orphan is known, any deletion failure needs attention.
-    for (const key of keys.filter(key => key.name === name)) await client.deleteTURNKey(key.uid);
+    for (const key of keys) await client.deleteTURNKey(key.uid);
     if (enabled) {
       const created = await client.createTURNKey(name);
       const createdUid = typeof created?.uid === 'string' && created.uid.trim().length > 0 ? created.uid : null;

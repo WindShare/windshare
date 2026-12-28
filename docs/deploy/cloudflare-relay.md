@@ -34,7 +34,7 @@ one build to Cloudflare and mainland hosts. The steps below cover private relays
    | Secret | `CLOUDFLARE_ACCOUNT_ID` | Cloudflare account ID |
    | Secret | `WINDSHARE_OWNER_PASSWORD` | Console password, at least 16 characters |
    | Secret | `CLOUDFLARE_WORKER_NAME` | Stable lowercase name, at most 55 characters |
-   | Variable, optional | `CLOUDFLARE_AUTO_DEPLOY` | [Update on fork sync](#updates-and-access-management) from `release` or `main`. Leave unset for manual deployments. |
+   | Variable, optional | `CLOUDFLARE_AUTO_DEPLOY` | [Update on fork sync](#updates-and-access-management) from `release` or `source`. Leave unset for manual deployments. |
    | Variable, optional | `CLOUDFLARE_DEPLOYMENT_MODE` | `full` (default), `relay-only`, or `frontend` |
    | Variable, optional | `CLOUDFLARE_TURN_ENABLED` | `true` (default) or `false`; manages Cloudflare TURN for `full` and `relay-only` |
    | Secret, optional pair | `CLOUDFLARE_RELAY_DOMAIN` | Relay hostname, e.g. `share.example.com` |
@@ -79,8 +79,8 @@ their onboarding output. Receiver links never contain access keys; receivers nee
 To upgrade with **Sync fork → Update branch**, open **Settings → Secrets and variables →
 Actions → Variables** in your fork and set `CLOUDFLARE_AUTO_DEPLOY` to `release`.
 Each push to the default branch `main` then checks the latest published release, even for
-documentation changes. Releases that support the check skip publication when the verified
-bundle and settings are already live. If the fork is current or a release appears after
+documentation changes. Releases that support the check skip unchanged Workers and can
+repair the console or managed TURN separately. If the fork is current or a release appears after
 the sync, run **Deploy private relay** manually with `version` empty.
 
 Manual runs always redeploy. To roll back and stay on a release, unset `CLOUDFLARE_AUTO_DEPLOY`
@@ -88,8 +88,9 @@ and run **Deploy private relay** with `version` set to `vX.Y.Z`. Forks publishin
 with `release.yml` can set `CLOUDFLARE_RELEASE_REPO` to `owner/repo`.
 
 For custom builds, run **Deploy private relay (main source)** manually or set
-`CLOUDFLARE_AUTO_DEPLOY` to `main` to build and deploy on relay or frontend source changes.
-Replace the retired `CLOUDFLARE_AUTO_DEPLOY_MAIN=true` with `CLOUDFLARE_AUTO_DEPLOY=main`.
+`CLOUDFLARE_AUTO_DEPLOY` to `source` to build and deploy on relay or frontend source changes.
+Replace the retired `CLOUDFLARE_AUTO_DEPLOY_MAIN=true` with `CLOUDFLARE_AUTO_DEPLOY=source`.
+An automatic run skips its work if a newer deployment is already waiting. Manual runs keep their place.
 
 Deployments predating share record v8 and Access registration epochs cannot be
 updated in place. The deployer checks the storage format before upload. Use a

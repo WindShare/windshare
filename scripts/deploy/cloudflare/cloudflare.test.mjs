@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { cloudflareClient } from './cloudflare.mjs';
+import { changedTURNBinding } from './turn.mjs';
 
 const config = { accountId: 'a'.repeat(32), workerName: 'private-relay', apiToken: 'private-deployment-token' };
 const reply = (status, body) => new Response(JSON.stringify(body), { status });
@@ -42,6 +43,30 @@ test('release comparison uses the live version after a rollback and rejects spli
   assert.equal(await client.activeVersionMessage(), null);
   deployments.length = 0;
   assert.equal(await client.activeVersionMessage(), null);
+});
+
+test('TURN secret writes preserve release identity only across consecutive changes to the same code', async () => {
+  const turn = { name: 'TURN_KEY', type: 'secret_text' };
+  const versions = [
+    { number: 3, annotations: { 'workers/triggered_by': 'secret' }, resources: { script: { etag: 'code' }, bindings: [] } },
+    { number: 2, annotations: { 'workers/triggered_by': 'secret' }, resources: { script: { etag: 'code' }, bindings: [turn] } },
+    { number: 1, annotations: { 'workers/message': 'verified' }, resources: { script: { etag: 'code' }, bindings: [] } },
+  ];
+  const deployments = versions.map((_, i) => ({ versions: [{ version_id: String(i), percentage: 100 }] }));
+  const client = cloudflareClient({ ...config, fetchImpl: async url => {
+    const result = url.endsWith('/deployments') ? { deployments } : versions[url.split('/').at(-1)];
+    return reply(200, { success: true, result });
+  } });
+  assert.equal(await client.activeVersionMessage(changedTURNBinding), 'verified');
+  assert.equal(await client.activeVersionMessage(), null);
+  versions[0].number = 5;
+  assert.equal(await client.activeVersionMessage(changedTURNBinding), null);
+  versions[0].number = 3;
+  versions[0].resources.script.etag = 'different';
+  assert.equal(await client.activeVersionMessage(changedTURNBinding), null);
+  versions[0].resources.script.etag = 'code';
+  versions[1].resources.bindings = [];
+  assert.equal(await client.activeVersionMessage(changedTURNBinding), null);
 });
 
 test('custom-domain lookups use the exact zone and hostname', async () => {

@@ -14,6 +14,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 # Keep pending manual deployments when more pushes arrive. Unrelated runs never join the queue.
 concurrency:
@@ -62,7 +63,14 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      - id: queue
+        name: Check for a newer queued deployment
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/deploy/cloudflare/queue.mjs
       - id: fetch
+        if: steps.queue.outputs.superseded != 'true'
         name: Download and verify release bundle
         env:
           GH_TOKEN: ${{ github.token }}
@@ -72,6 +80,7 @@ jobs:
           node scripts/deploy/cloudflare/release/fetch.mjs fetch
           --out "$RUNNER_TEMP/cloudflare-bundle"
       - id: validate
+        if: steps.fetch.outcome == 'success'
         name: Validate deployment inputs and check the active release
         env: &release-deployment
           BUNDLE_DIR: ${{ steps.fetch.outputs.bundle_dir }}
@@ -86,9 +95,12 @@ jobs:
           WINDSHARE_OWNER_PASSWORD: ${{ secrets.WINDSHARE_OWNER_PASSWORD }}
           CLOUDFLARE_CONSOLE_DOMAIN: ${{ secrets.CLOUDFLARE_CONSOLE_DOMAIN }}
         run: node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs" --validate
-      # Bundles without an unchanged result must still deploy, including manual rollbacks.
+      # Older releases and manual runs omit operation and always need Wrangler.
       - id: wrangler-npm-cache
-        if: &publish-release steps.validate.outputs.unchanged != 'true'
+        if: &needs-wrangler >-
+          steps.validate.outcome == 'success' &&
+          steps.validate.outputs.operation != 'unchanged' &&
+          steps.validate.outputs.operation != 'reconcile-turn'
         name: Restore Wrangler npm cache
         uses: actions/cache/restore@v6
         with:
@@ -97,17 +109,17 @@ jobs:
           restore-keys: |
             cloudflare-release-npm-${{ runner.os }}-
       - name: Install pinned Wrangler from release bundle
-        if: *publish-release
+        if: *needs-wrangler
         env:
           BUNDLE_DIR: ${{ steps.fetch.outputs.bundle_dir }}
         run: npm --prefix "$BUNDLE_DIR/relay-rust/crates/relay-cloudflare" ci
       - name: Save Wrangler npm cache
-        if: steps.validate.outputs.unchanged != 'true' && steps.wrangler-npm-cache.outputs.cache-hit != 'true'
+        if: steps.wrangler-npm-cache.outcome == 'success' && steps.wrangler-npm-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: ~/.npm
           key: ${{ steps.wrangler-npm-cache.outputs.cache-primary-key }}
-      - name: Deploy verified release bundle
-        if: *publish-release
+      - name: Apply verified release plan
+        if: steps.validate.outcome == 'success' && steps.validate.outputs.operation != 'unchanged'
         env: *release-deployment
         run: node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs"

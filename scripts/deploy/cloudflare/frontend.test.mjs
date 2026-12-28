@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { frontendConfig } from './configuration.mjs';
 import { STATE_BINDING } from './deployment.mjs';
 import { deployFrontend, readFrontendInputs } from './frontend.mjs';
-import { releaseIsCurrent } from './publication.mjs';
+import { planRelease } from './publication.mjs';
 
 const inputs = readFrontendInputs({ CLOUDFLARE_ACCOUNT_ID: 'a'.repeat(32), CLOUDFLARE_WORKER_NAME: 'official-web' });
 function cloud() {
@@ -38,13 +38,13 @@ test('frontend release checks include live routing and require no console or TUR
   const cloudflare = cloud();
   const client = name => { assert.equal(name, inputs.workerName); return cloudflare; };
   await deployFrontend({ inputs, cloudflare, deploy: async plan => cloudflare.retain(plan.state) });
-  const current = () => releaseIsCurrent({ mode: 'frontend', inputs, client, message: 'verified' });
+  const plan = () => planRelease({ mode: 'frontend', inputs, client, message: 'verified' });
   cloudflare.activeVersionMessage = async () => null;
-  assert.equal(await current(), false);
+  assert.equal((await plan()).kind, 'publish');
   cloudflare.activeVersionMessage = async () => 'verified';
-  assert.equal(await current(), true);
+  assert.equal((await plan()).kind, 'unchanged');
   cloudflare.route = async () => ({ enabled: false, previews_enabled: false });
-  assert.equal(await current(), false);
+  assert.deepEqual(await plan(), { kind: 'publish', reason: 'workers_dev_route_pending' });
 });
 test('frontend rejects existing relay storage and unrelated Workers before upload', async () => {
   for (const settings of [{ bindings: [{ type: 'durable_object_namespace' }] }, { bindings: [] }]) {

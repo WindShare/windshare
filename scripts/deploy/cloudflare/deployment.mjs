@@ -72,11 +72,17 @@ function stateFrom(settings) {
     'Unsupported deployment record; refusing to replace the existing Worker.');
   return state;
 }
+function consoleAddress(inputs, endpoint) {
+  return inputs.route.kind === 'custom-domain'
+    ? `https://${inputs.route.consoleHostname}`
+    : endpoint.replace(`https://${inputs.workerName}.`, `https://${inputs.workerName}-console.`);
+}
 export function readDeployment(settings, inputs, endpoint) {
   const state = stateFrom(settings);
   requireValue(state.accountId === inputs.accountId && state.workerName === inputs.workerName &&
     state.endpoint === endpoint && sameRoute(state.route, inputs.route),
   'Deployment address changed; restore the original account, Worker name and route configuration.');
+  requireValue(state.consoleEndpoint === consoleAddress(inputs, endpoint), 'Console address changed; restore its original route.');
   binding(settings, SECRET_BINDING, 'secret_text');
   const namespace = (name, className) => {
     const item = binding(settings, name, 'durable_object_namespace');
@@ -124,33 +130,40 @@ function verifyConsole(settings, state) {
     'Companion console must bind the authoritative relay Worker.',
   );
 }
-export async function verifyCompanion(consoleCloudflare, state) {
-  verifyConsole(await consoleCloudflare.settings(), state);
+export async function verifyCompanionRoute(consoleCloudflare) {
   const route = await consoleCloudflare.route();
   if (route.enabled !== true || route.previews_enabled !== false) {
     throw new PropagationPendingError('Companion console route did not match.', 'console_route_pending');
   }
+}
+export async function ownsCompanion(consoleCloudflare, state) {
+  const existing = await consoleCloudflare.settings();
+  if (existing === null) return false;
+  // An occupied name without a complete ownership record must never authorize a repair.
+  requireValue(state != null, 'Companion console name is already in use.');
+  verifyConsole(existing, state);
+  return true;
+}
+export async function publishCompanion({ consoleCloudflare, deployConsole }, plan, verification) {
+  await deployConsole(plan);
+  await confirmConverged(async () => {
+    verifyConsole(await consoleCloudflare.settings(), plan.state);
+    await verifyCompanionRoute(consoleCloudflare);
+  }, verification);
 }
 export async function deployRelay({
   inputs, cloudflare, consoleCloudflare, deploy, deployConsole,
   log = () => {}, newId = randomUUID, wait, verificationDelaysMs,
 }) {
   const endpoint = await prepareRoute(inputs, cloudflare);
-  const consoleEndpoint = inputs.route.kind === 'custom-domain'
-    ? `https://${inputs.route.consoleHostname}`
-    : endpoint.replace(`https://${inputs.workerName}.`, `https://${inputs.workerName}-console.`);
+  const consoleEndpoint = consoleAddress(inputs, endpoint);
   const existing = await cloudflare.settings();
   const retained = existing === null ? null : readDeployment(existing, inputs, endpoint);
   const state = retained?.state ?? createDeploymentState(inputs, newId(), endpoint, consoleEndpoint);
-  requireValue(state.consoleEndpoint === consoleEndpoint, 'Console address changed; restore its original route.');
   const plan = retained ? { kind: 'update', ...retained } : { kind: 'create', state };
   if (inputs.route.kind === 'workers-dev') {
     requireValue(consoleCloudflare && deployConsole, 'A workers.dev deployment requires its companion console.');
-    const existingConsole = await consoleCloudflare.settings();
-    if (existingConsole !== null) {
-      requireValue(retained !== null, 'Companion console name is already in use.');
-      verifyConsole(existingConsole, state);
-    }
+    await ownsCompanion(consoleCloudflare, retained?.state);
   }
   log('deployment_prepared', { kind: plan.kind, deploymentId: state.deploymentId, endpoint, consoleEndpoint });
   await deploy(plan);
@@ -168,8 +181,7 @@ export async function deployRelay({
   }, verification);
   await confirmConverged(() => verifyRoute(inputs, cloudflare), verification);
   if (inputs.route.kind === 'workers-dev') {
-    await deployConsole(plan);
-    await confirmConverged(() => verifyCompanion(consoleCloudflare, state), verification);
+    await publishCompanion({ consoleCloudflare, deployConsole }, plan, verification);
   }
   log('deployment_verified', { deploymentId: state.deploymentId, endpoint, consoleEndpoint,
     namespaceId: confirmed.namespaceId, accessNamespaceId: confirmed.accessNamespaceId });
