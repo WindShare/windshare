@@ -92,6 +92,9 @@ For custom builds, run **Deploy private relay (main source)** manually or set
 Replace the retired `CLOUDFLARE_AUTO_DEPLOY_MAIN=true` with `CLOUDFLARE_AUTO_DEPLOY=source`.
 
 Release and source deployments share one queue. Manual rollbacks also wait for earlier runs.
+Automatic source builds and releases with rollout checks skip deployment while the Worker or
+its companion console splits traffic across versions. Finish the rollout before the next eligible
+push, or deploy manually to replace it.
 
 Deployments predating share record v8 and Access registration epochs cannot be
 updated in place. The deployer checks the storage format before upload. Use a

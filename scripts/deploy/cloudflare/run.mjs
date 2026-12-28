@@ -19,7 +19,7 @@ import {
 import { deployFrontend } from './frontend.mjs';
 import { readValidatedHostConfig, SECRET_BINDING, STATE_BINDING } from './deployment.mjs';
 import { validateDeploymentInputs } from './preflight.mjs';
-import { applyRelayPlan, planRelease, releaseMessage } from './publication.mjs';
+import { applyRelayPlan, planAutomaticDeployment, releaseMessage } from './publication.mjs';
 import {
   deploymentReport,
   deploymentReporter,
@@ -114,17 +114,26 @@ async function main() {
   const apiToken = process.env.CLOUDFLARE_API_TOKEN;
   const client = workerName => cloudflareClient({ accountId: inputs.accountId, workerName, apiToken });
   const bundleSha256 = process.env.WINDSHARE_BUNDLE_SHA256;
-  const message = prebuilt && bundleSha256 ? releaseMessage({ ...deployment, version, bundleSha256, apiToken }) : null;
+  const automatic = process.env.GITHUB_EVENT_NAME === 'push';
+  const message = prebuilt && (automatic || bundleSha256)
+    ? releaseMessage({ ...deployment, version, bundleSha256, apiToken }) : undefined;
   const log = reporter.log;
   let decision = { kind: 'publish' };
-  if (message && process.env.GITHUB_EVENT_NAME === 'push') {
-    // The preflight output schedules tools only. Recheck ownership before any repair
-    // instead of trusting a plan computed in another process.
+  if (automatic && (prebuilt || !validate)) {
+    // Source validation stays offline. Each automatic apply checks live traffic,
+    // even if a previous release preflight already scheduled its tools.
     failureEvent = 'deployment_check_failed';
-    decision = await planRelease({ ...deployment, message, client });
+    decision = await planAutomaticDeployment({ ...deployment, message, client });
     const { kind, reason, state } = decision;
     log('deployment_planned', { kind, reason, deploymentId: state?.deploymentId, build, version, revision });
     if (validate) await writeGithubOutputs({ mode, operation: kind });
+    if (kind === 'deferred') {
+      const target = reason === 'console_split_traffic' ? 'companion console' : 'Worker';
+      const summary = `Automatic deployment skipped because the ${target} is splitting traffic across versions. ` +
+        'Finish the rollout before the next push, or deploy manually to replace it.\n';
+      if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, summary);
+      return;
+    }
     if (kind === 'unchanged' && process.env.GITHUB_STEP_SUMMARY) {
       await appendFile(process.env.GITHUB_STEP_SUMMARY, `WindShare ${version} (${mode}) is already deployed. No changes.\n`);
     }

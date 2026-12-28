@@ -29,7 +29,7 @@ test('account and Worker reads send bounded, nonredirecting authenticated reques
   }
 });
 
-test('release comparison uses the live version after a rollback and rejects split traffic', async () => {
+test('the current deployment controls traffic even after a rollback', async () => {
   const live = { version_id: 'rollback', percentage: 100 };
   const deployments = [{ versions: [live] }, { versions: [{ version_id: 'newer', percentage: 100 }] }];
   const client = cloudflareClient({ ...config, fetchImpl: async url => {
@@ -37,12 +37,20 @@ test('release comparison uses the live version after a rollback and rejects spli
     assert.ok(url.endsWith('/versions/rollback'));
     return reply(200, { success: true, result: { annotations: { 'workers/message': 'active release' } } });
   } });
-  assert.equal(await client.activeVersionMessage(), 'active release');
+  const active = await client.activeDeployment();
+  assert.equal(active.kind, 'single');
+  assert.deepEqual(await active.releaseIdentity(), { kind: 'marked', message: 'active release' });
   live.percentage = 90;
   deployments[0].versions.push({ version_id: 'other', percentage: 10 });
-  assert.equal(await client.activeVersionMessage(), null);
-  deployments.length = 0;
-  assert.equal(await client.activeVersionMessage(), null);
+  assert.deepEqual(await client.activeDeployment(), { kind: 'split-traffic' });
+});
+
+test('missing or incomplete live traffic is not an unmarked release', async () => {
+  for (const deployments of [undefined, [], [{ versions: [] }], [{ versions: [{ percentage: 100 }] }],
+    [{ versions: [{ percentage: 90, version_id: 'partial' }] }]]) {
+    const client = cloudflareClient({ ...config, fetchImpl: async () => reply(200, { success: true, result: { deployments } }) });
+    await assert.rejects(client.activeDeployment(), /active Cloudflare deployment/);
+  }
 });
 
 test('TURN secret writes preserve release identity only across consecutive changes to the same code', async () => {
@@ -57,16 +65,21 @@ test('TURN secret writes preserve release identity only across consecutive chang
     const result = url.endsWith('/deployments') ? { deployments } : versions[url.split('/').at(-1)];
     return reply(200, { success: true, result });
   } });
-  assert.equal(await client.activeVersionMessage(changedTURNBinding), 'verified');
-  assert.equal(await client.activeVersionMessage(), null);
+  const identity = async () => (await client.activeDeployment()).releaseIdentity(changedTURNBinding);
+  const unmarked = { kind: 'unmarked' };
+  assert.deepEqual(await identity(), { kind: 'marked', message: 'verified' });
+  assert.deepEqual(await (await client.activeDeployment()).releaseIdentity(), unmarked);
   versions[0].number = 5;
-  assert.equal(await client.activeVersionMessage(changedTURNBinding), null);
+  assert.deepEqual(await identity(), unmarked);
   versions[0].number = 3;
   versions[0].resources.script.etag = 'different';
-  assert.equal(await client.activeVersionMessage(changedTURNBinding), null);
+  assert.deepEqual(await identity(), unmarked);
   versions[0].resources.script.etag = 'code';
   versions[1].resources.bindings = [];
-  assert.equal(await client.activeVersionMessage(changedTURNBinding), null);
+  assert.deepEqual(await identity(), unmarked);
+  versions[1].resources.bindings = [turn];
+  deployments[1].versions = [{ version_id: '1', percentage: 90 }, { version_id: '2', percentage: 10 }];
+  assert.deepEqual(await identity(), unmarked, 'a completed split ends the secret history without blocking future updates');
 });
 
 test('custom-domain lookups use the exact zone and hostname', async () => {

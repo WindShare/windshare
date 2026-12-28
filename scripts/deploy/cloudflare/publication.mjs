@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { FRONTEND_DEPLOYMENT } from './configuration.mjs';
-import { deployRelay, ownsCompanion, publishCompanion, readDeployment, verifyCompanionRoute } from './deployment.mjs';
+import { deployRelay, publishCompanion, readDeployment, verifyCompanionRoute, verifyConsole } from './deployment.mjs';
 import { verifyFrontend } from './frontend.mjs';
 import { prepareRoute, verifyRoute } from './routing.mjs';
 import { changedTURNBinding, provisionTURN, turnRepairReason } from './turn.mjs';
@@ -26,12 +26,28 @@ async function routeDrift(verify) {
   }
 }
 
-export async function planRelease({ message, mode, inputs, turnEnabled, client }) {
-  const worker = client(inputs.workerName);
+async function inspectWorker(worker) {
   const settings = await worker.settings();
-  if (!settings) return { kind: 'publish', reason: 'worker_missing' };
-  const messageOnWorker = await worker.activeVersionMessage(mode === FRONTEND_DEPLOYMENT ? undefined : changedTURNBinding);
-  if (messageOnWorker !== message) return { kind: 'publish', reason: 'release_changed' };
+  if (settings === null) return { kind: 'missing' };
+  return { ...await worker.activeDeployment(), settings };
+}
+
+export async function planAutomaticDeployment({ message, mode, inputs, turnEnabled, client }) {
+  // A full upload also replaces the workers.dev console. Check both targets
+  // before a changed release or a broken route can short-circuit the plan.
+  const worker = client(inputs.workerName);
+  const active = await inspectWorker(worker);
+  if (active.kind === 'split-traffic') return { kind: 'deferred', reason: 'worker_split_traffic' };
+  const hasCompanion = mode !== FRONTEND_DEPLOYMENT && inputs.route.kind === 'workers-dev';
+  const companion = hasCompanion ? client(inputs.workerName + '-console') : null;
+  const consoleActive = companion && await inspectWorker(companion);
+  if (consoleActive?.kind === 'split-traffic') return { kind: 'deferred', reason: 'console_split_traffic' };
+  if (active.kind === 'missing') return { kind: 'publish', reason: 'worker_missing' };
+  if (!message) return { kind: 'publish', reason: 'source_build' };
+
+  const identity = await active.releaseIdentity(mode === FRONTEND_DEPLOYMENT ? undefined : changedTURNBinding);
+  if (identity.kind === 'unmarked') return { kind: 'publish', reason: 'release_unmarked' };
+  if (identity.message !== message) return { kind: 'publish', reason: 'release_changed' };
 
   const endpoint = await prepareRoute(inputs, worker);
   if (mode === FRONTEND_DEPLOYMENT) {
@@ -40,18 +56,19 @@ export async function planRelease({ message, mode, inputs, turnEnabled, client }
   }
 
   // Ownership errors must stop the run before any companion or secret can be changed.
-  const { state } = readDeployment(settings, inputs, endpoint);
+  const { state } = readDeployment(active.settings, inputs, endpoint);
   const drift = await routeDrift(() => verifyRoute(inputs, worker));
   if (drift) return { kind: 'publish', reason: drift };
-  if (inputs.route.kind === 'workers-dev') {
-    const companion = client(inputs.workerName + '-console');
-    if (!await ownsCompanion(companion, state)) return { kind: 'repair-console', reason: 'console_missing', state };
+  if (companion) {
+    if (consoleActive.kind === 'missing') return { kind: 'repair-console', reason: 'console_missing', state };
+    verifyConsole(consoleActive.settings, state);
     const reason = await routeDrift(() => verifyCompanionRoute(companion));
-    if (reason || await companion.activeVersionMessage() !== message) {
-      return { kind: 'repair-console', reason: reason ?? 'console_changed', state };
-    }
+    if (reason) return { kind: 'repair-console', reason, state };
+    const consoleIdentity = await consoleActive.releaseIdentity();
+    if (consoleIdentity.kind === 'unmarked') return { kind: 'repair-console', reason: 'console_unmarked', state };
+    if (consoleIdentity.message !== message) return { kind: 'repair-console', reason: 'console_changed', state };
   }
-  const reason = await turnRepairReason(worker, settings, state, turnEnabled);
+  const reason = await turnRepairReason(worker, active.settings, state, turnEnabled);
   return reason ? { kind: 'reconcile-turn', reason, state } : { kind: 'unchanged' };
 }
 
@@ -68,6 +85,7 @@ export async function applyRelayPlan(plan, options) {
       break;
     case 'reconcile-turn':
       break;
+    case 'deferred':
     case 'unchanged':
       return {};
     default:

@@ -4,7 +4,7 @@ import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/pr
 import { tmpdir } from 'node:os';
 import { dirname, join, posix, resolve } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   BUNDLE_ENTRYPOINT_SCRIPT,
   BUNDLE_FORMAT,
@@ -218,6 +218,36 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip self-containe
     const sourceEvent = JSON.parse(sourceCheck.stdout.trim());
     assert.equal(sourceEvent.event, 'deployment_inputs_validated');
     assert.equal(sourceEvent.build, SOURCE_BUILD);
+
+    // Exercise the real entrypoints without Wrangler. A split introduced after
+    // preflight must also stop the apply process before any build or upload.
+    const splitTraffic = join(workDir, 'split-traffic.mjs');
+    await writeFile(splitTraffic, `
+      globalThis.fetch = async (url, { method }) => {
+        if (method !== 'GET') throw new Error('unexpected mutation');
+        const versions = [{ version_id: 'stable', percentage: 90 }, { version_id: 'preview', percentage: 10 }];
+        if (url.endsWith('/settings')) return Response.json({ success: true, result: { bindings: [] } });
+        if (url.endsWith('/deployments')) return Response.json({ success: true, result: { deployments: [{ versions }] } });
+        throw new Error('unexpected request');
+      };
+    `);
+    for (const [script, mode, flags] of [
+      [bundleRunScript, FULL_DEPLOYMENT, ['--validate']],
+      [bundleRunScript, FRONTEND_DEPLOYMENT, []],
+      [join(repoDir, BUNDLE_ENTRYPOINT_SCRIPT), RELAY_ONLY_DEPLOYMENT, []],
+    ]) {
+      const summary = join(workDir, mode + '-summary');
+      const output = join(workDir, mode + '-output');
+      const run = spawnSync(process.execPath, ['--import', pathToFileURL(splitTraffic).href, script, ...flags], {
+        encoding: 'utf8', windowsHide: true,
+        env: { ...validateBaseEnv, GITHUB_EVENT_NAME: 'push', CLOUDFLARE_DEPLOYMENT_MODE: mode,
+          GITHUB_STEP_SUMMARY: summary, GITHUB_OUTPUT: output, WINDSHARE_BUNDLE_SHA256: packaged.sha256 },
+      });
+      assert.equal(run.status, 0, run.stderr);
+      assert.equal(JSON.parse(run.stdout.trim()).kind, 'deferred');
+      assert.match(await readFile(summary, 'utf8'), /splitting traffic/);
+      if (flags.length) assert.match(await readFile(output, 'utf8'), /^operation=deferred$/m);
+    }
 
     // Manual redeploys and rollbacks must validate offline even with a verified bundle digest.
     for (const mode of [FULL_DEPLOYMENT, RELAY_ONLY_DEPLOYMENT, FRONTEND_DEPLOYMENT]) {

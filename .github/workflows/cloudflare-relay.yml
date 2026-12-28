@@ -90,6 +90,7 @@ jobs:
       - id: wrangler-npm-cache
         if: &needs-wrangler >-
           steps.validate.outputs.operation != 'unchanged' &&
+          steps.validate.outputs.operation != 'deferred' &&
           steps.validate.outputs.operation != 'reconcile-turn'
         name: Restore Wrangler npm cache
         uses: actions/cache/restore@v6
@@ -110,6 +111,6 @@ jobs:
           path: ~/.npm
           key: ${{ steps.wrangler-npm-cache.outputs.cache-primary-key }}
       - name: Apply verified release plan
-        if: steps.validate.outputs.operation != 'unchanged'
+        if: steps.validate.outputs.operation != 'unchanged' && steps.validate.outputs.operation != 'deferred'
         env: *release-deployment
         run: node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs"

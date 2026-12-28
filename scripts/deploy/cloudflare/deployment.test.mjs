@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { applyRelayPlan, planRelease, releaseMessage } from './publication.mjs';
+import { applyRelayPlan, planAutomaticDeployment, releaseMessage } from './publication.mjs';
 import { CloudflareRequestError } from './cloudflare.mjs';
 import { turnKeyName } from './turn.mjs';
 import { deployRelay, readInputs, RELAY_BINDING, SECRET_BINDING, SHARE_BINDING, SHARE_CLASS, STATE_BINDING, ACCESS_BINDING, ACCESS_CLASS } from './deployment.mjs';
@@ -61,15 +61,64 @@ test('release identity covers the verified archive and effective inputs without 
   assert.equal(releaseMessage({ ...request, turnEnabled: false }), message);
   assert.throws(() => releaseMessage({ ...request, bundleSha256: 'missing' }), /digest/);
 });
+function serving(message) {
+  return async () => ({
+    kind: 'single',
+    releaseIdentity: async () => message ? { kind: 'marked', message } : { kind: 'unmarked' },
+  });
+}
 function releaseHarness() {
   const h = harness();
   const { cloudflare, consoleCloudflare } = h.options;
   const client = name => name === inputs.workerName ? cloudflare : consoleCloudflare;
-  cloudflare.activeVersionMessage = consoleCloudflare.activeVersionMessage = async () => 'verified';
-  h.plan = (turnEnabled = true) => planRelease({ client, inputs, mode: 'full', message: 'verified', turnEnabled });
+  cloudflare.activeDeployment = consoleCloudflare.activeDeployment = serving('verified');
+  h.plan = (turnEnabled = true, message = 'verified') => planAutomaticDeployment({ client, inputs, mode: 'full', message, turnEnabled });
   h.sync = async (turnEnabled = true) => applyRelayPlan(await h.plan(turnEnabled), { ...h.options, turnEnabled });
   return h;
 }
+test('a live split on either Worker defers the entire automatic write, including repairs and TURN', async () => {
+  for (const target of ['worker', 'console']) {
+    const h = releaseHarness();
+    await deployRelay(h.options);
+    const { cloudflare, consoleCloudflare } = h.options;
+    const split = target === 'worker' ? cloudflare : consoleCloudflare;
+    split.activeDeployment = async () => ({ kind: 'split-traffic' });
+    const writes = [];
+    h.options.deploy = async () => writes.push('relay');
+    h.options.deployConsole = async () => writes.push('console');
+    cloudflare.turnKeys = async () => { writes.push('turn'); return []; };
+    const before = h.events.length;
+    for (const message of ['verified', 'new-release', null]) {
+      const plan = await h.plan(true, message);
+      assert.deepEqual(plan, { kind: 'deferred', reason: target + '_split_traffic' });
+      await applyRelayPlan(plan, { ...h.options, turnEnabled: true });
+    }
+    consoleCloudflare.route = async () => ({ enabled: false });
+    assert.equal((await h.plan()).kind, 'deferred');
+    cloudflare.route = async () => ({ enabled: false });
+    assert.equal((await h.plan()).kind, 'deferred');
+    assert.deepEqual(writes, []);
+    assert.equal(h.events.length, before);
+  }
+});
+test('source and unmarked deployments can upgrade without relaxing ownership checks', async () => {
+  const h = releaseHarness();
+  await deployRelay(h.options);
+  const { cloudflare, consoleCloudflare } = h.options;
+  cloudflare.activeDeployment = consoleCloudflare.activeDeployment = async () => ({ kind: 'single' });
+  assert.equal((await h.plan(true, null)).kind, 'publish', 'source builds need no release metadata');
+  cloudflare.activeDeployment = serving('older');
+  assert.deepEqual(await h.plan(), { kind: 'publish', reason: 'release_changed' });
+  cloudflare.activeDeployment = serving();
+  assert.deepEqual(await h.plan(), { kind: 'publish', reason: 'release_unmarked' });
+  h.remote.bindings[2].script_name = 'foreign';
+  await assert.rejects(h.sync(), /does not belong/);
+  assert.equal(h.plans.length, 1);
+  delete h.remote.bindings[2].script_name;
+  cloudflare.activeDeployment = serving('verified');
+  consoleCloudflare.activeDeployment = serving();
+  assert.equal((await h.plan()).reason, 'console_unmarked');
+});
 test('only the companion is published when an owned release has a missing or stale console', async () => {
   const h = releaseHarness();
   const { consoleCloudflare } = h.options;
@@ -80,9 +129,9 @@ test('only the companion is published when an owned release has a missing or sta
   const upload = h.options.deployConsole;
   let repairs = 0;
   h.options.deployConsole = async plan => { repairs++; await upload(plan); };
-  consoleCloudflare.activeVersionMessage = async () => 'older';
+  consoleCloudflare.activeDeployment = serving('older');
   await h.sync();
-  consoleCloudflare.activeVersionMessage = async () => 'verified';
+  consoleCloudflare.activeDeployment = serving('verified');
   h.consoleRemote = null;
   await h.sync();
   assert.equal((await h.plan()).kind, 'unchanged');

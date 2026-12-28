@@ -122,7 +122,9 @@ export function readValidatedHostConfig(hostDirectory) {
   validateHostConfig(unstable_readConfig(source));
   return experimental_readRawConfig(source).rawConfig;
 }
-function verifyConsole(settings, state) {
+export function verifyConsole(settings, state) {
+  // An occupied name without a complete ownership record must never authorize a repair.
+  requireValue(state != null, 'Companion console name is already in use.');
   requireValue(JSON.stringify(stateFrom(settings)) === JSON.stringify(state), 'Companion console belongs to another deployment.');
   const relay = binding(settings, RELAY_BINDING, 'service');
   requireValue(
@@ -135,14 +137,6 @@ export async function verifyCompanionRoute(consoleCloudflare) {
   if (route.enabled !== true || route.previews_enabled !== false) {
     throw new PropagationPendingError('Companion console route did not match.', 'console_route_pending');
   }
-}
-export async function ownsCompanion(consoleCloudflare, state) {
-  const existing = await consoleCloudflare.settings();
-  if (existing === null) return false;
-  // An occupied name without a complete ownership record must never authorize a repair.
-  requireValue(state != null, 'Companion console name is already in use.');
-  verifyConsole(existing, state);
-  return true;
 }
 export async function publishCompanion({ consoleCloudflare, deployConsole }, plan, verification) {
   await deployConsole(plan);
@@ -163,7 +157,8 @@ export async function deployRelay({
   const plan = retained ? { kind: 'update', ...retained } : { kind: 'create', state };
   if (inputs.route.kind === 'workers-dev') {
     requireValue(consoleCloudflare && deployConsole, 'A workers.dev deployment requires its companion console.');
-    await ownsCompanion(consoleCloudflare, retained?.state);
+    const consoleSettings = await consoleCloudflare.settings();
+    if (consoleSettings !== null) verifyConsole(consoleSettings, retained?.state);
   }
   log('deployment_prepared', { kind: plan.kind, deploymentId: state.deploymentId, endpoint, consoleEndpoint });
   await deploy(plan);
