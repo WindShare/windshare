@@ -1,4 +1,4 @@
-import type { CatalogModifiedTime, ShareDescriptor } from '../catalog/records'
+import { MAXIMUM_CHUNK_BYTES, type CatalogModifiedTime, type ShareDescriptor } from '../catalog/records'
 import { encodeBase64Url, equalBytes } from '../crypto/bytes'
 import {
   decodeCanonicalCbor,
@@ -11,7 +11,8 @@ import {
 import { FileGeometry } from './geometry'
 
 export const CONTENT_SEGMENT_BYTES = 16n << 30n
-export const MAXIMUM_BLOCK_RECORD_OBJECT_BYTES = (4 << 20) + 512
+export const MAXIMUM_BLOCK_RECORD_OVERHEAD_BYTES = 512
+export const MAXIMUM_BLOCK_RECORD_OBJECT_BYTES = MAXIMUM_CHUNK_BYTES + MAXIMUM_BLOCK_RECORD_OVERHEAD_BYTES
 export const MAXIMUM_REVISION_OBJECT_BYTES = 16 << 10
 
 const MAXIMUM_SAFE_INTEGER = BigInt(Number.MAX_SAFE_INTEGER)

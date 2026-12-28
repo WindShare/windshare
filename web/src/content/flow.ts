@@ -1,5 +1,6 @@
 import { equalBytes } from '../crypto/bytes'
 import { sha256 } from '../crypto/digest'
+import { MAXIMUM_BLOCK_RECORD_OBJECT_BYTES, MAXIMUM_BLOCK_RECORD_OVERHEAD_BYTES, type FileRevisionDescriptor } from './records'
 import {
   decodeCanonicalCbor,
   encodeCanonicalCbor,
@@ -48,6 +49,14 @@ export const LEASE_TTL_MILLISECONDS = 120_000
 export const LEASE_RENEW_AFTER_MILLISECONDS = 60_000
 export const REVISION_RETRY_MINIMUM_MILLISECONDS = 1
 export const REVISION_RETRY_MAXIMUM_MILLISECONDS = 30_000
+
+// One block can span many fragments. Reserve the full record overhead before
+// treating a file as a short reply, even when the last block is partial.
+const SINGLE_FRAGMENT_PLAINTEXT_BYTES = BigInt(FRAGMENT_PAYLOAD_BYTES - MAXIMUM_BLOCK_RECORD_OVERHEAD_BYTES)
+
+export function fitsSingleFragment(revision: FileRevisionDescriptor): boolean {
+  return revision.geometry.blockCount <= 1n && revision.exactSize <= SINGLE_FRAGMENT_PLAINTEXT_BYTES
+}
 
 export interface OpenResult {
   readonly fileId: Uint8Array<ArrayBuffer>
@@ -359,12 +368,13 @@ export function decodeOperationComplete(body: Uint8Array): number {
 }
 
 function decodeFragment(plaintext: Uint8Array): DecodedFragment {
+  const lastFlag = plaintext[2]
   if (
     plaintext.byteLength < FRAGMENT_HEADER_BYTES ||
     plaintext.byteLength > 65_492 ||
     plaintext[0] !== 1 ||
     plaintext[1] !== 8 ||
-    ((plaintext[2] ?? 0) & ~1) !== 0 ||
+    (lastFlag !== 0 && lastFlag !== 1) ||
     plaintext[3] !== 0
   ) {
     throw new CborError('Authenticated block fragment has an invalid header')
@@ -379,14 +389,14 @@ function decodeFragment(plaintext: Uint8Array): DecodedFragment {
   const count = view.getUint32(32, false)
   const totalLength = view.getUint32(36, false)
   const payloadLength = view.getUint32(40, false)
-  const last = (plaintext[2] ?? 0) === 1
+  const last = lastFlag === 1
   const expectedCount = Math.ceil(totalLength / FRAGMENT_PAYLOAD_BYTES)
   const expectedPayload = last
     ? totalLength - (count - 1) * FRAGMENT_PAYLOAD_BYTES
     : FRAGMENT_PAYLOAD_BYTES
   if (
     count === 0 || count > MAXIMUM_FRAGMENTS || index >= count ||
-    totalLength === 0 || totalLength > (4 << 20) + 512 ||
+    totalLength === 0 || totalLength > MAXIMUM_BLOCK_RECORD_OBJECT_BYTES ||
     count !== expectedCount || last !== (index === count - 1) ||
     payloadLength !== plaintext.byteLength - FRAGMENT_HEADER_BYTES ||
     payloadLength !== expectedPayload

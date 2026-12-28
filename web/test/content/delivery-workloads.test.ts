@@ -8,6 +8,7 @@ import type { BlockRecord, FileRevisionDescriptor } from '../../src/content/reco
 import type { BlockRouteEligibility } from '../../src/content/route-policy'
 import { delayWithAbort } from '../../src/content/scheduling/deadlines'
 import { LeaseRetirementQueue, type LeaseRetirementObservation } from '../../src/content/scheduling/lease-retirement'
+import { FSA_FOLDER_MAX_CONCURRENT_FILES } from '../../src/output/backends/fsa'
 import { TransferJob } from '../../src/transfer/job'
 import { makeShareFixture, outputFile } from '../transfer/share-fixture'
 
@@ -120,7 +121,11 @@ describe('shared delivery workloads', () => {
   beforeEach(() => { vi.useFakeTimers({ now: 0 }) })
   afterEach(() => vi.useRealTimers())
 
-  it.each(workload.folders)('$name', async folder => {
+  // Earlier publication overlap changes which receipts the lane allocator
+  // has seen. Keep the same delivery and redundancy budgets for both outputs.
+  const folders = workload.folders.flatMap(folder =>
+    [fileConcurrency, FSA_FOLDER_MAX_CONCURRENT_FILES].map(maxConcurrentFiles => ({ ...folder, maxConcurrentFiles })))
+  it.each(folders)('$name ($maxConcurrentFiles writers)', async folder => {
     const { fileBytes, fileStepBytes = 0, repeat, paths, maxMs, maxQueueMs, maxRedundantBytes } = folder
     const files = Array.from({ length: fileBytes.length * repeat }, (_, index) => ({
       seed: index + 1, name: String(index),
@@ -162,7 +167,7 @@ describe('shared delivery workloads', () => {
             broker.readRouteAuthorizedRange(descriptor, leaseId, range, { ...options, routes }),
         },
         output: {
-          sessionId: 'folder', capabilities: { maxConcurrentFiles: fileConcurrency, partialOutput: true, resumable: true },
+          sessionId: 'folder', capabilities: { maxConcurrentFiles: folder.maxConcurrentFiles, partialOutput: true, resumable: true },
           openFile: async () => outputFile({ commit: () => delayWithAbort(commitMs, signal) }),
         },
       })

@@ -209,14 +209,15 @@ upgrades (`pnpm --dir web run test:browser:interop --project chrome --headed` se
 
 ## Browser folder saving
 
-Folder and browser-workspace downloads use four writers and a four-file revision window.
-Single-block files leave the window on writer admission, streams after lease handoff.
-Only writers fetch content. Streams keep their place while retries save new bytes.
-At writer demand, due retries and checks of early locks, unavailable revisions or
+Folder and browser-workspace downloads allow four concurrent file reads and four revision preparations.
+Direct folder saving can hold six local files through commit. Only files that fit in a single
+fragment can take the extra places, in queue order. Single-block files leave the preparation
+window on writer admission, streams after lease handoff. Streams keep their place while retries save new bytes.
+At read demand, due retries and checks of early locks, unavailable revisions or
 timeouts precede new opens. Prepared files keep writing. If a check overtakes queued
 files and still finds a lock, it yields to them before one final check.
 Start one file ahead and grow on successful probes. A capacity refusal suspends
-prefetch, including during commit. Only refusals at writer demand reduce ordinary
+prefetch, including during commit. Only refusals at read demand reduce ordinary
 parallelism. When all remaining work needs sender capacity, retries share one
 backed-off probe and a 60-second budget including probe latency. Local backoff
 can shorten once to fit a final round trip, respecting the sender's retry delay.
