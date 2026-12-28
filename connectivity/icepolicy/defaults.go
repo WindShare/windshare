@@ -89,10 +89,20 @@ func DirectoryPool(directory nodedirectory.Payload) ICEEndpointPool {
 	var entries []Endpoint
 	seen := map[string]bool{}
 	add := func(entry Endpoint) {
-		if seen[entry.URL] || len(entries) >= MaximumCatalogEndpoints {
+		if len(entries) >= MaximumCatalogEndpoints {
 			return
 		}
-		seen[entry.URL] = true
+		key := entry.URL
+		if canonical, ok := entry.normalize(); ok {
+			key = canonical
+			if entry.Origin == OriginDirectory {
+				entry.ID = "directory:" + canonical
+			}
+		}
+		if seen[key] {
+			return
+		}
+		seen[key] = true
 		entries = append(entries, entry)
 	}
 	for _, node := range directory.Nodes {

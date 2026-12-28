@@ -514,3 +514,107 @@ func TestWithCommunityFiltersInvalidAndCollidingEntriesIndividually(t *testing.T
 		t.Fatalf("already-full pool exceeded cap: len=%d", len(full.endpoints))
 	}
 }
+
+func TestPoolStoresCanonicalSTUNURLs(t *testing.T) {
+	entries := []Endpoint{
+		{ID: "idn", URL: "stun:bücher.example:3478", Family: "any", Trust: "local", Enabled: true},
+		{ID: "mapped", URL: "stun:[::ffff:192.0.2.1]:03478", Family: "any", Trust: "local", Enabled: true},
+		{ID: "upper-v6", URL: "stun:[2001:0DB8::0001]:3478", Family: "any", Trust: "local", Enabled: true},
+		{ID: "upper-dns", URL: "stun:STUN.EXAMPLE.COM:03478", Family: "any", Trust: "local", Enabled: true},
+	}
+	pool, err := NewICEEndpointPool(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantByID := map[string]string{
+		"idn":       "stun:xn--bcher-kva.example:3478",
+		"mapped":    "stun:192.0.2.1:3478",
+		"upper-v6":  "stun:[2001:db8::1]:3478",
+		"upper-dns": "stun:stun.example.com:3478",
+	}
+	for _, endpoint := range pool.endpoints {
+		if endpoint.URL != wantByID[endpoint.ID] {
+			t.Errorf("NewICEEndpointPool endpoint %q URL = %q, want %q", endpoint.ID, endpoint.URL, wantByID[endpoint.ID])
+		}
+	}
+	if entries[0].URL != "stun:bücher.example:3478" || entries[1].URL != "stun:[::ffff:192.0.2.1]:03478" {
+		t.Fatal("NewICEEndpointPool mutated caller's slice")
+	}
+
+	req := selection()
+	req.IPv6 = false
+	v4Pool, err := NewICEEndpointPool([]Endpoint{entries[1]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := SelectAttemptProfile(v4Pool, req, GenerationFacts{}).URLs(); !slices.Equal(got, []string{"stun:192.0.2.1:3478"}) {
+		t.Errorf("IPv4-only SelectAttemptProfile URLs = %v, want [stun:192.0.2.1:3478]", got)
+	}
+
+	communityEntries := []Endpoint{
+		{ID: "community:idn", URL: "stun:bücher.example:3478", Family: "any", Trust: "community", Enabled: true},
+		{ID: "community:mapped", URL: "stun:[::ffff:198.51.100.1]:03478", Family: "any", Trust: "community", Enabled: true},
+	}
+	merged := DefaultPool().WithCommunity(communityEntries)
+	gotCommunity := make(map[string]string, len(merged.endpoints))
+	for _, endpoint := range merged.endpoints {
+		gotCommunity[endpoint.ID] = endpoint.URL
+	}
+	if gotCommunity["community:idn"] != "stun:xn--bcher-kva.example:3478" {
+		t.Errorf("WithCommunity IDN URL = %q, want %q", gotCommunity["community:idn"], "stun:xn--bcher-kva.example:3478")
+	}
+	if gotCommunity["community:mapped"] != "stun:198.51.100.1:3478" {
+		t.Errorf("WithCommunity mapped URL = %q, want %q", gotCommunity["community:mapped"], "stun:198.51.100.1:3478")
+	}
+	if communityEntries[0].URL != "stun:bücher.example:3478" {
+		t.Fatal("WithCommunity mutated caller's slice")
+	}
+}
+
+func TestDirectoryPoolCanonicalizesAndDeduplicatesSTUNURLs(t *testing.T) {
+	pool := DirectoryPool(nodedirectory.Payload{
+		Nodes: []nodedirectory.Node{
+			{
+				Alias: "n1", Status: nodedirectory.Active, Roles: []string{"stun"},
+				STUN:     []string{"stun:STUN.L.GOOGLE.COM:019302", "stun:bücher.example:3478"},
+				Operator: "official", Provider: "google", Region: "us",
+			},
+		},
+		PublicSTUN: []nodedirectory.STUNEndpoint{
+			{URL: "stun:stun.l.google.com:19302", Region: "global", Provider: "google", FailureDomain: "dup-google"},
+			{URL: "stun:XN--BCHER-KVA.EXAMPLE:3478", Region: "eu", Provider: "idn", FailureDomain: "dup-idn"},
+		},
+	})
+	byURL := make(map[string]Endpoint, len(pool.endpoints))
+	counts := make(map[string]int, len(pool.endpoints))
+	for _, endpoint := range pool.endpoints {
+		byURL[endpoint.URL] = endpoint
+		counts[endpoint.URL]++
+	}
+	if counts[ExistingDefaultSTUNServer] != 1 {
+		t.Fatalf("google STUN count = %d, want 1 (endpoints=%+v)", counts[ExistingDefaultSTUNServer], pool.endpoints)
+	}
+	if got := byURL[ExistingDefaultSTUNServer]; got.ID != "directory:"+ExistingDefaultSTUNServer || got.Priority != DirectoryNodeSTUNPriority {
+		t.Errorf("google STUN entry = %+v, want canonical directory ID and active node priority", got)
+	}
+	const wantIDN = "stun:xn--bcher-kva.example:3478"
+	if counts[wantIDN] != 1 {
+		t.Fatalf("IDN STUN count = %d, want 1 (endpoints=%+v)", counts[wantIDN], pool.endpoints)
+	}
+	if got := byURL[wantIDN]; got.ID != "directory:"+wantIDN || got.Priority != DirectoryNodeSTUNPriority {
+		t.Errorf("IDN STUN entry = %+v, want canonical directory ID and active node priority", got)
+	}
+	if len(pool.endpoints) != 4 {
+		t.Errorf("DirectoryPool len = %d, want 4 (2 directory + 2 remaining fallbacks): %+v", len(pool.endpoints), pool.endpoints)
+	}
+
+	// An invalid directory STUN entry still falls back to DefaultPool.
+	fallback := DirectoryPool(nodedirectory.Payload{
+		Nodes: []nodedirectory.Node{
+			{Alias: "bad", Status: nodedirectory.Active, Roles: []string{"stun"}, STUN: []string{"turn:bad.example:3478"}},
+		},
+	})
+	if !reflect.DeepEqual(fallback.endpoints, DefaultPool().endpoints) {
+		t.Errorf("invalid directory STUN did not fall back to DefaultPool: %+v", fallback.endpoints)
+	}
+}

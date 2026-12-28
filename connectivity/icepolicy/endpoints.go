@@ -117,11 +117,13 @@ func (endpoint *Endpoint) normalize() (string, bool) {
 	}
 	switch endpoint.Trust {
 	case "reviewed", "local", "community":
+		endpoint.URL = canonical
 		return canonical, true
 	case "unreviewed":
 		if endpoint.Enabled {
 			return "", false
 		}
+		endpoint.URL = canonical
 		return canonical, true
 	default:
 		return "", false
