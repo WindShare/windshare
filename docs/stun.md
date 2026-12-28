@@ -16,10 +16,12 @@ live-verified `community` entries (strictly ranked below `reviewed` and `local`,
 bound to the same public host as the community relay); `unreviewed` entries
 remain catalog-only.
 
-An attempt snapshots at most two endpoints. A recovery wave contacts at most four,
-using distinct known failure domains for the backup. Endpoint-attributed failures
-cool down for 30 seconds in the current network generation; unattributable browser
-facts remain profile-level. Selection performs no DNS or network requests.
+An attempt uses at most two targets. A recovery wave contacts at most four,
+using distinct known failure domains for the backup. Trust outranks profile
+success and diversity. The browser counts canonical STUN URLs across aliases
+and cools a failed URL for 30 seconds on the current network. If every backup
+becomes unavailable, retries reuse eligible primary URLs. Unattributable
+observations remain profile-level. Selection performs no DNS or network requests.
 Local candidate pruning preserves slots for late path classes; remote signaling
 limits remain enforced.
 

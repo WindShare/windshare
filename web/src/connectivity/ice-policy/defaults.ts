@@ -1,4 +1,9 @@
-import { ICEEndpointPool, MAXIMUM_CATALOG_ENDPOINTS, type ICEEndpoint } from './endpoints'
+import {
+ ICEEndpointPool,
+ MAXIMUM_CATALOG_ENDPOINTS,
+ type CatalogEndpoint,
+} from './endpoints'
+import { STUNTarget } from '../../network/contracts/stun-endpoint'
 import type { NetworkNode, NetworkSnapshot } from '../../network/contracts/node-directory'
 
 export const EXISTING_DEFAULT_STUN_SERVER = 'stun:stun.l.google.com:19302'
@@ -24,36 +29,53 @@ function directoryNodeSTUNPriority(status: NetworkNode['status']): number {
 }
 
 // Provider-published fallbacks make no claim about mainland reachability.
+const fallbacks: readonly CatalogEndpoint[] = [
+ { id: 'shipped-google-stun', url: EXISTING_DEFAULT_STUN_SERVER, provider: 'google', failureDomain: 'google-stun' },
+ { id: 'public-cloudflare-stun', url: CLOUDFLARE_STUN_SERVER, provider: 'cloudflare', failureDomain: 'cloudflare-stun' },
+ { id: 'public-twilio-stun', url: TWILIO_STUN_SERVER, provider: 'twilio', failureDomain: 'twilio-stun' },
+].map(({ url, ...metadata }) => ({
+ ...metadata, target: new STUNTarget(url), region: '', trust: 'reviewed', priority: FALLBACK_STUN_PRIORITY, enabled: true,
+}))
+const defaultPool = new ICEEndpointPool(fallbacks)
+const directoryPools = new WeakMap<NetworkSnapshot, ICEEndpointPool>()
+
 export function defaultICEEndpointPool(): ICEEndpointPool {
- return new ICEEndpointPool([
-  { id: 'shipped-google-stun', url: EXISTING_DEFAULT_STUN_SERVER, provider: 'google', failureDomain: 'google-stun' },
-  { id: 'public-cloudflare-stun', url: CLOUDFLARE_STUN_SERVER, provider: 'cloudflare', failureDomain: 'cloudflare-stun' },
-  { id: 'public-twilio-stun', url: TWILIO_STUN_SERVER, provider: 'twilio', failureDomain: 'twilio-stun' },
- ].map(endpoint => ({ ...endpoint, region: '', family: 'any', trust: 'reviewed', priority: FALLBACK_STUN_PRIORITY, enabled: true })))
+ return defaultPool
 }
 
-// Directory entries are deduplicated ahead of fallbacks so signed metadata and
-// priority win when a URL also appears in the embedded fallback set.
 export function directoryICEEndpointPool(snapshot: NetworkSnapshot | undefined): ICEEndpointPool {
- const entries: ICEEndpoint[] = [], seen = new Set<string>()
- const add = (entry: ICEEndpoint) => {
-  if (seen.has(entry.url) || entries.length >= MAXIMUM_CATALOG_ENDPOINTS) return
-  seen.add(entry.url)
-  entries.push(entry)
+ if (!snapshot) return defaultPool
+ // The directory checks expiry on every read and publishes immutable snapshots.
+ // Keeping the projection keyed by the snapshot cannot extend its trust lifetime.
+ const cached = directoryPools.get(snapshot)
+ if (cached) return cached
+ const pool = buildDirectoryPool(snapshot)
+ directoryPools.set(snapshot, pool)
+ return pool
+}
+
+function buildDirectoryPool(snapshot: NetworkSnapshot): ICEEndpointPool {
+ const entries = new Map<string, CatalogEndpoint>()
+ const add = (entry: CatalogEndpoint) => {
+  const url = entry.target.url
+  const previous = entries.get(url)
+  // Capacity limits distinct targets, so a metadata upgrade never needs a free slot.
+  if (previous ? entry.priority > previous.priority : entries.size < MAXIMUM_CATALOG_ENDPOINTS) {
+   entries.set(url, entry)
+  }
  }
- for (const node of snapshot?.nodes ?? []) if (node.roles.includes('stun')) {
+ const addSigned = (entry: Omit<CatalogEndpoint, 'id' | 'trust' | 'enabled'>) =>
+  add({ ...entry, id: `directory:${entry.target.url}`, trust: 'reviewed', enabled: true })
+ for (const node of snapshot.nodes) {
+  if (!node.roles.includes('stun')) continue
   const priority = directoryNodeSTUNPriority(node.status)
-  for (const url of node.stun) add({
-   id: `directory:${url}`, url, region: node.region, provider: node.provider,
-   failureDomain: `${node.operator}:${node.provider}:${node.region}`,
-   family: 'any', trust: 'reviewed', priority, enabled: true,
-  })
+  const failureDomain = `${node.operator}:${node.provider}:${node.region}`
+  for (const target of node.stun) {
+   addSigned({ target, region: node.region, provider: node.provider, failureDomain, priority })
+  }
  }
- for (const endpoint of snapshot?.publicSTUN ?? []) add({
-  id: `directory:${endpoint.url}`, url: endpoint.url, region: endpoint.region, provider: endpoint.provider,
-  failureDomain: endpoint.failureDomain, family: 'any', trust: 'reviewed',
-  priority: DIRECTORY_PUBLIC_STUN_PRIORITY, enabled: true,
- })
- for (const fallback of defaultICEEndpointPool().endpoints) add(fallback)
- return new ICEEndpointPool(entries)
+ for (const endpoint of snapshot.publicSTUN) addSigned({ ...endpoint, priority: DIRECTORY_PUBLIC_STUN_PRIORITY })
+ if (entries.size === 0) return defaultPool
+ for (const fallback of fallbacks) add(fallback)
+ return new ICEEndpointPool([...entries.values()])
 }

@@ -1,7 +1,7 @@
 import { linkAbortSignals } from '../../contracts/cancellation'
 import type { PeerRecoveryClock } from './contract'
 import { defaultICEEndpointPool } from '../ice-policy/defaults'
-import { selectAttemptProfile, ICEEndpointPool, type ICEEndpointSource, type AttemptICEProfile } from '../ice-policy/endpoints'
+import { selectAttemptProfile, type ICEEndpointSource, type AttemptICEProfile } from '../ice-policy/endpoints'
 import { ICEFactStore } from '../ice-policy/facts'
 import type { PeerProviderFact } from './provider-facts'
 import { PeerNetworkGeneration } from './network-generation'
@@ -9,14 +9,14 @@ import { PeerNetworkGeneration } from './network-generation'
 // Local verification normally overlaps the relay handshake. A blocked cache must not stall ICE.
 export const ICE_PREPARATION_BUDGET_MS = 100
 
+type WaveSelection =
+  | { readonly wave: number; readonly stage: 'primary'; readonly primary: AttemptICEProfile }
+  | { readonly wave: number; readonly stage: 'settled'; readonly primary: AttemptICEProfile; readonly backupURLs: readonly string[] }
+
 export class PeerProfilePlanner {
   readonly #source: ICEEndpointSource
   readonly #network: PeerNetworkGeneration
-  #wave = 0
-  #usedEndpointIDs: string[] = []
-  #usedFailureDomains: string[] = []
-  #selected: AttemptICEProfile | undefined
-  #rotationConsidered = false
+  #selection: WaveSelection | undefined
   readonly #facts: ICEFactStore
 
   constructor(source: ICEEndpointSource = defaultICEEndpointPool(), network = new PeerNetworkGeneration()) {
@@ -56,45 +56,37 @@ export class PeerProfilePlanner {
   select(wave: number, sequence: number, nowMs: number): AttemptICEProfile {
     const networkGenerationID = this.#network.id
     this.#facts.setGeneration(networkGenerationID)
-    if (this.#wave !== wave) {
-      this.#wave = wave
-      this.#usedEndpointIDs = []
-      this.#usedFailureDomains = []
-      this.#selected = undefined
-      this.#rotationConsidered = false
-    }
     const pool = 'current' in this.#source ? this.#source.current() : this.#source
-    if (this.#selected !== undefined && this.#rotationConsidered) {
-      return this.#reuse(pool, networkGenerationID, wave, sequence, nowMs)
+    // The browser exposes no reliable pre-gathering family inventory.
+    const request = { networkGenerationID, waveID: String(wave), sequence, nowMs, ipv4: true, ipv6: true }
+    const facts = this.#facts.snapshot()
+    const selection = this.#selection
+    if (selection?.wave !== wave) {
+      const primary = selectAttemptProfile(pool, { ...request, usedURLs: [] }, facts)
+      this.#selection = { wave, stage: 'primary', primary }
+      return primary
     }
-    this.#rotationConsidered = this.#selected !== undefined
-    const profile = selectAttemptProfile(pool, {
-      networkGenerationID, waveID: String(wave),
-      sequence, nowMs, usedEndpointIDs: this.#usedEndpointIDs,
-      usedFailureDomains: this.#usedFailureDomains, ipv4: true, ipv6: true,
-    }, this.#facts.snapshot())
-    this.#usedEndpointIDs.push(...profile.endpointIDs)
-    this.#usedFailureDomains.push(...profile.failureDomains)
-    if (this.#selected === undefined || profile.endpointIDs.length > 0) this.#selected = profile
-    return this.#reuse(pool, networkGenerationID, wave, sequence, nowMs)
-  }
-
-  #reuse(source: ICEEndpointPool, networkGenerationID: string, wave: number, sequence: number, nowMs: number): AttemptICEProfile {
-    // Footprint limits govern discovery of alternatives, never permission to reuse
-    // the chosen profile. Only attributable failures can cool an endpoint down.
-    const pool = new ICEEndpointPool(source.endpoints.filter((endpoint) =>
-      this.#selected!.endpointIDs.includes(endpoint.id)))
-    return selectAttemptProfile(pool, { networkGenerationID,
-      waveID: String(wave), sequence, nowMs, usedEndpointIDs: [], ipv4: true, ipv6: true },
-    this.#facts.snapshot())
+    // Recheck both groups against live trust and cooldowns without discovering new URLs.
+    const reuse = (reuseURLs: readonly string[]) => selectAttemptProfile(pool, { ...request, reuseURLs }, facts)
+    const { primary } = selection
+    if (selection.stage === 'primary') {
+      const backup = selectAttemptProfile(pool, {
+        ...request, usedURLs: primary.urls, usedFailureDomains: primary.failureDomains,
+      }, facts)
+      this.#selection = { wave, stage: 'settled', primary, backupURLs: backup.urls }
+      if (backup.urls.length) return backup
+    } else if (selection.backupURLs.length) {
+      const backup = reuse(selection.backupURLs)
+      if (backup.urls.length) return backup
+    }
+    // A failed peer negotiation alone says nothing about the primary STUN servers.
+    return reuse(primary.urls)
   }
 
   observe(profile: AttemptICEProfile, fact: PeerProviderFact, nowMs: number): void {
     if (fact.kind === 'ice-error') {
       this.#facts.setGeneration(this.#network.id)
-      const index = profile.urls.indexOf(fact.endpoint)
-      const endpointID = profile.endpointIDs[index]
-      if (endpointID !== undefined) this.#facts.recordEndpointFailure(profile, endpointID, nowMs)
+      this.#facts.recordEndpointFailure(profile, fact.endpoint, nowMs)
     } else if (fact.kind === 'candidate' && fact.candidateType === 'srflx' && fact.disposition === 'accepted') {
       this.#facts.setGeneration(this.#network.id)
       this.#facts.recordProfile(profile, true, nowMs)
