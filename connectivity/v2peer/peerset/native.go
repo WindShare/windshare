@@ -21,12 +21,29 @@ func (p *Path) maintainResources(ctx context.Context, done chan<- struct{}) {
 		return
 	}
 	defer native.RetainMaintenance()()
+	// Track the last published resourceVersion so startup or periodic sends
+	// that already observed a concurrent demand transition never re-emit a
+	// redundant PeerPathDemand on a stale wakeup, while transitions arriving
+	// during SetDemand or SendPeerPathControl are never lost.
+	var sentVersion uint64
 	nextRefresh := time.Time{}
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		now := p.owner.config.Clock.Now()
-		if !now.Before(nextRefresh) {
-			p.sendControl(ctx, protocolsession.PeerPathDemand)
-			nextRefresh = now.Add(nativepeer.ControlRefresh)
+		refreshDue := nextRefresh.IsZero() || !now.Before(nextRefresh)
+		if refreshDue || p.currentResourceVersion() != sentVersion {
+			p.drainResourceChange()
+			_, version, mapping, err := p.syncResourceDemandState()
+			sentVersion = version
+			if err == nil {
+				p.sendControlWithDemand(ctx, protocolsession.PeerPathDemand, mapping)
+				nextRefresh = now.Add(nativepeer.ControlRefresh)
+			} else if refreshDue {
+				nextRefresh = now.Add(nativepeer.ControlRefresh)
+			}
+			continue
 		}
 		delay := max(nextRefresh.Sub(now), time.Nanosecond)
 		timer := p.owner.config.Clock.NewTimer(delay)
@@ -36,8 +53,6 @@ func (p *Path) maintainResources(ctx context.Context, done chan<- struct{}) {
 			return
 		case <-p.resourceChanges:
 			timer.Stop()
-			_, _ = p.syncResourceDemand()
-			p.sendControl(ctx, protocolsession.PeerPathDemand)
 		case change := <-changes:
 			timer.Stop()
 			p.handleNativeChange(ctx, change)
@@ -46,10 +61,13 @@ func (p *Path) maintainResources(ctx context.Context, done chan<- struct{}) {
 	}
 }
 func (p *Path) sendControl(ctx context.Context, kind protocolsession.PeerPathControlKind) {
+	p.sendControlWithDemand(ctx, kind, p.mappingDemand())
+}
+func (p *Path) sendControlWithDemand(ctx context.Context, kind protocolsession.PeerPathControlKind, mapping bool) {
 	if p.config.Controls == nil || p.config.Native == nil {
 		return
 	}
-	body, err := p.config.Native.Control([16]byte(p.key.session), p.key.path, kind, p.mappingDemand())
+	body, err := p.config.Native.Control([16]byte(p.key.session), p.key.path, kind, mapping)
 	if err == nil {
 		_ = p.config.Controls.SendPeerPathControl(ctx, body)
 	}
@@ -77,12 +95,19 @@ func (p *Path) observeLeaseGeneration() uint64 {
 }
 
 func (p *Path) syncResourceDemand() (<-chan nativepeer.Change, error) {
+	changes, _, _, err := p.syncResourceDemandState()
+	return changes, err
+}
+
+func (p *Path) syncResourceDemandState() (<-chan nativepeer.Change, uint64, bool, error) {
 	if p.config.Native == nil {
-		return nil, nil
+		return nil, 0, false, nil
 	}
 	p.nativeMu.Lock()
 	defer p.nativeMu.Unlock()
-	return p.config.Native.SetDemand([16]byte(p.key.session), p.key.path, p.mappingDemand())
+	mapping, version := p.resourceDemandState()
+	changes, err := p.config.Native.SetDemand([16]byte(p.key.session), p.key.path, mapping)
+	return changes, version, mapping, err
 }
 
 var errNetworkGenerationReplaced = errors.New("network generation replaced")
@@ -129,21 +154,48 @@ func (p *Path) recordStartedReplacementLocked(startGeneration, activeGen uint64)
 	}
 }
 
+func (p *Path) mappingDemandLocked() bool {
+	return p.demand == ContentDemand && p.resourceActive
+}
+
 func (p *Path) mappingDemand() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.demand == ContentDemand && p.resourceActive
+	return p.mappingDemandLocked()
+}
+
+func (p *Path) resourceDemandState() (bool, uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.mappingDemandLocked(), p.resourceVersion
+}
+
+func (p *Path) currentResourceVersion() uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.resourceVersion
 }
 
 func (p *Path) setResourceActive(active bool) {
 	p.mu.Lock()
-	changed := p.resourceActive != active
+	before := p.mappingDemandLocked()
 	p.resourceActive = active
+	changed := before != p.mappingDemandLocked()
+	if changed {
+		p.resourceVersion++
+	}
 	p.mu.Unlock()
 	if !changed {
 		return
 	}
 	_, _ = p.syncResourceDemand()
+	p.signalResourceChange()
+}
+
+func (p *Path) refreshResourceDemand() {
+	p.mu.Lock()
+	p.resourceVersion++
+	p.mu.Unlock()
 	p.signalResourceChange()
 }
 

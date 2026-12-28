@@ -290,7 +290,7 @@ func (w *peerWave) afterAttempt(attempt attemptExecution) *waveOutcome {
 	if progress == attemptAdmitted {
 		// Refresh the sender's hold for the recovery wave without a zero-hold
 		// withdrawal. Lane teardown already ended direct admission.
-		p.signalResourceChange()
+		p.refreshResourceDemand()
 		if w.superseded() && errors.Is(result.Cause, errNetworkGenerationReplaced) {
 			return &waveOutcome{kind: waveNetworkChanged, emitRestart: true}
 		}

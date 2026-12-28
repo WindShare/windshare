@@ -355,25 +355,29 @@ type Path struct {
 	hints              connectivityHints
 	supply             *transferlanes.RouteSupply
 	resourceActive     bool
-	retired            bool
-	closing            bool
-	resourceChanges    chan struct{}
-	owner              *PeerSet
-	config             PathConfig
-	key                pathKey
-	ctx                context.Context
-	cancel             context.CancelFunc
-	nativeMu           sync.Mutex
-	mu                 sync.Mutex
-	demand             Demand
-	slot               *peerslot.Lease
-	binding            v2signal.Binding
-	lane               session.LaneIdentity
-	laneDone           <-chan struct{}
-	result             Result
-	wake               chan struct{}
-	done, ready        chan struct{}
-	readyOnce          sync.Once
+	// resourceVersion monotonically versions effective mapping-demand changes
+	// and explicit hold refreshes so maintainResources can deduplicate stale
+	// startup or refresh notifications without losing concurrent transitions.
+	resourceVersion uint64
+	retired         bool
+	closing         bool
+	resourceChanges chan struct{}
+	owner           *PeerSet
+	config          PathConfig
+	key             pathKey
+	ctx             context.Context
+	cancel          context.CancelFunc
+	nativeMu        sync.Mutex
+	mu              sync.Mutex
+	demand          Demand
+	slot            *peerslot.Lease
+	binding         v2signal.Binding
+	lane            session.LaneIdentity
+	laneDone        <-chan struct{}
+	result          Result
+	wake            chan struct{}
+	done, ready     chan struct{}
+	readyOnce       sync.Once
 }
 
 func (p *Path) SetDemand(demand Demand) error {
@@ -399,8 +403,12 @@ func (p *Path) SetDemand(demand Demand) error {
 		p.mu.Unlock()
 		return ErrPathTerminal
 	}
-	changed := p.demand != demand
+	before := p.mappingDemandLocked()
 	p.demand = demand
+	changed := before != p.mappingDemandLocked()
+	if changed {
+		p.resourceVersion++
+	}
 	p.mu.Unlock()
 	if changed {
 		// Route native demand updates through maintainResources so every Native.SetDemand
@@ -445,6 +453,12 @@ func (p *Path) signalWake() {
 func (p *Path) signalResourceChange() {
 	select {
 	case p.resourceChanges <- struct{}{}:
+	default:
+	}
+}
+func (p *Path) drainResourceChange() {
+	select {
+	case <-p.resourceChanges:
 	default:
 	}
 }
