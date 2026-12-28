@@ -177,8 +177,7 @@ export function conservativeDeliveryMilliseconds(estimate: DeliveryEstimate): nu
   return boundedEstimate(estimate.milliseconds * (isStale(estimate.evidence) ? STALE_EVIDENCE_COST_FACTOR : 1), MINIMUM_SAMPLE_MILLISECONDS)
 }
 
-/** Only spare capacity predicted to finish before consumption may take read-ahead. */
-export function fitsReadAhead(estimate: DeliveryEstimate, bytes: number, distance: bigint, aggregateRate: number): boolean {
+export function fitsConsumptionWindow(estimate: DeliveryEstimate, bytes: number, distance: bigint, aggregateRate: number): boolean {
   return distance > 0n && estimate.evidence === 'service' && aggregateRate > 0 &&
     estimate.milliseconds <= Number(distance) * bytes * 1000 / aggregateRate
 }

@@ -1,7 +1,8 @@
 import type { BlockTransportRoute } from '../route-policy'
 import {
   completionCost, conservativeDeliveryMilliseconds, estimateCompletion, estimateForRanking, estimateQueueMilliseconds,
-  extrapolatesResponse, extrapolatesSize, projectPace, trialEstimate, INITIAL_BLOCK_MILLISECONDS, type DeliveryLoad,
+  extrapolatesResponse, extrapolatesSize, fitsConsumptionWindow, projectPace, trialEstimate, INITIAL_BLOCK_MILLISECONDS,
+  type DeliveryLoad,
 } from './completion'
 import { forecastDeadline, HEDGE_DELAY_FACTOR } from './exploration'
 
@@ -13,9 +14,8 @@ export type FrontierComparison =
   | { basis: 'measured-queue' | 'prefix-queue'; current: number }
   | { basis: 'overlap' | 'reply-spacing' | 'live-prefix'; current: number; trial: number }
 
-export type OutputDemand =
-  | Readonly<{ position: 'frontier'; bytes: number }>
-  | Readonly<{ position: 'read-ahead'; bytes: number; followingBytes: number }>
+export type ReadAheadDemand = Readonly<{ position: 'read-ahead'; bytes: number; distance: bigint; followingBytes: number }>
+export type OutputDemand = Readonly<{ position: 'frontier'; bytes: number }> | ReadAheadDemand
 
 export function preferCurrent(comparison: FrontierComparison, current: BlockTransportRoute, trial: BlockTransportRoute): boolean {
   return !('trial' in comparison) ||
@@ -92,15 +92,32 @@ export function compareFrontier(stream: DeliveryLoad, alternative: DeliveryLoad,
   return { basis: 'overlap', current, trial: trial + (HEDGE_DELAY_FACTOR - 1) * payload }
 }
 
+function measuredReadAhead(stream: DeliveryLoad, alternative: DeliveryLoad, demand: OutputDemand) {
+  if (demand.position !== 'read-ahead' || stream.sample.kind !== 'service' || !('bytesPerSecond' in alternative.sample)) return
+  return {
+    rangeMilliseconds: estimateForRanking(stream, demand.bytes + demand.followingBytes).milliseconds,
+    block: estimateForRanking(alternative, demand.bytes),
+  }
+}
+
+export function fitsReadAhead(stream: DeliveryLoad, spare: DeliveryLoad, demand: ReadAheadDemand, aggregateRate: number): boolean {
+  const estimate = estimateCompletion(spare, demand.bytes)
+  if (!fitsConsumptionWindow(estimate, demand.bytes, demand.distance, aggregateRate)) return false
+  // Buffered blocks can leave the cursor far behind the network. Compare
+  // elapsed times here since route preference already determined the primary.
+  const forecast = measuredReadAhead(stream, spare, demand)
+  return !forecast || forecast.block.milliseconds <= forecast.rangeMilliseconds
+}
+
 export function probeWorthwhile(
   load: DeliveryLoad, alternative: DeliveryLoad, demand: OutputDemand, queuedBytes: number,
   route: BlockTransportRoute, trialRoute: BlockTransportRoute,
 ): boolean {
   if (canRecoverTrial(load, demand)) return true
-  if (demand.position === 'read-ahead' && load.sample.kind === 'service' && 'bytesPerSecond' in alternative.sample) {
-    const current = estimateForRanking(load, demand.bytes + demand.followingBytes)
-    const trial = estimateForRanking(alternative, demand.bytes)
-    return completionCost(conservativeDeliveryMilliseconds(trial), trialRoute) < completionCost(current.milliseconds, route)
+  const forecast = measuredReadAhead(load, alternative, demand)
+  if (forecast) {
+    const trial = conservativeDeliveryMilliseconds(forecast.block)
+    return completionCost(trial, trialRoute) < completionCost(forecast.rangeMilliseconds, route)
   }
   // Only a timed trial can count earlier eligible frontiers still outside
   // the receive window. A lone reply needs a head start already in flight.

@@ -143,8 +143,10 @@ The last timed pair on an idle path can price one revalidation at a penalty.
 On Web, replies separated by a single clock tick can support a trial but cannot
 establish a slow bulk rate. A pending stream can defer a competing allocation
 until its original bootstrap deadline. Other ready work continues.
-Read-ahead weighs a trial against the time to finish the reader's remaining
-range. A longer range can absorb a failed probe and redelivery.
+Web uses spare capacity for ordinary read-ahead only when the block can arrive
+before consumption. With fresh rates on both paths, it must also arrive by the
+time the primary path could finish the requested range. Probes use the same
+range estimate, allowing longer ranges to absorb a failed probe and redelivery.
 Probes use read-ahead or another file's frontier, reserving the two oldest frontiers per priority
 for normal allocation. Preview frontiers never become probes. When a measured stream
 is out of credit, Web includes earlier eligible frontiers in the cost of waiting

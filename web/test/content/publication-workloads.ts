@@ -4,6 +4,26 @@ const mixed = [100, 2000, 40000, 150, 1000, 8000, 200, 8192, 150000, MIB / 2, 10
 // Browser commits can expose a bulk frontier before either path returns its
 // next fragment. Include framing in the relay budget, even on a winning race.
 export const publicationWorkloads = [
+  // A delayed early block can leave the output cursor far behind the network.
+  // The initial relay block is useful, but a second would extend the transfer.
+  ...[12 * MIB, 12 * MIB + 1].map(bytes => ({
+    name: `spare relay read-ahead cannot delay a measured direct finish (${bytes} bytes)`,
+    fileBytes: [bytes], repeat: 1, commitMs: 8,
+    paths: [
+      { route: 'direct', rttMs: 180, kiBps: 8192 },
+      { route: 'application-relay', rttMs: 220, kiBps: 1170 },
+    ],
+    maxMs: 1950, maxRelayBytes: MIB + 4096, maxRedundantBytes: 0,
+  })),
+  {
+    name: 'a first relay fragment cannot delay measured direct read-ahead',
+    fileBytes: [3 * MIB], repeat: 1, commitMs: 8,
+    paths: [
+      { route: 'direct', rttMs: 60, kiBps: 3072 },
+      { route: 'application-relay', rttMs: 40, kiBps: 1536 },
+    ],
+    maxMs: 825, maxRelayBytes: MIB + 4096, maxRedundantBytes: 0,
+  },
   {
     name: 'a staggered reply grants credit without throttling the next direct stream',
     fileBytes: [...mixed, MIB / 4],
