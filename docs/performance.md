@@ -136,9 +136,13 @@ includes observed latency beyond the reservation cap. A slower partial sample
 does not bypass this rule. This also applies to probes. Overlapping replies grow credit
 by at most the smaller payload. Only an ordered reply accounting for the entire
 interval's payload can price pending and new work against a measured stream or live prefix.
-Web tracks timed and coalesced replies independently of receive credit. Tiny replies
-cannot reset stream startup estimates. The last timed pair on an idle path can
-price one revalidation at a penalty.
+Web separates startup from payload time and bounds ranking by the shortest observed
+first receipt. Bulk trials keep the stream's own first-fragment delay. Overlapping
+replies can grant credit even when staggered starts obscure the delivery rate.
+The last timed pair on an idle path can price one revalidation at a penalty.
+When publication exposes a large block during a smaller stream, the allocator
+can wait for evidence until that stream's original bootstrap deadline. The last
+block one read ahead also uses frontier comparisons.
 Probes use read-ahead or another file's frontier, reserving the two oldest frontiers per priority
 for normal allocation. Preview frontiers never become probes. When a measured stream
 is out of credit, Web includes earlier eligible frontiers in the cost of waiting

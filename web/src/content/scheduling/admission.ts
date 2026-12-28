@@ -163,7 +163,7 @@ export class ContentAdmissions {
     while (this.#pending.size > 0) {
       const selection = this.#select()
       if (selection.kind === 'dispatch' && this.#commit(selection.assignment)) continue
-      let at = selection.kind === 'probe-deadline' ? selection.at : Infinity
+      let at = selection.kind === 'deadline' ? selection.at : Infinity
       at = Math.min(at, this.#nextCapacityDeadline())
       // One owner also revisits silent rescue intents. No duplicate reservation
       // is held while waiting; fresh receipts can withdraw their justification.

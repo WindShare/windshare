@@ -24,13 +24,20 @@ type ResponseEvidence = Readonly<{
 export type DeliverySample =
   | { readonly kind: 'unknown' }
   | ResponseEvidence
-  | { readonly kind: 'service' | 'stale-service'; readonly bytesPerSecond: number; readonly firstReceiptMilliseconds: number }
+  | Readonly<{
+    kind: 'service' | 'stale-service'
+    bytesPerSecond: number
+    startupMilliseconds: number
+    minimumReceiptMilliseconds: number
+    firstReceiptMilliseconds: number
+  }>
 
 export interface DeliveryLoad {
   readonly remainingBytes: number
   readonly reservedMilliseconds: number
   readonly sample: DeliverySample
   readonly prefixMillisecondsPerByte?: number
+  readonly pendingStreamStarted?: number
 }
 
 // Latency can guide nearby sizes while the sample covers at least half the demand.
@@ -64,7 +71,7 @@ export type DeliveryCost = Readonly<{ startupMilliseconds: number; workMilliseco
 export function requestCost(sample: DeliverySample, bytes: number): DeliveryCost {
   if (sample.kind === 'unknown') return { startupMilliseconds: 0, workMilliseconds: INITIAL_BLOCK_MILLISECONDS }
   if ('bytesPerSecond' in sample) {
-    return { startupMilliseconds: sample.firstReceiptMilliseconds,
+    return { startupMilliseconds: sample.startupMilliseconds,
       workMilliseconds: boundedEstimate(Math.max(bytes, 1) * 1000 / sample.bytesPerSecond, 0) }
   }
   return responseCost(sample, bytes, INITIAL_BLOCK_MILLISECONDS)
@@ -91,6 +98,12 @@ function responseCost(sample: ResponseEvidence, bytes: number, limit: number): D
  * conservative queue reservation must not flatten dissimilar paths into ties. */
 export function estimateForRanking(load: DeliveryLoad, bytes: number): DeliveryEstimate {
   const { sample } = load
+  if ('bytesPerSecond' in sample) {
+    // A stream can establish service before we have seen a small reply.
+    // Don't outrank an observed short reply on an inferred latency alone.
+    const estimate = estimateCompletion(load, bytes)
+    return { ...estimate, milliseconds: Math.max(estimate.milliseconds, sample.minimumReceiptMilliseconds) }
+  }
   if (!('response' in sample) || !sample.response) return estimateCompletion(load, bytes)
   // Limit only the cost of the extra bytes beyond the complete response.
   const observed = Math.max(sample.firstReceiptMilliseconds, sample.response.milliseconds)

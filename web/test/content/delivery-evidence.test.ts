@@ -162,6 +162,8 @@ describe('delivery scenarios shared with native receivers', () => {
     fast.inflight++
     allocator.started(work, 'content', now)
     const later = { ...work, demand: { ...work.demand, localBlockIndex: 1n }, distance: () => 1n }
+    const tail = { ...later, demand: { ...work.demand, localBlockIndex: descriptor.geometry.blockCount - 1n } }
+    expect(choose(fast, tail)).toEqual([4, 'content'])
     expect(choose(fast, later)).toEqual([2, 'probe'])
     allocator.started(later, 'probe', now)
     allocator.completed(later)
@@ -196,11 +198,44 @@ describe('delivery scenarios shared with native receivers', () => {
 })
 
 describe('response timing and queue comparisons', () => {
+  const frontier = { position: 'frontier', bytes: MIB } as const
+
+  it('bounds a wait for stream evidence by the original dispatch time and lets other work proceed', () => {
+    let now = 0
+    const direct = lane(1, 'direct', () => now)
+    const relay = lane(2, 'application-relay', () => now)
+    const warm = direct.receive.tryAcquire(4096)!
+    now += 20; warm.complete(); warm.close()
+    const other = relay.receive.tryAcquire(4096)!
+    now += 40; other.complete(); other.close()
+    const a = relay.receive.tryAcquire(4096)!
+    const b = relay.receive.tryAcquire(4096)!
+    now += 40; a.complete(); a.close()
+    now += 10; b.complete(); b.close()
+
+    const stream = direct.receive.tryAcquire(128_000)!
+    const allocator = new ContentAllocation()
+    const choose = (...items: ContentWork[]) => allocator.select(items, [direct, relay], now, () => true)
+    const deadline = now + INITIAL_BLOCK_MILLISECONDS
+    expect(choose(work)).toEqual({ kind: 'deadline', at: deadline })
+    const small = { ...descriptor, exactSize: 4096n, geometry: new FileGeometry(4096n, BigInt(MIB)) }
+    const sibling = { ...work, demand: { ...work.demand, descriptor: small } }
+    const ready = choose(work, sibling)
+    expect(ready.kind === 'dispatch' && ready.assignment.work).toBe(sibling)
+    now = deadline - 1
+    expect(choose(work)).toEqual({ kind: 'deadline', at: deadline })
+    now = deadline
+    const expired = choose(work)
+    expect(expired.kind === 'dispatch' && expired.assignment.lane).toBe(relay)
+    stream.close()
+  })
+
   it.each([
     { name: 'the later payload spans the interval', started: 0, first: 45, timed: true },
     { name: 'completion order is reversed', started: -1, first: 45 },
     { name: 'the prefix arrived before the interval', started: 0, first: 35 },
     { name: 'dispatch explains the spacing', started: 10, first: 45 },
+    { name: 'dispatch explains most of the spacing', started: 9, first: 45 },
     { name: 'a third response shares the interval', started: 0, first: 45, interleaved: true },
   ])('separates receive credit from delivery pace when $name', ({ started, first, timed, interleaved }) => {
     const samples = new DeliverySamples()
@@ -263,17 +298,17 @@ describe('response timing and queue comparisons', () => {
     expect(later.sample.kind).toBe('response')
     const queued = {
       remainingBytes: MIB / 8, reservedMilliseconds: 0,
-      sample: { kind: 'service', bytesPerSecond: 3 * MIB / 4, firstReceiptMilliseconds: delay },
+      sample: { kind: 'service', bytesPerSecond: 3 * MIB / 4, startupMilliseconds: delay, minimumReceiptMilliseconds: delay, firstReceiptMilliseconds: delay },
     } as const
-    const fresh = compareFrontier(queued, load, MIB)!
+    const fresh = compareFrontier(queued, load, frontier)!
     assert(fresh.basis === 'reply-spacing')
     expect(fresh.current).toBeGreaterThan(EVIDENCE_LIFETIME_MILLISECONDS)
     expect(fresh.current).toBeLessThan(fresh.trial)
-    expect(compareFrontier(queued, later, MIB)?.basis).toBe('measured-queue')
+    expect(compareFrontier(queued, later, frontier)?.basis).toBe('measured-queue')
     // A queue that covers the bootstrap cap alone still cannot hide startup.
     const shortLead = Math.floor(queued.sample.bytesPerSecond * (INITIAL_BLOCK_MILLISECONDS + delay / 2) / 1000)
-    expect(compareFrontier({ ...queued, remainingBytes: shortLead }, later, MIB)?.basis).toBe('measured-queue')
-    expect(compareFrontier({ ...queued, remainingBytes: MIB / 4 }, later, MIB)).toBeUndefined()
+    expect(compareFrontier({ ...queued, remainingBytes: shortLead }, later, frontier)?.basis).toBe('measured-queue')
+    expect(compareFrontier({ ...queued, remainingBytes: MIB / 4 }, later, frontier)).toBeUndefined()
   })
 
   it('requires a head start for an incomplete reply to displace a measured queue', () => {
@@ -293,10 +328,10 @@ describe('response timing and queue comparisons', () => {
     expect(estimateForRanking(load, MIB).milliseconds).toBeLessThan(startup)
     const stream = {
       remainingBytes: MIB / 2, reservedMilliseconds: 0,
-      sample: { kind: 'service', bytesPerSecond: MIB, firstReceiptMilliseconds: 0 },
+      sample: { kind: 'service', bytesPerSecond: MIB, startupMilliseconds: 0, minimumReceiptMilliseconds: 0, firstReceiptMilliseconds: 0 },
     } as const
-    expect(compareFrontier(stream, load, MIB)?.basis).toBe('measured-queue')
-    expect(compareFrontier({ ...stream, remainingBytes: MIB }, load, MIB)).toBeUndefined()
+    expect(compareFrontier(stream, load, frontier)?.basis).toBe('measured-queue')
+    expect(compareFrontier({ ...stream, remainingBytes: MIB }, load, frontier)).toBeUndefined()
   })
 
   it('includes stale revalidation cost when comparing a lone reply with a draining queue', () => {
@@ -306,11 +341,11 @@ describe('response timing and queue comparisons', () => {
     now = 72; small.complete(); small.close()
     const stream = {
       remainingBytes: MIB * 0.375, reservedMilliseconds: 0,
-      sample: { kind: 'service', bytesPerSecond: MIB, firstReceiptMilliseconds: 20 },
+      sample: { kind: 'service', bytesPerSecond: MIB, startupMilliseconds: 20, minimumReceiptMilliseconds: 20, firstReceiptMilliseconds: 20 },
     } as const
-    expect(compareFrontier(stream, window.load(), MIB)).toBeUndefined()
+    expect(compareFrontier(stream, window.load(), frontier)).toBeUndefined()
     now += EVIDENCE_LIFETIME_MILLISECONDS + 1
-    expect(compareFrontier(stream, window.load(), MIB)?.basis).toBe('measured-queue')
+    expect(compareFrontier(stream, window.load(), frontier)?.basis).toBe('measured-queue')
   })
 
   it('limits the prefix comparison to live progress against a timed pair', () => {
@@ -323,16 +358,16 @@ describe('response timing and queue comparisons', () => {
     const paired = { ...lone, sample: { ...sample, replyPair: { kind: 'timed', millisecondsPerByte: 4000 / MIB } } } as const
     const load = window.load()
     expect(load.sample.kind).toBe('response')
-    const fresh = compareFrontier(load, paired, MIB)!
+    const fresh = compareFrontier(load, paired, frontier)!
     assert(fresh.basis === 'live-prefix')
     expect(fresh.current).toBeLessThan(fresh.trial)
-    expect(compareFrontier(load, lone, MIB)).toBeUndefined()
+    expect(compareFrontier(load, lone, frontier)).toBeUndefined()
     now += 400
-    const silent = compareFrontier(window.load(), paired, MIB)!
+    const silent = compareFrontier(window.load(), paired, frontier)!
     assert(silent.basis === 'live-prefix')
     expect(silent.current).toBeGreaterThan(silent.trial)
     permit.complete()
-    expect(compareFrontier(window.load(), paired, MIB)).toBeUndefined()
+    expect(compareFrontier(window.load(), paired, frontier)).toBeUndefined()
     permit.close()
   })
 
@@ -596,6 +631,22 @@ describe('delivery evidence and allocation', () => {
 })
 
 describe('streaming measurements and revalidation', () => {
+  it('charges a first fragment once while ranking small requests by observed latency', () => {
+    let now = 0
+    const window = new BlockReceiveWindow(() => now)
+    const fragment = MIB / 16
+    const stream = window.tryAcquire(2 * fragment)!
+    now = 135; stream.receive(fragment)
+    now += 125; stream.receive(fragment); stream.close()
+    expect(window.estimateCompletion(fragment).milliseconds).toBe(135)
+    expect(window.estimateCompletion(1024).milliseconds).toBeCloseTo(10 + 125 / 64)
+    expect(estimateForRanking(window.load(), 1024).milliseconds).toBe(135)
+    const tiny = window.tryAcquire(1024)!
+    now += 12; tiny.complete(); tiny.close()
+    expect(estimateForRanking(window.load(), 1024).milliseconds).toBeCloseTo(12)
+    expect(window.load().sample).toMatchObject({ kind: 'service', firstReceiptMilliseconds: 135 })
+  })
+
   it('prices bulk startup from the stream even when a tiny reply arrives sooner', () => {
     let now = 0
     const window = new BlockReceiveWindow(() => now)

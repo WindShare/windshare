@@ -72,6 +72,8 @@ export type FrontierComparison =
   | { basis: 'measured-queue'; current: number }
   | { basis: 'overlap' | 'reply-spacing' | 'live-prefix'; current: number; trial: number }
 
+export type OutputDemand = Readonly<{ position: 'frontier' | 'tail'; bytes: number }>
+
 export function preferCurrent(comparison: FrontierComparison, current: BlockTransportRoute, trial: BlockTransportRoute): boolean {
   return comparison.basis === 'measured-queue' ||
     completionCost(comparison.current, current) <= completionCost(comparison.trial, trial)
@@ -90,7 +92,8 @@ export function prefixSupportsForecast(load: DeliveryLoad, bytes: number): boole
 }
 
 // A lone reply has no bulk forecast against an effectively idle measured stream.
-export function compareFrontier(stream: DeliveryLoad, alternative: DeliveryLoad, bytes: number): FrontierComparison | undefined {
+export function compareFrontier(stream: DeliveryLoad, alternative: DeliveryLoad, demand: OutputDemand): FrontierComparison | undefined {
+  const { bytes } = demand
   const { sample } = alternative
   if (!('response' in sample) || !extrapolatesResponse(sample, bytes)) return
   const pace = sample.replyPair?.kind === 'timed' ? sample.replyPair.millisecondsPerByte : undefined
@@ -98,13 +101,18 @@ export function compareFrontier(stream: DeliveryLoad, alternative: DeliveryLoad,
     evidence: sample.kind, milliseconds: projectPace(alternative, bytes, millisecondsPerByte, sample.firstReceiptMilliseconds),
   })
   if (stream.sample.kind !== 'service') {
-    if (!pace || stream.sample.kind !== 'response' || !stream.prefixMillisecondsPerByte) return
+    if (!sample.replyPair || stream.sample.kind !== 'response' || !stream.prefixMillisecondsPerByte) return
     // The prefix already includes startup and silence. Do not charge them twice.
     const current = projectPace(stream, bytes, stream.prefixMillisecondsPerByte, 0)
-    return { basis: 'live-prefix', current, trial: trialDuration(pace) }
+    const trial = pace ? trialDuration(pace) : conservativeDeliveryMilliseconds(estimateCompletion(alternative, bytes))
+    return { basis: 'live-prefix', current, trial }
   }
   const current = estimateCompletion(stream, bytes).milliseconds
-  if (pace) return { basis: 'reply-spacing', current, trial: trialDuration(pace / TRIAL_RATE_HEADROOM) }
+  // A speculative last block cannot earn back a slow trial on later reads.
+  if (pace) {
+    const projected = demand.position === 'tail' ? pace : pace / TRIAL_RATE_HEADROOM
+    return { basis: 'reply-spacing', current, trial: trialDuration(projected) }
+  }
 
   // A short tail can support a faster ranking. A slower tail must
   // not give a lone reply more authority than no tail at all.
@@ -121,9 +129,11 @@ export function compareFrontier(stream: DeliveryLoad, alternative: DeliveryLoad,
     return
   }
   if (queue > stream.sample.firstReceiptMilliseconds) return
-  // Concurrent replies without a usable interval can compete by the no-progress deadline.
-  const trial = HEDGE_DELAY_FACTOR * conservativeDeliveryMilliseconds(estimateCompletion(alternative, bytes))
-  return { basis: 'overlap', current, trial }
+  // Against a measured stream require room for a hedge. Only the unobserved
+  // payload needs that margin, not the startup already observed on this lane.
+  const trial = conservativeDeliveryMilliseconds(estimateCompletion(alternative, bytes))
+  const payload = Math.max(0, trial - sample.firstReceiptMilliseconds)
+  return { basis: 'overlap', current, trial: trial + (HEDGE_DELAY_FACTOR - 1) * payload }
 }
 
 // Without a measurement only silence can justify a duplicate. A retired

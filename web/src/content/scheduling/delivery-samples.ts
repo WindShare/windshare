@@ -18,7 +18,10 @@ function measurePair(
   if (reply.started < previous.started || firstReceiptAt < previous.at || intervalBytes !== reply.bytes) return
   const spacing = reply.at - previous.at
   if (spacing < MINIMUM_SAMPLE_MILLISECONDS) return { kind: 'coalesced' }
-  if (firstReceiptAt === previous.at || reply.milliseconds <= previous.milliseconds) return
+  // If staggered dispatch explains most of the interval, extrapolating
+  // the full spacing would turn a scheduling gap into a slow link.
+  const extraDelay = reply.milliseconds - previous.milliseconds
+  if (firstReceiptAt === previous.at || extraDelay <= 0 || extraDelay < reply.started - previous.started) return
   return { kind: 'timed', millisecondsPerByte: spacing / reply.bytes }
 }
 
@@ -69,7 +72,12 @@ export class DeliverySamples {
       return { kind: stale ? 'stale-response' : 'response', ...sample }
     }
     const { bytesPerSecond, firstReceiptMilliseconds } = this.#service
-    return { kind: stale ? 'stale-service' : 'service', bytesPerSecond, firstReceiptMilliseconds }
+    // A stream's first receipt includes a fragment of payload. Keep that
+    // observation for bulk trials, but charge serialization just once.
+    return {
+      kind: stale ? 'stale-service' : 'service', bytesPerSecond, firstReceiptMilliseconds,
+      minimumReceiptMilliseconds: this.baseDelay, startupMilliseconds: this.startupDelay,
+    }
   }
 
   #frontierPair(now: number): ReplyPair | undefined {
