@@ -56,23 +56,23 @@ function candidatePath(candidate: string): CandidateIdentity | undefined {
 }
 function candidateClasses(address: string, kind: string, protocol: string): Omit<CandidateIdentity, 'key'> {
  const dimensions: string[] = []
- const ipv4 = ipv4Octets(address)
+ const ipv6 = normalizedIPv6(address)
+ const ipv4 = ipv4Octets(address, ipv6)
  let candidateClass = 'unknown'
  if (ipv4) candidateClass = 'ipv4'
- else if (validIPv6(address)) candidateClass = 'ipv6'
+ else if (ipv6 !== undefined) candidateClass = 'ipv6'
  if (candidateClass !== 'unknown') dimensions.push(candidateClass)
- const local = address.endsWith('.local') || (ipv4 ? localIPv4(ipv4) : validIPv6(address) && /^(fc|fd|fe[89ab])/i.test(address))
+ const local = address.endsWith('.local') || (ipv4 ? localIPv4(ipv4) : ipv6 !== undefined && localIPv6(ipv6))
  if (kind === 'host' && local) { candidateClass = 'lan'; dimensions.push('lan') }
  if (kind === 'srflx' || kind === 'prflx') { candidateClass = 'srflx'; dimensions.push('srflx') }
  if (protocol === 'tcp') { candidateClass = 'tcp'; dimensions.push('tcp') }
  return { candidateClass, dimensions }
 }
-function ipv4Octets(address: string): number[] | undefined {
+function ipv4Octets(address: string, ipv6: string | undefined): number[] | undefined {
  let literal = address
  if (address.includes(':')) {
-  if (!validIPv6(address)) return
-  const normalized = new URL('https://[' + address + ']/').hostname.slice(1, -1)
-  const mapped = /^::ffff:([\da-f]{1,4}):([\da-f]{1,4})$/i.exec(normalized)
+  if (ipv6 === undefined) return
+  const mapped = /^::ffff:([\da-f]{1,4}):([\da-f]{1,4})$/.exec(ipv6)
   if (!mapped) return
   const high = Number.parseInt(mapped[1]!, 16)
   const low = Number.parseInt(mapped[2]!, 16)
@@ -88,7 +88,16 @@ function localIPv4(octets: number[]): boolean {
  return octets[0] === 10 || (octets[0] === 172 && octets[1]! >= 16 && octets[1]! <= 31) ||
   (octets[0] === 192 && octets[1] === 168) || (octets[0] === 169 && octets[1] === 254)
 }
-function validIPv6(address: string): boolean {
- if (!address.includes(':')) return false
- try { return new URL('https://[' + address + ']/').hostname.startsWith('[') } catch { return false }
+function localIPv6(normalized: string): boolean {
+ // RFC 4193 ULA (fc00::/7) and RFC 4291 link-local (fe80::/10) always have a
+ // full 4-hex-digit leading hextet after RFC 5952 canonicalization; shorter
+ // leading groups like fc0::1 (0fc0::1) or fe8::1 (0fe8::1) are not local.
+ return /^(?:f[cd][\da-f]{2}|fe[89ab][\da-f]):/.test(normalized)
+}
+function normalizedIPv6(address: string): string | undefined {
+ if (!address.includes(':')) return
+ try {
+  const host = new URL('https://[' + address + ']/').hostname
+  if (host.startsWith('[') && host.endsWith(']')) return host.slice(1, -1)
+ } catch { return }
 }

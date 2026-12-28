@@ -43,5 +43,40 @@
     "candidate": "candidate:8 1 udp 100 192.0.2.3 99999 typ host",
     "class": "unknown",
     "reason": "invalid"
+  },
+  {
+    "candidate": "candidate:9 1 udp 100 fc0::1 5000 typ host",
+    "class": "ipv6",
+    "reason": "accepted"
+  },
+  {
+    "candidate": "candidate:10 1 udp 100 fd::1 5000 typ host",
+    "class": "ipv6",
+    "reason": "accepted"
+  },
+  {
+    "candidate": "candidate:11 1 udp 100 fe8::1 5000 typ host",
+    "class": "ipv6",
+    "reason": "accepted"
+  },
+  {
+    "candidate": "candidate:12 1 udp 100 feb::1 5000 typ host",
+    "class": "ipv6",
+    "reason": "accepted"
+  },
+  {
+    "candidate": "candidate:13 1 udp 100 fc00::1 5000 typ host",
+    "class": "lan",
+    "reason": "accepted"
+  },
+  {
+    "candidate": "candidate:14 1 udp 100 fe80::1 5000 typ host",
+    "class": "lan",
+    "reason": "accepted"
+  },
+  {
+    "candidate": "candidate:15 1 udp 100 febf::1 5000 typ host",
+    "class": "lan",
+    "reason": "accepted"
   }
 ]
