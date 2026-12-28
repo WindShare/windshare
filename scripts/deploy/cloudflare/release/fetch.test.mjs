@@ -345,12 +345,12 @@ test('fetchAndExtractReleaseBundle verifies SHA-256 and provenance attestation b
       return { status: 0, stdout: 'Verified\n', stderr: '' };
     };
 
-    // Omitting requestedVersion resolves /releases/latest in a single metadata request and verifies the Release attestation asset.
+    // Both push events and unpinned dispatches supply an empty INPUT_VERSION.
     const latestCalls = [];
     const latestOut = join(workDir, 'extracted-latest');
     const latestFetched = await fetchAndExtractReleaseBundle({
       releaseRepo: DEFAULT_RELEASE_REPO,
-      requestedVersion: null,
+      requestedVersion: '',
       outDir: latestOut,
       fetchImpl: makeFetch({ metadataCalls: latestCalls }),
       spawnImpl: verifiedSpawn,

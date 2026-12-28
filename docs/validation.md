@@ -115,14 +115,15 @@ Dedicated desktop runners use `make -j2 -f scripts/ci/rust/gates.mk desktop-chec
 **Private relay verification** checks the embedded console, deployment scripts, prebuilt bundle
 packaging/dry-run smoke, and local Miniflare access and managed TURN contracts on relay-related
 pull requests and `main` pushes (upstream, or forks with `WINDSHARE_CI_ENABLED=true`).
-**Deploy private relay** handles manual deployments of self-contained prebuilt release bundles
+**Deploy private relay** deploys self-contained prebuilt release bundles
 (`windshare-cloudflare-vX.Y.Z.tar.gz`) verified with `SHA256SUMS` and the release Sigstore
 attestation asset (`windshare-release-vX.Y.Z.attestation.json`).
-**Deploy private relay (main source)** handles manual and opt-in automatic `main` pushes
-(`CLOUDFLARE_AUTO_DEPLOY_MAIN=true`), sharing the `cloudflare-relay` concurrency lock and running
-**Private relay verification** (skipping release-bundle packaging smoke) before building and
-publishing from the fork's default branch; frontend-only deployments skip relay verification and
-Rust builds. See the [Cloudflare deployment guide](deploy/cloudflare-relay.md).
+**Deploy private relay (main source)** runs **Private relay verification** without bundle
+packaging smoke before building from source. Frontend-only builds skip relay verification and Rust.
+Both support manual deployment and share the `cloudflare-relay` deployment lock.
+`CLOUDFLARE_AUTO_DEPLOY` selects one automatic path on default-branch `main` pushes —
+`release` for every push or `main` for relevant source changes.
+See the [Cloudflare deployment guide](deploy/cloudflare-relay.md).
 
 Run the local Worker contracts with `npm run test:access` in `relay-rust/crates/relay-cloudflare`.
 `make hygiene` covers first deployment, updates and failure recovery offline. Standalone Worker

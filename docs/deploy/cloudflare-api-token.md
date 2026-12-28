@@ -93,7 +93,7 @@ Add the remaining repository secrets listed in the [deployment guide](cloudflare
 
 For first-time deployment or upgrading to a published release, open **Actions → Deploy private relay → Run workflow** and click **Run workflow** to deploy the latest prebuilt release (no fork sync needed; you can also enter `vX.Y.Z` in `version` to pin or roll back).
 
-To build from your fork's `main` branch or enable automatic deployment on push, see [Updates and access management](cloudflare-relay.md#updates-and-access-management).
+To upgrade with **Sync fork** or build from source, see [Updates and access management](cloudflare-relay.md#updates-and-access-management).
 
 ## Troubleshooting
 

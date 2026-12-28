@@ -1,10 +1,9 @@
-# Forks use repository Actions settings so credentials and mode switches share one scope.
-# Manual workflow_dispatch deploys a published, verified GitHub Release bundle (latest by default,
-# or an explicit vX.Y.Z tag to pin or roll back). Use Deploy private relay (main source) to build
-# and deploy from the fork's default branch instead.
 name: Deploy private relay
 
 on:
+  # A fork sync can pick up a new release even when no Worker or frontend files changed.
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       version:
@@ -16,23 +15,28 @@ on:
 permissions:
   contents: read
 
-# Share the repository-scoped deployment lock with Deploy private relay (main source) so release
-# and main-source uploads stay mutually exclusive through post-deploy verification.
-concurrency:
-  group: cloudflare-relay
-  cancel-in-progress: false
-
 jobs:
   deploy-release:
     name: Deploy published release bundle
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event_name == 'push' &&
+        !github.event.deleted &&
+        vars.CLOUDFLARE_AUTO_DEPLOY == 'release' &&
+        github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      )
+    # A skipped push must not displace a pending deployment from the shared queue.
+    concurrency:
+      group: cloudflare-relay
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
       CLOUDFLARE_TURN_ENABLED: ${{ vars.CLOUDFLARE_TURN_ENABLED }}
       CLOUDFLARE_DEPLOYMENT_MODE: ${{ vars.CLOUDFLARE_DEPLOYMENT_MODE || 'full' }}
     steps:
-      # Fail loudly instead of silently skipping via job-level `if`, so manual dispatch
-      # from a tag or side branch stops with an actionable error before checkout or fetch.
+      # Manual dispatch from a tag or side branch must fail visibly before checkout.
       - name: Verify default-branch workflow authority
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}

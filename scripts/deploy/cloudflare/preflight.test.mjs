@@ -31,7 +31,7 @@ test('validateDeploymentInputs enforces mode, TURN, and token rules without read
   const full = validateDeploymentInputs({
     ...baseEnv,
     INPUT_VERSION: 'v01.0.0',
-    CLOUDFLARE_AUTO_DEPLOY_MAIN: 'true',
+    CLOUDFLARE_AUTO_DEPLOY: 'release',
   });
   assert.equal(full.mode, FULL_DEPLOYMENT);
   assert.equal(full.turnEnabled, true);
@@ -69,7 +69,7 @@ test('run.mjs --validate validates preflight inputs, emits build metadata, masks
       env: cleanChildEnv({
         GITHUB_ACTIONS: 'true',
         GITHUB_OUTPUT: fullOutputPath,
-        CLOUDFLARE_AUTO_DEPLOY_MAIN: 'true',
+        CLOUDFLARE_AUTO_DEPLOY: 'main',
         INPUT_VERSION: 'v01.0.0',
       }),
     });
