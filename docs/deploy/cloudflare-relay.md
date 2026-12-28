@@ -90,7 +90,8 @@ with `release.yml` can set `CLOUDFLARE_RELEASE_REPO` to `owner/repo`.
 For custom builds, run **Deploy private relay (main source)** manually or set
 `CLOUDFLARE_AUTO_DEPLOY` to `source` to build and deploy on relay or frontend source changes.
 Replace the retired `CLOUDFLARE_AUTO_DEPLOY_MAIN=true` with `CLOUDFLARE_AUTO_DEPLOY=source`.
-An automatic run skips its work if a newer deployment is already waiting. Manual runs keep their place.
+
+Release and source deployments share one queue. Manual rollbacks also wait for earlier runs.
 
 Deployments predating share record v8 and Access registration epochs cannot be
 updated in place. The deployer checks the storage format before upload. Use a

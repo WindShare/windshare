@@ -14,9 +14,8 @@ on:
 
 permissions:
   contents: read
-  actions: read
 
-# Keep pending manual deployments when more pushes arrive. Unrelated runs never join the queue.
+# A later push or rollback may fail, so give each eligible deployment its turn.
 concurrency:
   group: >-
     ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
@@ -63,14 +62,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - id: queue
-        name: Check for a newer queued deployment
-        if: github.event_name == 'push'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: node scripts/deploy/cloudflare/queue.mjs
       - id: fetch
-        if: steps.queue.outputs.superseded != 'true'
         name: Download and verify release bundle
         env:
           GH_TOKEN: ${{ github.token }}
@@ -80,7 +72,6 @@ jobs:
           node scripts/deploy/cloudflare/release/fetch.mjs fetch
           --out "$RUNNER_TEMP/cloudflare-bundle"
       - id: validate
-        if: steps.fetch.outcome == 'success'
         name: Validate deployment inputs and check the active release
         env: &release-deployment
           BUNDLE_DIR: ${{ steps.fetch.outputs.bundle_dir }}
@@ -98,7 +89,6 @@ jobs:
       # Older releases and manual runs omit operation and always need Wrangler.
       - id: wrangler-npm-cache
         if: &needs-wrangler >-
-          steps.validate.outcome == 'success' &&
           steps.validate.outputs.operation != 'unchanged' &&
           steps.validate.outputs.operation != 'reconcile-turn'
         name: Restore Wrangler npm cache
@@ -120,6 +110,6 @@ jobs:
           path: ~/.npm
           key: ${{ steps.wrangler-npm-cache.outputs.cache-primary-key }}
       - name: Apply verified release plan
-        if: steps.validate.outcome == 'success' && steps.validate.outputs.operation != 'unchanged'
+        if: steps.validate.outputs.operation != 'unchanged'
         env: *release-deployment
         run: node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs"

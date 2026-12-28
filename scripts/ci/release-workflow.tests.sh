@@ -238,7 +238,7 @@ cloudflare_relay_main=.github/workflows/cloudflare-relay-main.yml
 assert_relay_deploy_gate() {
   local file="$1" job="$2" channel="$3"
   # A job-level queue lets an older source build finish verification after a manual rollback.
-  awk -v job="$job" -v channel="vars.CLOUDFLARE_AUTO_DEPLOY == '$channel'" '
+  awk -v job="$job" -v channel="vars.CLOUDFLARE_AUTO_DEPLOY == '$channel'" -v group="'cloudflare-relay'" '
     /^concurrency:$/ { block = "queue"; next }
     /^jobs:$/ { block = ""; next }
     $0 == "  " job ":" { in_job = 1; next }
@@ -247,7 +247,7 @@ assert_relay_deploy_gate() {
     block { expr[block] = expr[block] " " $0 }
     block == "queue" && /^  queue: max$/ { queued = 1 }
     END {
-      if (!queued || expr["queue"] !~ /cloudflare-relay/ || expr["queue"] !~ /github.run_id/) exit 1
+      if (!queued || !index(expr["queue"], group) || !index(expr["queue"], "github.run_id")) exit 1
       for (i in expr) {
         if (!index(expr[i], channel) || !index(expr[i], "workflow_dispatch") ||
             !index(expr[i], "!github.event.deleted") || !index(expr[i], "github.event.repository.default_branch")) exit 1
@@ -266,6 +266,7 @@ for cf_deploy_workflow in "$cloudflare_relay" "$cloudflare_relay_main"; do
   assert_contains "$cf_deploy_workflow" 'workflow_dispatch:'
   assert_contains "$cf_deploy_workflow" 'push:'
   assert_contains "$cf_deploy_workflow" 'branches: [main]'
+  assert_not_contains "$cf_deploy_workflow" 'actions: read'
   assert_not_contains "$cf_deploy_workflow" 'inputs.source'
   assert_contains "$cf_deploy_workflow" 'DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}'
   assert_contains "$cf_deploy_workflow" 'WORKFLOW_REF: ${{ github.ref }}'
@@ -301,8 +302,6 @@ awk '
 assert_not_contains "$cloudflare_relay" 'attestations: read'
 assert_contains "$cloudflare_relay" 'steps.fetch.outputs.lock_sha256'
 assert_contains "$cloudflare_relay" 'WINDSHARE_BUNDLE_SHA256: ${{ steps.fetch.outputs.bundle_sha256 }}'
-assert_precedes "$cloudflare_relay" 'node scripts/deploy/cloudflare/queue.mjs' 'scripts/deploy/cloudflare/release/fetch.mjs fetch'
-assert_precedes "$cloudflare_relay_main" 'node scripts/deploy/cloudflare/queue.mjs' 'node scripts/deploy/cloudflare/run.mjs --validate'
 assert_contains "$cloudflare_relay" 'npm --prefix "$BUNDLE_DIR/relay-rust/crates/relay-cloudflare" ci'
 assert_contains "$cloudflare_relay" 'node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs"'
 

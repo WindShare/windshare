@@ -120,7 +120,7 @@ pull requests and `main` pushes (upstream, or forks with `WINDSHARE_CI_ENABLED=t
 attestation asset (`windshare-release-vX.Y.Z.attestation.json`).
 **Deploy private relay (main source)** runs **Private relay verification** without bundle
 packaging smoke before building from source. Frontend-only builds skip relay verification and Rust.
-Both workflows queue on `cloudflare-relay` before verification. Only automatic runs yield to newer queued deployments.
+Both workflows join the same `cloudflare-relay` queue before verification and process each eligible run in turn.
 `CLOUDFLARE_AUTO_DEPLOY` selects one automatic path on default-branch `main` pushes —
 `release` checks the verified bundle against the active deployment on every push,
 and `source` builds relevant source changes.
