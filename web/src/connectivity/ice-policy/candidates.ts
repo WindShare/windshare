@@ -10,6 +10,9 @@ export interface CandidateDecision {
  readonly candidateClass: string
 }
 interface CandidateIdentity { key: string; candidateClass: string; dimensions: string[] }
+type CandidateIP =
+ | { family: 'ipv4'; octets: number[] }
+ | { family: 'ipv6'; normalized: string }
 
 // Remote signaling retains its hard limit; only locally gathered noise is pruned.
 export class CandidateBudget {
@@ -56,39 +59,47 @@ function candidatePath(candidate: string): CandidateIdentity | undefined {
 }
 function candidateClasses(address: string, kind: string, protocol: string): Omit<CandidateIdentity, 'key'> {
  const dimensions: string[] = []
- const ipv4 = ipv4Octets(address)
- let candidateClass = 'unknown'
- if (ipv4) candidateClass = 'ipv4'
- else if (validIPv6(address)) candidateClass = 'ipv6'
- if (candidateClass !== 'unknown') dimensions.push(candidateClass)
- const local = address.endsWith('.local') || (ipv4 ? localIPv4(ipv4) : validIPv6(address) && /^(fc|fd|fe[89ab])/i.test(address))
+ const ip = parseCandidateIP(address)
+ let candidateClass: string = ip?.family ?? 'unknown'
+ if (ip) dimensions.push(ip.family)
+ const local = ip ? isLocalIP(ip) : address.endsWith('.local')
  if (kind === 'host' && local) { candidateClass = 'lan'; dimensions.push('lan') }
  if (kind === 'srflx' || kind === 'prflx') { candidateClass = 'srflx'; dimensions.push('srflx') }
  if (protocol === 'tcp') { candidateClass = 'tcp'; dimensions.push('tcp') }
  return { candidateClass, dimensions }
 }
-function ipv4Octets(address: string): number[] | undefined {
- let literal = address
+function parseCandidateIP(address: string): CandidateIP | undefined {
  if (address.includes(':')) {
-  if (!validIPv6(address)) return
-  const normalized = new URL('https://[' + address + ']/').hostname.slice(1, -1)
-  const mapped = /^::ffff:([\da-f]{1,4}):([\da-f]{1,4})$/i.exec(normalized)
-  if (!mapped) return
+  const normalized = normalizedIPv6(address)
+  if (normalized === undefined) return
+  // Mapped addresses share the IPv4 budget and locality rules with Go's IP.To4().
+  const mapped = /^::ffff:([\da-f]{1,4}):([\da-f]{1,4})$/.exec(normalized)
+  if (!mapped) return { family: 'ipv6', normalized }
   const high = Number.parseInt(mapped[1]!, 16)
   const low = Number.parseInt(mapped[2]!, 16)
-  literal = [high >>> 8, high & 255, low >>> 8, low & 255].join('.')
+  return { family: 'ipv4', octets: [high >>> 8, high & 255, low >>> 8, low & 255] }
  }
- if (!/^\d+\.\d+\.\d+\.\d+$/.test(literal)) return
- const segments = literal.split('.')
+ if (!/^\d+\.\d+\.\d+\.\d+$/.test(address)) return
+ const segments = address.split('.')
  const octets = segments.map(Number)
  if (octets.some((octet, index) => octet > 255 || String(octet) !== segments[index])) return
- return octets
+ return { family: 'ipv4', octets }
 }
-function localIPv4(octets: number[]): boolean {
+function isLocalIP(ip: CandidateIP): boolean {
+ if (ip.family === 'ipv6') return localIPv6(ip.normalized)
+ const { octets } = ip
  return octets[0] === 10 || (octets[0] === 172 && octets[1]! >= 16 && octets[1]! <= 31) ||
   (octets[0] === 192 && octets[1] === 168) || (octets[0] === 169 && octets[1] === 254)
 }
-function validIPv6(address: string): boolean {
- if (!address.includes(':')) return false
- try { return new URL('https://[' + address + ']/').hostname.startsWith('[') } catch { return false }
+function localIPv6(normalized: string): boolean {
+ // RFC 4193 ULA (fc00::/7) and RFC 4291 link-local (fe80::/10) always have a
+ // full 4-hex-digit leading hextet after RFC 5952 canonicalization; shorter
+ // leading groups like fc0::1 (0fc0::1) or fe8::1 (0fe8::1) are not local.
+ return /^(?:f[cd][\da-f]{2}|fe[89ab][\da-f]):/.test(normalized)
+}
+function normalizedIPv6(address: string): string | undefined {
+ try {
+  const host = new URL('https://[' + address + ']/').hostname
+  if (host.startsWith('[') && host.endsWith(']')) return host.slice(1, -1)
+ } catch { return }
 }

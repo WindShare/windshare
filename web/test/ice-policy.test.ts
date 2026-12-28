@@ -82,6 +82,31 @@ describe('trusted ICE policy', () => {
    accepted: true, reason: 'accepted', candidateClass: 'mapped',
   })
  })
+ it('classifies short-hextet IPv6 addresses outside fc00::/7 and fe80::/10 as ipv6 rather than lan', () => {
+  const budget = new CandidateBudget(12)
+  // Fill non-LAN IPv6 host slots with short leading hextets (0fc0::1, 00fd::1, 0fe8::1, 0feb::1).
+  const nonLocalCandidates = [
+   'candidate:1 1 udp 100 fc0::1 5000 typ host',
+   'candidate:2 1 udp 100 fd::1 5000 typ host',
+   'candidate:3 1 udp 100 fe8::1 5000 typ host',
+   'candidate:4 1 udp 100 feb::1 5000 typ host',
+  ]
+  for (const [index, candidate] of nonLocalCandidates.entries()) {
+   const decision = budget.accept(candidate)
+   expect(decision.candidateClass).toBe('ipv6')
+   expect(decision.reason).toBe(index < 2 ? 'accepted' : 'reserved')
+  }
+  // Real RFC 4193 ULA and RFC 4291 link-local addresses still hold their lan reserve.
+  expect(budget.accept('candidate:5 1 udp 100 fc00::1 5000 typ host')).toEqual({
+   accepted: true, reason: 'accepted', candidateClass: 'lan',
+  })
+  expect(budget.accept('candidate:6 1 udp 100 fe80::1 5000 typ host')).toEqual({
+   accepted: true, reason: 'accepted', candidateClass: 'lan',
+  })
+  expect(budget.accept('candidate:7 1 udp 100 febf::1 5000 typ host')).toEqual({
+   accepted: false, reason: 'reserved', candidateClass: 'lan',
+  })
+ })
  it('keeps the public STUN candidate catalog canonical, unreviewed, and inactive', () => {
   const entries = JSON.parse(readFileSync(new URL('../../deploy/network/public-stun-candidates.json', import.meta.url), 'utf8')) as ICEEndpoint[]
   expect(entries.length).toBeGreaterThan(0)
