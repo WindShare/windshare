@@ -128,7 +128,6 @@ async function main() {
   // Source and manual validation are offline. Only automatic release bundles
   // can schedule a separate API-only apply before installing tools.
   if (validate && !(automatic && prebuilt)) {
-    await writeGithubOutputs({ mode });
     log('deployment_inputs_validated', { build, ...(version ? { version } : {}) });
     return;
   }
@@ -141,7 +140,7 @@ async function main() {
     log('deployment_planned', { kind, reason, deploymentId: state?.deploymentId, build, version, revision });
   }
   const execution = deploymentExecution(decision);
-  if (phase !== 'apply') await writeGithubOutputs({ mode, operation: decision.kind, execution });
+  if (phase !== 'apply') await writeGithubOutputs({ operation: decision.kind, execution });
   if (execution === 'none') {
     const target = decision.reason === 'console_split_traffic' ? 'companion console' : 'Worker';
     const summary = decision.kind === 'deferred'

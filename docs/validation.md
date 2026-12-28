@@ -127,8 +127,8 @@ and `source` builds relevant source changes.
 See the [Cloudflare deployment guide](deploy/cloudflare-relay.md).
 
 For the workflow checks, run `npm --prefix scripts/ci/workflows ci --ignore-scripts` once.
-`node --test scripts/ci/workflows/cloudflare-relay.test.mjs` checks queue selection and Wrangler
-setup offline. Static CI and `bash scripts/ci/release-workflow.tests.sh` run the same tests.
+`node --test scripts/ci/workflows/cloudflare-relay.test.mjs` checks queue selection, source deployment
+modes and Wrangler setup offline. Static CI and `bash scripts/ci/release-workflow.tests.sh` run the same tests.
 
 Run the local Worker contracts with `npm run test:access` in `relay-rust/crates/relay-cloudflare`.
 `make hygiene` covers first deployment, updates and failure recovery offline. Standalone Worker

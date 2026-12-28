@@ -13,10 +13,11 @@ function workflow(filename) {
 const release = workflow('cloudflare-relay.yml');
 const source = workflow('cloudflare-relay-main.yml');
 
-function evaluate(expression, context) {
+function evaluate(expression, context, ...functions) {
   const { tokens } = new Lexer(expression).lex();
-  const tree = new Parser(tokens, Object.keys(context), []).parse();
-  return new Evaluator(tree, JSON.parse(JSON.stringify(context), data.reviver)).evaluate();
+  const tree = new Parser(tokens, Object.keys(context), functions).parse();
+  const extensions = new Map(functions.map(fn => [fn.name, fn]));
+  return new Evaluator(tree, JSON.parse(JSON.stringify(context), data.reviver), extensions).evaluate();
 }
 
 // Only if: accepts an unwrapped expression. A literal group would serialize unrelated runs.
@@ -24,9 +25,9 @@ function expressionBody(value) {
   return value.trim().match(/^\$\{\{(.*)\}\}$/s)?.[1];
 }
 
-function enabled(condition, context) {
+function enabled(condition, context, ...functions) {
   if (typeof condition !== 'string') return condition ?? true;
-  return truthy(evaluate(expressionBody(condition) ?? condition, context));
+  return truthy(evaluate(expressionBody(condition) ?? condition, context, ...functions));
 }
 
 test('both workflows allow manual runs and only source filters main pushes by path', () => {
@@ -95,6 +96,44 @@ test('verification and publication share one queue with manual rollbacks', () =>
   check('main', { manual: true }, deploy, deploy);
   // Manual dispatch from a non-default ref must fail visibly outside the deployment queue.
   check('source', { manual: true, defaultBranch: 'trunk' }, rejectRef, rejectRef);
+});
+
+test('source deployment keeps the configured mode even when preflight exposes no job outputs', () => {
+  const preflight = source.jobs['preflight-main'];
+  const deploy = source.jobs['deploy-main'];
+  function check(setting, mode) {
+    const vars = { CLOUDFLARE_DEPLOYMENT_MODE: setting };
+    // The runner can suppress a job output containing a masked name, e.g. relay in relay-only.
+    const needs = { 'preflight-main': { result: 'success', outputs: {} } };
+    for (const job of [preflight, deploy]) {
+      const env = { ...source.env, ...job.env };
+      const configured = expressionBody(env.CLOUDFLARE_DEPLOYMENT_MODE);
+      assert.equal(evaluate(configured, { vars, needs }).coerceString(), mode);
+    }
+    const verify = enabled(source.jobs.verify.if, { vars, needs });
+    assert.equal(verify, mode !== 'frontend');
+
+    function canDeploy(verification, { preflightResult = 'success', cancelled = false } = {}) {
+      const status = { name: 'cancelled', minArgs: 0, maxArgs: 0, call: () => new data.BooleanData(cancelled) };
+      const results = {
+        'preflight-main': { result: preflightResult, outputs: {} },
+        verify: { result: verification },
+      };
+      return enabled(deploy.if, { vars, needs: results }, status);
+    }
+    const expected = verify ? 'success' : 'skipped';
+    for (const result of ['success', 'skipped', 'failure', 'cancelled']) {
+      assert.equal(canDeploy(result), result === expected, `${mode} with verification ${result}`);
+    }
+    assert.ok(!canDeploy(expected, { cancelled: true }));
+    for (const preflightResult of ['failure', 'skipped', 'cancelled']) {
+      assert.ok(!canDeploy(expected, { preflightResult }));
+    }
+  }
+  check(undefined, 'full');
+  check('full', 'full');
+  check('relay-only', 'relay-only');
+  check('frontend', 'frontend');
 });
 
 // Bundle tests cover live state. Expose each output only after its step runs,

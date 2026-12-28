@@ -44,6 +44,12 @@ on:
 permissions:
   contents: read
 
+# A masked Worker name like "relay" can suppress a "relay-only" job output.
+# Keep the mode in repository configuration and use preflight only as a gate.
+env:
+  CLOUDFLARE_DEPLOYMENT_MODE: ${{ vars.CLOUDFLARE_DEPLOYMENT_MODE || 'full' }}
+  CLOUDFLARE_TURN_ENABLED: ${{ vars.CLOUDFLARE_TURN_ENABLED }}
+
 # Join the release queue before verification so slow source checks cannot overtake a rollback.
 concurrency:
   group: >-
@@ -68,11 +74,6 @@ jobs:
       )
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    outputs:
-      mode: ${{ steps.validate.outputs.mode }}
-    env:
-      CLOUDFLARE_TURN_ENABLED: ${{ vars.CLOUDFLARE_TURN_ENABLED }}
-      CLOUDFLARE_DEPLOYMENT_MODE: ${{ vars.CLOUDFLARE_DEPLOYMENT_MODE || 'full' }}
     steps:
       - name: Verify default-branch workflow authority
         env:
@@ -95,8 +96,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - id: validate
-        name: Validate deployment inputs
+      - name: Validate deployment inputs
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -111,7 +111,7 @@ jobs:
 
   verify:
     needs: preflight-main
-    if: needs.preflight-main.outputs.mode == 'full' || needs.preflight-main.outputs.mode == 'relay-only'
+    if: vars.CLOUDFLARE_DEPLOYMENT_MODE != 'frontend'
     uses: ./.github/workflows/cloudflare-relay-verify.yml
     with:
       caller_managed: true
@@ -124,15 +124,13 @@ jobs:
       !cancelled() &&
       needs.preflight-main.result == 'success' &&
       (
-        needs.verify.result == 'success' ||
-        (needs.preflight-main.outputs.mode == 'frontend' && needs.verify.result == 'skipped')
+        (vars.CLOUDFLARE_DEPLOYMENT_MODE != 'frontend' && needs.verify.result == 'success') ||
+        (vars.CLOUDFLARE_DEPLOYMENT_MODE == 'frontend' && needs.verify.result == 'skipped')
       )
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       RUSTUP_TOOLCHAIN: stable
-      CLOUDFLARE_TURN_ENABLED: ${{ vars.CLOUDFLARE_TURN_ENABLED }}
-      CLOUDFLARE_DEPLOYMENT_MODE: ${{ needs.preflight-main.outputs.mode }}
     steps:
       - uses: actions/checkout@v7
         with:
