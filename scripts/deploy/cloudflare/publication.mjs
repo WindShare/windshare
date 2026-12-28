@@ -72,6 +72,23 @@ export async function planAutomaticDeployment({ message, mode, inputs, turnEnabl
   return reason ? { kind: 'reconcile-turn', reason, state } : { kind: 'unchanged' };
 }
 
+// The bundle owns the mapping so a fork can schedule tools without knowing
+// which operations a particular release implements via the Cloudflare API.
+export function deploymentExecution({ kind }) {
+  switch (kind) {
+    case 'unchanged':
+    case 'deferred':
+      return 'none';
+    case 'reconcile-turn':
+      return 'api-only';
+    case 'repair-console':
+    case 'publish':
+      return 'wrangler';
+    default:
+      throw new Error('Unknown deployment operation.');
+  }
+}
+
 export async function applyRelayPlan(plan, options) {
   const { inputs, cloudflare, turnEnabled, log } = options;
   let result;

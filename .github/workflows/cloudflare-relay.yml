@@ -86,12 +86,17 @@ jobs:
           WINDSHARE_OWNER_PASSWORD: ${{ secrets.WINDSHARE_OWNER_PASSWORD }}
           CLOUDFLARE_CONSOLE_DOMAIN: ${{ secrets.CLOUDFLARE_CONSOLE_DOMAIN }}
         run: node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs" --validate
-      # Older releases and manual runs omit operation and always need Wrangler.
+      # Only the bundle knows which operations it can finish via the API. A new
+      # live check can still request Wrangler before making any changes.
+      - id: api
+        name: Recheck and apply API-only changes
+        if: steps.validate.outputs.execution == 'api-only'
+        env: *release-deployment
+        run: node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs" --api-only
+      # Older releases and manual runs omit execution and always need Wrangler.
       - id: wrangler-npm-cache
         if: &needs-wrangler >-
-          steps.validate.outputs.operation != 'unchanged' &&
-          steps.validate.outputs.operation != 'deferred' &&
-          steps.validate.outputs.operation != 'reconcile-turn'
+          (steps.api.outputs.execution || steps.validate.outputs.execution || 'wrangler') == 'wrangler'
         name: Restore Wrangler npm cache
         uses: actions/cache/restore@v6
         with:
@@ -110,7 +115,7 @@ jobs:
         with:
           path: ~/.npm
           key: ${{ steps.wrangler-npm-cache.outputs.cache-primary-key }}
-      - name: Apply verified release plan
-        if: steps.validate.outputs.operation != 'unchanged' && steps.validate.outputs.operation != 'deferred'
+      - name: Apply verified release with Wrangler available
+        if: *needs-wrangler
         env: *release-deployment
         run: node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs"

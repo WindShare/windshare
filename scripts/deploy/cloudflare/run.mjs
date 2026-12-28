@@ -19,7 +19,7 @@ import {
 import { deployFrontend } from './frontend.mjs';
 import { readValidatedHostConfig, SECRET_BINDING, STATE_BINDING } from './deployment.mjs';
 import { validateDeploymentInputs } from './preflight.mjs';
-import { applyRelayPlan, planAutomaticDeployment, releaseMessage } from './publication.mjs';
+import { applyRelayPlan, deploymentExecution, planAutomaticDeployment, releaseMessage } from './publication.mjs';
 import {
   deploymentReport,
   deploymentReporter,
@@ -83,23 +83,27 @@ async function loadPrebuiltBundle(mode) {
   return manifest;
 }
 
-function parseRunFlags(argv) {
+function parseRunPhase(argv) {
   const { values } = parseArgs({
     args: argv,
     options: {
-      validate: { type: 'boolean', default: false },
+      validate: { type: 'boolean' },
+      'api-only': { type: 'boolean' },
     },
     strict: true,
     allowPositionals: false,
   });
-  return { validate: values.validate };
+  if (values.validate && values['api-only']) throw new Error('Choose either --validate or --api-only.');
+  if (values.validate) return 'validate';
+  return values['api-only'] ? 'api-only' : 'apply';
 }
 
 const argv = process.argv.slice(2);
 let failureEvent = argv.includes('--validate') ? 'deployment_inputs_invalid' : 'deployment_failed';
 
 async function main() {
-  const { validate } = parseRunFlags(argv);
+  const phase = parseRunPhase(argv);
+  const validate = phase === 'validate';
   const deployment = validateDeploymentInputs(process.env);
   const { mode, inputs, turnEnabled } = deployment;
   const reporter = deploymentReporter({ githubActions, operationId, mode });
@@ -115,38 +119,46 @@ async function main() {
   const client = workerName => cloudflareClient({ accountId: inputs.accountId, workerName, apiToken });
   const bundleSha256 = process.env.WINDSHARE_BUNDLE_SHA256;
   const automatic = process.env.GITHUB_EVENT_NAME === 'push';
+  if (phase === 'api-only' && !(automatic && prebuilt && process.env.GITHUB_OUTPUT)) {
+    throw new Error('--api-only requires an automatic release bundle run with GITHUB_OUTPUT.');
+  }
   const message = prebuilt && (automatic || bundleSha256)
     ? releaseMessage({ ...deployment, version, bundleSha256, apiToken }) : undefined;
   const log = reporter.log;
+  // Source and manual validation are offline. Only automatic release bundles
+  // can schedule a separate API-only apply before installing tools.
+  if (validate && !(automatic && prebuilt)) {
+    await writeGithubOutputs({ mode });
+    log('deployment_inputs_validated', { build, ...(version ? { version } : {}) });
+    return;
+  }
+
   let decision = { kind: 'publish' };
-  if (automatic && (prebuilt || !validate)) {
-    // Source validation stays offline. Each automatic apply checks live traffic,
-    // even if a previous release preflight already scheduled its tools.
+  if (automatic) {
     failureEvent = 'deployment_check_failed';
     decision = await planAutomaticDeployment({ ...deployment, message, client });
     const { kind, reason, state } = decision;
     log('deployment_planned', { kind, reason, deploymentId: state?.deploymentId, build, version, revision });
-    if (validate) await writeGithubOutputs({ mode, operation: kind });
-    if (kind === 'deferred') {
-      const target = reason === 'console_split_traffic' ? 'companion console' : 'Worker';
-      const summary = `Automatic deployment skipped because the ${target} is splitting traffic across versions. ` +
-        'Finish the rollout before the next push, or deploy manually to replace it.\n';
-      if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, summary);
-      return;
-    }
-    if (kind === 'unchanged' && process.env.GITHUB_STEP_SUMMARY) {
-      await appendFile(process.env.GITHUB_STEP_SUMMARY, `WindShare ${version} (${mode}) is already deployed. No changes.\n`);
-    }
-    if (validate || kind === 'unchanged') return;
-    failureEvent = 'deployment_failed';
-  } else if (validate) {
-    await writeGithubOutputs({ mode });
-    reporter.log('deployment_inputs_validated', {
-      build,
-      ...(version ? { version } : {}),
-    });
+  }
+  const execution = deploymentExecution(decision);
+  if (phase !== 'apply') await writeGithubOutputs({ mode, operation: decision.kind, execution });
+  if (execution === 'none') {
+    const target = decision.reason === 'console_split_traffic' ? 'companion console' : 'Worker';
+    const summary = decision.kind === 'deferred'
+      ? `Automatic deployment skipped because the ${target} is splitting traffic across versions. ` +
+        'Finish the rollout before the next push, or deploy manually to replace it.\n'
+      : `WindShare ${version} (${mode}) is already deployed. No changes.\n`;
+    if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, summary);
     return;
   }
+  if (validate) return;
+  if (phase === 'api-only' && execution === 'wrangler') {
+    // Keep npm ci outside the step holding deployment secrets. The regular
+    // apply will recheck ownership and traffic after installation.
+    log('deployment_requires_wrangler', { kind: decision.kind, reason: decision.reason });
+    return;
+  }
+  failureEvent = 'deployment_failed';
 
   if (mode === FRONTEND_DEPLOYMENT) {
     reporter.log('deployment_started', { workerName: inputs.workerName, build, revision, ...(version ? { version } : {}) });
@@ -176,7 +188,7 @@ async function main() {
     return;
   }
 
-  const host = decision.kind === 'reconcile-turn' ? null : readValidatedHostConfig(hostDirectory);
+  const host = execution === 'wrangler' ? readValidatedHostConfig(hostDirectory) : null;
   log('deployment_started', { kind: decision.kind, build, revision, version, endpoint: decision.state?.endpoint,
     consoleEndpoint: decision.state?.consoleEndpoint });
   const { result, warning } = await applyRelayPlan(decision, {

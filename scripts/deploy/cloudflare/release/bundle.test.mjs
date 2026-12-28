@@ -27,6 +27,9 @@ import {
 } from './bundle.mjs';
 import { isolatedChildEnv } from './child-env.mjs';
 import { packageCloudflareBundle } from './package.mjs';
+import { createDeploymentState } from '../deployment.mjs';
+import { validateDeploymentInputs } from '../preflight.mjs';
+import { releaseMessage } from '../publication.mjs';
 import { ARTIFACT_BUILD, FRONTEND_DEPLOYMENT, FULL_DEPLOYMENT, PREBUILT_BUILD, RELAY_ONLY_DEPLOYMENT, SOURCE_BUILD } from '../configuration.mjs';
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
@@ -61,6 +64,74 @@ async function createSyntheticRepo(baseDir) {
   await writeFile(join(webDst, 'assets/app.js'), 'console.log("ok");\n', 'utf8');
   await writeFile(join(webDst, '.well-known/windshare-network'), '{"payload":"x"}\n', 'utf8');
 }
+
+test('a TURN preflight can hand publication back to the workflow before any writes', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'windshare-release-apply-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await createSyntheticRepo(dir);
+  const version = 'v1.0.0';
+  await writeFile(join(dir, BUNDLE_MANIFEST_FILE), JSON.stringify({ format: BUNDLE_FORMAT, version, revision: validCommit }));
+  await writeFile(join(dir, BUNDLE_VERSION_FILE), `${version}\n${validCommit}\n`);
+  const env = isolatedChildEnv({
+    GITHUB_EVENT_NAME: 'push', GITHUB_OUTPUT: join(dir, 'outputs'), WINDSHARE_BUNDLE_SHA256: 'b'.repeat(64),
+    CLOUDFLARE_API_TOKEN: 'test-token', CLOUDFLARE_ACCOUNT_ID: 'a'.repeat(32),
+    CLOUDFLARE_WORKER_NAME: 'relay', WINDSHARE_OWNER_PASSWORD: 'test-owner-password',
+  });
+  const deployment = validateDeploymentInputs(env);
+  env.TEST_MESSAGE = releaseMessage({
+    ...deployment, version, bundleSha256: env.WINDSHARE_BUNDLE_SHA256, apiToken: env.CLOUDFLARE_API_TOKEN,
+  });
+  env.TEST_STATE = JSON.stringify(createDeploymentState(
+    deployment.inputs, 'test-id', 'https://relay.owner.workers.dev', 'https://relay-console.owner.workers.dev',
+  ));
+  const mock = join(dir, 'control-plane.mjs');
+  await writeFile(mock, `
+    const record = { name: 'WINDSHARE_DEPLOYMENT', type: 'plain_text', text: process.env.TEST_STATE };
+    const relay = [record, { name: 'OWNER_PASSWORD', type: 'secret_text' },
+      { name: 'SHARES', type: 'durable_object_namespace', class_name: 'ShareRelayObject', namespace_id: 'c'.repeat(32) },
+      { name: 'ACCESS', type: 'durable_object_namespace', class_name: 'AccessObject', namespace_id: 'd'.repeat(32) }];
+    const companion = [record, { name: 'RELAY', type: 'service', service: 'relay' }];
+    const scenario = process.env.SCENARIO;
+    if (scenario === 'healthy') relay.push({ name: 'TURN_KEY', type: 'secret_text' });
+    const ok = result => Response.json({ success: true, result });
+    globalThis.fetch = async (url, { method }) => {
+      if (method !== 'GET') console.log('write:' + method + ':' + url.split('/').at(-1));
+      const consoleWorker = url.includes('/relay-console/');
+      if (url.endsWith('/settings')) {
+        if (consoleWorker && scenario === 'missing-console') {
+          return Response.json({ success: false, errors: [{ code: 10007 }] }, { status: 404 });
+        }
+        return ok({ bindings: consoleWorker ? companion : relay });
+      }
+      if (url.endsWith('/deployments')) return ok({ deployments: [{ versions: [{ version_id: 'v', percentage: 100 }] }] });
+      if (url.endsWith('/versions/v')) return ok({ annotations: { 'workers/message': scenario === 'old' ? 'old' : process.env.TEST_MESSAGE } });
+      if (url.endsWith('/workers/subdomain')) return ok({ subdomain: 'owner' });
+      if (url.endsWith('/subdomain')) return ok({ enabled: true, previews_enabled: false });
+      if (url.endsWith('/turn_keys')) return ok(method === 'GET' ? [] : { uid: 'id', secret: 'test' });
+      if (url.endsWith('/secrets')) return ok({});
+      throw new Error('Unexpected request ' + url);
+    };
+  `);
+  async function run(scenario, ...flags) {
+    await writeFile(env.GITHUB_OUTPUT, '');
+    const result = spawnSync(process.execPath, ['--import', pathToFileURL(mock).href, join(dir, BUNDLE_ENTRYPOINT_SCRIPT), ...flags], {
+      env: { ...env, SCENARIO: scenario }, encoding: 'utf8', windowsHide: true,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const outputs = (await readFile(env.GITHUB_OUTPUT, 'utf8')).trim().split('\n');
+    const { operation, execution } = Object.fromEntries(outputs.filter(Boolean).map(line => line.split('=')));
+    const writes = result.stdout.split(/\r?\n/).filter(line => line.startsWith('write:'));
+    return { operation, execution, writes };
+  }
+  const turn = { operation: 'reconcile-turn', execution: 'api-only', writes: [] };
+  assert.deepEqual(await run('turn', '--validate'), turn);
+  assert.deepEqual(await run('missing-console', '--api-only'), { operation: 'repair-console', execution: 'wrangler', writes: [] });
+  assert.deepEqual(await run('old', '--api-only'), { operation: 'publish', execution: 'wrangler', writes: [] });
+  assert.deepEqual(await run('turn', '--api-only'), { ...turn, writes: ['write:POST:turn_keys', 'write:PUT:secrets'] });
+  assert.deepEqual(await run('healthy', '--validate'), { operation: 'unchanged', execution: 'none', writes: [] });
+  // Recovery during installation must cancel the upload even on the full apply path.
+  assert.deepEqual((await run('healthy')).writes, []);
+});
 
 test('validateTarListing enforces archive safety without hardcoding inner bundle filenames', () => {
   assert.equal(BUNDLE_MANIFEST_FILE, 'cloudflare-bundle-manifest.json');
@@ -233,11 +304,13 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip self-containe
     `);
     for (const [script, mode, flags] of [
       [bundleRunScript, FULL_DEPLOYMENT, ['--validate']],
+      [bundleRunScript, RELAY_ONLY_DEPLOYMENT, ['--api-only']],
       [bundleRunScript, FRONTEND_DEPLOYMENT, []],
       [join(repoDir, BUNDLE_ENTRYPOINT_SCRIPT), RELAY_ONLY_DEPLOYMENT, []],
     ]) {
-      const summary = join(workDir, mode + '-summary');
-      const output = join(workDir, mode + '-output');
+      const invocation = mode + (flags[0] ?? '');
+      const summary = join(workDir, invocation + '-summary');
+      const output = join(workDir, invocation + '-output');
       const run = spawnSync(process.execPath, ['--import', pathToFileURL(splitTraffic).href, script, ...flags], {
         encoding: 'utf8', windowsHide: true,
         env: { ...validateBaseEnv, GITHUB_EVENT_NAME: 'push', CLOUDFLARE_DEPLOYMENT_MODE: mode,
@@ -246,7 +319,11 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip self-containe
       assert.equal(run.status, 0, run.stderr);
       assert.equal(JSON.parse(run.stdout.trim()).kind, 'deferred');
       assert.match(await readFile(summary, 'utf8'), /splitting traffic/);
-      if (flags.length) assert.match(await readFile(output, 'utf8'), /^operation=deferred$/m);
+      if (flags.length) {
+        const outputs = await readFile(output, 'utf8');
+        assert.match(outputs, /^operation=deferred$/m);
+        assert.match(outputs, /^execution=none$/m);
+      }
     }
 
     // Manual redeploys and rollbacks must validate offline even with a verified bundle digest.
