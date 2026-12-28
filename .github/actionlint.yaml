@@ -1,0 +1,6 @@
+# actionlint 1.7.12 lacks GitHub's concurrency.queue field (rhysd/actionlint#657).
+# The release workflow contracts check its value on these two workflows.
+paths:
+  .github/workflows/cloudflare-relay{,-main}.yml:
+    ignore:
+      - '^unexpected key "queue" for "concurrency" section\.'

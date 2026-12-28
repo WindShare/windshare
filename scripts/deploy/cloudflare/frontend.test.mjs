@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { frontendConfig } from './configuration.mjs';
 import { STATE_BINDING } from './deployment.mjs';
 import { deployFrontend, readFrontendInputs } from './frontend.mjs';
+import { planAutomaticDeployment } from './publication.mjs';
 
 const inputs = readFrontendInputs({ CLOUDFLARE_ACCOUNT_ID: 'a'.repeat(32), CLOUDFLARE_WORKER_NAME: 'official-web' });
 function cloud() {
@@ -32,6 +33,24 @@ test('frontend creates and updates without credentials, namespaces or TURN', asy
   assert.equal(config.build, undefined);
   assert.equal(config.assets.binding, 'ASSETS');
   assert.deepEqual(config.assets.run_worker_first, ['/.well-known/windshare-network', '/get-wind.sh', '/downloads/*', '!/downloads/manifest.json']);
+});
+test('frontend release checks include live routing and require no console or TURN', async () => {
+  const cloudflare = cloud();
+  const client = name => { assert.equal(name, inputs.workerName); return cloudflare; };
+  await deployFrontend({ inputs, cloudflare, deploy: async plan => cloudflare.retain(plan.state) });
+  const plan = message => planAutomaticDeployment({ mode: 'frontend', inputs, client, message });
+  cloudflare.activeDeployment = async () => ({ kind: 'split-traffic' });
+  for (const message of ['verified', undefined]) {
+    assert.deepEqual(await plan(message), { kind: 'deferred', reason: 'worker_split_traffic' });
+  }
+  cloudflare.activeDeployment = async () => ({ kind: 'single', releaseIdentity: async () => ({ kind: 'unmarked' }) });
+  assert.deepEqual(await plan('verified'), { kind: 'publish', reason: 'release_unmarked' });
+  cloudflare.activeDeployment = async () => ({
+    kind: 'single', releaseIdentity: async () => ({ kind: 'marked', message: 'verified' }),
+  });
+  assert.equal((await plan('verified')).kind, 'unchanged');
+  cloudflare.route = async () => ({ enabled: false, previews_enabled: false });
+  assert.deepEqual(await plan('verified'), { kind: 'publish', reason: 'workers_dev_route_pending' });
 });
 test('frontend rejects existing relay storage and unrelated Workers before upload', async () => {
   for (const settings of [{ bindings: [{ type: 'durable_object_namespace' }] }, { bindings: [] }]) {

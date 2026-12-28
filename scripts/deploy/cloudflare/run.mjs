@@ -1,4 +1,3 @@
-import { provisionTURN } from './turn.mjs';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { access, appendFile, mkdir, mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
@@ -18,8 +17,9 @@ import {
   resolveDeploymentMetadata,
 } from './configuration.mjs';
 import { deployFrontend } from './frontend.mjs';
-import { deployRelay, readValidatedHostConfig, SECRET_BINDING, STATE_BINDING } from './deployment.mjs';
+import { readValidatedHostConfig, SECRET_BINDING, STATE_BINDING } from './deployment.mjs';
 import { validateDeploymentInputs } from './preflight.mjs';
+import { applyRelayPlan, deploymentExecution, planAutomaticDeployment, releaseMessage } from './publication.mjs';
 import {
   deploymentReport,
   deploymentReporter,
@@ -43,9 +43,10 @@ function command(program, args, options = {}) {
   if (result.error || result.status !== 0) throw new Error(program + ' failed (exit ' + (result.status ?? 'unavailable') + ').');
 }
 
-async function publish(plan, config, ownerPassword) {
+async function publish(plan, config, { message, ownerPassword }) {
   const configPath = join(hostDirectory, 'wrangler.actions-' + randomUUID() + '.json');
   const args = ['deploy', '--config', configPath, '--keep-vars', '--var', STATE_BINDING + ':' + JSON.stringify(plan.state)];
+  if (message) args.push('--message', message);
   let secretDirectory;
   try {
     await writeFile(configPath, JSON.stringify(config), { flag: 'wx' });
@@ -82,24 +83,29 @@ async function loadPrebuiltBundle(mode) {
   return manifest;
 }
 
-function parseRunFlags(argv) {
+function parseRunPhase(argv) {
   const { values } = parseArgs({
     args: argv,
     options: {
-      validate: { type: 'boolean', default: false },
+      validate: { type: 'boolean' },
+      'api-only': { type: 'boolean' },
     },
     strict: true,
     allowPositionals: false,
   });
-  return { validate: values.validate };
+  if (values.validate && values['api-only']) throw new Error('Choose either --validate or --api-only.');
+  if (values.validate) return 'validate';
+  return values['api-only'] ? 'api-only' : 'apply';
 }
 
 const argv = process.argv.slice(2);
-const failureEvent = argv.includes('--validate') ? 'deployment_inputs_invalid' : 'deployment_failed';
+let failureEvent = argv.includes('--validate') ? 'deployment_inputs_invalid' : 'deployment_failed';
 
 async function main() {
-  const { validate } = parseRunFlags(argv);
-  const { mode, inputs, turnEnabled } = validateDeploymentInputs(process.env);
+  const phase = parseRunPhase(argv);
+  const validate = phase === 'validate';
+  const deployment = validateDeploymentInputs(process.env);
+  const { mode, inputs, turnEnabled } = deployment;
   const reporter = deploymentReporter({ githubActions, operationId, mode });
   reporter.protect(inputs);
   const manifest = await loadPrebuiltBundle(mode);
@@ -109,14 +115,49 @@ async function main() {
     manifest,
     env: process.env,
   });
-  if (validate) {
-    await writeGithubOutputs({ mode });
-    reporter.log('deployment_inputs_validated', {
-      build,
-      ...(version ? { version } : {}),
-    });
+  const apiToken = process.env.CLOUDFLARE_API_TOKEN;
+  const client = workerName => cloudflareClient({ accountId: inputs.accountId, workerName, apiToken });
+  const bundleSha256 = process.env.WINDSHARE_BUNDLE_SHA256;
+  const automatic = process.env.GITHUB_EVENT_NAME === 'push';
+  if (phase === 'api-only' && !(automatic && prebuilt && process.env.GITHUB_OUTPUT)) {
+    throw new Error('--api-only requires an automatic release bundle run with GITHUB_OUTPUT.');
+  }
+  const message = prebuilt && (automatic || bundleSha256)
+    ? releaseMessage({ ...deployment, version, bundleSha256, apiToken }) : undefined;
+  const log = reporter.log;
+  // Source and manual validation are offline. Only automatic release bundles
+  // can schedule a separate API-only apply before installing tools.
+  if (validate && !(automatic && prebuilt)) {
+    log('deployment_inputs_validated', { build, ...(version ? { version } : {}) });
     return;
   }
+
+  let decision = { kind: 'publish' };
+  if (automatic) {
+    failureEvent = 'deployment_check_failed';
+    decision = await planAutomaticDeployment({ ...deployment, message, client });
+    const { kind, reason, state } = decision;
+    log('deployment_planned', { kind, reason, deploymentId: state?.deploymentId, build, version, revision });
+  }
+  const execution = deploymentExecution(decision);
+  if (phase !== 'apply') await writeGithubOutputs({ operation: decision.kind, execution });
+  if (execution === 'none') {
+    const target = decision.reason === 'console_split_traffic' ? 'companion console' : 'Worker';
+    const summary = decision.kind === 'deferred'
+      ? `Automatic deployment skipped because the ${target} is splitting traffic across versions. ` +
+        'Finish the rollout before the next push, or deploy manually to replace it.\n'
+      : `WindShare ${version} (${mode}) is already deployed. No changes.\n`;
+    if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, summary);
+    return;
+  }
+  if (validate) return;
+  if (phase === 'api-only' && execution === 'wrangler') {
+    // Keep npm ci outside the step holding deployment secrets. The regular
+    // apply will recheck ownership and traffic after installation.
+    log('deployment_requires_wrangler', { kind: decision.kind, reason: decision.reason });
+    return;
+  }
+  failureEvent = 'deployment_failed';
 
   if (mode === FRONTEND_DEPLOYMENT) {
     reporter.log('deployment_started', { workerName: inputs.workerName, build, revision, ...(version ? { version } : {}) });
@@ -136,9 +177,9 @@ async function main() {
     config.vars = { BUNDLED_DIRECTORY_REVISION: JSON.stringify(bundledDirectory) };
     await deployFrontend({
       inputs,
-      cloudflare: cloudflareClient({ ...inputs, apiToken: process.env.CLOUDFLARE_API_TOKEN }),
+      cloudflare: client(inputs.workerName),
       log: reporter.log,
-      deploy: plan => publish(plan, config),
+      deploy: plan => publish(plan, config, { message }),
     });
     if (githubActions && process.env.GITHUB_STEP_SUMMARY) {
       await appendFile(process.env.GITHUB_STEP_SUMMARY, frontendDeploymentSummary({ mode, version, build }), 'utf8');
@@ -146,12 +187,11 @@ async function main() {
     return;
   }
 
-  const host = readValidatedHostConfig(hostDirectory);
-  const log = reporter.log;
-  const client = workerName => cloudflareClient({ accountId: inputs.accountId, workerName, apiToken: process.env.CLOUDFLARE_API_TOKEN });
-  log('deployment_started', { workerName: inputs.workerName, build, revision, ...(version ? { version } : {}) });
-  const result = await deployRelay({
-    inputs, cloudflare: client(inputs.workerName), consoleCloudflare: client(inputs.workerName + '-console'), log,
+  const host = execution === 'wrangler' ? readValidatedHostConfig(hostDirectory) : null;
+  log('deployment_started', { kind: decision.kind, build, revision, version, endpoint: decision.state?.endpoint,
+    consoleEndpoint: decision.state?.consoleEndpoint });
+  const { result, warning } = await applyRelayPlan(decision, {
+    inputs, turnEnabled, cloudflare: client(inputs.workerName), consoleCloudflare: client(inputs.workerName + '-console'), log,
     deploy: async plan => {
       if (mode === FULL_DEPLOYMENT && !prebuilt) {
         command('pnpm build', [], {
@@ -163,13 +203,19 @@ async function main() {
       await publish(
         plan,
         relayConfig(host, inputs, mode, plan.state, { prebuilt }),
-        inputs.ownerPassword,
+        { message, ownerPassword: inputs.ownerPassword },
       );
     },
-    deployConsole: plan => publish(plan, consoleConfig(host, inputs, plan.state)),
+    deployConsole: plan => publish(plan, consoleConfig(host, inputs, plan.state), { message }),
   });
-  const warning = await provisionTURN({ client: client(inputs.workerName), workerName: inputs.workerName, deploymentId: result.state.deploymentId, enabled: turnEnabled, log });
   if (warning && process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, warning + '\n\n');
+  if (!result) {
+    if (process.env.GITHUB_STEP_SUMMARY) {
+      const action = decision.kind === 'repair-console' ? 'Console repaired.' : 'Checked managed TURN.';
+      await appendFile(process.env.GITHUB_STEP_SUMMARY, `WindShare ${version} (${mode}) is already deployed. ${action}\n`);
+    }
+    return;
+  }
   const destination = process.env.WINDSHARE_DEPLOYMENT_OUTPUT || (githubActions ? undefined : join(tmpdir(), 'windshare-deployment'));
   const { file, summary } = deploymentReport(result, {
     githubActions,

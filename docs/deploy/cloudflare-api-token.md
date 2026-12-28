@@ -91,9 +91,9 @@ Once saved, `CLOUDFLARE_API_TOKEN` appears under **Repository secrets** (its val
 
 Add the remaining repository secrets listed in the [deployment guide](cloudflare-relay.md#first-deployment). Both the receiver frontend and relay are deployed by default; to deploy only the relay, set the `CLOUDFLARE_DEPLOYMENT_MODE` Actions variable to `relay-only`.
 
-For first-time deployment or upgrading to a published release, open **Actions → Deploy private relay → Run workflow** and click **Run workflow** to deploy the latest prebuilt release (no fork sync needed; you can also enter `vX.Y.Z` in `version` to pin or roll back).
+Open **Actions → Deploy private relay → Run workflow** to deploy the latest prebuilt release without syncing your fork. Enter `vX.Y.Z` in `version` to select a release for this run only.
 
-To build from your fork's `main` branch or enable automatic deployment on push, see [Updates and access management](cloudflare-relay.md#updates-and-access-management).
+To upgrade with **Sync fork** or build from source, see [Updates and access management](cloudflare-relay.md#updates-and-access-management).
 
 ## Troubleshooting
 

@@ -358,6 +358,7 @@ export async function fetchAndExtractReleaseBundle({
     return {
       bundleDir,
       version: manifest.version,
+      versionSelection: normalizedVersion === null ? 'latest' : 'tag',
       revision: manifest.revision,
       sha256: actualSha256,
       lockSha256,
@@ -409,7 +410,9 @@ if (isDirectEntrypoint()) {
     });
     await writeGithubOutputs({
       bundle_dir: fetched.bundleDir,
+      bundle_sha256: fetched.sha256,
       version: fetched.version,
+      version_selection: fetched.versionSelection,
       revision: fetched.revision,
       lock_sha256: fetched.lockSha256,
     });
@@ -417,6 +420,7 @@ if (isDirectEntrypoint()) {
       event: 'cloudflare_release_bundle_ready',
       operationId,
       version: fetched.version,
+      versionSelection: fetched.versionSelection,
       revision: fetched.revision,
       sha256: fetched.sha256,
       lockSha256: fetched.lockSha256,

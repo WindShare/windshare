@@ -34,6 +34,7 @@ export const BUNDLE_RUNTIME_SCRIPTS = Object.freeze([
   'deployment.mjs',
   'frontend.mjs',
   'preflight.mjs',
+  'publication.mjs',
   'reporting.mjs',
   'routing.mjs',
   'run.mjs',

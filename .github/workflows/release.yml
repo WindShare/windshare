@@ -45,6 +45,11 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
           persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Install workflow test dependencies
+        run: npm --prefix scripts/ci/workflows ci --ignore-scripts --no-audit
       - name: Verify release-control contracts
         run: |
           bash scripts/ci/release-ref.tests.sh

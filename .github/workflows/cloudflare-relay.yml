@@ -1,14 +1,13 @@
-# Forks use repository Actions settings so credentials and mode switches share one scope.
-# Manual workflow_dispatch deploys a published, verified GitHub Release bundle (latest by default,
-# or an explicit vX.Y.Z tag to pin or roll back). Use Deploy private relay (main source) to build
-# and deploy from the fork's default branch instead.
 name: Deploy private relay
 
 on:
+  # A fork sync can pick up a new release even when no Worker or frontend files changed.
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       version:
-        description: Optional release tag (vX.Y.Z) to pin or roll back; leave empty for latest
+        description: Optional release tag (vX.Y.Z) for this deployment only. Leave empty for latest.
         type: string
         required: false
         default: ''
@@ -16,23 +15,51 @@ on:
 permissions:
   contents: read
 
-# Share the repository-scoped deployment lock with Deploy private relay (main source) so release
-# and main-source uploads stay mutually exclusive through post-deploy verification.
+# A later push or rollback may fail, so give each eligible deployment its turn.
 concurrency:
-  group: cloudflare-relay
-  cancel-in-progress: false
+  group: >-
+    ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+        (github.event_name == 'workflow_dispatch' || (!github.event.deleted && vars.CLOUDFLARE_AUTO_DEPLOY == 'release')) &&
+        'cloudflare-relay' || github.run_id }}
+  queue: max
 
 jobs:
+  # Only this workflow sees every main push, including those outside the source path filters.
+  invalid-auto-deploy:
+    name: Invalid automatic deployment setting
+    if: >-
+      github.event_name == 'push' &&
+      !github.event.deleted &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      vars.CLOUDFLARE_AUTO_DEPLOY != '' &&
+      vars.CLOUDFLARE_AUTO_DEPLOY != 'release' &&
+      vars.CLOUDFLARE_AUTO_DEPLOY != 'source'
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Report invalid configuration
+        run: |
+          echo '::error title=Invalid CLOUDFLARE_AUTO_DEPLOY::Set the Actions variable CLOUDFLARE_AUTO_DEPLOY to "release" or "source", or remove it for manual deployments only.'
+          exit 1
+
   deploy-release:
     name: Deploy published release bundle
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event_name == 'push' &&
+        !github.event.deleted &&
+        vars.CLOUDFLARE_AUTO_DEPLOY == 'release' &&
+        github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
       CLOUDFLARE_TURN_ENABLED: ${{ vars.CLOUDFLARE_TURN_ENABLED }}
       CLOUDFLARE_DEPLOYMENT_MODE: ${{ vars.CLOUDFLARE_DEPLOYMENT_MODE || 'full' }}
     steps:
-      # Fail loudly instead of silently skipping via job-level `if`, so manual dispatch
-      # from a tag or side branch stops with an actionable error before checkout or fetch.
+      # Manual dispatch from a tag or side branch must fail visibly before checkout.
       - name: Verify default-branch workflow authority
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -45,7 +72,7 @@ jobs:
           fi
           expected_ref="refs/heads/$DEFAULT_BRANCH"
           if [[ "$WORKFLOW_REF" != "$expected_ref" ]]; then
-            echo "Deploy private relay must run from $expected_ref (got ${WORKFLOW_REF:-<empty>}). To pin or roll back a release, run from $DEFAULT_BRANCH and set the version input." >&2
+            echo "Deploy private relay must run from $expected_ref (got ${WORKFLOW_REF:-<empty>}). To deploy a specific release, run from $DEFAULT_BRANCH and set the version input." >&2
             exit 1
           fi
       - uses: actions/checkout@v7
@@ -63,9 +90,11 @@ jobs:
         run: >-
           node scripts/deploy/cloudflare/release/fetch.mjs fetch
           --out "$RUNNER_TEMP/cloudflare-bundle"
-      - name: Validate deployment inputs
-        env:
+      - id: validate
+        name: Validate deployment inputs and check the active release
+        env: &release-deployment
           BUNDLE_DIR: ${{ steps.fetch.outputs.bundle_dir }}
+          WINDSHARE_BUNDLE_SHA256: ${{ steps.fetch.outputs.bundle_sha256 }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_WORKER_NAME: ${{ secrets.CLOUDFLARE_WORKER_NAME }}
@@ -76,7 +105,17 @@ jobs:
           WINDSHARE_OWNER_PASSWORD: ${{ secrets.WINDSHARE_OWNER_PASSWORD }}
           CLOUDFLARE_CONSOLE_DOMAIN: ${{ secrets.CLOUDFLARE_CONSOLE_DOMAIN }}
         run: node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs" --validate
+      # Only the bundle knows which operations it can finish via the API. A new
+      # live check can still request Wrangler before making any changes.
+      - id: api
+        name: Recheck and apply API-only changes
+        if: steps.validate.outputs.execution == 'api-only'
+        env: *release-deployment
+        run: node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs" --api-only
+      # Older releases and manual runs omit execution and always need Wrangler.
       - id: wrangler-npm-cache
+        if: &needs-wrangler >-
+          (steps.api.outputs.execution || steps.validate.outputs.execution || 'wrangler') == 'wrangler'
         name: Restore Wrangler npm cache
         uses: actions/cache/restore@v6
         with:
@@ -85,25 +124,27 @@ jobs:
           restore-keys: |
             cloudflare-release-npm-${{ runner.os }}-
       - name: Install pinned Wrangler from release bundle
+        if: *needs-wrangler
         env:
           BUNDLE_DIR: ${{ steps.fetch.outputs.bundle_dir }}
         run: npm --prefix "$BUNDLE_DIR/relay-rust/crates/relay-cloudflare" ci
       - name: Save Wrangler npm cache
-        if: steps.wrangler-npm-cache.outputs.cache-hit != 'true'
+        if: steps.wrangler-npm-cache.outcome == 'success' && steps.wrangler-npm-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: ~/.npm
           key: ${{ steps.wrangler-npm-cache.outputs.cache-primary-key }}
-      - name: Deploy verified release bundle
-        env:
-          BUNDLE_DIR: ${{ steps.fetch.outputs.bundle_dir }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_WORKER_NAME: ${{ secrets.CLOUDFLARE_WORKER_NAME }}
-          CLOUDFLARE_RELAY_DOMAIN: ${{ secrets.CLOUDFLARE_RELAY_DOMAIN }}
-          CLOUDFLARE_FRONTEND_DOMAIN: ${{ secrets.CLOUDFLARE_FRONTEND_DOMAIN }}
-          CLOUDFLARE_FRONTEND_SAAS_HOST: ${{ secrets.CLOUDFLARE_FRONTEND_SAAS_HOST }}
-          CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
-          WINDSHARE_OWNER_PASSWORD: ${{ secrets.WINDSHARE_OWNER_PASSWORD }}
-          CLOUDFLARE_CONSOLE_DOMAIN: ${{ secrets.CLOUDFLARE_CONSOLE_DOMAIN }}
+      - id: apply
+        name: Apply verified release with Wrangler available
+        if: *needs-wrangler
+        env: *release-deployment
         run: node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs"
+      # The selected release may predate automatic updates and cannot explain the fork's policy.
+      - name: Explain automatic updates after a version selection
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          steps.apply.outcome == 'success' &&
+          steps.fetch.outputs.version_selection == 'tag' &&
+          (vars.CLOUDFLARE_AUTO_DEPLOY == 'release' || vars.CLOUDFLARE_AUTO_DEPLOY == 'source')
+        run: |
+          echo '**Automatic updates remain enabled.** The next eligible push may replace this version. To stay on it, unset `CLOUDFLARE_AUTO_DEPLOY`.' >> "$GITHUB_STEP_SUMMARY"

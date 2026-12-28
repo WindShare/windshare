@@ -234,11 +234,13 @@ awk '
 assert_contains "$ci" 'workflow_dispatch:'
 cloudflare_relay=.github/workflows/cloudflare-relay.yml
 cloudflare_relay_main=.github/workflows/cloudflare-relay-main.yml
+
+node --test scripts/ci/workflows/cloudflare-relay.test.mjs
+
 assert_contains "$cloudflare_relay" 'name: Deploy private relay'
 assert_contains "$cloudflare_relay_main" 'name: Deploy private relay (main source)'
 for cf_deploy_workflow in "$cloudflare_relay" "$cloudflare_relay_main"; do
-  assert_contains "$cf_deploy_workflow" 'group: cloudflare-relay'
-  assert_contains "$cf_deploy_workflow" 'cancel-in-progress: false'
+  assert_not_contains "$cf_deploy_workflow" 'actions: read'
   assert_not_contains "$cf_deploy_workflow" 'inputs.source'
   assert_contains "$cf_deploy_workflow" 'DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}'
   assert_contains "$cf_deploy_workflow" 'WORKFLOW_REF: ${{ github.ref }}'
@@ -249,14 +251,6 @@ for cf_deploy_workflow in "$cloudflare_relay" "$cloudflare_relay_main"; do
   ' "$cf_deploy_workflow" ||
     fail "$cf_deploy_workflow must verify default-branch workflow authority before the first checkout"
 done
-awk '
-  /^  deploy-release:$/ { in_job = 1; next }
-  in_job && /^    steps:$/ { in_job = 0 }
-  in_job && /^    if:/ { found_if = 1 }
-  END { exit found_if }
-' "$cloudflare_relay" ||
-  fail "$cloudflare_relay deploy-release job must not silently skip via job-level if"
-assert_contains "$cloudflare_relay" 'workflow_dispatch:'
 [ "$(grep -Fc 'INPUT_VERSION: ${{ inputs.version }}' "$cloudflare_relay")" -eq 1 ] ||
   fail "$cloudflare_relay must pass INPUT_VERSION only to fetch"
 assert_contains "$cloudflare_relay" 'node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs" --validate'
@@ -264,12 +258,7 @@ assert_not_contains "$cloudflare_relay" 'node scripts/deploy/cloudflare/run.mjs 
 assert_precedes "$cloudflare_relay" \
   'scripts/deploy/cloudflare/release/fetch.mjs fetch' \
   'node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs" --validate'
-assert_precedes "$cloudflare_relay" \
-  'node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs" --validate' \
-  'npm --prefix "$BUNDLE_DIR/relay-rust/crates/relay-cloudflare" ci'
 assert_contains "$cloudflare_relay_main" 'node scripts/deploy/cloudflare/run.mjs --validate'
-assert_not_contains "$cloudflare_relay" 'push:'
-assert_not_contains "$cloudflare_relay" 'CLOUDFLARE_AUTO_DEPLOY_MAIN'
 assert_not_contains "$cloudflare_relay" 'preflight-main'
 assert_not_contains "$cloudflare_relay" 'deploy-main'
 awk '
@@ -281,29 +270,10 @@ awk '
   fail "$cloudflare_relay fetch step must exist and must not receive repository secrets"
 assert_not_contains "$cloudflare_relay" 'attestations: read'
 assert_contains "$cloudflare_relay" 'steps.fetch.outputs.lock_sha256'
+assert_contains "$cloudflare_relay" 'WINDSHARE_BUNDLE_SHA256: ${{ steps.fetch.outputs.bundle_sha256 }}'
 assert_contains "$cloudflare_relay" 'npm --prefix "$BUNDLE_DIR/relay-rust/crates/relay-cloudflare" ci'
 assert_contains "$cloudflare_relay" 'node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs"'
 
-assert_contains "$cloudflare_relay_main" 'workflow_dispatch:'
-assert_contains "$cloudflare_relay_main" 'push:'
-assert_contains "$cloudflare_relay_main" '.github/workflows/cloudflare-relay-main.yml'
-assert_contains "$cloudflare_relay_main" "'!scripts/deploy/cloudflare/release/**'"
-assert_contains "$cloudflare_relay_main" "'!scripts/deploy/cloudflare/smoke.mjs'"
-assert_contains "$cloudflare_relay_main" 'CLOUDFLARE_AUTO_DEPLOY_MAIN'
-awk '
-  /^  preflight-main:$/ { in_job = 1; next }
-  in_job && /^    if:/ { in_if = 1; next }
-  in_if && /^    [a-z]/ { in_if = 0; in_job = 0 }
-  in_if { expr = expr " " $0 }
-  END {
-    gsub(/[[:space:]]+/, " ", expr)
-    sub(/^ /, "", expr)
-    sub(/ $/, "", expr)
-    expected = "github.event_name == '\''workflow_dispatch'\'' || ( github.event_name == '\''push'\'' && vars.CLOUDFLARE_AUTO_DEPLOY_MAIN == '\''true'\'' && github.ref == format('\''refs/heads/{0}'\'', github.event.repository.default_branch) )"
-    exit !(expr == expected)
-  }
-' "$cloudflare_relay_main" ||
-  fail "$cloudflare_relay_main preflight-main must allow manual dispatch to fail loudly while skipping unconfigured or non-default pushes"
 assert_contains "$cloudflare_relay_main" 'needs: preflight-main'
 assert_contains "$cloudflare_relay_main" 'needs: [preflight-main, verify]'
 assert_contains "$cloudflare_relay_main" 'caller_managed: true'
