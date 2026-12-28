@@ -465,28 +465,8 @@ func TestReceiverAttemptAuthenticatedLaneWinsInternalAdmissionTimeout(t *testing
 
 type parentCancelOnRetireOperation struct {
 	*exactReceiverTestOperation
-	retireEntered          chan struct{}
-	releaseRetire          chan struct{}
-	receiveContextCanceled atomic.Bool
-}
-
-func (operation *parentCancelOnRetireOperation) Receive(ctx context.Context) ReceiverSignalingReceiveResult {
-	operation.receiveOnce.Do(func() { close(operation.receiveEntered) })
-	select {
-	case <-ctx.Done():
-		operation.receiveContextCanceled.Store(true)
-		termination := operation.finishTerminationWithDecision(
-			receiverOperationDecision(ReceiverTerminalLocal, ReceiverProvenanceLocalContextEnded),
-			ctx.Err(),
-		)
-		operation.markReceiveReturned()
-		return receiverTestTerminalResult(termination)
-	case <-operation.terminateWake:
-		operation.markReceiveReturned()
-		return receiverTestTerminalResult(operation.terminationResult())
-	case control := <-operation.controls:
-		return NewReceiverSignalingControlResult(control)
-	}
+	retireEntered chan struct{}
+	releaseRetire chan struct{}
 }
 
 func (operation *parentCancelOnRetireOperation) RetireAdmitted() ReceiverSignalingTermination {
@@ -502,21 +482,33 @@ func TestReceiverAttemptParentCancelAfterAdmittedRetirementStillRetiresAdmitted(
 
 		retireEntered := make(chan struct{})
 		releaseRetire := make(chan struct{})
+		var receiveContextCanceled atomic.Bool
 		var operation *parentCancelOnRetireOperation
 		harness := newReceiverHarnessWithContext(t, parent, func(config *ReceiverFactoryConfig, signaling *receiverTestSignaling) {
 			config.PhaseTimers = newRecordingReceiverPhaseTimerSource()
+			exact := newExactReceiverTestOperation(
+				signaling.operation.(*receiverTestOperation),
+				false,
+			)
+			exact.onContextCanceled = func() {
+				receiveContextCanceled.Store(true)
+			}
 			operation = &parentCancelOnRetireOperation{
-				exactReceiverTestOperation: newExactReceiverTestOperation(
-					signaling.operation.(*receiverTestOperation),
-					false,
-				),
-				retireEntered: retireEntered,
-				releaseRetire: releaseRetire,
+				exactReceiverTestOperation: exact,
+				retireEntered:              retireEntered,
+				releaseRetire:              releaseRetire,
 			}
 			signaling.operation = operation
 		})
 		receiveTest(t, operation.receiveEntered)
 		harness.answer(t)
+		// Park until the receive worker re-enters Receive after delivering the
+		// answer so parent cancellation actually tests an active Receive during
+		// admitted retirement instead of racing between Receive calls.
+		synctest.Wait()
+		if !operation.isReceiving() {
+			t.Fatal("receive worker did not re-enter Receive after delivering answer")
+		}
 
 		harness.channel.open()
 		receiveTest(t, harness.lanes.requested)
@@ -528,12 +520,15 @@ func TestReceiverAttemptParentCancelAfterAdmittedRetirementStillRetiresAdmitted(
 		// entered, canceling parent must not wake Receive into LocalContextEnded
 		// before RetireAdmitted seals LocalAdmitted.
 		<-retireEntered
+		if !operation.isReceiving() {
+			t.Fatal("Receive was not in flight when RetireAdmitted entered")
+		}
 		cancelParent()
 		synctest.Wait()
 		close(releaseRetire)
 
 		<-harness.attempt.Done()
-		if operation.receiveContextCanceled.Load() {
+		if receiveContextCanceled.Load() {
 			t.Fatal("parent cancellation woke Receive while admitted retirement was in progress")
 		}
 		outcome := harness.attempt.Outcome()

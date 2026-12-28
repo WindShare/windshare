@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	pion "github.com/pion/webrtc/v4"
 	"github.com/windshare/windshare/core/session/protocolsession"
@@ -23,17 +24,27 @@ type exactReceiverTestOperation struct {
 	remoteTerminal    chan struct{}
 	releaseRemote     chan struct{}
 	terminateWake     chan struct{}
-	receiveReturned   chan struct{}
 	gateRemote        bool
 	remoteDecision    receiverAttemptDecision
 	terminateDecision receiverAttemptDecision
+	onContextCanceled func()
 	receiveOnce       sync.Once
-	receiveReturnOnce sync.Once
 	remoteOnce        sync.Once
 	releaseOnce       sync.Once
 	terminateOnce     sync.Once
 	terminateCalls    atomic.Int32
 	terminateCause    error
+
+	// Track per-call Receive liveness separately from receiveEntered (which only
+	// signals initial worker startup) so Terminate/RetireAdmitted mirror
+	// production PeerOperation: join an in-flight Receive without deadlocking
+	// when a control Receive already returned and the bound wrapper blocks new
+	// Receive calls behind terminationRequested.
+	receiveMu     sync.Mutex
+	receiving     bool
+	terminated    bool
+	receiveJoined chan struct{}
+	joinedClosed  bool
 }
 
 type receiverTeardownGates struct {
@@ -201,7 +212,7 @@ func newExactReceiverTestOperation(
 		remoteTerminal:        make(chan struct{}),
 		releaseRemote:         make(chan struct{}),
 		terminateWake:         make(chan struct{}),
-		receiveReturned:       make(chan struct{}),
+		receiveJoined:         make(chan struct{}),
 		gateRemote:            gateRemote,
 		remoteDecision: receiverOperationDecision(
 			ReceiverTerminalRemote,
@@ -218,18 +229,53 @@ func (operation *exactReceiverTestOperation) OperationID() protocolsession.Opera
 	return operation.receiverTestOperation.OperationID()
 }
 
-func (operation *exactReceiverTestOperation) Receive(ctx context.Context) ReceiverSignalingReceiveResult {
+func (operation *exactReceiverTestOperation) beginReceive() bool {
+	operation.receiveMu.Lock()
+	defer operation.receiveMu.Unlock()
 	operation.receiveOnce.Do(func() { close(operation.receiveEntered) })
+	if operation.terminated {
+		return false
+	}
+	operation.receiving = true
+	return true
+}
+
+func (operation *exactReceiverTestOperation) endReceive() {
+	operation.receiveMu.Lock()
+	operation.receiving = false
+	operation.closeReceiveJoinedLocked()
+	operation.receiveMu.Unlock()
+}
+
+func (operation *exactReceiverTestOperation) closeReceiveJoinedLocked() {
+	if !operation.joinedClosed && operation.terminated && !operation.receiving {
+		operation.joinedClosed = true
+		close(operation.receiveJoined)
+	}
+}
+
+func (operation *exactReceiverTestOperation) isReceiving() bool {
+	operation.receiveMu.Lock()
+	defer operation.receiveMu.Unlock()
+	return operation.receiving
+}
+
+func (operation *exactReceiverTestOperation) Receive(ctx context.Context) ReceiverSignalingReceiveResult {
+	if !operation.beginReceive() {
+		return receiverTestTerminalResult(operation.terminationResult())
+	}
+	defer operation.endReceive()
 	select {
 	case <-ctx.Done():
-		termination := operation.finishTermination(
-			ReceiverTerminalLocal,
+		if operation.onContextCanceled != nil {
+			operation.onContextCanceled()
+		}
+		termination := operation.finishTerminationWithDecision(
+			receiverOperationDecision(ReceiverTerminalLocal, ReceiverProvenanceLocalContextEnded),
 			ctx.Err(),
 		)
-		operation.markReceiveReturned()
 		return receiverTestTerminalResult(termination)
 	case <-operation.terminateWake:
-		operation.markReceiveReturned()
 		return receiverTestTerminalResult(operation.terminationResult())
 	case err := <-operation.remoteError:
 		operation.finishTerminationWithDecision(operation.remoteDecision, err)
@@ -237,7 +283,6 @@ func (operation *exactReceiverTestOperation) Receive(ctx context.Context) Receiv
 		if operation.gateRemote {
 			<-operation.releaseRemote
 		}
-		operation.markReceiveReturned()
 		return receiverTestTerminalResult(operation.terminationResult())
 	case control := <-operation.controls:
 		return NewReceiverSignalingControlResult(control)
@@ -245,46 +290,34 @@ func (operation *exactReceiverTestOperation) Receive(ctx context.Context) Receiv
 }
 
 func (operation *exactReceiverTestOperation) RetireAdmitted() ReceiverSignalingTermination {
-	operation.terminateCalls.Add(1)
-	operation.terminateOnce.Do(func() {
-		operation.finishTerminationWithDecision(
-			receiverAdmittedDecision(),
-			operation.terminateCause,
-		)
-		close(operation.terminateWake)
-	})
-	select {
-	case <-operation.receiveEntered:
-		<-operation.receiveReturned
-	default:
-	}
-	return operation.terminationResult()
+	return operation.finishAndJoinTermination(receiverAdmittedDecision())
 }
 
 func (operation *exactReceiverTestOperation) Terminate(
 	context.Context,
 ) ReceiverSignalingTermination {
+	return operation.finishAndJoinTermination(operation.terminateDecision)
+}
+
+func (operation *exactReceiverTestOperation) finishAndJoinTermination(
+	decision receiverAttemptDecision,
+) ReceiverSignalingTermination {
 	operation.terminateCalls.Add(1)
 	operation.terminateOnce.Do(func() {
 		operation.finishTerminationWithDecision(
-			operation.terminateDecision,
+			decision,
 			operation.terminateCause,
 		)
 		close(operation.terminateWake)
 	})
-	// Termination joins an active Receive, but an early Close may win before the
-	// worker enters Receive. The bound operation prevents a new Receive after
-	// that decision, so waiting in the latter case would deadlock the test double.
-	select {
-	case <-operation.receiveEntered:
-		<-operation.receiveReturned
-	default:
-	}
+	// Join only an in-flight Receive. Waiting on a channel rather than sync.Cond
+	// keeps the join durably blocking inside synctest bubbles.
+	operation.receiveMu.Lock()
+	operation.terminated = true
+	operation.closeReceiveJoinedLocked()
+	operation.receiveMu.Unlock()
+	<-operation.receiveJoined
 	return operation.terminationResult()
-}
-
-func (operation *exactReceiverTestOperation) markReceiveReturned() {
-	operation.receiveReturnOnce.Do(func() { close(operation.receiveReturned) })
 }
 
 func (operation *exactReceiverTestOperation) releaseRemoteError() {
@@ -604,5 +637,81 @@ func TestReceiverWorkflowCompletionRetainsCompetingLocalCancelCause(t *testing.T
 	if !errors.Is(classified.retained, ErrEventCapacity) ||
 		errors.Is(classified.retained, context.Canceled) {
 		t.Fatalf("workflow completion residual=%+v", classified)
+	}
+}
+
+func TestExactReceiverTestOperationTerminationAfterControlReturnWithoutActiveReceive(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		end            func(*receiverBoundSignalingOperation) ReceiverSignalingTermination
+		wantProvenance ReceiverTerminalProvenance
+	}{
+		{
+			name: "RetireAdmitted",
+			end: func(bound *receiverBoundSignalingOperation) ReceiverSignalingTermination {
+				return bound.retireAdmittedExact()
+			},
+			wantProvenance: ReceiverProvenanceLocalAdmitted,
+		},
+		{
+			name: "Terminate",
+			end: func(bound *receiverBoundSignalingOperation) ReceiverSignalingTermination {
+				return bound.terminateExact()
+			},
+			wantProvenance: ReceiverProvenanceLocalExplicitStop,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				binding := newReceiverSignalingOperationBinding()
+				base := newReceiverTestOperation()
+				base.bindReceiverSignalingOperation(binding)
+				exact := newExactReceiverTestOperation(base, false)
+				bound := newReceiverBoundSignalingOperation(exact, base.OperationID(), binding)
+
+				firstResult := make(chan ReceiverSignalingReceiveResult, 1)
+				releaseSecondReceive := make(chan struct{})
+				secondResult := make(chan ReceiverSignalingReceiveResult, 1)
+				go func() {
+					firstResult <- bound.receive(t.Context())
+					<-releaseSecondReceive
+					secondResult <- bound.receive(t.Context())
+				}()
+
+				<-exact.receiveEntered
+				exact.controls <- receiverTestControl{
+					kind: protocolsession.MessagePeerAnswer,
+					body: []byte("answer"),
+				}
+				controlResult := <-firstResult
+				if control, ok := controlResult.Control(); !ok || control.Kind() != protocolsession.MessagePeerAnswer {
+					t.Fatalf("first receive = %+v, want MessagePeerAnswer control", controlResult)
+				}
+				synctest.Wait()
+				if exact.isReceiving() {
+					t.Fatal("exactReceiverTestOperation still marked receiving after control return")
+				}
+
+				// End the bound operation before the receive worker starts its next
+				// Receive so bound.receive takes the terminationRequested fast path.
+				endDone := make(chan ReceiverSignalingTermination, 1)
+				go func() { endDone <- tc.end(bound) }()
+				synctest.Wait()
+				close(releaseSecondReceive)
+
+				ended := <-endDone
+				if !ended.ownedBy(binding) || ended.decision.transitionProvenance != tc.wantProvenance {
+					t.Fatalf("%s termination = %+v, want owned %v", tc.name, ended, tc.wantProvenance)
+				}
+				second := <-secondResult
+				secondTerm, ok := second.Termination()
+				if !ok || !secondTerm.ownedBy(binding) || secondTerm.decision.transitionProvenance != tc.wantProvenance {
+					t.Fatalf("second receive after %s = %+v, want owned %v", tc.name, second, tc.wantProvenance)
+				}
+				if calls := exact.terminateCalls.Load(); calls != 1 {
+					t.Fatalf("%s calls = %d, want 1", tc.name, calls)
+				}
+			})
+		})
 	}
 }
