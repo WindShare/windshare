@@ -1,7 +1,7 @@
 import { linkAbortSignals } from '../../contracts/cancellation'
 import type { PeerRecoveryClock } from './contract'
 import { defaultICEEndpointPool } from '../ice-policy/defaults'
-import { selectAttemptProfile, ICEEndpointPool, type ICEEndpointSource, type AttemptICEProfile } from '../ice-policy/endpoints'
+import { selectAttemptProfile, type ICEEndpointSource, type AttemptICEProfile } from '../ice-policy/endpoints'
 import { ICEFactStore } from '../ice-policy/facts'
 import type { PeerProviderFact } from './provider-facts'
 import { PeerNetworkGeneration } from './network-generation'
@@ -13,10 +13,7 @@ export class PeerProfilePlanner {
   readonly #source: ICEEndpointSource
   readonly #network: PeerNetworkGeneration
   #wave = 0
-  #usedEndpointIDs: string[] = []
-  #usedFailureDomains: string[] = []
-  #selected: AttemptICEProfile | undefined
-  #rotationConsidered = false
+  #selection: { stage: 'primary' | 'settled'; profile: AttemptICEProfile } | undefined
   readonly #facts: ICEFactStore
 
   constructor(source: ICEEndpointSource = defaultICEEndpointPool(), network = new PeerNetworkGeneration()) {
@@ -58,43 +55,34 @@ export class PeerProfilePlanner {
     this.#facts.setGeneration(networkGenerationID)
     if (this.#wave !== wave) {
       this.#wave = wave
-      this.#usedEndpointIDs = []
-      this.#usedFailureDomains = []
-      this.#selected = undefined
-      this.#rotationConsidered = false
+      this.#selection = undefined
     }
     const pool = 'current' in this.#source ? this.#source.current() : this.#source
-    if (this.#selected !== undefined && this.#rotationConsidered) {
-      return this.#reuse(pool, networkGenerationID, wave, sequence, nowMs)
+    // The browser exposes no reliable pre-gathering family inventory.
+    const request = { networkGenerationID, waveID: String(wave), sequence, nowMs, ipv4: true, ipv6: true }
+    const facts = this.#facts.snapshot()
+    if (!this.#selection) {
+      const profile = selectAttemptProfile(pool, { ...request, usedURLs: [] }, facts)
+      this.#selection = { stage: 'primary', profile }
+      return profile
     }
-    this.#rotationConsidered = this.#selected !== undefined
-    const profile = selectAttemptProfile(pool, {
-      networkGenerationID, waveID: String(wave),
-      sequence, nowMs, usedEndpointIDs: this.#usedEndpointIDs,
-      usedFailureDomains: this.#usedFailureDomains, ipv4: true, ipv6: true,
-    }, this.#facts.snapshot())
-    this.#usedEndpointIDs.push(...profile.endpointIDs)
-    this.#usedFailureDomains.push(...profile.failureDomains)
-    if (this.#selected === undefined || profile.endpointIDs.length > 0) this.#selected = profile
-    return this.#reuse(pool, networkGenerationID, wave, sequence, nowMs)
-  }
-
-  #reuse(source: ICEEndpointPool, networkGenerationID: string, wave: number, sequence: number, nowMs: number): AttemptICEProfile {
-    // Footprint limits govern discovery of alternatives, never permission to reuse
-    // the chosen profile. Only attributable failures can cool an endpoint down.
-    const pool = new ICEEndpointPool(source.endpoints.filter((endpoint) =>
-      this.#selected!.endpointIDs.includes(endpoint.id)))
-    return selectAttemptProfile(pool, { networkGenerationID,
-      waveID: String(wave), sequence, nowMs, usedEndpointIDs: [], ipv4: true, ipv6: true },
-    this.#facts.snapshot())
+    const { stage, profile } = this.#selection
+    if (stage === 'primary') {
+      const backup = selectAttemptProfile(pool, {
+        ...request, usedURLs: profile.urls, usedFailureDomains: profile.failureDomains,
+      }, facts)
+      this.#selection = { stage: 'settled', profile: backup.urls.length ? backup : profile }
+      if (backup.urls.length) return backup
+    }
+    // A retry can reuse the chosen targets, but cannot expand the wave's footprint
+    // if the directory changed or an ID was reassigned in the meantime.
+    return selectAttemptProfile(pool, { ...request, reuseURLs: profile.urls }, facts)
   }
 
   observe(profile: AttemptICEProfile, fact: PeerProviderFact, nowMs: number): void {
     if (fact.kind === 'ice-error') {
       this.#facts.setGeneration(this.#network.id)
-      const index = profile.urls.indexOf(fact.endpoint)
-      const endpointID = profile.endpointIDs[index]
-      if (endpointID !== undefined) this.#facts.recordEndpointFailure(profile, endpointID, nowMs)
+      this.#facts.recordEndpointFailure(profile, fact.endpoint, nowMs)
     } else if (fact.kind === 'candidate' && fact.candidateType === 'srflx' && fact.disposition === 'accepted') {
       this.#facts.setGeneration(this.#network.id)
       this.#facts.recordProfile(profile, true, nowMs)

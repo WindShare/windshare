@@ -15,10 +15,10 @@ export class ICEFactStore {
   this.endpoints.clear()
   this.profiles.clear()
  }
- recordEndpointFailure(profile: AttemptICEProfile, endpointID: string, nowMs: number): boolean {
-  if (profile.networkGenerationID !== this.generation || !profile.endpointIDs.includes(endpointID)) return false
-  if (!this.endpoints.has(endpointID) && this.endpoints.size >= MAXIMUM_CATALOG_ENDPOINTS) return false
-  this.endpoints.set(endpointID, { endpointID, failedUntilMs: nowMs + ENDPOINT_FAILURE_COOLDOWN_MS })
+ recordEndpointFailure(profile: AttemptICEProfile, url: string, nowMs: number): boolean {
+  if (profile.networkGenerationID !== this.generation || !profile.urls.includes(url)) return false
+  if (!this.endpoints.has(url) && this.endpoints.size >= MAXIMUM_CATALOG_ENDPOINTS) return false
+  this.endpoints.set(url, { url, failedUntilMs: nowMs + ENDPOINT_FAILURE_COOLDOWN_MS })
   return true
  }
  recordProfile(profile: AttemptICEProfile, serverReflexiveProduced: boolean, nowMs: number): void {
@@ -27,10 +27,10 @@ export class ICEFactStore {
    const oldest = this.profiles.keys().next().value
    if (oldest !== undefined) this.profiles.delete(oldest)
   }
-  this.profiles.set(profile.id, { profileID: profile.id, serverReflexiveProduced, endpointIDs: [...profile.endpointIDs], observedAtMs: nowMs })
+  this.profiles.set(profile.id, { profileID: profile.id, serverReflexiveProduced, urls: [...profile.urls], observedAtMs: nowMs })
  }
  snapshot(): GenerationFacts {
   return { networkGenerationID: this.generation, endpoints: [...this.endpoints.values()].map(fact => ({ ...fact })),
-   profiles: [...this.profiles.values()].map(fact => ({ ...fact, endpointIDs: [...fact.endpointIDs] })) }
+   profiles: [...this.profiles.values()].map(fact => ({ ...fact, urls: [...fact.urls] })) }
  }
 }

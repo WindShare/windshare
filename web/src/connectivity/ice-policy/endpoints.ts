@@ -1,4 +1,4 @@
-import { canonicalSTUN } from '../../network/contracts/stun-endpoint'
+import { STUNTarget } from '../../network/contracts/stun-endpoint'
 
 export const ENDPOINTS_PER_PROFILE = 2
 export const ENDPOINTS_PER_WAVE = 4
@@ -6,15 +6,13 @@ export const MAXIMUM_CATALOG_ENDPOINTS = 512
 export const ENDPOINT_FAILURE_COOLDOWN_MS = 30_000
 export const PROFILE_SUCCESS_AGE_MS = 15 * 60 * 1000
 
-const IPV4_LITERAL = /^\d+\.\d+\.\d+\.\d+$/
-
 export interface ICEEndpoint {
  readonly id: string
  readonly url: string
  readonly region: string
  readonly failureDomain: string
  readonly provider: string
- readonly family: 'ipv4' | 'ipv6' | 'any'
+ readonly family: STUNTarget['family']
  readonly trust: 'reviewed' | 'local' | 'unreviewed'
  readonly priority: number
  readonly enabled: boolean
@@ -26,70 +24,84 @@ export type ICEEndpointSource = ICEEndpointPool | {
  readonly current: () => ICEEndpointPool
 }
 
-export interface NormalizedICETarget {
- readonly url: string
- readonly family: ICEEndpoint['family']
+export type CatalogEndpoint = Omit<ICEEndpoint, 'url' | 'family'> & { readonly target: STUNTarget }
+
+function normalizeEndpoint(entry: ICEEndpoint | CatalogEndpoint): ICEEndpoint {
+ if ('target' in entry) {
+  const { target, ...metadata } = entry
+  if (!(target instanceof STUNTarget)) throw new TypeError('Invalid ICE catalog target')
+  return Object.freeze({ ...metadata, url: target.url, family: target.family })
+ }
+ const target = new STUNTarget(entry.url)
+ const family = entry.family === 'any' ? target.family : entry.family
+ if (!['ipv4', 'ipv6', 'any'].includes(family) || (target.family !== 'any' && target.family !== family)) {
+  throw new TypeError('Invalid ICE endpoint address family')
+ }
+ return Object.freeze({ ...entry, url: target.url, family })
 }
 
-// Canonicalizes a STUN URL and restricts IP literals to their matching family.
-export function normalizeICEEndpointTarget(
- rawURL: string,
- family: ICEEndpoint['family'],
-): NormalizedICETarget | undefined {
- if (family !== 'ipv4' && family !== 'ipv6' && family !== 'any') return undefined
- let url: string
- try {
-  url = canonicalSTUN(rawURL)
- } catch {
-  return undefined
+function uniqueTargets(entries: readonly ICEEndpoint[]): readonly ICEEndpoint[] {
+ const byURL = new Map<string, ICEEndpoint>()
+ for (const entry of entries) {
+  const current = byURL.get(entry.url)
+  if (!current || preferredSource(entry, current)) byURL.set(entry.url, entry)
  }
- const authority = url.slice('stun:'.length)
- const host = authority.slice(0, authority.lastIndexOf(':'))
- if (host.startsWith('[') && host.endsWith(']')) {
-  if (family === 'ipv4') return undefined
-  return { url, family: 'ipv6' }
- }
- if (IPV4_LITERAL.test(host)) {
-  if (family === 'ipv6') return undefined
-  return { url, family: 'ipv4' }
- }
- return { url, family }
+ return Object.freeze([...byURL.values()])
 }
 
-// The caller is the trusted build/deployment/local configuration boundary.
-// Never construct this directory from signaling or capability link data.
+function preferredSource(a: ICEEndpoint, b: ICEEndpoint): boolean {
+ if (a.enabled !== b.enabled) return a.enabled
+ if (a.trust !== b.trust) return trustRank(a.trust) > trustRank(b.trust)
+ return a.priority > b.priority
+}
+
+// Only trusted build/deployment/local configuration can supply endpoints.
+// Each network view has one policy per URL, even for split-family DNS aliases.
 export class ICEEndpointPool {
  readonly endpoints: readonly ICEEndpoint[]
- constructor(entries: readonly ICEEndpoint[] = []) {
+ readonly #ipv4: readonly ICEEndpoint[]
+ readonly #ipv6: readonly ICEEndpoint[]
+ constructor(entries: readonly (ICEEndpoint | CatalogEndpoint)[] = []) {
   const seen = new Set<string>()
   if (entries.length > MAXIMUM_CATALOG_ENDPOINTS) throw new Error('invalid trusted ICE endpoint configuration')
-  this.endpoints = Object.freeze(entries.map(endpoint => {
-   const target = normalizeICEEndpointTarget(endpoint.url, endpoint.family)
-   if (!endpoint.id || seen.has(endpoint.id) || !target ||
+  const normalized = entries.map(endpoint => {
+   if (!endpoint.id || seen.has(endpoint.id) ||
     !['reviewed', 'local', 'unreviewed'].includes(endpoint.trust) ||
     (endpoint.enabled && endpoint.trust === 'unreviewed') || !Number.isInteger(endpoint.priority) || endpoint.priority < 0) {
     throw new Error('invalid trusted ICE endpoint configuration')
    }
    seen.add(endpoint.id)
-   return Object.freeze({ ...endpoint, url: target.url, family: target.family })
-  }))
+   return normalizeEndpoint(endpoint)
+  })
+  this.endpoints = uniqueTargets(normalized)
+  this.#ipv4 = normalized.some(entry => entry.family === 'ipv6')
+   ? uniqueTargets(normalized.filter(entry => entry.family !== 'ipv6')) : this.endpoints
+  this.#ipv6 = normalized.some(entry => entry.family === 'ipv4')
+   ? uniqueTargets(normalized.filter(entry => entry.family !== 'ipv4')) : this.endpoints
+  Object.freeze(this)
+ }
+ forFamilies({ ipv4, ipv6 }: Pick<SelectionRequest, 'ipv4' | 'ipv6'>): readonly ICEEndpoint[] {
+  if (ipv4 && ipv6) return this.endpoints
+  if (ipv4) return this.#ipv4
+  return ipv6 ? this.#ipv6 : []
  }
 }
 
-export interface SelectionRequest {
+export type SelectionRequest = {
  readonly networkGenerationID: string
  readonly waveID: string
  readonly sequence: number
  readonly nowMs: number
- readonly usedEndpointIDs: readonly string[]
- readonly usedFailureDomains?: readonly string[]
  readonly ipv4: boolean
  readonly ipv6: boolean
-}
+} & (
+ | { readonly usedURLs: readonly string[]; readonly usedFailureDomains?: readonly string[] }
+ | { readonly reuseURLs: readonly string[] }
+)
 export interface GenerationFacts {
  readonly networkGenerationID: string
- readonly endpoints: readonly { readonly endpointID: string; readonly failedUntilMs: number }[]
-  readonly profiles?: readonly { readonly profileID: string; readonly serverReflexiveProduced: boolean; readonly endpointIDs: readonly string[]; readonly observedAtMs: number }[]
+ readonly endpoints: readonly { readonly url: string; readonly failedUntilMs: number }[]
+ readonly profiles: readonly { readonly profileID: string; readonly serverReflexiveProduced: boolean; readonly urls: readonly string[]; readonly observedAtMs: number }[]
 }
 export interface AttemptICEProfile {
  readonly id: string
@@ -103,20 +115,34 @@ export function policyHash(value: string): number {
  for (const byte of new TextEncoder().encode(value)) hash = Math.imul(hash ^ byte, 0x01000193)
  return hash >>> 0
 }
+function eligibleTargets(pool: ICEEndpointPool, request: SelectionRequest, blocked: ReadonlySet<string>): ICEEndpoint[] {
+ const available = pool.forFamilies(request).filter(endpoint => endpoint.enabled && !blocked.has(endpoint.url))
+ if ('reuseURLs' in request) return available.filter(endpoint => request.reuseURLs.includes(endpoint.url))
+ return available.filter(endpoint => !endpoint.failureDomain || !request.usedFailureDomains?.includes(endpoint.failureDomain))
+}
+
+function recentSuccesses(facts: GenerationFacts | undefined, nowMs: number): ReadonlySet<string> {
+ const successful = new Set<string>()
+ for (const profile of facts?.profiles ?? []) {
+  const age = nowMs - profile.observedAtMs
+  if (!profile.serverReflexiveProduced || age < 0 || age > PROFILE_SUCCESS_AGE_MS) continue
+  for (const url of profile.urls) successful.add(url)
+ }
+ return successful
+}
+
 export function selectAttemptProfile(pool: ICEEndpointPool, request: SelectionRequest, facts?: GenerationFacts): AttemptICEProfile {
- const used = new Set(request.usedEndpointIDs)
- const domains = new Set((request.usedFailureDomains ?? []).filter(Boolean))
- const remaining = Math.min(ENDPOINTS_PER_PROFILE, Math.max(0, ENDPOINTS_PER_WAVE - used.size))
+ const blocked = new Set('usedURLs' in request ? request.usedURLs : [])
+ const remaining = Math.min(ENDPOINTS_PER_PROFILE, Math.max(0, ENDPOINTS_PER_WAVE - blocked.size))
  const seed = request.networkGenerationID + '|' + request.waveID
- const candidates = pool.endpoints.filter(endpoint => endpoint.enabled && !used.has(endpoint.id) &&
-  (request.ipv4 || request.ipv6) && (endpoint.family !== 'ipv4' || request.ipv4) &&
-  (endpoint.family !== 'ipv6' || request.ipv6) && (!endpoint.failureDomain || !domains.has(endpoint.failureDomain)) &&
-  !(facts?.networkGenerationID === request.networkGenerationID && facts.endpoints.some(fact => fact.endpointID === endpoint.id && request.nowMs < fact.failedUntilMs)))
+ const current = facts?.networkGenerationID === request.networkGenerationID ? facts : undefined
+ const successful = recentSuccesses(current, request.nowMs)
+ for (const fact of current?.endpoints ?? []) if (request.nowMs < fact.failedUntilMs) blocked.add(fact.url)
+ const candidates = eligibleTargets(pool, request, blocked)
  candidates.sort((a, b) => {
-  const successfulMember = (id: string) => facts?.networkGenerationID === request.networkGenerationID && facts.profiles?.some(profile =>
-   profile.serverReflexiveProduced && profile.observedAtMs <= request.nowMs && request.nowMs - profile.observedAtMs <= PROFILE_SUCCESS_AGE_MS && profile.endpointIDs.includes(id)) === true
-  if (successfulMember(a.id) !== successfulMember(b.id)) return successfulMember(a.id) ? -1 : 1
+  // A reflexive candidate belongs to a whole profile. It cannot promote a member's trust.
   if (a.trust !== b.trust) return trustRank(b.trust) - trustRank(a.trust)
+  if (successful.has(a.url) !== successful.has(b.url)) return successful.has(a.url) ? -1 : 1
   if (a.priority !== b.priority) return b.priority - a.priority
   return policyHash(seed + '|' + a.id) - policyHash(seed + '|' + b.id) || (a.id < b.id ? -1 : 1)
  })
@@ -144,12 +170,12 @@ function trustRank(trust: ICEEndpoint['trust']): number {
 
 function diverseEndpointIndex(candidates: readonly ICEEndpoint[], first: ICEEndpoint | undefined): number {
  if (!first) return 0
- const minimumTrust = trustRank(candidates[0]!.trust)
+ const tier = candidates[0]!.trust
  let index = 0
  let best = -1
  for (let i = 0; i < candidates.length; i++) {
   const endpoint = candidates[i]!
-  if (trustRank(endpoint.trust) < minimumTrust) continue
+  if (endpoint.trust !== tier) break
   const score = (endpoint.provider && endpoint.provider !== first.provider ? 4 : 0) + (endpoint.failureDomain && endpoint.failureDomain !== first.failureDomain ? 2 : 0) +
    (endpoint.region && endpoint.region !== first.region ? 1 : 0)
   if (score > best) { index = i; best = score }

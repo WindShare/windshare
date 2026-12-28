@@ -1,12 +1,65 @@
 import { expect, it } from 'vitest'
 import { PeerProfilePlanner } from '../../src/connectivity/peer-set/profile-planner'
-import { ICEEndpointPool } from '../../src/connectivity/ice-policy/endpoints'
+import { ENDPOINT_FAILURE_COOLDOWN_MS, ICEEndpointPool, type ICEEndpoint } from '../../src/connectivity/ice-policy/endpoints'
+import { candidateFact } from '../../src/connectivity/peer-set/provider-facts'
 import { PeerNetworkGeneration } from '../../src/connectivity/peer-set/network-generation'
 import { defaultICEEndpointPool } from '../../src/connectivity/ice-policy/defaults'
 
 function singletonPlanner(): PeerProfilePlanner {
   return new PeerProfilePlanner(new ICEEndpointPool(defaultICEEndpointPool().endpoints.slice(0, 1)))
 }
+
+const reviewed: ICEEndpoint = {
+  id: 'a', url: 'stun:a.test:3478', region: 'east', failureDomain: 'a', provider: 'same',
+  family: 'any', trust: 'reviewed', enabled: true, priority: 2,
+}
+const second = { ...reviewed, id: 'b', url: 'stun:b.test:3478', failureDomain: 'b', priority: 1 }
+const local: ICEEndpoint = {
+  ...reviewed, id: 'local', url: 'stun:local.test:3478', provider: 'other', failureDomain: 'local', trust: 'local',
+}
+
+it('restores reviewed targets after cooldown even if a mixed profile produced a reflexive candidate', () => {
+  const planner = new PeerProfilePlanner(new ICEEndpointPool([reviewed, second, local]))
+  const initial = planner.select(1, 1, 0)
+  planner.observe(initial, { kind: 'ice-error', code: 701, endpoint: second.url }, 0)
+  const mixed = planner.select(2, 2, 1000)
+  expect(mixed.endpointIDs).toEqual(['a', 'local'])
+  planner.observe(mixed, candidateFact('candidate:1 1 udp 1 192.0.2.1 5000 typ srflx', 'accepted'), 1001)
+  expect(planner.select(3, 3, ENDPOINT_FAILURE_COOLDOWN_MS).endpointIDs).toEqual(['a', 'b'])
+})
+
+it('keeps a successful local backup below both eligible reviewed targets in the next wave', () => {
+  const planner = new PeerProfilePlanner(new ICEEndpointPool([reviewed, second, local]))
+  planner.select(1, 1, 0)
+  const backup = planner.select(1, 2, 1000)
+  expect(backup.endpointIDs).toEqual(['local'])
+  planner.observe(backup, candidateFact('candidate:1 1 udp 1 192.0.2.1 5000 typ srflx', 'accepted'), 1001)
+  expect(planner.select(2, 3, 2000).endpointIDs).toEqual(['a', 'b'])
+})
+
+it('spends one slot per STUN target and keeps its cooldown across configuration ID changes', () => {
+  const alias = { ...second, url: 'stun:A.TEST:03478' }
+  let pool = new ICEEndpointPool([alias, reviewed, local])
+  const planner = new PeerProfilePlanner({ localVerification: Promise.resolve(), current: () => pool })
+  const first = planner.select(1, 1, 0)
+  expect(first.urls).toEqual([reviewed.url, local.url])
+  expect(first.endpointIDs).toEqual(['a', 'local'])
+  planner.observe(first, { kind: 'ice-error', code: 701, endpoint: reviewed.url }, 0)
+  pool = new ICEEndpointPool([alias, local])
+  expect(planner.select(2, 2, 1000).urls).toEqual([local.url])
+  expect(planner.select(3, 3, ENDPOINT_FAILURE_COOLDOWN_MS).endpointIDs).toEqual(['b', 'local'])
+})
+
+it('cannot rediscover the same target as a backup or expand a settled wave by reassigning an ID', () => {
+  let pool = new ICEEndpointPool([reviewed])
+  const planner = new PeerProfilePlanner({ localVerification: Promise.resolve(), current: () => pool })
+  planner.select(1, 1, 0)
+  pool = new ICEEndpointPool([{ ...second, url: reviewed.url }, local])
+  expect(planner.select(1, 2, 1000).urls).toEqual([local.url])
+  pool = new ICEEndpointPool([{ ...local, url: second.url }])
+  expect(planner.select(1, 3, 2000).urls).toEqual([])
+  expect(planner.select(2, 4, 3000).urls).toEqual([second.url])
+})
 
 it('retains singleton primary STUN across every later fresh attempt', () => {
   const planner = singletonPlanner()

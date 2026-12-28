@@ -2,7 +2,7 @@ import { concatBytes, decodeBase64Url, encodeBase64Url } from '../../crypto/byte
 import { sha256 } from '../../crypto/digest'
 import { createEd25519Verifier } from '../../crypto/ed25519'
 import { canonicalRelayEndpoint } from './relay-endpoint'
-import { canonicalSTUN } from './stun-endpoint'
+import { STUNTarget } from './stun-endpoint'
 import { array, counter, object, strictJSON, text, timestamp } from './strict-json'
 import { validNodeAlias } from './alias'
 
@@ -15,12 +15,12 @@ const decoder = new TextDecoder('utf-8', { fatal: true })
 
 export interface NetworkRoot { readonly id: string; readonly key: string }
 export interface NetworkNode {
-  readonly alias: string; readonly nodeKey: string; readonly relay: string; readonly identity: string; readonly stun: readonly string[]
+  readonly alias: string; readonly nodeKey: string; readonly relay: string; readonly identity: string; readonly stun: readonly STUNTarget[]
   readonly roles: readonly string[]; readonly zone: 'cn' | 'global'; readonly region: string
   readonly provider: string; readonly operator: string; readonly capacityMbps: number
   readonly status: 'active' | 'canary' | 'draining'
 }
-export interface PublicSTUN { readonly url: string; readonly region: string; readonly provider: string; readonly failureDomain: string }
+export interface PublicSTUN { readonly target: STUNTarget; readonly region: string; readonly provider: string; readonly failureDomain: string }
 export interface DirectoryCursor { readonly generation: number; readonly serial: number; readonly digest: string }
 export interface NetworkSnapshot {
   readonly cursor: DirectoryCursor; readonly nodes: readonly NetworkNode[]; readonly publicSTUN: readonly PublicSTUN[]
@@ -60,12 +60,12 @@ export async function verifyDirectory(envelopeText: string, network: string, roo
   const serial = counter(payload.serial)
   if (payload.format !== 1 || payload.network !== network || payload.generation !== generation || issuedAt < notBefore || expiresAt <= issuedAt || expiresAt - issuedAt > 90 * DAY_MS) throw new TypeError('Invalid network payload')
   const aliases = new Set<string>(), identities = new Set<string>(), stunURLs = new Set<string>()
-  const stun = (value: unknown): string => {
+  const stun = (value: unknown): STUNTarget => {
     if (typeof value !== 'string') throw new TypeError('Invalid STUN endpoint')
-    const raw = value, canonical = canonicalSTUN(raw)
-    if (raw !== canonical || stunURLs.has(raw)) throw new TypeError('Duplicate or noncanonical STUN endpoint')
-    stunURLs.add(raw)
-    return raw
+    const target = new STUNTarget(value)
+    if (value !== target.url || stunURLs.has(value)) throw new TypeError('Duplicate or noncanonical STUN endpoint')
+    stunURLs.add(value)
+    return target
   }
   const nodes: NetworkNode[] = []
   for (const value of array(payload.nodes, 256)) {
@@ -86,7 +86,7 @@ export async function verifyDirectory(envelopeText: string, network: string, roo
   }
   const publicSTUN = array(payload.public_stun, 128).map(value => {
     const endpoint = object(value, ['url', 'region', 'provider', 'failure_domain'])
-    return Object.freeze({ url: stun(endpoint.url), region: text(endpoint.region), provider: text(endpoint.provider), failureDomain: text(endpoint.failure_domain) })
+    return Object.freeze({ target: stun(endpoint.url), region: text(endpoint.region), provider: text(endpoint.provider), failureDomain: text(endpoint.failure_domain) })
   })
   return Object.freeze({ cursor: Object.freeze({ generation, serial, digest: encodeBase64Url(await sha256(payloadBytes)) }), nodes: Object.freeze(nodes),
     publicSTUN: Object.freeze(publicSTUN), notBefore: Math.max(notBefore, issuedAt), trustedUntil: Math.min(certificateExpiry, expiresAt + DIRECTORY_GRACE_MS), envelope: envelopeText })
