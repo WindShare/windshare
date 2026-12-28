@@ -24,6 +24,25 @@ concurrency:
   queue: max
 
 jobs:
+  # Only this workflow sees every main push, including those outside the source path filters.
+  invalid-auto-deploy:
+    name: Invalid automatic deployment setting
+    if: >-
+      github.event_name == 'push' &&
+      !github.event.deleted &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      vars.CLOUDFLARE_AUTO_DEPLOY != '' &&
+      vars.CLOUDFLARE_AUTO_DEPLOY != 'release' &&
+      vars.CLOUDFLARE_AUTO_DEPLOY != 'source'
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Report invalid configuration
+        run: |
+          echo '::error title=Invalid CLOUDFLARE_AUTO_DEPLOY::Set the Actions variable CLOUDFLARE_AUTO_DEPLOY to "release" or "source", or remove it for manual deployments only.'
+          exit 1
+
   deploy-release:
     name: Deploy published release bundle
     if: >-
@@ -115,7 +134,17 @@ jobs:
         with:
           path: ~/.npm
           key: ${{ steps.wrangler-npm-cache.outputs.cache-primary-key }}
-      - name: Apply verified release with Wrangler available
+      - id: apply
+        name: Apply verified release with Wrangler available
         if: *needs-wrangler
         env: *release-deployment
         run: node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs"
+      # The selected release may predate automatic updates and cannot explain the fork's policy.
+      - name: Explain automatic updates after a version selection
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          steps.apply.outcome == 'success' &&
+          steps.fetch.outputs.version_selection == 'tag' &&
+          (vars.CLOUDFLARE_AUTO_DEPLOY == 'release' || vars.CLOUDFLARE_AUTO_DEPLOY == 'source')
+        run: |
+          echo '**Automatic updates remain enabled.** The next eligible push may replace this version. To stay on it, unset `CLOUDFLARE_AUTO_DEPLOY`.' >> "$GITHUB_STEP_SUMMARY"

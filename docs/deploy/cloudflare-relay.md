@@ -83,8 +83,9 @@ documentation changes. Releases that support the check skip unchanged Workers an
 repair the console or managed TURN separately. If the fork is current or a release appears after
 the sync, run **Deploy private relay** manually with `version` empty.
 
-Manual runs always redeploy. To roll back and stay on a release, unset `CLOUDFLARE_AUTO_DEPLOY`
-and run **Deploy private relay** with `version` set to `vX.Y.Z`. Forks publishing their own releases
+Manual runs always redeploy. Selecting a `version` leaves automatic updates unchanged, so the
+next eligible push may replace it. To stay on a release, unset `CLOUDFLARE_AUTO_DEPLOY` and
+run **Deploy private relay** with `version` set to `vX.Y.Z`. Forks publishing their own releases
 with `release.yml` can set `CLOUDFLARE_RELEASE_REPO` to `owner/repo`.
 
 For custom builds, run **Deploy private relay (main source)** manually or set

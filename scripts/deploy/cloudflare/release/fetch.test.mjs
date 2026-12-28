@@ -358,6 +358,7 @@ test('fetchAndExtractReleaseBundle verifies SHA-256 and provenance attestation b
     assert.equal(latestCalls.length, 1);
     assert.match(latestCalls[0], /\/releases\/latest$/);
     assert.equal(latestFetched.version, 'v0.1.10');
+    assert.equal(latestFetched.versionSelection, 'latest');
     assert.equal(latestFetched.revision, validCommit);
     assert.equal(latestFetched.sha256, packaged.sha256);
     assert.equal(latestFetched.lockSha256, expectedLockSha);
@@ -366,11 +367,11 @@ test('fetchAndExtractReleaseBundle verifies SHA-256 and provenance attestation b
     // Temporary archive and attestation bundle files must be cleaned up.
     assert.deepEqual(await readdir(latestOut), ['windshare-cloudflare-v0.1.10']);
 
-    // Pinning requestedVersion resolves /releases/tags/<version> in a single metadata request.
+    // A user can explicitly select the current latest tag, so the resolved version alone is ambiguous.
     const pinnedCalls = [];
     const pinnedFetched = await fetchAndExtractReleaseBundle({
       releaseRepo: DEFAULT_RELEASE_REPO,
-      requestedVersion: 'v0.1.10',
+      requestedVersion: ' v0.1.10 ',
       outDir: join(workDir, 'extracted-pinned'),
       fetchImpl: makeFetch({ metadataCalls: pinnedCalls }),
       spawnImpl: verifiedSpawn,
@@ -378,6 +379,7 @@ test('fetchAndExtractReleaseBundle verifies SHA-256 and provenance attestation b
     assert.equal(pinnedCalls.length, 1);
     assert.match(pinnedCalls[0], /\/releases\/tags\/v0\.1\.10$/);
     assert.equal(pinnedFetched.version, 'v0.1.10');
+    assert.equal(pinnedFetched.versionSelection, 'tag');
 
     // Invalid version format fails before any HTTP request.
     await assert.rejects(
