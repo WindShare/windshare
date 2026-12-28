@@ -136,11 +136,21 @@ includes observed latency beyond the reservation cap. A slower partial sample
 does not bypass this rule. This also applies to probes. Overlapping replies grow credit
 by at most the smaller payload. Only an ordered reply accounting for the entire
 interval's payload can price pending and new work against a measured stream or live prefix.
-Isolated replies end overlap credit without renewing spacing. The last timed pair
-on an idle path can price one revalidation at a penalty.
+Web separates startup from payload time and bounds ranking by the shortest observed
+first receipt. Bulk trials keep the stream's own first-fragment delay. Overlapping
+replies can grant credit even when staggered starts obscure the delivery rate.
+The last timed pair on an idle path can price one revalidation at a penalty.
+On Web, replies separated by a single clock tick can support a trial but cannot
+establish a slow bulk rate. A pending stream can defer a competing allocation
+until its original bootstrap deadline. Other ready work continues.
+Web uses spare capacity for ordinary read-ahead only when the block can arrive
+before consumption. With fresh rates on both paths, it must also arrive by the
+time the primary path could finish the requested range. Probes use the same
+range estimate, allowing longer ranges to absorb a failed probe and redelivery.
 Probes use read-ahead or another file's frontier, reserving the two oldest frontiers per priority
-for normal allocation. Preview frontiers never become probes. When reply spacing favors
-a measured stream, probes respect that choice while the stream has receive credit.
+for normal allocation. Preview frontiers never become probes. When a measured stream
+is out of credit, Web includes earlier eligible frontiers in the cost of waiting
+before probing a path with timed replies.
 Only one exploratory allocation can be active. Ordinary probes share a five-second interval.
 If a competing request wins before first receipt, the losing lane may retry sooner on a measured
 stream's read-ahead beyond the next output block. The shared interval still applies.
@@ -170,6 +180,7 @@ reader's concurrency and a 64 MiB output buffer budget. A separate 64 MiB block 
 shared results, request attempts, and idle cache. Cache borrows unreserved space; its retention limit
 can be reduced to zero without restricting transfers. Budget offers rotate between readers. A blocked
 output frontier can trigger one duplicate rescue. Up to two rescues may run concurrently.
+Reply spacing can veto a speculative duplicate without extending the silence deadline.
 After twice the initial forecast or bootstrap interval, whichever is longer, an idle
 measured lane can rescue a confirmed slowdown early. The expected savings must cover
 one full alternative delivery after discounting stale throughput.
@@ -209,20 +220,22 @@ upgrades (`pnpm --dir web run test:browser:interop --project chrome --headed` se
 
 ## Browser folder saving
 
-Folder and browser-workspace downloads use four writers and a four-file revision window.
-Single-block files leave the window on writer admission, streams after lease handoff.
-Only writers fetch content. Streams keep their place while retries save new bytes.
-At writer demand, due retries and checks of early locks, unavailable revisions or
+Folder and browser-workspace downloads allow four concurrent file reads and four revision preparations.
+Direct folder saving can hold six local files through commit. Only files that fit in a single
+fragment can take the extra places, in queue order. Single-block files leave the preparation
+window on writer admission, streams after lease handoff. Streams keep their place while retries save new bytes.
+At read demand, due retries and checks of early locks, unavailable revisions or
 timeouts precede new opens. Prepared files keep writing. If a check overtakes queued
 files and still finds a lock, it yields to them before one final check.
 Start one file ahead and grow on successful probes. A capacity refusal suspends
-prefetch, including during commit. Only refusals at writer demand reduce ordinary
+prefetch, including during commit. Only refusals at read demand reduce ordinary
 parallelism. When all remaining work needs sender capacity, retries share one
 backed-off probe and a 60-second budget including probe latency. Local backoff
 can shorten once to fit a final round trip, respecting the sender's retry delay.
 A usable lease suspends the clock. New bytes or a file commit reset the budget. On timeout,
 resumable downloads pause and Portable fails. The `file_pipeline` trace reports
-concurrency, capacity wait time, probes and timeouts.
+concurrency, capacity wait time, probes and timeouts. `admission_waits` counts
+waits for joint read and writer admission, including FIFO blocking.
 Direct folder saving uses per-task Web Locks and IndexedDB checkpoints.
 Compare runs across the same completion boundary: handing a
 ZIP or browser-workspace file to the browser download manager is not equivalent to a folder

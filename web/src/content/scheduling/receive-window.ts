@@ -1,12 +1,15 @@
+import { FRAGMENT_PAYLOAD_BYTES } from '../flow'
 import { DeliverySamples } from './delivery-samples'
 import type { SamplingOutcome } from './sampling'
 import {
   estimateCompletion, estimateForRanking, estimateQueueMilliseconds, finishAfter, isStale, MINIMUM_SAMPLE_MILLISECONDS,
-  queuedEstimate, requestCost,
+  queuedEstimate, requestCost, trialEstimate,
   type DeliveryCost, type DeliveryEstimate, type DeliveryLoad, type DeliveryProgress,
 } from './completion'
 
-export interface RescueCandidate extends DeliveryEstimate {
+export interface RescueCandidate {
+  readonly reservation: DeliveryEstimate
+  readonly forecast: DeliveryEstimate
   readonly unfinishedBytes: number
 }
 
@@ -48,6 +51,14 @@ function remainingCost(response: IncomingResponse, now: number): DeliveryCost {
     startupMilliseconds: response.firstReceiptAt === undefined ? Math.max(0, startupMilliseconds - Math.max(0, now - response.started)) : 0,
     workMilliseconds: workMilliseconds * response.remaining / response.totalBytes,
   }
+}
+
+// The prefix includes startup. Silence must weaken it even before expiry.
+function livePrefixPace(response: IncomingResponse, now: number): number | undefined {
+  if (response.lastReceiptAt === undefined || response.remaining === 0) return
+  const elapsed = response.lastReceiptAt - response.started
+  if (elapsed < MINIMUM_SAMPLE_MILLISECONDS) return
+  return Math.max(elapsed, now - response.lastReceiptAt) / (response.totalBytes - response.remaining)
 }
 
 const RECEIVE_AHEAD_MILLISECONDS = 250
@@ -113,27 +124,29 @@ export class BlockReceiveWindow {
     if (!stop && 'bytesPerSecond' in sample) return { remainingBytes: this.#remainingBytes, reservedMilliseconds: 0, sample }
     let remainingBytes = 0, reservedMilliseconds = 0
     let prefixMillisecondsPerByte: number | undefined
+    let pendingStreamStarted: number | undefined
     // Later admissions cannot move an existing request's predicted finish.
     for (const response of this.#responses) {
       if (response === stop) break
       remainingBytes += response.remaining
+      if (response.remaining > 0 && response.totalBytes > FRAGMENT_PAYLOAD_BYTES) pendingStreamStarted ??= response.started
       if (!('bytesPerSecond' in sample)) reservedMilliseconds = finishAfter(reservedMilliseconds, remainingCost(response, now))
-      // The oldest live prefix includes startup. Silence beyond that
-      // interval must weaken the observation even before it expires.
-      if (!prefixMillisecondsPerByte && response.lastReceiptAt !== undefined && response.remaining > 0) {
-        const elapsed = response.lastReceiptAt - response.started
-        if (elapsed >= MINIMUM_SAMPLE_MILLISECONDS) {
-          prefixMillisecondsPerByte = Math.max(elapsed, now - response.lastReceiptAt) / (response.totalBytes - response.remaining)
-        }
-      }
+      prefixMillisecondsPerByte ??= livePrefixPace(response, now)
     }
-    return { remainingBytes, reservedMilliseconds, sample, ...(prefixMillisecondsPerByte && { prefixMillisecondsPerByte }) }
+    return {
+      remainingBytes, reservedMilliseconds, sample, ...(prefixMillisecondsPerByte && { prefixMillisecondsPerByte }),
+      ...(pendingStreamStarted !== undefined && { pendingStreamStarted }),
+    }
   }
 
   estimateCompletion(bytes: number): DeliveryEstimate { return estimateCompletion(this.load(), bytes) }
   rescueCandidate(bytes: number): RescueCandidate {
     const load = this.load()
-    return { ...estimateCompletion(load, bytes), unfinishedBytes: load.remainingBytes }
+    const reservation = estimateCompletion(load, bytes)
+    const trial = trialEstimate(load, bytes)
+    // Optimism can justify sampling new content, never racing existing bytes.
+    return { reservation, forecast: trial.milliseconds > reservation.milliseconds ? trial : reservation,
+      unfinishedBytes: load.remainingBytes }
   }
 
   estimateQueueMilliseconds(): number { return estimateQueueMilliseconds(this.load()) }
@@ -145,8 +158,9 @@ export class BlockReceiveWindow {
     const { sample } = load
     let cost: DeliveryCost
     if ('bytesPerSecond' in sample) {
-      cost = { startupMilliseconds: response.firstReceiptAt === undefined ? Math.max(0, sample.firstReceiptMilliseconds - elapsedMilliseconds) : 0,
-        workMilliseconds: requestCost(sample, response.remaining).workMilliseconds }
+      const remaining = requestCost(sample, response.remaining)
+      cost = { ...remaining, startupMilliseconds: response.firstReceiptAt === undefined
+        ? Math.max(0, remaining.startupMilliseconds - elapsedMilliseconds) : 0 }
     } else {
       cost = remainingCost(response, now)
       // Arrival counts down before first receipt. Later requests still
@@ -214,7 +228,8 @@ export class BlockReceiveWindow {
         this.#samples.first(now, response.started, received, this.#receiving > 0)
         response.firstReceiptAt ??= now
       } else {
-        this.#samples.continuation(now, received, response.remaining === 0 && this.#receiving === 1)
+        const endOfBurst = response.remaining === 0 && this.#receiving === 1
+        this.#samples.continuation(now, received, response.firstReceiptAt - started, endOfBurst)
       }
       if (response.remaining > 0 && !receiving) { receiving = true; this.#receiving += 1 }
       if (response.remaining === 0) {

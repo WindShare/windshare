@@ -52,7 +52,10 @@ import {
 
 type FSATaskRecord = ReceiveTaskRecord & { readonly target: FSATargetRecord }
 
-const FSA_MAX_CONCURRENT_FILES = 4
+// Native close() can outlast the entire read. Leave room for two more
+// small files while the browser publishes earlier writes.
+export const FSA_FOLDER_MAX_CONCURRENT_FILES = 6
+const FSA_SINGLE_MAX_CONCURRENT_FILES = 4
 
 export async function openNewFSASession(input: Readonly<{
   task: StartBackendTaskInput
@@ -271,7 +274,7 @@ class FSASessionHandle implements OutputSessionHandle {
         // FileSystemWritableFileStream has no in-place flush; reopening with
         // keepExistingData copies the full file prefix on non-CoW filesystems,
         // so only explicit cuts and sufficiently large outage checkpoints justify reopening.
-        maxConcurrentFiles: FSA_MAX_CONCURRENT_FILES,
+        maxConcurrentFiles: record.target.singleFile ? FSA_SINGLE_MAX_CONCURRENT_FILES : FSA_FOLDER_MAX_CONCURRENT_FILES,
         resumable: true,
         partialOutput: true,
       }),

@@ -29,7 +29,7 @@ function fixture() {
   const controller = new AbortController()
   const work = (index: number): ContentWork => ({
     demand: { descriptor, leaseId: new Uint8Array(16), localBlockIndex: BigInt(index) },
-    routes, signal: controller.signal, priority: 'download', distance: () => BigInt(index),
+    routes, signal: controller.signal, priority: 'download', position: () => ({ distance: BigInt(index), followingBytes: 0 }),
   })
   return { fast, unknown, backlog, admissions, controller, work, unsubscribe }
 }

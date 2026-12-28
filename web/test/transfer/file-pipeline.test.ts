@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SelectionPolicy } from '../../src/catalog/selection'
-import type { ByteRange } from '../../src/content/geometry'
+import { FRAGMENT_PAYLOAD_BYTES } from '../../src/content/flow'
+import { FileGeometry, type ByteRange } from '../../src/content/geometry'
+import { MAXIMUM_BLOCK_RECORD_OVERHEAD_BYTES } from '../../src/content/records'
 import { RevisionLeaseExpiredError, type RevisionReader } from '../../src/content/session-services'
 import { RetryableFilePublishError } from '../../src/transfer/fault'
 import { TransferJob } from '../../src/transfer/job'
@@ -36,6 +38,106 @@ function destination(maxConcurrentFiles: number, openFile: TransferOutputSession
 describe('file pipeline', () => {
   beforeEach(() => { vi.useFakeTimers() })
   afterEach(() => { vi.useRealTimers() })
+
+  it('overlaps local publication only after the last write and drains every lease on pause', async () => {
+    const share = fixture(14)
+    const write = gate(), commit = gate()
+    const openFile = vi.fn(async () => outputFile({ writeAt: () => write.promise, commit: () => commit.promise }))
+    const drained = vi.fn()
+    const job = new TransferJob({ ...share, output: destination(6, openFile), onPipelineDrained: drained })
+    const run = job.run()
+    await flush()
+    expect(share.readRanges).toHaveLength(4)
+    expect(openFile).toHaveBeenCalledTimes(4)
+    expect(share.releases).toEqual(Array(8).fill(0))
+
+    write.resolve()
+    await flush()
+    expect(share.readRanges).toHaveLength(6)
+    expect(share.releases).toEqual([1, 1, 1, 1, 1, 1, 0, 0, 0, 0])
+    expect(job.progress()).toMatchObject({ completedFiles: 0, materializedBytes: 24n })
+    job.pause()
+    await flush()
+    expect(share.releases).toEqual(Array(10).fill(1))
+    expect(drained).not.toHaveBeenCalled()
+    commit.resolve()
+    expect(await run).toMatchObject({ status: 'paused', completedFiles: 6n, failedFiles: 0n })
+    expect(openFile).toHaveBeenCalledTimes(6)
+    expect(drained).toHaveBeenCalledWith(job.transferJobId, expect.objectContaining({
+      fileLimit: 10, revisionWindow: 4, readerLimit: 4, peakReaders: 4, writerLimit: 6, peakWriters: 6,
+    }))
+  })
+
+  const maxPayload = FRAGMENT_PAYLOAD_BYTES - MAXIMUM_BLOCK_RECORD_OVERHEAD_BYTES
+  it.each([
+    { kind: 'multiple blocks', bytes: 16, chunk: 8 },
+    { kind: 'one fragmented block', bytes: maxPayload + 1, chunk: FRAGMENT_PAYLOAD_BYTES },
+  ])('keeps a waiting stream ahead of small files ($kind)', async ({ bytes, chunk }) => {
+    const files = [4, 4, 4, 4, bytes, maxPayload]
+    const share = makeShareFixture(files.map((size, i) => ({
+      seed: FIRST_FILE_SEED + i, name: String(i), bytes: new Uint8Array(size),
+    })))
+    const first = gate(), rest = gate()
+    const order: string[] = []
+    const job = new TransferJob({
+      ...share, selection,
+      revisions: { open: async (id, signal) => {
+        const opened = await share.revisions.open(id, signal)
+        const { descriptor } = opened
+        const chunkSize = id[0] === FIRST_FILE_SEED + 4 ? chunk : FRAGMENT_PAYLOAD_BYTES
+        const geometry = new FileGeometry(descriptor.exactSize, BigInt(chunkSize))
+        return { ...opened, descriptor: { ...descriptor, geometry } }
+      } },
+      broker: { readRange: async function* (desc) {
+        yield { offset: 0n, data: new Uint8Array(Number(desc.exactSize)) }
+      } },
+      output: destination(6, async request => {
+        const name = request.path.at(-1)!
+        order.push(name)
+        return outputFile({ commit: () => name === '0' ? first.promise : rest.promise })
+      }),
+    })
+    const run = job.run()
+    await flush()
+    expect(share.openedFileIds).toHaveLength(6)
+    expect(order).toEqual(['0', '1', '2', '3'])
+    first.resolve()
+    await flush()
+    expect(order).toEqual(['0', '1', '2', '3', '4', '5'])
+    rest.resolve()
+    expect(await run).toMatchObject({ status: 'completed', completedFiles: 6n })
+  })
+
+  it('recovers all read slots after lease loss and returns only the writer on publication retry', async () => {
+    const share = fixture(12)
+    const retryReads = gate()
+    let expired = 0, waiting = 0, discarded = false
+    const job = new TransferJob({
+      ...share,
+      broker: { readRange: async function* (...args) {
+        if (expired < 4) {
+          expired += 1
+          throw new RevisionLeaseExpiredError()
+        }
+        if (discarded) {
+          waiting += 1
+          await retryReads.promise
+        }
+        yield* share.broker.readRange(...args)
+      } },
+      output: destination(6, async () => outputFile({ commit: async () => {
+        if (discarded) return
+        discarded = true
+        throw new RetryableFilePublishError(new Error('discarded'))
+      } })),
+    })
+    const run = job.run()
+    await flush()
+    expect(waiting).toBe(4)
+    retryReads.resolve()
+    expect(await run).toMatchObject({ status: 'completed', completedFiles: 12n, completedBytes: 48n })
+    expect(share.releases).toEqual(Array(12 + 4 + 1).fill(1))
+  })
 
   it('bounds prepared leases and does not fetch or touch the next destination before commit', async () => {
     const share = fixture(17)
@@ -73,7 +175,7 @@ describe('file pipeline', () => {
     expect(drained).toHaveBeenCalledWith(job.transferJobId, expect.objectContaining({
       revisionWindow: 4, peakOpening: 4, peakWriters: 4,
     }))
-    expect(drained.mock.calls[0]![1].writerWaits).toBeGreaterThan(0)
+    expect(drained.mock.calls[0]![1].admissionWaits).toBeGreaterThan(0)
   })
 
   it('keeps the revision window behind multi-block reads but overlaps publication', async () => {

@@ -1,11 +1,31 @@
-import { EVIDENCE_LIFETIME_MILLISECONDS, MINIMUM_SAMPLE_MILLISECONDS, type DeliverySample, type ResponseSample } from './completion'
+import {
+  EVIDENCE_LIFETIME_MILLISECONDS, MINIMUM_SAMPLE_MILLISECONDS,
+  type DeliverySample, type ReplyPair, type ResponseSample,
+} from './completion'
 
 const SAMPLE_WINDOW_MILLISECONDS = 250
 const SAMPLE_WEIGHT = 0.25
 // Require half a fragment of timed payload across bursts. A single
 // framing-sized tail is too sensitive to callback scheduling.
 const MINIMUM_FRAGMENT_FRACTION = 0.5
+// Require at least one full clock tick even after endpoint rounding.
+const TIMED_PAIR_MILLISECONDS = 2 * MINIMUM_SAMPLE_MILLISECONDS
 type TimedResponse = ResponseSample & { readonly started: number; readonly at: number }
+
+// Concurrent replies grow receive credit even when their spacing says nothing
+// about service. Only an ordered, uncontaminated interval can guide a bulk trial.
+function measurePair(
+  previous: TimedResponse, reply: TimedResponse, firstReceiptAt: number, intervalBytes: number,
+): ReplyPair | undefined {
+  if (reply.started < previous.started || firstReceiptAt < previous.at || intervalBytes !== reply.bytes) return
+  const spacing = reply.at - previous.at
+  if (spacing < MINIMUM_SAMPLE_MILLISECONDS) return { kind: 'coalesced' }
+  // If staggered dispatch explains most of the interval, extrapolating
+  // the full spacing would turn a scheduling gap into a slow link.
+  const extraDelay = reply.milliseconds - previous.milliseconds
+  if (firstReceiptAt === previous.at || extraDelay <= 0 || extraDelay < reply.started - previous.started) return
+  return { kind: spacing < TIMED_PAIR_MILLISECONDS ? 'quantized' : 'timed', millisecondsPerByte: spacing / reply.bytes }
+}
 
 /** One physical lane shares a service clock, even when responses interleave. */
 export class DeliverySamples {
@@ -13,13 +33,13 @@ export class DeliverySamples {
   #recentDelay = 0
   #firstReceipt: ResponseSample | undefined
   #run: { creditBytes: number; creditStep: number; spacingMilliseconds: number; extraMilliseconds: number } | undefined
-  #lastPair: { at: number; millisecondsPerByte: number } | undefined
+  #timedPair: { reply: TimedResponse; evidence: Exclude<ReplyPair, { kind: 'coalesced' }> } | undefined
+  #coalescedAt: number | undefined
   #largest: TimedResponse | undefined
   #latest: TimedResponse | undefined
   #bytesSinceReply = 0
   #lastReceipt: number | undefined
-  #lastService: number | undefined
-  #rate = 0
+  #service: { at: number; bytesPerSecond: number; firstReceiptMilliseconds: number } | undefined
   #since = 0
   #bytes = 0
   #minimumBytes = 0
@@ -32,7 +52,7 @@ export class DeliverySamples {
     const stale = now - this.#lastReceipt > this.#lifetime
     // Once both expire, revalidate against the last measured rate. A newer
     // tiny reply only takes precedence while it still carries fresh evidence.
-    if (this.#lastService === undefined || (!stale && now - this.#lastService > this.#lifetime)) {
+    if (!this.#service || (!stale && now - this.#service.at > this.#lifetime)) {
       const overlap = !stale && this.#run && this.#latest && now - this.#latest.at <= this.#lifetime
         ? { baseMilliseconds: this.baseDelay, extraMilliseconds: this.#run.extraMilliseconds, bytes: this.#latest.bytes } : undefined
       const pair = this.#frontierPair(now)
@@ -42,7 +62,7 @@ export class DeliverySamples {
         // Ordinary ranking keeps the smoothed delay. An incomplete reply
         // also needs its observed startup for a frontier comparison.
         ...(!response && this.#firstReceipt && { incompleteStartupMilliseconds: this.#firstReceipt.milliseconds }),
-        ...(pair ? { replyMillisecondsPerByte: pair.millisecondsPerByte } : {}),
+        ...(pair && { replyPair: pair }),
       }
       const tails = this.#tails
       if (!stale && tails && now - tails.since <= this.#lifetime) {
@@ -53,16 +73,22 @@ export class DeliverySamples {
       }
       return { kind: stale ? 'stale-response' : 'response', ...sample }
     }
-    return { kind: stale ? 'stale-service' : 'service', bytesPerSecond: this.#rate, firstReceiptMilliseconds: this.baseDelay }
+    const { bytesPerSecond, firstReceiptMilliseconds } = this.#service
+    // A stream's first receipt includes a fragment of payload. Keep that
+    // observation for bulk trials, but charge serialization just once.
+    return {
+      kind: stale ? 'stale-service' : 'service', bytesPerSecond, firstReceiptMilliseconds,
+      minimumReceiptMilliseconds: this.baseDelay, startupMilliseconds: this.startupDelay,
+    }
   }
 
-  #frontierPair(now: number) {
-    const pair = this.#lastPair
-    if (!pair || now - pair.at <= this.#lifetime) return pair
+  #frontierPair(now: number): ReplyPair | undefined {
+    const pair = this.#timedPair
+    if (pair && now - pair.reply.at <= this.#lifetime) return pair.evidence
+    if (this.#coalescedAt !== undefined && now - this.#coalescedAt <= this.#lifetime) return { kind: 'coalesced' }
     // Expiry must not make a slow idle path cheaper while a frontier waits
     // for credit. Only the final timed reply can price a stale revalidation.
-    if (this.#run && pair.at === this.#lastReceipt) return pair
-    return undefined
+    if (pair?.evidence.kind === 'timed' && pair.reply === this.#latest && pair.reply.at === this.#lastReceipt) return pair.evidence
   }
 
   #response(now: number): ResponseSample | undefined {
@@ -73,6 +99,7 @@ export class DeliverySamples {
 
   delivered(now: number, started: number, firstReceiptAt: number, bytes: number): void {
     const milliseconds = Math.max(MINIMUM_SAMPLE_MILLISECONDS, now - started)
+    const reply = { bytes, milliseconds, started, at: now }
     if (this.#latest && started < this.#latest.at && now - this.#latest.at <= this.#lifetime) {
       const creditStep = Math.min(bytes, this.#latest.bytes)
       this.#run = {
@@ -80,22 +107,20 @@ export class DeliverySamples {
         spacingMilliseconds: now - this.#latest.at,
         extraMilliseconds: Math.max(MINIMUM_SAMPLE_MILLISECONDS, milliseconds - this.#latest.milliseconds),
       }
-      // The entire reply must fall inside the interval and account for
-      // all its payload. A third response can interleave without finishing.
-      const { spacingMilliseconds } = this.#run
-      this.#lastPair = firstReceiptAt > this.#latest.at && this.#bytesSinceReply === bytes &&
-        started >= this.#latest.started && milliseconds > this.#latest.milliseconds && spacingMilliseconds >= MINIMUM_SAMPLE_MILLISECONDS
-        ? { at: now, millisecondsPerByte: spacingMilliseconds / bytes }
-        : undefined
+      const evidence = measurePair(this.#latest, reply, firstReceiptAt, this.#bytesSinceReply)
+      // Faster publication can interleave tiny replies with a measured pair.
+      // An unmeasurable interval cannot erase or renew a fresh pace.
+      if (evidence?.kind === 'coalesced') this.#coalescedAt = now
+      else if (evidence && (evidence.kind === 'timed' || this.#frontierPair(now)?.kind !== 'timed')) {
+        this.#timedPair = { reply, evidence }
+      }
     } else {
-      // An isolated reply ends overlap credit without erasing or refreshing
-      // the last pair's independently timed evidence.
       this.#run = undefined
     }
     // Smaller responses cannot erase or renew the largest recent complete
     // observation. Coalesced bursts still have a measurable end-to-end cost.
     this.#bytesSinceReply = 0
-    this.#latest = { bytes, milliseconds, started, at: now }
+    this.#latest = reply
     if (!this.#largest || bytes >= this.#largest.bytes || now - this.#largest.at > this.#lifetime) this.#largest = this.#latest
   }
 
@@ -107,13 +132,13 @@ export class DeliverySamples {
     const base = this.#baseReceipt
     // Subtract serialization from the same receipt that set the minimum.
     // A later tiny reply must not change the cost of that fragment.
-    return base && this.#rate > 0 ? Math.max(0, base.milliseconds - base.bytes * 1000 / this.#rate) : 0
+    return base && this.#service ? Math.max(0, base.milliseconds - base.bytes * 1000 / this.#service.bytesPerSecond) : 0
   }
-  get serviceRate(): number | undefined { return this.#lastService === undefined ? undefined : this.#rate }
+  get serviceRate(): number | undefined { return this.#service?.bytesPerSecond }
 
   get lastReceiptAt(): number | undefined { return this.#lastReceipt }
 
-  expireService(): void { this.#lastService = undefined }
+  expireService(): void { this.#service = undefined }
 
   first(now: number, started: number, bytes: number, receiving: boolean): void {
     const delay = Math.max(MINIMUM_SAMPLE_MILLISECONDS, now - started)
@@ -122,9 +147,7 @@ export class DeliverySamples {
     this.#firstReceipt = { bytes, milliseconds: delay }
     if (!this.#baseReceipt || delay < this.#baseReceipt.milliseconds) this.#baseReceipt = this.#firstReceipt
     this.#recentDelay = this.#recentDelay === 0 ? delay : this.#recentDelay + SAMPLE_WEIGHT * (delay - this.#recentDelay)
-    if (this.#lastService !== undefined && now - this.#lastService > this.#lifetime) {
-      this.#lastService = undefined
-    }
+    if (this.#service && now - this.#service.at > this.#lifetime) this.expireService()
     if (!receiving || this.#lastReceipt === undefined) {
       this.#since = now
       this.#bytes = 0
@@ -138,7 +161,7 @@ export class DeliverySamples {
     this.#bytesSinceReply += bytes
   }
 
-  continuation(now: number, bytes: number, endOfBurst: boolean): void {
+  continuation(now: number, bytes: number, firstReceiptDelay: number, endOfBurst: boolean): void {
     this.#recordReceipt(now, bytes)
     this.#bytes += bytes
     const elapsed = now - this.#since
@@ -160,9 +183,16 @@ export class DeliverySamples {
       observed = this.#tails.rate
     }
     this.#tails = undefined
-    this.#rate = this.#lastService === undefined || now - this.#lastService > this.#lifetime || observed < this.#rate
-      ? observed : this.#rate + SAMPLE_WEIGHT * (observed - this.#rate)
-    this.#lastService = now
+    // A tiny reply can lower the lane's minimum latency without establishing
+    // how soon the first fragment of a stream can arrive.
+    const prior = this.#service && now - this.#service.at <= this.#lifetime ? this.#service : undefined
+    const firstReceiptMilliseconds = Math.max(MINIMUM_SAMPLE_MILLISECONDS, firstReceiptDelay)
+    this.#service = {
+      at: now,
+      bytesPerSecond: !prior || observed < prior.bytesPerSecond
+        ? observed : prior.bytesPerSecond + SAMPLE_WEIGHT * (observed - prior.bytesPerSecond),
+      firstReceiptMilliseconds: prior ? Math.min(firstReceiptMilliseconds, prior.firstReceiptMilliseconds) : firstReceiptMilliseconds,
+    }
     if (elapsed >= SAMPLE_WINDOW_MILLISECONDS) {
       this.#since = now
       this.#bytes = 0

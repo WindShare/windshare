@@ -1,4 +1,5 @@
 import type { OpenedRevision } from '../content/session-services'
+import { FileSlots, FileWriters, type WriterPermit } from './file-slots'
 import { RevisionQueue, type RevisionQueueOptions, type RevisionReservation } from './revision-queue'
 import type { TransferOutputCapabilities } from './output-port'
 
@@ -10,60 +11,9 @@ export type RetryPlacement = 'keep-window' | 'requeue'
 
 type Release = () => void
 
-class FileSlots {
-  readonly limit: number
-  readonly #signal: AbortSignal
-  readonly #waiting = new Set<() => void>()
-  #used = 0
-  #peak = 0
-  #waits = 0
-
-  constructor(limit: number, signal: AbortSignal) {
-    this.limit = limit
-    this.#signal = signal
-  }
-
-  get peak(): number { return this.#peak }
-  get waits(): number { return this.#waits }
-  get full(): boolean { return this.#used >= this.limit }
-
-  async take(): Promise<Release> {
-    const signal = this.#signal
-    signal.throwIfAborted()
-    if (!this.full) {
-      this.#used += 1
-      this.#peak = Math.max(this.#peak, this.#used)
-      return this.#release
-    }
-    this.#waits += 1
-    await new Promise<void>((resolve, reject) => {
-      const wake = () => {
-        signal.removeEventListener('abort', cancel)
-        resolve()
-      }
-      const cancel = () => {
-        this.#waiting.delete(wake)
-        reject(signal.reason)
-      }
-      this.#waiting.add(wake)
-      signal.addEventListener('abort', cancel, { once: true })
-    })
-    return this.#release
-  }
-
-  readonly #release = () => {
-    const next = this.#waiting.values().next().value
-    if (next === undefined) this.#used -= 1
-    else {
-      this.#waiting.delete(next)
-      next()
-    }
-  }
-}
-
 interface FileResources {
   readonly window: FileSlots
-  readonly writers: FileSlots
+  readonly writers: FileWriters
   readonly revisions: RevisionQueue
   checkpointContinuations: number
 }
@@ -71,7 +21,7 @@ interface FileResources {
 export class FileAdmission {
   readonly #resources: FileResources
   #releaseWindow: Release | undefined
-  #releaseWriter: Release | undefined
+  #writer: WriterPermit | undefined
   #reservation: RevisionReservation | undefined
   #retirement: Promise<void> | undefined
 
@@ -86,15 +36,16 @@ export class FileAdmission {
   async openForWrite(fileId: Uint8Array): Promise<OpenedRevision> {
     const { revisions, writers } = this.#resources
     this.#reservation = await revisions.open(fileId)
-    this.#releaseWriter = await writers.take()
     const { revision } = this.#reservation
-    // A single reply can overlap the next open. Streaming reads hold their
+    this.#writer = await writers.take(revision.descriptor)
+    // A single block can overlap the next open. Streaming reads hold their
     // place so a long download cannot strand a queue of unused leases.
     if (revision.descriptor.geometry.blockCount <= 1n) this.yieldWindow()
     return revision
   }
 
   finishReading(): void {
+    this.#writer?.finishReading()
     this.#retirement = this.#reservation?.retire().then(() => this.yieldWindow())
   }
 
@@ -105,8 +56,8 @@ export class FileAdmission {
 
   async finishAttempt(): Promise<void> {
     // A shared read may still own the lease after local output is settled.
-    this.#releaseWriter?.()
-    this.#releaseWriter = undefined
+    this.#writer?.release()
+    this.#writer = undefined
     this.#reservation?.releaseDemand()
     await (this.#retirement ?? this.#reservation?.retire())
     this.#reservation = undefined
@@ -132,17 +83,20 @@ export class FilePipeline {
 
   constructor(output: TransferOutputCapabilities, options: RevisionQueueOptions) {
     const { signal } = options
-    const writers = Math.max(1, output.maxConcurrentFiles)
-    const window = Math.min(writers, MAX_REVISION_WINDOW)
+    const writers = new FileWriters(output.maxConcurrentFiles, signal)
+    const window = Math.min(writers.readerLimit, MAX_REVISION_WINDOW)
+    // Retiring leases and retries still occupy the discovery window. An atomic
+    // output cannot prepare a successor before the current writer succeeds.
+    const depth = writers.writerLimit + (output.partialOutput ? window : 0)
+    this.#files = new FileSlots(depth, signal)
     this.#resources = {
       window: new FileSlots(window, signal),
-      writers: new FileSlots(writers, signal),
-      revisions: new RevisionQueue(writers, output.partialOutput ? window : 0, options),
+      writers,
+      // Extra local publication capacity must not promote speculative opens
+      // to ordinary sender demand. Count them through settlement as before.
+      revisions: new RevisionQueue({ ...options, demandLimit: writers.readerLimit, maxDepth: depth }),
       checkpointContinuations: 0,
     }
-    // Retiring leases and retrying files still count against the discovery
-    // window. Preserve the original window for all-or-nothing outputs.
-    this.#files = new FileSlots(output.partialOutput ? writers + window : writers, signal)
   }
 
   async schedule(run: () => Promise<void>): Promise<void> {
@@ -165,8 +119,7 @@ export class FilePipeline {
   get stats() {
     const { window, writers, revisions, checkpointContinuations } = this.#resources
     return {
-      revisionWindow: window.limit, writerLimit: writers.limit,
-      peakWriters: writers.peak, windowWaits: window.waits, writerWaits: writers.waits,
+      fileLimit: this.#files.limit, revisionWindow: window.limit, windowWaits: window.waits, ...writers.stats,
       checkpointContinuations, ...revisions.stats, ...revisions.capacity.progress,
     }
   }

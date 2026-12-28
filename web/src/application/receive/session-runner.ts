@@ -143,9 +143,10 @@ export class ReceiveSessionRunner {
         onProgress: progress => this.#observeProgress(progress),
         onPipelineDrained: (jobId, stats) => emitOutputTrace(this.#outputTrace, 'file_pipeline', {
           task_id: session.taskId, transfer_job_id: jobId, transition: 'drained',
-          revision_window: stats.revisionWindow, writer_limit: stats.writerLimit,
-          peak_opening: stats.peakOpening, peak_writers: stats.peakWriters,
-          window_waits: stats.windowWaits, writer_waits: stats.writerWaits,
+          file_limit: stats.fileLimit, revision_window: stats.revisionWindow,
+          reader_limit: stats.readerLimit, writer_limit: stats.writerLimit,
+          peak_opening: stats.peakOpening, peak_readers: stats.peakReaders, peak_writers: stats.peakWriters,
+          window_waits: stats.windowWaits, admission_waits: stats.admissionWaits,
           lookahead_opens: stats.lookaheadOpens, capacity_deferrals: stats.capacityDeferrals,
           demand_refusals: stats.demandRefusals,
           capacity_wait_ms: stats.capacityAccumulatedWaitMilliseconds,

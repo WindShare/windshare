@@ -13,8 +13,9 @@ const PRIORITIES = ['preview', 'download', 'prefetch'] as const
 const PRIORITY_AGING_MILLISECONDS = 1000
 
 function compareFrontiers(left: ContentWork, right: ContentWork): number {
-  if (left.distance() < right.distance()) return -1
-  if (left.distance() > right.distance()) return 1
+  const a = left.position().distance, b = right.position().distance
+  if (a < b) return -1
+  if (a > b) return 1
   return (left.capacity?.lastServed() ?? 0) - (right.capacity?.lastServed() ?? 0)
 }
 
@@ -124,7 +125,7 @@ export class ContentAdmissions {
       const pending: PendingAdmission = {
         demand: work.demand, routes: work.routes, signal,
         get priority() { return work.priority },
-        distance: work.distance,
+        position: work.position,
         ...(work.capacity === undefined ? {} : { capacity: work.capacity }),
         queuedAt, intent, resolve, reject,
         ...(intent.kind === 'content' && this.#diagnostics?.enabled && { creditWaitTrace: new CreditWaitTrace(queuedAt) }),
@@ -163,7 +164,7 @@ export class ContentAdmissions {
     while (this.#pending.size > 0) {
       const selection = this.#select()
       if (selection.kind === 'dispatch' && this.#commit(selection.assignment)) continue
-      let at = selection.kind === 'probe-deadline' ? selection.at : Infinity
+      let at = selection.kind === 'deadline' ? selection.at : Infinity
       at = Math.min(at, this.#nextCapacityDeadline())
       // One owner also revisits silent rescue intents. No duplicate reservation
       // is held while waiting; fresh receipts can withdraw their justification.

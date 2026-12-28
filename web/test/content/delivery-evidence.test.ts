@@ -9,7 +9,8 @@ import {
   EVIDENCE_LIFETIME_MILLISECONDS, INITIAL_BLOCK_MILLISECONDS, estimateForRanking, requestCost,
 } from '../../src/content/scheduling/completion'
 import { ContentAllocation, orderedContentLanes, selectRescue, type ContentLane, type ContentWork } from '../../src/content/scheduling/selection'
-import { compareFrontier, rescueDecision } from '../../src/content/scheduling/exploration'
+import { compareFrontier } from '../../src/content/scheduling/frontier'
+import { rescueDecision } from '../../src/content/scheduling/exploration'
 import { LanePerformance } from '../../src/content/scheduling/performance'
 import { LaneSampling } from '../../src/content/scheduling/sampling'
 
@@ -22,7 +23,7 @@ const descriptor = {
 const work: ContentWork = {
   demand: { descriptor, leaseId: new Uint8Array(16), localBlockIndex: 0n },
   routes: { active: true, allows: () => true, assertActive() {}, subscribe: () => () => {} },
-  signal: new AbortController().signal, priority: 'download', distance: () => 0n,
+  signal: new AbortController().signal, priority: 'download', position: () => ({ distance: 0n, followingBytes: 0 }),
 }
 function lane(id: number, route: ContentLane['route'], now: () => number): ContentLane {
   return { lane: { id, async fetchBlock() { throw new Error('Selection cannot fetch') } }, laneEpoch: 0, route,
@@ -84,7 +85,7 @@ describe('delivery scenarios shared with native receivers', () => {
     const active = await admissions.request(work, work.signal, path => path === direct)
     now += 10; active.permit.receive(MIB / 4)
     now += 10; active.permit.receive(MIB / 4)
-    const later = { ...work, distance: () => 2n, demand: { ...work.demand, localBlockIndex: 2n } }
+    const later = { ...work, position: () => ({ distance: 2n, followingBytes: MIB * 13 }), demand: { ...work.demand, localBlockIndex: 2n } }
     const next = await admissions.request(later, work.signal, () => true)
     expect(next.purpose).toBe(purpose)
     next.close('cancelled')
@@ -161,7 +162,11 @@ describe('delivery scenarios shared with native receivers', () => {
     const active = fast.receive.tryAcquire(r.blockBytes)!
     fast.inflight++
     allocator.started(work, 'content', now)
-    const later = { ...work, demand: { ...work.demand, localBlockIndex: 1n }, distance: () => 1n }
+    const later = { ...work, demand: { ...work.demand, localBlockIndex: 1n },
+      position: () => ({ distance: 1n, followingBytes: MIB * 14 }) }
+    const tail = { ...later, position: () => ({ distance: 1n, followingBytes: 0 }) }
+    expect(choose(fast, tail)).toEqual([4, 'content'])
+    expect(choose(fast, { ...tail, position: () => ({ distance: 1n, followingBytes: 1 }) })).toEqual([4, 'content'])
     expect(choose(fast, later)).toEqual([2, 'probe'])
     allocator.started(later, 'probe', now)
     allocator.completed(later)
@@ -188,10 +193,44 @@ describe('delivery scenarios shared with native receivers', () => {
       const selected = allocator.select([task], [direct, relay], now, () => true)
       return selected.kind === 'dispatch' && selected.assignment.lane
     }
-    expect(choose({ ...work, distance: () => 1n })).toBe(direct)
+    expect(choose({ ...work, position: () => ({ distance: 1n, followingBytes: MIB * 14 }) })).toBe(direct)
     expect(choose(work)).toBe(relay)
     now = measured + EVIDENCE_LIFETIME_MILLISECONDS + 1
     expect(choose(work)).toBe(direct)
+  })
+})
+
+describe('response timing and queue comparisons', () => {
+  const frontier = { position: 'frontier', bytes: MIB } as const
+
+  it('bounds a wait for stream evidence by the original dispatch time and lets other work proceed', () => {
+    let now = 0
+    const direct = lane(1, 'direct', () => now)
+    const relay = lane(2, 'application-relay', () => now)
+    const warm = direct.receive.tryAcquire(4096)!
+    now += 20; warm.complete(); warm.close()
+    const other = relay.receive.tryAcquire(4096)!
+    now += 40; other.complete(); other.close()
+    const a = relay.receive.tryAcquire(4096)!
+    const b = relay.receive.tryAcquire(4096)!
+    now += 40; a.complete(); a.close()
+    now += 10; b.complete(); b.close()
+
+    const stream = direct.receive.tryAcquire(128_000)!
+    const allocator = new ContentAllocation()
+    const choose = (...items: ContentWork[]) => allocator.select(items, [direct, relay], now, () => true)
+    const deadline = now + INITIAL_BLOCK_MILLISECONDS
+    expect(choose(work)).toEqual({ kind: 'deadline', at: deadline })
+    const small = { ...descriptor, exactSize: 4096n, geometry: new FileGeometry(4096n, BigInt(MIB)) }
+    const sibling = { ...work, demand: { ...work.demand, descriptor: small } }
+    const ready = choose(work, sibling)
+    expect(ready.kind === 'dispatch' && ready.assignment.work).toBe(sibling)
+    now = deadline - 1
+    expect(choose(work)).toEqual({ kind: 'deadline', at: deadline })
+    now = deadline
+    const expired = choose(work)
+    expect(expired.kind === 'dispatch' && expired.assignment.lane).toBe(relay)
+    stream.close()
   })
 
   it.each([
@@ -199,6 +238,7 @@ describe('delivery scenarios shared with native receivers', () => {
     { name: 'completion order is reversed', started: -1, first: 45 },
     { name: 'the prefix arrived before the interval', started: 0, first: 35 },
     { name: 'dispatch explains the spacing', started: 10, first: 45 },
+    { name: 'dispatch explains most of the spacing', started: 9, first: 45 },
     { name: 'a third response shares the interval', started: 0, first: 45, interleaved: true },
   ])('separates receive credit from delivery pace when $name', ({ started, first, timed, interleaved }) => {
     const samples = new DeliverySamples()
@@ -209,12 +249,39 @@ describe('delivery scenarios shared with native receivers', () => {
     samples.delivered(40, 0, 40, small)
     if (first > 40) prefix()
     if (interleaved) samples.first(47, 0, small, true)
-    samples.continuation(50, large - fragment, !interleaved)
+    samples.continuation(50, large - fragment, first - started, !interleaved)
     samples.delivered(50, started, first, large)
     expect(samples.run?.creditStep).toBe(small)
     const sample = samples.sample(50)
     assert(sample.kind === 'response')
-    expect(sample.replyMillisecondsPerByte).toBe(timed ? 10 / large : undefined)
+    expect(sample.replyPair).toEqual(timed ? { kind: 'timed', millisecondsPerByte: 10 / large } : undefined)
+  })
+
+  it('ages timed and coalesced observations independently of current receive credit', () => {
+    const samples = new DeliverySamples()
+    const deliver = (started: number, at: number, bytes: number) => {
+      samples.first(at, started, bytes, false)
+      samples.delivered(at, started, at, bytes)
+    }
+    const pairAt = (at: number) => {
+      const sample = samples.sample(at)
+      assert(sample.kind === 'response')
+      return sample.replyPair
+    }
+    deliver(0, 40, 4096)
+    deliver(0, 48, 4096)
+    // A later one-tick interval may neither replace nor renew this rate.
+    deliver(0, 49, 200)
+    expect(pairAt(49)).toEqual({ kind: 'timed', millisecondsPerByte: 8 / 4096 })
+    // The next reply began later, so dispatch alone explains its spacing.
+    deliver(40, 81, 1024)
+    expect(pairAt(81)).toEqual({ kind: 'timed', millisecondsPerByte: 8 / 4096 })
+    deliver(40, 81, 1024)
+    deliver(90, 130, 1024)
+    expect(samples.run).toBeUndefined()
+    expect(pairAt(130)).toEqual({ kind: 'timed', millisecondsPerByte: 8 / 4096 })
+    expect(pairAt(49 + EVIDENCE_LIFETIME_MILLISECONDS)).toEqual({ kind: 'coalesced' })
+    expect(pairAt(82 + EVIDENCE_LIFETIME_MILLISECONDS)).toBeUndefined()
   })
 
   it('ends overlap credit on an isolated reply without renewing frontier evidence', () => {
@@ -237,17 +304,17 @@ describe('delivery scenarios shared with native receivers', () => {
     expect(later.sample.kind).toBe('response')
     const queued = {
       remainingBytes: MIB / 8, reservedMilliseconds: 0,
-      sample: { kind: 'service', bytesPerSecond: 3 * MIB / 4, firstReceiptMilliseconds: delay },
+      sample: { kind: 'service', bytesPerSecond: 3 * MIB / 4, startupMilliseconds: delay, minimumReceiptMilliseconds: delay, firstReceiptMilliseconds: delay },
     } as const
-    const fresh = compareFrontier(queued, load, MIB)!
+    const fresh = compareFrontier(queued, load, frontier)!
     assert(fresh.basis === 'reply-spacing')
     expect(fresh.current).toBeGreaterThan(EVIDENCE_LIFETIME_MILLISECONDS)
     expect(fresh.current).toBeLessThan(fresh.trial)
-    expect(compareFrontier(queued, later, MIB)?.basis).toBe('measured-queue')
+    expect(compareFrontier(queued, later, frontier)?.basis).toBe('measured-queue')
     // A queue that covers the bootstrap cap alone still cannot hide startup.
     const shortLead = Math.floor(queued.sample.bytesPerSecond * (INITIAL_BLOCK_MILLISECONDS + delay / 2) / 1000)
-    expect(compareFrontier({ ...queued, remainingBytes: shortLead }, later, MIB)?.basis).toBe('measured-queue')
-    expect(compareFrontier({ ...queued, remainingBytes: MIB / 4 }, later, MIB)).toBeUndefined()
+    expect(compareFrontier({ ...queued, remainingBytes: shortLead }, later, frontier)?.basis).toBe('measured-queue')
+    expect(compareFrontier({ ...queued, remainingBytes: MIB / 4 }, later, frontier)).toBeUndefined()
   })
 
   it('requires a head start for an incomplete reply to displace a measured queue', () => {
@@ -267,10 +334,24 @@ describe('delivery scenarios shared with native receivers', () => {
     expect(estimateForRanking(load, MIB).milliseconds).toBeLessThan(startup)
     const stream = {
       remainingBytes: MIB / 2, reservedMilliseconds: 0,
-      sample: { kind: 'service', bytesPerSecond: MIB, firstReceiptMilliseconds: 0 },
+      sample: { kind: 'service', bytesPerSecond: MIB, startupMilliseconds: 0, minimumReceiptMilliseconds: 0, firstReceiptMilliseconds: 0 },
     } as const
-    expect(compareFrontier(stream, load, MIB)?.basis).toBe('measured-queue')
-    expect(compareFrontier({ ...stream, remainingBytes: MIB }, load, MIB)).toBeUndefined()
+    expect(compareFrontier(stream, load, frontier)?.basis).toBe('measured-queue')
+    expect(compareFrontier({ ...stream, remainingBytes: MIB }, load, frontier)).toBeUndefined()
+  })
+
+  it('includes stale revalidation cost when comparing a lone reply with a draining queue', () => {
+    let now = 0
+    const window = new BlockReceiveWindow(() => now)
+    const small = window.tryAcquire(8192)!
+    now = 72; small.complete(); small.close()
+    const stream = {
+      remainingBytes: MIB * 0.375, reservedMilliseconds: 0,
+      sample: { kind: 'service', bytesPerSecond: MIB, startupMilliseconds: 20, minimumReceiptMilliseconds: 20, firstReceiptMilliseconds: 20 },
+    } as const
+    expect(compareFrontier(stream, window.load(), frontier)).toBeUndefined()
+    now += EVIDENCE_LIFETIME_MILLISECONDS + 1
+    expect(compareFrontier(stream, window.load(), frontier)?.basis).toBe('measured-queue')
   })
 
   it('limits the prefix comparison to live progress against a timed pair', () => {
@@ -280,19 +361,19 @@ describe('delivery scenarios shared with native receivers', () => {
     now = 100; permit.receive(MIB / 16)
     const sample = { kind: 'response', firstReceiptMilliseconds: 40, response: undefined, overlap: undefined } as const
     const lone = { remainingBytes: 0, reservedMilliseconds: 0, sample }
-    const paired = { ...lone, sample: { ...sample, replyMillisecondsPerByte: 4000 / MIB } }
+    const paired = { ...lone, sample: { ...sample, replyPair: { kind: 'timed', millisecondsPerByte: 4000 / MIB } } } as const
     const load = window.load()
     expect(load.sample.kind).toBe('response')
-    const fresh = compareFrontier(load, paired, MIB)!
+    const fresh = compareFrontier(load, paired, frontier)!
     assert(fresh.basis === 'live-prefix')
     expect(fresh.current).toBeLessThan(fresh.trial)
-    expect(compareFrontier(load, lone, MIB)).toBeUndefined()
+    expect(compareFrontier(load, lone, frontier)).toBeUndefined()
     now += 400
-    const silent = compareFrontier(window.load(), paired, MIB)!
+    const silent = compareFrontier(window.load(), paired, frontier)!
     assert(silent.basis === 'live-prefix')
     expect(silent.current).toBeGreaterThan(silent.trial)
     permit.complete()
-    expect(compareFrontier(window.load(), paired, MIB)).toBeUndefined()
+    expect(compareFrontier(window.load(), paired, frontier)).toBeUndefined()
     permit.close()
   })
 
@@ -303,8 +384,8 @@ describe('delivery scenarios shared with native receivers', () => {
     now = 50; older.receive(MIB / 4)
     const initial = window.estimateCompletion(MIB)
     const next = window.tryAcquire(MIB)!
-    const decide = () => rescueDecision(next.progress(), initial,
-      { evidence: 'response', milliseconds: INITIAL_BLOCK_MILLISECONDS, unfinishedBytes: 0 })
+    const reservation = { evidence: 'response', milliseconds: INITIAL_BLOCK_MILLISECONDS } as const
+    const decide = () => rescueDecision(next.progress(), initial, { reservation, forecast: reservation, unfinishedBytes: 0 })
 
     now += INITIAL_BLOCK_MILLISECONDS; older.receive(MIB / 4)
     expect(decide()).toBeUndefined()
@@ -418,6 +499,36 @@ describe('delivery evidence from short continuations', () => {
 })
 
 describe('delivery evidence and allocation', () => {
+  it('uses a slower probe only when earlier eligible frontiers make waiting for credit more expensive', () => {
+    let now = 0
+    const direct = lane(1, 'direct', () => now)
+    const relay = lane(2, 'application-relay', () => now)
+    const stream = direct.receive.tryAcquire(MIB / 8)!
+    now = 80; stream.receive(MIB / 16)
+    now += 64; stream.receive(MIB / 16); stream.close()
+    const warm = relay.receive.tryAcquire(4096)!
+    now += 40; warm.complete(); warm.close()
+    const first = relay.receive.tryAcquire(4096)!, second = relay.receive.tryAcquire(4096)!
+    now += 40; first.complete(); first.close()
+    now += 15; second.complete(); second.close()
+
+    const allocator = new ContentAllocation()
+    const active = direct.receive.tryAcquire(MIB)!
+    direct.inflight++
+    allocator.started(work, 'content', now)
+    const choose = (bytes: number, eligible: boolean) => {
+      const file = { ...descriptor, exactSize: BigInt(bytes), geometry: new FileGeometry(BigInt(bytes), BigInt(MIB)) }
+      const earlier = { ...work, demand: { ...work.demand, descriptor: file } }
+      return allocator.select([earlier, { ...work }], [direct, relay], now,
+        (path, item) => item !== earlier || (path === direct && eligible))
+    }
+    expect(choose(MIB / 8, true).kind).toBe('blocked')
+    expect(choose(MIB, false).kind).toBe('blocked')
+    const busy = choose(MIB, true)
+    expect(busy.kind === 'dispatch' && busy.assignment.purpose).toBe('probe')
+    active.close()
+  })
+
   it('waits for reply spacing when the direct prefix is too slow to confirm the bulk forecast', () => {
     let now = 0
     const direct = lane(1, 'direct', () => now)
@@ -522,6 +633,35 @@ describe('delivery evidence and allocation', () => {
     expect(choice?.lane).toBe(bulk)
     expect(choice?.reason).toBe('faster-delivery')
     primary.close()
+  })
+})
+
+describe('streaming measurements and revalidation', () => {
+  it('charges a first fragment once while ranking small requests by observed latency', () => {
+    let now = 0
+    const window = new BlockReceiveWindow(() => now)
+    const fragment = MIB / 16
+    const stream = window.tryAcquire(2 * fragment)!
+    now = 135; stream.receive(fragment)
+    now += 125; stream.receive(fragment); stream.close()
+    expect(window.estimateCompletion(fragment).milliseconds).toBe(135)
+    expect(window.estimateCompletion(1024).milliseconds).toBeCloseTo(10 + 125 / 64)
+    expect(estimateForRanking(window.load(), 1024).milliseconds).toBe(135)
+    const tiny = window.tryAcquire(1024)!
+    now += 12; tiny.complete(); tiny.close()
+    expect(estimateForRanking(window.load(), 1024).milliseconds).toBeCloseTo(12)
+    expect(window.load().sample).toMatchObject({ kind: 'service', firstReceiptMilliseconds: 135 })
+  })
+
+  it('prices bulk startup from the stream even when a tiny reply arrives sooner', () => {
+    let now = 0
+    const window = new BlockReceiveWindow(() => now)
+    const stream = window.tryAcquire(2 * scenarios.fragmentBytes)!
+    now = 52; stream.receive(scenarios.fragmentBytes)
+    const small = window.tryAcquire(1024)!
+    now += 30; stream.receive(scenarios.fragmentBytes); stream.close()
+    small.complete(); small.close()
+    expect(window.load().sample).toMatchObject({ kind: 'service', firstReceiptMilliseconds: 52 })
   })
 
   it('keeps the fast lane and its queue price after an isolated tiny response', () => {

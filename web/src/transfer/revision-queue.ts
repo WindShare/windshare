@@ -62,12 +62,11 @@ export interface RevisionQueueOptions {
 }
 
 /**
- * Opening, prepared and writing files each cover one future or current writer.
- * The window counts through writer settlement, independently of how early a
- * reader hands its lease to the session's asynchronous retirement queue.
+ * Demand stops at ordinary read capacity. Prepared files and pending commits
+ * count through settlement so a slow publication never looks like a sender stall.
  */
 export class RevisionQueue {
-  readonly #writers: number
+  readonly #demandLimit: number
   readonly #maxDepth: number
   readonly #reader: RevisionReader
   readonly #lifetime = new AbortController()
@@ -84,11 +83,11 @@ export class RevisionQueue {
     unavailableDeferrals: 0, timeoutDeferrals: 0, lookaheadSuspensions: 0, lookaheadIncreases: 0,
   }
 
-  constructor(writers: number, maxExtra: number, options: RevisionQueueOptions) {
-    this.#writers = writers
-    this.#maxDepth = writers + maxExtra
+  constructor(options: RevisionQueueOptions & { readonly demandLimit: number; readonly maxDepth: number }) {
+    this.#demandLimit = options.demandLimit
+    this.#maxDepth = options.maxDepth
     // One probe avoids synchronizing a whole batch on the sender's first refusal.
-    this.#window = { limit: Math.min(writers + 1, this.#maxDepth), probeAfter: 0, backoffMs: 0 }
+    this.#window = { limit: Math.min(this.#demandLimit + 1, this.#maxDepth), probeAfter: 0, backoffMs: 0 }
     this.#reader = options.reader
     this.capacity = options.capacity ?? new SenderCapacityWait()
     const { signal } = options
@@ -211,18 +210,18 @@ export class RevisionQueue {
     while (this.#pending.length > 0) {
       if (this.#covered >= this.#window.limit) {
         const { probeAfter } = this.#window
-        if (this.#covered >= this.#writers || probeAfter === 0) return Infinity
+        if (this.#covered >= this.#demandLimit || probeAfter === 0) return Infinity
         if (now < probeAfter) return probeAfter
         this.#window = { ...this.#window, limit: this.#covered + 1, probeAfter: 0 }
       }
-      if (!this.#admitNext(now)) return this.#covered >= this.#writers ? Infinity : this.#earliestRetry()
+      if (!this.#admitNext(now)) return this.#covered >= this.#demandLimit ? Infinity : this.#earliestRetry()
     }
     return Infinity
   }
 
   #admitNext(now: number): boolean {
     const choice = selectOpen(this.#pending, now)
-    const ahead = this.#covered >= this.#writers
+    const ahead = this.#covered >= this.#demandLimit
     if (!choice) return false
     const { index, promoted } = choice
     const next = this.#pending[index]!
@@ -288,11 +287,11 @@ export class RevisionQueue {
 
   #reduceWindow(permit: OpenPermit, now: number, delay: number): void {
     const { limit, probeAfter, backoffMs } = this.#window
-    if (limit > this.#writers) this.stats.lookaheadSuspensions += 1
+    if (limit > this.#demandLimit) this.stats.lookaheadSuspensions += 1
     // A wave of concurrent refusals is one congestion signal. Only a refusal
-    // at actual writer demand justifies reducing ordinary parallelism.
-    const demand = Math.min(permit.window.limit, this.#writers)
-    const nextLimit = permit.kind === 'lookahead' ? this.#writers : Math.max(1, Math.floor(demand / 2))
+    // at ordinary read demand justifies reducing parallelism.
+    const demand = Math.min(permit.window.limit, this.#demandLimit)
+    const nextLimit = permit.kind === 'lookahead' ? this.#demandLimit : Math.max(1, Math.floor(demand / 2))
     const backoff = now < probeAfter ? backoffMs : Math.min(MAX_PROBE_BACKOFF_MS, backoffMs * 2)
     const wait = Math.max(delay, backoff)
     const nextProbe = this.capacity.scheduleProbe(now, delay, wait)
@@ -311,7 +310,7 @@ export class RevisionQueue {
     }
     const next = limit + 1
     this.#window = { limit: next, probeAfter: 0, backoffMs }
-    if (next > this.#writers) this.stats.lookaheadIncreases += 1
+    if (next > this.#demandLimit) this.stats.lookaheadIncreases += 1
     this.#dispatch()
   }
 }

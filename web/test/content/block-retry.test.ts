@@ -61,7 +61,7 @@ class ControlledLane implements BlockLane {
 
 function read(lanes: LaneSet, index: bigint, policy = routes, signal = new AbortController().signal) {
   // These cases isolate sequential retries; rescue ownership is exercised separately.
-  return lanes.fetchWork({ demand: demand(index), routes: policy, signal, priority: 'download', distance: () => 1n })
+  return lanes.fetchWork({ demand: demand(index), routes: policy, signal, priority: 'download', position: () => ({ distance: 1n, followingBytes: 0 }) })
 }
 
 describe('authenticated block retry authority', () => {
@@ -199,7 +199,7 @@ describe('authenticated block retry authority', () => {
     let ready = true, held = 0
     lanes.add(relay, 'application-relay')
     const result = lanes.fetchWork({
-      demand: demand(27n), routes, signal: controller.signal, priority: 'download', distance: () => 1n,
+      demand: demand(27n), routes, signal: controller.signal, priority: 'download', position: () => ({ distance: 1n, followingBytes: 0 }),
       capacity: { lastServed: () => 0, readiness: () => ready ? 'ready' : 'consumer',
         acquire: () => { held++; return () => { held-- } } },
     })

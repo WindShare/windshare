@@ -6,6 +6,15 @@ describe('browser frontier rescue policy', () => {
   const cold: DeliveryEstimate = { evidence: 'unknown', milliseconds: INITIAL_BLOCK_MILLISECONDS }
   const recent = (milliseconds: number): DeliveryEstimate => ({ evidence: 'service', milliseconds })
   const stale = (milliseconds: number): DeliveryEstimate => ({ evidence: 'stale-service', milliseconds })
+  it('a slow trial forecast prevents a race but cannot extend a silence timeout', () => {
+    const reservation = { evidence: 'response', milliseconds: INITIAL_BLOCK_MILLISECONDS } as const
+    const candidate = { reservation, forecast: { ...reservation, milliseconds: 4000 }, unfinishedBytes: 0 }
+    const progress = { remainingBytes: 1000, completed: false, elapsedMilliseconds: 600, silentMilliseconds: 0,
+      unansweredMilliseconds: 600, remaining: recent(3000) }
+    expect(rescueDecision(progress, cold, candidate)).toBeUndefined()
+    expect(rescueDecision({ ...progress, silentMilliseconds: 600 }, cold, candidate)).toBe('no-progress')
+  })
+
   const cases: {
     name: string; progress: Omit<DeliveryProgress, 'unansweredMilliseconds'>; initial: DeliveryEstimate
     alternative: DeliveryEstimate; unfinishedBytes?: number; reason?: RescueReason
@@ -155,6 +164,7 @@ describe('browser frontier rescue policy', () => {
     },
   ]
   it.each(cases)('$name', ({ progress, initial, alternative, unfinishedBytes = 0, reason }) => {
-    expect(rescueDecision({ ...progress, unansweredMilliseconds: 0 }, initial, { ...alternative, unfinishedBytes })).toBe(reason)
+    const candidate = { reservation: alternative, forecast: alternative, unfinishedBytes }
+    expect(rescueDecision({ ...progress, unansweredMilliseconds: 0 }, initial, candidate)).toBe(reason)
   })
 })

@@ -386,6 +386,29 @@
       ],
       "maxMs": 11800,
       "maxQueueMs": 160
+    },
+    {
+      "name": "small replies during publication preserve measured slow relay spacing",
+      "fileBytes": [128000, 1024, 4096, 4096, 1024, 1024, 1048576],
+      "repeat": 1,
+      "paths": [
+        { "route": "direct", "rttMs": 20, "kiBps": 1536 },
+        { "route": "application-relay", "rttMs": 40, "kiBps": 512 }
+      ],
+      "maxMs": 1200,
+      "maxRedundantBytes": 0
+    },
+    {
+      "name": "small replies during publication preserve a coalesced fast relay trial",
+      "fileBytes": [128000, 1024, 4096, 4096, 1024, 1024, 1048576],
+      "repeat": 1,
+      "paths": [
+        { "route": "direct", "rttMs": 20, "kiBps": 1536 },
+        { "route": "application-relay", "rttMs": 40, "kiBps": 12288 }
+      ],
+      "maxMs": 1200,
+      "webPipelineMaxMs": 600,
+      "maxRedundantBytes": 0
     }
   ],
   "streams": [

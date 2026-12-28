@@ -66,6 +66,36 @@ describe('revision admission under contention', () => {
   beforeEach(() => { vi.useFakeTimers({ now: 0 }) })
   afterEach(() => { vi.useRealTimers() })
 
+  it('treats a fifth open as speculative while four files are publishing', async () => {
+    const source = makeShareFixture(Array.from({ length: 5 }, (_, i) => ({
+      seed: FIRST_FILE_SEED + i, name: String(i), bytes: new Uint8Array(4),
+    })))
+    const attempts: number[] = []
+    const drained = vi.fn()
+    const commitMs = 2 * RETRY_AFTER_MS
+    const job = new TransferJob({
+      ...source, selection: new SelectionPolicy(true).snapshot(), onPipelineDrained: drained,
+      revisions: { open: async (id, signal) => {
+        if (id[0] === FIRST_FILE_SEED + 4) {
+          attempts.push(Date.now())
+          if (attempts.length === 1) throw refusal('capacity')
+        }
+        return source.revisions.open(id, signal)
+      } },
+      output: {
+        sessionId: 'publishing', capabilities: { maxConcurrentFiles: 6, resumable: true, partialOutput: true },
+        openFile: async () => outputFile({ commit: () => delay(commitMs) }),
+      },
+    })
+    const run = job.run()
+    await vi.runAllTimersAsync()
+    expect(await run).toMatchObject({ status: 'completed', completedFiles: 5n })
+    expect(attempts).toEqual([0, commitMs])
+    expect(drained).toHaveBeenCalledWith(job.transferJobId, expect.objectContaining({
+      capacityDeferrals: 1, demandRefusals: 0, capacityAccumulatedWaitMilliseconds: 0,
+    }))
+  })
+
   it.each(['busy', 'capacity'] as const)('gives a ready %s retry the next demand before unsent streams', async kind => {
     const { run, attempts, opens, writes } = mixedJob(async attempt => {
       if (attempt === 1) {
@@ -114,7 +144,8 @@ describe('revision admission under contention', () => {
       seed: index + 10, name: String(index), bytes: new Uint8Array(16),
     })))
     const opens: number[] = []
-    const queue = new RevisionQueue(4, 0, {
+    const queue = new RevisionQueue({
+      demandLimit: 4, maxDepth: 4,
       signal: new AbortController().signal,
       reader: { open: async (fileId, signal) => {
         opens.push(fileId[0]!)
@@ -134,7 +165,7 @@ describe('revision admission under contention', () => {
 
   it('ends an incomplete retry interval at the wait budget without leaving timers or opening early', async () => {
     const open = vi.fn(async () => { throw refusal('capacity', 23_000) })
-    const queue = new RevisionQueue(1, 0, { reader: { open }, signal: new AbortController().signal })
+    const queue = new RevisionQueue({ demandLimit: 1, maxDepth: 1, reader: { open }, signal: new AbortController().signal })
     const result = expect(queue.open(id(10))).rejects.toBeInstanceOf(RevisionCapacityBusyError)
     await vi.advanceTimersByTimeAsync(60_000)
     await result
@@ -151,7 +182,8 @@ describe('revision admission under contention', () => {
     const release = vi.fn(async () => undefined)
     const clock = vi.spyOn(performance, 'now')
     try {
-      const queue = new RevisionQueue(1, 0, {
+      const queue = new RevisionQueue({
+        demandLimit: 1, maxDepth: 1,
         signal: new AbortController().signal,
         reader: { open: async fileId => {
           if (Date.now() === 0) throw refusal('capacity')
