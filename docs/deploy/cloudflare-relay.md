@@ -47,7 +47,7 @@ one build to Cloudflare and mainland hosts. The steps below cover private relays
 
 3. Enable Actions, open **Deploy private relay**, and click **Run workflow**.
    It deploys the latest published release without building in Actions (leave `version`
-   empty for latest, or enter `vX.Y.Z` to pin or roll back). To build and deploy from
+   empty for latest, or enter `vX.Y.Z` for this run only). To build and deploy from
    your fork's `main` branch instead, run **Deploy private relay (main source)**.
    Find the addresses in the Cloudflare dashboard under the Worker's
    **Domains** tab (Custom Domains and Routes). For workers.dev, the workflow creates
@@ -78,16 +78,18 @@ their onboarding output. Receiver links never contain access keys; receivers nee
 
 To upgrade with **Sync fork → Update branch**, open **Settings → Secrets and variables →
 Actions → Variables** in your fork and set `CLOUDFLARE_AUTO_DEPLOY` to `release`.
-Each push to the default branch `main` then deploys the latest published release, including
-syncs that only change documentation. If the fork is already up to date or the release
-is published after the sync, run **Deploy private relay** manually with `version` empty.
+Each push to the default branch `main` then checks the latest published release, even for
+documentation changes. Releases that support the check skip publication when the verified
+bundle and settings are already live. If the fork is current or a release appears after
+the sync, run **Deploy private relay** manually with `version` empty.
 
-To keep a specific version, leave `CLOUDFLARE_AUTO_DEPLOY` unset and enter `vX.Y.Z` in
-`version` when running **Deploy private relay**. Forks publishing their own releases
+Manual runs always redeploy. To roll back and stay on a release, unset `CLOUDFLARE_AUTO_DEPLOY`
+and run **Deploy private relay** with `version` set to `vX.Y.Z`. Forks publishing their own releases
 with `release.yml` can set `CLOUDFLARE_RELEASE_REPO` to `owner/repo`.
 
 For custom builds, run **Deploy private relay (main source)** manually or set
 `CLOUDFLARE_AUTO_DEPLOY` to `main` to build and deploy on relay or frontend source changes.
+Replace the retired `CLOUDFLARE_AUTO_DEPLOY_MAIN=true` with `CLOUDFLARE_AUTO_DEPLOY=main`.
 
 Deployments predating share record v8 and Access registration epochs cannot be
 updated in place. The deployer checks the storage format before upload. Use a

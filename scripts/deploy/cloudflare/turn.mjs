@@ -59,6 +59,10 @@ export function turnKeyName(workerName, deploymentId) {
   return `${turnKeyPrefix(workerName)}${deploymentId.slice(0, TURN_KEY_ID_LENGTH)}`;
 }
 
+export function hasTURNBinding(settings) {
+  return settings.bindings.some(binding => binding.name === SECRET && binding.type === 'secret_text');
+}
+
 export async function provisionTURN({ client, workerName, deploymentId, enabled, log }) {
   const name = turnKeyName(workerName, deploymentId);
   try {
@@ -68,7 +72,7 @@ export async function provisionTURN({ client, workerName, deploymentId, enabled,
       log('turn_provisioning_skipped', { reason: warning });
       return warning;
     }
-    const bound = settings.bindings.some(binding => binding.name === SECRET && binding.type === 'secret_text');
+    const bound = hasTURNBinding(settings);
     if (enabled && bound) {
       log('turn_provisioning_reused');
       return;

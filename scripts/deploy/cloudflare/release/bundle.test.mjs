@@ -219,12 +219,13 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip self-containe
     assert.equal(sourceEvent.event, 'deployment_inputs_validated');
     assert.equal(sourceEvent.build, SOURCE_BUILD);
 
-    // The extracted bundle's own run.mjs auto-detects cloudflare-bundle-manifest.json and validates all deployment modes.
+    // Manual redeploys and rollbacks must validate offline even with a verified bundle digest.
     for (const mode of [FULL_DEPLOYMENT, RELAY_ONLY_DEPLOYMENT, FRONTEND_DEPLOYMENT]) {
       const check = spawnSync(process.execPath, [bundleRunScript, '--validate'], {
         encoding: 'utf8',
         windowsHide: true,
-        env: { ...validateBaseEnv, CLOUDFLARE_DEPLOYMENT_MODE: mode, INPUT_VERSION: 'v01.0.0' },
+        env: { ...validateBaseEnv, CLOUDFLARE_DEPLOYMENT_MODE: mode, INPUT_VERSION: 'v01.0.0',
+          GITHUB_EVENT_NAME: 'workflow_dispatch', WINDSHARE_BUNDLE_SHA256: packaged.sha256 },
       });
       assert.equal(check.status, 0, `bundle run.mjs --validate failed for ${mode}: ${check.stderr}`);
       const event = JSON.parse(check.stdout.trim());

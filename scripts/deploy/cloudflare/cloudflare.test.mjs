@@ -28,6 +28,22 @@ test('account and Worker reads send bounded, nonredirecting authenticated reques
   }
 });
 
+test('release comparison uses the live version after a rollback and rejects split traffic', async () => {
+  const live = { version_id: 'rollback', percentage: 100 };
+  const deployments = [{ versions: [live] }, { versions: [{ version_id: 'newer', percentage: 100 }] }];
+  const client = cloudflareClient({ ...config, fetchImpl: async url => {
+    if (url.endsWith('/deployments')) return reply(200, { success: true, result: { deployments } });
+    assert.ok(url.endsWith('/versions/rollback'));
+    return reply(200, { success: true, result: { annotations: { 'workers/message': 'active release' } } });
+  } });
+  assert.equal(await client.activeVersionMessage(), 'active release');
+  live.percentage = 90;
+  deployments[0].versions.push({ version_id: 'other', percentage: 10 });
+  assert.equal(await client.activeVersionMessage(), null);
+  deployments.length = 0;
+  assert.equal(await client.activeVersionMessage(), null);
+});
+
 test('custom-domain lookups use the exact zone and hostname', async () => {
   const calls = [];
   const client = cloudflareClient({ ...config, fetchImpl: async url => {

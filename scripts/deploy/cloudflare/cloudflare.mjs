@@ -47,6 +47,16 @@ export function cloudflareClient({ accountId, workerName, apiToken, fetchImpl = 
     deleteSecret: name => request(`${workerPath}/secrets/${encodeURIComponent(name)}`, { method: 'DELETE' }),
     subdomain: async () => (await get(`${accountPath}/subdomain`)).subdomain,
     settings: () => get(`${workerPath}/settings`, true),
+    async activeVersionMessage() {
+      // The latest upload can be undeployed or rolled back. A split rollout has no single target.
+      const { deployments } = await get(`${workerPath}/deployments`);
+      const versions = deployments[0]?.versions;
+      if (versions?.length !== 1 || versions[0].percentage !== 100) return null;
+      const id = versions[0].version_id;
+      if (!id) return null;
+      const version = await get(`${workerPath}/versions/${encodeURIComponent(id)}`);
+      return version.annotations?.['workers/message'] ?? null;
+    },
     route: () => get(`${workerPath}/subdomain`),
     zone: zoneId => get(`/zones/${zoneId}`),
     domains: hostname => get(`${accountPath}/domains?hostname=${encodeURIComponent(hostname)}`),

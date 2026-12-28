@@ -120,9 +120,10 @@ pull requests and `main` pushes (upstream, or forks with `WINDSHARE_CI_ENABLED=t
 attestation asset (`windshare-release-vX.Y.Z.attestation.json`).
 **Deploy private relay (main source)** runs **Private relay verification** without bundle
 packaging smoke before building from source. Frontend-only builds skip relay verification and Rust.
-Both support manual deployment and share the `cloudflare-relay` deployment lock.
+Both workflows queue on `cloudflare-relay` before verification. Manual runs always deploy.
 `CLOUDFLARE_AUTO_DEPLOY` selects one automatic path on default-branch `main` pushes —
-`release` for every push or `main` for relevant source changes.
+`release` checks the verified bundle against the active deployment on every push,
+and `main` builds relevant source changes.
 See the [Cloudflare deployment guide](deploy/cloudflare-relay.md).
 
 Run the local Worker contracts with `npm run test:access` in `relay-rust/crates/relay-cloudflare`.

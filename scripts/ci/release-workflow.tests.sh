@@ -237,17 +237,25 @@ cloudflare_relay_main=.github/workflows/cloudflare-relay-main.yml
 
 assert_relay_deploy_gate() {
   local file="$1" job="$2" channel="$3"
-  local guard
-  guard="$(awk -v job="$job" '
+  # A job-level queue lets an older source build finish verification after a manual rollback.
+  awk -v job="$job" -v channel="vars.CLOUDFLARE_AUTO_DEPLOY == '$channel'" '
+    /^concurrency:$/ { block = "queue"; next }
+    /^jobs:$/ { block = ""; next }
     $0 == "  " job ":" { in_job = 1; next }
-    in_job && /^    if:/ { in_guard = 1; next }
-    in_guard && /^    [^ ]/ { exit }
-    in_guard { $1 = $1; printf "%s%s", sep, $0; sep = " " }
-  ' "$file")"
-  local expected="github.event_name == 'workflow_dispatch' || ( github.event_name == 'push' && !github.event.deleted && vars.CLOUDFLARE_AUTO_DEPLOY == '$channel' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) )"
-  [ "$guard" = "$expected" ] ||
-    fail "$file $job must allow manual dispatch and only opted-in $channel pushes to the default branch"
-  assert_job_precedes "$file" "deploy-$channel" 'group: cloudflare-relay' 'cancel-in-progress: false'
+    in_job && /^    if:/ { block = "guard"; next }
+    block == "guard" && /^    [^ ]/ { exit }
+    block { expr[block] = expr[block] " " $0 }
+    block == "queue" && /^  queue: max$/ { queued = 1 }
+    END {
+      if (!queued || expr["queue"] !~ /cloudflare-relay/ || expr["queue"] !~ /github.run_id/) exit 1
+      for (i in expr) {
+        if (!index(expr[i], channel) || !index(expr[i], "workflow_dispatch") ||
+            !index(expr[i], "!github.event.deleted") || !index(expr[i], "github.event.repository.default_branch")) exit 1
+      }
+      if (!expr["guard"]) exit 1
+    }
+  ' "$file" || fail "$file must queue eligible $channel deployments before verification and isolate skipped runs"
+  assert_not_contains "$file" 'cancel-in-progress: true'
 }
 
 assert_contains "$cloudflare_relay" 'name: Deploy private relay'
@@ -292,6 +300,8 @@ awk '
   fail "$cloudflare_relay fetch step must exist and must not receive repository secrets"
 assert_not_contains "$cloudflare_relay" 'attestations: read'
 assert_contains "$cloudflare_relay" 'steps.fetch.outputs.lock_sha256'
+assert_contains "$cloudflare_relay" 'WINDSHARE_BUNDLE_SHA256: ${{ steps.fetch.outputs.bundle_sha256 }}'
+assert_contains "$cloudflare_relay" "steps.validate.outputs.unchanged != 'true'"
 assert_contains "$cloudflare_relay" 'npm --prefix "$BUNDLE_DIR/relay-rust/crates/relay-cloudflare" ci'
 assert_contains "$cloudflare_relay" 'node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs"'
 

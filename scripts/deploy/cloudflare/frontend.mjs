@@ -58,6 +58,16 @@ function verifyDirectoryBinding(settings, directory) {
     throw new PropagationPendingError('Directory KV binding does not match configured namespace.', 'directory_binding_pending');
   }
 }
+export async function verifyFrontend({ cloudflare, inputs, endpoint, previousState, state, verification = { delays: [] } }) {
+  await confirmConverged(async () => {
+    const latest = await cloudflare.settings();
+    const confirmed = retainedState(latest, inputs, endpoint, false, previousState);
+    if (state && JSON.stringify(confirmed) !== JSON.stringify(state)) throw new Error('Frontend ownership changed during upload.');
+    verifyDirectoryBinding(latest, inputs.directory);
+  }, verification);
+  await confirmConverged(() => verifyRoute(inputs, cloudflare), verification);
+  if (inputs.route.saasHostname) await confirmConverged(() => verifySaaS(inputs, cloudflare, true), verification);
+}
 export async function deployFrontend({
   inputs, cloudflare, deploy, log = () => {}, newId = randomUUID, wait, verificationDelaysMs,
 }) {
@@ -76,14 +86,7 @@ export async function deployFrontend({
   log('frontend_prepared', { kind, deploymentId: state.deploymentId, endpoint });
   await deploy({ kind, state });
   const verification = { deploymentId: state.deploymentId, log, wait, delays: verificationDelaysMs };
-  await confirmConverged(async () => {
-    const latest = await cloudflare.settings();
-    const confirmed = retainedState(latest, inputs, endpoint, false, previousState);
-    if (JSON.stringify(confirmed) !== JSON.stringify(state)) throw new Error('Frontend ownership changed during upload.');
-    verifyDirectoryBinding(latest, inputs.directory);
-  }, verification);
-  await confirmConverged(() => verifyRoute(inputs, cloudflare), verification);
-  if (inputs.route.saasHostname) await confirmConverged(() => verifySaaS(inputs, cloudflare, true), verification);
+  await verifyFrontend({ cloudflare, inputs, endpoint, previousState, state, verification });
   log('frontend_verified', { deploymentId: state.deploymentId, endpoint });
   return { kind, state };
 }

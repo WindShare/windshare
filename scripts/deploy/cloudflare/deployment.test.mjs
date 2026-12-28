@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { releaseIsCurrent, releaseMessage } from './publication.mjs';
 import { deployRelay, readInputs, RELAY_BINDING, SECRET_BINDING, SHARE_BINDING, SHARE_CLASS, STATE_BINDING, ACCESS_BINDING, ACCESS_CLASS } from './deployment.mjs';
 
 const inputs = { accountId: 'a'.repeat(32), workerName: 'private-relay', route: { kind: 'workers-dev' }, ownerPassword: 'owner-password-test-value' };
@@ -41,6 +42,40 @@ test('initial deployment establishes separate origins with one authoritative acc
   assert.equal(result.accessNamespaceId, accessNamespaceId);
   assert.equal(h.consoleRemote.bindings[1].service, inputs.workerName);
   for (const value of [result, h.plans, h.events, h.remote, h.consoleRemote]) assert.ok(!JSON.stringify(value).includes(inputs.ownerPassword));
+});
+test('release identity covers the verified archive and effective inputs without exposing credentials', () => {
+  const request = { inputs, mode: 'full', version: 'v1.0.0', turnEnabled: true,
+    apiToken: 'test-deployment-token', bundleSha256: 'a'.repeat(64) };
+  const message = releaseMessage(request);
+  assert.equal(releaseMessage(structuredClone(request)), message);
+  for (const value of [inputs.ownerPassword, inputs.accountId, request.apiToken, inputs.workerName]) {
+    assert.ok(!message.includes(value));
+  }
+  for (const change of [
+    { inputs: { ...inputs, ownerPassword: 'rotated-owner-password' } },
+    { inputs: { ...inputs, route: { kind: 'custom-domain', hostname: 'share.example.com' } } },
+    { bundleSha256: 'b'.repeat(64) }, { mode: 'relay-only' }, { turnEnabled: false },
+  ]) assert.notEqual(releaseMessage({ ...request, ...change }), message);
+  assert.throws(() => releaseMessage({ ...request, bundleSha256: 'missing' }), /digest/);
+});
+test('an automatic release can skip only a complete, owned relay and companion', async () => {
+  const h = harness();
+  const { cloudflare, consoleCloudflare } = h.options;
+  const client = name => name === inputs.workerName ? cloudflare : consoleCloudflare;
+  const current = () => releaseIsCurrent({ client, inputs, mode: 'full', message: 'verified', turnEnabled: true });
+  assert.equal(await current(), false);
+  await deployRelay(h.options);
+  cloudflare.activeVersionMessage = consoleCloudflare.activeVersionMessage = async () => 'verified';
+  assert.equal(await current(), false, 'missing TURN binding');
+  h.remote.bindings.push({ name: 'TURN_KEY', type: 'secret_text' });
+  assert.equal(await current(), true);
+  consoleCloudflare.activeVersionMessage = async () => 'older';
+  assert.equal(await current(), false);
+  consoleCloudflare.activeVersionMessage = async () => 'verified';
+  h.consoleRemote = null;
+  assert.equal(await current(), false);
+  h.remote.bindings[2].script_name = 'foreign';
+  await assert.rejects(current, /does not belong/);
 });
 test('password rotation preserves deployment identity and both storage namespaces', async () => {
   const h = harness(), before = await deployRelay(h.options);

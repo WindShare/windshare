@@ -409,6 +409,7 @@ if (isDirectEntrypoint()) {
     });
     await writeGithubOutputs({
       bundle_dir: fetched.bundleDir,
+      bundle_sha256: fetched.sha256,
       version: fetched.version,
       revision: fetched.revision,
       lock_sha256: fetched.lockSha256,

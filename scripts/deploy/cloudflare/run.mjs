@@ -20,6 +20,7 @@ import {
 import { deployFrontend } from './frontend.mjs';
 import { deployRelay, readValidatedHostConfig, SECRET_BINDING, STATE_BINDING } from './deployment.mjs';
 import { validateDeploymentInputs } from './preflight.mjs';
+import { releaseIsCurrent, releaseMessage } from './publication.mjs';
 import {
   deploymentReport,
   deploymentReporter,
@@ -43,9 +44,10 @@ function command(program, args, options = {}) {
   if (result.error || result.status !== 0) throw new Error(program + ' failed (exit ' + (result.status ?? 'unavailable') + ').');
 }
 
-async function publish(plan, config, ownerPassword) {
+async function publish(plan, config, { message, ownerPassword }) {
   const configPath = join(hostDirectory, 'wrangler.actions-' + randomUUID() + '.json');
   const args = ['deploy', '--config', configPath, '--keep-vars', '--var', STATE_BINDING + ':' + JSON.stringify(plan.state)];
+  if (message) args.push('--message', message);
   let secretDirectory;
   try {
     await writeFile(configPath, JSON.stringify(config), { flag: 'wx' });
@@ -95,11 +97,12 @@ function parseRunFlags(argv) {
 }
 
 const argv = process.argv.slice(2);
-const failureEvent = argv.includes('--validate') ? 'deployment_inputs_invalid' : 'deployment_failed';
+let failureEvent = argv.includes('--validate') ? 'deployment_inputs_invalid' : 'deployment_failed';
 
 async function main() {
   const { validate } = parseRunFlags(argv);
-  const { mode, inputs, turnEnabled } = validateDeploymentInputs(process.env);
+  const deployment = validateDeploymentInputs(process.env);
+  const { mode, inputs, turnEnabled } = deployment;
   const reporter = deploymentReporter({ githubActions, operationId, mode });
   reporter.protect(inputs);
   const manifest = await loadPrebuiltBundle(mode);
@@ -109,7 +112,23 @@ async function main() {
     manifest,
     env: process.env,
   });
+  const apiToken = process.env.CLOUDFLARE_API_TOKEN;
+  const client = workerName => cloudflareClient({ accountId: inputs.accountId, workerName, apiToken });
+  const bundleSha256 = process.env.WINDSHARE_BUNDLE_SHA256;
+  const message = prebuilt && bundleSha256 ? releaseMessage({ ...deployment, version, bundleSha256, apiToken }) : null;
   if (validate) {
+    if (message && process.env.GITHUB_EVENT_NAME === 'push') {
+      failureEvent = 'deployment_check_failed';
+      reporter.log('deployment_check_started', { build, version, revision });
+      if (await releaseIsCurrent({ ...deployment, message, client })) {
+        await writeGithubOutputs({ mode, unchanged: true });
+        reporter.log('deployment_unchanged', { build, version, revision });
+        if (process.env.GITHUB_STEP_SUMMARY) {
+          await appendFile(process.env.GITHUB_STEP_SUMMARY, `WindShare ${version} (${mode}) is already deployed. No changes.\n`);
+        }
+        return;
+      }
+    }
     await writeGithubOutputs({ mode });
     reporter.log('deployment_inputs_validated', {
       build,
@@ -136,9 +155,9 @@ async function main() {
     config.vars = { BUNDLED_DIRECTORY_REVISION: JSON.stringify(bundledDirectory) };
     await deployFrontend({
       inputs,
-      cloudflare: cloudflareClient({ ...inputs, apiToken: process.env.CLOUDFLARE_API_TOKEN }),
+      cloudflare: client(inputs.workerName),
       log: reporter.log,
-      deploy: plan => publish(plan, config),
+      deploy: plan => publish(plan, config, { message }),
     });
     if (githubActions && process.env.GITHUB_STEP_SUMMARY) {
       await appendFile(process.env.GITHUB_STEP_SUMMARY, frontendDeploymentSummary({ mode, version, build }), 'utf8');
@@ -148,7 +167,6 @@ async function main() {
 
   const host = readValidatedHostConfig(hostDirectory);
   const log = reporter.log;
-  const client = workerName => cloudflareClient({ accountId: inputs.accountId, workerName, apiToken: process.env.CLOUDFLARE_API_TOKEN });
   log('deployment_started', { workerName: inputs.workerName, build, revision, ...(version ? { version } : {}) });
   const result = await deployRelay({
     inputs, cloudflare: client(inputs.workerName), consoleCloudflare: client(inputs.workerName + '-console'), log,
@@ -163,10 +181,10 @@ async function main() {
       await publish(
         plan,
         relayConfig(host, inputs, mode, plan.state, { prebuilt }),
-        inputs.ownerPassword,
+        { message, ownerPassword: inputs.ownerPassword },
       );
     },
-    deployConsole: plan => publish(plan, consoleConfig(host, inputs, plan.state)),
+    deployConsole: plan => publish(plan, consoleConfig(host, inputs, plan.state), { message }),
   });
   const warning = await provisionTURN({ client: client(inputs.workerName), workerName: inputs.workerName, deploymentId: result.state.deploymentId, enabled: turnEnabled, log });
   if (warning && process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, warning + '\n\n');

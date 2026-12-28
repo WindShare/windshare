@@ -124,6 +124,13 @@ function verifyConsole(settings, state) {
     'Companion console must bind the authoritative relay Worker.',
   );
 }
+export async function verifyCompanion(consoleCloudflare, state) {
+  verifyConsole(await consoleCloudflare.settings(), state);
+  const route = await consoleCloudflare.route();
+  if (route.enabled !== true || route.previews_enabled !== false) {
+    throw new PropagationPendingError('Companion console route did not match.', 'console_route_pending');
+  }
+}
 export async function deployRelay({
   inputs, cloudflare, consoleCloudflare, deploy, deployConsole,
   log = () => {}, newId = randomUUID, wait, verificationDelaysMs,
@@ -162,13 +169,7 @@ export async function deployRelay({
   await confirmConverged(() => verifyRoute(inputs, cloudflare), verification);
   if (inputs.route.kind === 'workers-dev') {
     await deployConsole(plan);
-    await confirmConverged(async () => {
-      verifyConsole(await consoleCloudflare.settings(), state);
-      const route = await consoleCloudflare.route();
-      if (route.enabled !== true || route.previews_enabled !== false) {
-        throw new PropagationPendingError('Companion console route did not match.', 'console_route_pending');
-      }
-    }, verification);
+    await confirmConverged(() => verifyCompanion(consoleCloudflare, state), verification);
   }
   log('deployment_verified', { deploymentId: state.deploymentId, endpoint, consoleEndpoint,
     namespaceId: confirmed.namespaceId, accessNamespaceId: confirmed.accessNamespaceId });
