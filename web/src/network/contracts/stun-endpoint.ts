@@ -1,5 +1,9 @@
 import { canonicalNetworkHostname, isIPv4Literal } from './network-host'
 
+// Only bracketed IPv6 literals contain colons. URL parsing would erase an
+// empty or default port before we could reject it as part of a hostname.
+const ICE_HOSTNAME = /^(?:\[[a-fA-F0-9:.]+\]|[^:\s\p{Cc}%\\/?#@]+)$/u
+
 export class STUNTarget {
   // ICE pools rely on the constructor deriving the family from the canonical URL.
   declare private readonly canonicalTarget: void
@@ -7,7 +11,7 @@ export class STUNTarget {
   readonly family: 'ipv4' | 'ipv6' | 'any'
 
   constructor(raw: string) {
-    const match = /^stun:(\[[a-fA-F0-9:.]+\]|[^:]+):(\d+)$/u.exec(raw)
+    const match = /^stun:(.+):(\d+)$/u.exec(raw)
     const port = Number(match?.[2])
     if (!match || port < 1 || port > 65535 || !Number.isInteger(port)) throw new TypeError('Invalid STUN endpoint')
     // IPv4-mapped IPv6 literals lose their brackets during host normalization.
@@ -23,8 +27,7 @@ export function canonicalSTUN(raw: string): string {
   return new STUNTarget(raw).url
 }
 
-export function canonicalICEHost(authority: string): string {
-  // URL parsing can discard credentials, delimiters and trailing control characters.
-  if (/[\s\p{Cc}%\\/?#@]/u.test(authority)) throw new TypeError('Invalid ICE host')
-  return canonicalNetworkHostname(authority, new URL(`https://${authority}`))
+export function canonicalICEHost(rawHostname: string): string {
+  if (!ICE_HOSTNAME.test(rawHostname)) throw new TypeError('Invalid ICE host')
+  return canonicalNetworkHostname(rawHostname, new URL(`https://${rawHostname}`))
 }

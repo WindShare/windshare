@@ -1,12 +1,21 @@
 import { expect, expectTypeOf, it } from 'vitest'
 import { resolveLinkRelays } from '../../src/application/network/resolve'
 import { encodeSuite02CapabilityKey, parseSuite02CapabilityLink } from '../../src/crypto/suite02-link'
-import { canonicalSTUN, STUNTarget } from '../../src/network/contracts/stun-endpoint'
+import { canonicalICEHost, canonicalSTUN, STUNTarget } from '../../src/network/contracts/stun-endpoint'
 import { strictJSON, timestamp } from '../../src/network/contracts/strict-json'
 
 it('requires a constructed STUN target even when all public fields are copied', () => {
   const target = new STUNTarget('stun:example.com:3478')
   expectTypeOf({ ...target }).not.toExtend<STUNTarget>()
+})
+
+it('keeps ports out of ICE hostnames even when URL parsing would erase them', () => {
+  for (const raw of [
+    'relay.example:', 'relay.example:0', 'relay.example:443', '192.0.2.1:3478',
+    '[2001:db8::1]:443', '[::ffff:192.0.2.1]:3478',
+  ]) expect(() => canonicalICEHost(raw), raw).toThrow(TypeError)
+  expect(canonicalICEHost('[2001:db8::1]')).toBe('[2001:db8::1]')
+  expect(() => canonicalSTUN('stun:relay.example:443:3478')).toThrow(TypeError)
 })
 
 it('rejects STUN credentials, numeric aliases and non-UDP transports', () => {
