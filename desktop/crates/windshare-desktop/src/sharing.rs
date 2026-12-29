@@ -2,6 +2,7 @@ mod detail;
 mod idle;
 pub use idle::PREVIEW_IDLE;
 mod intro;
+mod library;
 mod link;
 mod link_views;
 mod notice;
@@ -9,6 +10,7 @@ mod preview;
 mod qr;
 mod qr_slot;
 mod result;
+mod status;
 
 pub use detail::{detail_width, enlarged_qr_side};
 pub use intro::{IntroAnchors, Perch};

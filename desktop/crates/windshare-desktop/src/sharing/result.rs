@@ -1,7 +1,7 @@
 use super::{
     SharePublication,
     intro::IntroFrame,
-    link_views::{LINK_PANEL_WIDTH, link_columns, share_summary},
+    link_views::{CopySurface, LINK_PANEL_WIDTH, link_columns, share_summary},
     notice::result_notice,
     qr_slot::{Arrival, QrSlot},
     stage_height,
@@ -263,7 +263,7 @@ impl Desktop {
             .min_w_0()
             .gap(px(8.))
             .child(
-                self.share_copy_button(id, publication, cx)
+                self.share_copy_button(id, CopySurface::Panel(publication), cx)
                     .focus_handle(&self.primary_focus),
             )
             .child(

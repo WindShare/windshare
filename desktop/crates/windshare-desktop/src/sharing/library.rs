@@ -1,14 +1,75 @@
-use crate::localization::{Text, language};
+use super::{
+    link_views::{CopySurface, share_title},
+    status::share_status,
+};
 use crate::{
     desktop::Desktop,
+    localization::{Language, Text, language},
     model::{Action, Filter, Share},
-    sharing::LinkKind,
 };
 use gpui::{Div, Stateful, Window, div, prelude::*, px};
-use windshare_ui::{ButtonStyle, Icon, StatefulHover, Theme, Tone, column, row};
+use windshare_ui::{
+    Button, ButtonStyle, COMPACT_BUTTON_HEIGHT, Icon, RADIUS, StatefulHover, Theme, Tone, column,
+    row,
+};
+
+const CARD_GAP: f32 = 18.;
+const ENTRY_PADDING: f32 = 18.;
+const ENTRY_GAP: f32 = 12.;
+const ACTION_COLUMN_WIDTH: f32 = 240.;
+const ROW_RADIUS: f32 = RADIUS - 1.;
+const LIVE_TILE_OPACITY: f32 = 0.13;
+const LIVE_DIVIDER_OPACITY: f32 = 0.5;
+
+fn share_tile(theme: Theme, share: &Share, size: f32) -> Div {
+    let (_, tone) = share.status();
+    theme
+        .icon_tile(share.symbol, tone, size)
+        .when(share.live(), |tile| {
+            tile.bg(theme.live_accent().opacity(LIVE_TILE_OPACITY))
+        })
+}
+
+fn share_info(theme: Theme, share: &Share, locale: Language) -> Div {
+    column()
+        .min_w_0()
+        .gap(px(5.))
+        .child(
+            share_title(theme, share, 17.).when(share.finished(), |title| {
+                title.text_color(theme.muted_text())
+            }),
+        )
+        .child(theme.caption(share.description(locale)).truncate())
+}
 
 impl Desktop {
-    pub fn share_card(
+    fn share_details_button(id: usize, cx: &Context<Self>) -> Button {
+        Self::button(
+            ("share-details", id),
+            "",
+            Icon::Chevron,
+            ButtonStyle::Ghost,
+            Action::Detail(id),
+            cx,
+        )
+        .compact()
+        .tooltip(language(cx).text(Text::ShareDetails))
+    }
+
+    fn share_actions(&self, theme: Theme, share: &Share, cx: &Context<Self>) -> Div {
+        let locale = language(cx);
+        row()
+            .min_h(px(COMPACT_BUTTON_HEIGHT))
+            .justify_between()
+            .flex_wrap()
+            .gap(px(6.))
+            .child(share_status(theme, share, locale))
+            .when_some(share.live_publication(), |el, publication| {
+                el.child(self.share_copy_button(share.id, CopySurface::Library(publication), cx))
+            })
+    }
+
+    fn share_card(
         &self,
         theme: Theme,
         share: &Share,
@@ -17,73 +78,46 @@ impl Desktop {
     ) -> Stateful<Div> {
         let locale = language(cx);
         let id = share.id;
-        let status = locale.text(share.status().0);
-        let tile_tone = share.visual_tone();
-        let traced = share.is_traced(self.browser_trace);
+        let (_, tone) = share.status();
+        let live = share.live();
         theme
             .card()
             .id(("share-card", id))
-            .flex_1()
             .min_w_0()
-            .p(px(20.))
-            .gap(px(12.))
+            .p(px(ENTRY_PADDING))
+            .gap(px(ENTRY_GAP))
+            .when(live, |el| {
+                el.bg(theme.live_surface())
+                    .border_color(theme.live_border())
+            })
             .cursor_pointer()
-            .hover_tracked(window, move |s| s.border_color(tile_tone.accent(theme)))
+            .hover_tracked(window, move |s| {
+                s.border_color(if live {
+                    theme.live_accent()
+                } else {
+                    tone.accent(theme)
+                })
+            })
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.dispatch(Action::Detail(id), window, cx);
             }))
             .child(
                 row()
                     .justify_between()
-                    .child(theme.icon_tile(share.symbol, tile_tone, 44.))
-                    .child(
-                        Self::button(
-                            ("share-menu", id),
-                            "",
-                            Icon::More,
-                            ButtonStyle::Ghost,
-                            Action::Detail(id),
-                            cx,
-                        )
-                        .compact()
-                        .tooltip(locale.text(Text::ShareDetails)),
-                    ),
+                    .child(share_tile(theme, share, 44.))
+                    .child(Self::share_details_button(id, cx)),
             )
+            .child(share_info(theme, share, locale))
             .child(
                 column()
-                    .gap(px(5.))
-                    .child(theme.heading(share.display_name(), 18.).truncate())
-                    .child(theme.caption(share.description(locale))),
-            )
-            .child(
-                row()
-                    .justify_between()
-                    .pt(px(6.))
+                    .pt(px(10.))
                     .border_t_1()
-                    .border_color(theme.border())
-                    .child(
-                        row()
-                            .gap(px(6.))
-                            .child(theme.dot(share.status().1))
-                            .child(theme.caption(status)),
-                    )
-                    .child(
-                        Self::button(
-                            ("share-copy", id),
-                            "",
-                            Icon::Link,
-                            ButtonStyle::Ghost,
-                            Action::CopyLink(id, LinkKind::Primary),
-                            cx,
-                        )
-                        .compact()
-                        .tooltip(locale.text(if traced {
-                            Text::CopyDiagnosticLink
-                        } else {
-                            Text::CopyShareLink
-                        }))
-                        .disabled(share.live_publication().is_none()),
-                    ),
+                    .border_color(if live {
+                        theme.live_border().opacity(LIVE_DIVIDER_OPACITY)
+                    } else {
+                        theme.border()
+                    })
+                    .child(self.share_actions(theme, share, cx)),
             )
     }
     fn visible_shares(&self, cx: &Context<Self>) -> Vec<&Share> {
@@ -148,24 +182,29 @@ impl Desktop {
             )
             .when(count == 0, |el| el.child(Self::empty_shares(theme, cx)))
             .when(count > 0 && self.grid, |el| {
-                el.children(shares.chunks(columns).map(|chunk| {
-                    let mut cards = row().gap(px(18.)).items_stretch();
-                    for share in chunk {
-                        cards = cards.child(self.share_card(theme, share, window, cx));
-                    }
-                    for _ in chunk.len()..columns {
-                        cards = cards.child(div().flex_1());
-                    }
-                    cards
-                }))
+                el.child(
+                    div().grid().grid_cols(columns).gap(px(CARD_GAP)).children(
+                        shares
+                            .iter()
+                            .map(|share| self.share_card(theme, share, window, cx)),
+                    ),
+                )
             })
             .when(count > 0 && !self.grid, |el| {
                 el.child(
-                    theme.card().overflow_hidden().children(
-                        shares
-                            .iter()
-                            .map(|share| self.share_list_row(theme, share, cx)),
-                    ),
+                    theme
+                        .card()
+                        .children(shares.iter().enumerate().map(|(index, share)| {
+                            // GPUI clips overflow to a rectangle, so the row paints its own outer corners.
+                            self.share_list_row(theme, share, window, cx)
+                                .when(index == 0, |row| {
+                                    row.rounded_tl(px(ROW_RADIUS)).rounded_tr(px(ROW_RADIUS))
+                                })
+                                .when(index + 1 == count, |row| {
+                                    row.rounded_bl(px(ROW_RADIUS)).rounded_br(px(ROW_RADIUS))
+                                })
+                                .when(index + 1 < count, gpui::Styled::border_b_1)
+                        })),
                 )
             })
     }
@@ -206,55 +245,38 @@ impl Desktop {
                 }),
             )
     }
-    fn share_list_row(&self, theme: Theme, share: &Share, cx: &Context<Self>) -> Div {
-        let locale = language(cx);
-        let traced = share.is_traced(self.browser_trace);
+    fn share_list_row(
+        &self,
+        theme: Theme,
+        share: &Share,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let id = share.id;
+        let surface = if share.live() {
+            theme.live_surface()
+        } else {
+            theme.surface()
+        };
         row()
-            .gap(px(12.))
-            .p(px(20.))
-            .border_b_1()
+            .id(("share-row", id))
+            .gap(px(ENTRY_GAP))
+            .p(px(ENTRY_PADDING))
+            .bg(surface)
             .border_color(theme.border())
-            .child(theme.icon_tile(share.symbol, share.visual_tone(), 40.))
+            .cursor_pointer()
+            .hover_tracked(window, move |s| s.bg(surface.blend(theme.ghost_hover())))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.dispatch(Action::Detail(id), window, cx);
+            }))
+            .child(share_tile(theme, share, 40.))
+            .child(share_info(theme, share, language(cx)).flex_1())
             .child(
-                column()
-                    .flex_1()
-                    .gap(px(5.))
-                    .child(theme.heading(share.display_name(), 17.))
-                    .child(theme.caption(share.description(locale))),
+                self.share_actions(theme, share, cx)
+                    .w(px(ACTION_COLUMN_WIDTH))
+                    .flex_shrink_0(),
             )
-            .child(theme.badge(locale.text(share.status().0), share.status().1))
-            .child(
-                Self::button(
-                    ("list-link", share.id),
-                    locale.text(if traced {
-                        Text::CopyDiagnosticLink
-                    } else {
-                        Text::CopyLink
-                    }),
-                    Icon::Link,
-                    if traced {
-                        ButtonStyle::Tinted(Tone::Lavender)
-                    } else {
-                        ButtonStyle::Secondary
-                    },
-                    Action::CopyLink(share.id, LinkKind::Primary),
-                    cx,
-                )
-                .compact()
-                .disabled(share.live_publication().is_none()),
-            )
-            .child(
-                Self::button(
-                    ("list-detail", share.id),
-                    "",
-                    Icon::Chevron,
-                    ButtonStyle::Ghost,
-                    Action::Detail(share.id),
-                    cx,
-                )
-                .compact()
-                .tooltip(locale.text(Text::ShareDetails)),
-            )
+            .child(Self::share_details_button(id, cx))
     }
     fn empty_shares(theme: Theme, cx: &Context<Self>) -> Div {
         let locale = language(cx);

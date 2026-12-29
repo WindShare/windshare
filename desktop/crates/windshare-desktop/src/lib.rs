@@ -19,7 +19,6 @@ mod private_fs;
 mod profiling;
 mod receiving;
 mod release;
-mod share_views;
 mod sharing;
 mod shell;
 mod supershare;

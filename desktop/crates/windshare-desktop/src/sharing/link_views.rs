@@ -14,6 +14,14 @@ const LINK_COLUMN_GAP: f32 = 28.;
 const LINK_TEXT_MIN_WIDTH: f32 = 268.;
 const FILE_ICON_SIZE: f32 = 48.;
 const FILE_TITLE_SIZE: f32 = 20.;
+const LIBRARY_COPY_WIDTH: f32 = 126.;
+
+#[derive(Clone, Copy)]
+pub(super) enum CopySurface<'a> {
+    /// The link panel reserves space while the link is being prepared or revealed.
+    Panel(Option<&'a SharePublication>),
+    Library(&'a SharePublication),
+}
 
 pub(super) fn link_columns(information: Div, qr: Div) -> Div {
     // Wrap at the actual available width, including dialog insets and the QR
@@ -34,16 +42,27 @@ pub(super) fn link_columns(information: Div, qr: Div) -> Div {
         .child(qr)
 }
 
-pub(super) fn share_summary(theme: Theme, share: &Share, tone: Tone, locale: Language) -> Div {
+pub(super) fn share_title(theme: Theme, share: &Share, size: f32) -> Div {
     let name = SharedString::from(share.display_name());
     let title = StyledText::new(name.clone());
     let layout = title.layout().clone();
-    // The same name may fit in the detail dialog and truncate on the result
-    // page. Consult the shaped text only when the pointer actually dwells.
+    // Truncation depends on the available width, even for the same share.
+    // Consult the shaped text only when the pointer actually dwells.
     let title =
         InteractiveText::new(("share-name", share.id), title).tooltip(move |_, window, cx| {
             (layout.text() != name.as_ref()).then(|| text_tooltip(name.clone())(window, cx))
         });
+    div()
+        .min_w_0()
+        .truncate()
+        .text_ellipsis_middle()
+        .text_size(px(size))
+        .font_weight(FontWeight::BOLD)
+        .text_color(theme.text())
+        .child(title)
+}
+
+pub(super) fn share_summary(theme: Theme, share: &Share, tone: Tone, locale: Language) -> Div {
     row()
         .gap(px(12.))
         .child(theme.icon_tile(share.symbol, tone, FILE_ICON_SIZE))
@@ -52,16 +71,7 @@ pub(super) fn share_summary(theme: Theme, share: &Share, tone: Tone, locale: Lan
                 .flex_1()
                 .min_w_0()
                 .gap(px(4.))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_ellipsis_middle()
-                        .text_size(px(FILE_TITLE_SIZE))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.text())
-                        .child(title),
-                )
+                .child(share_title(theme, share, FILE_TITLE_SIZE))
                 .child(theme.caption(share.description(locale))),
         )
 }
@@ -77,20 +87,23 @@ impl Desktop {
             }))
     }
 
-    /// `publication` is the link set this surface presents, which a result card still
-    /// arriving withholds even when the share already has one.
     pub(super) fn share_copy_button(
         &self,
         id: usize,
-        publication: Option<&SharePublication>,
+        surface: CopySurface<'_>,
         cx: &Context<Self>,
     ) -> Button {
+        let locale = language(cx);
+        let (publication, diagnostic_label) = match surface {
+            CopySurface::Panel(publication) => (publication, Text::CopyDiagnosticLink),
+            CopySurface::Library(publication) => (Some(publication), Text::DiagnosticLink),
+        };
         let copied = self.copy_feedback.matches(id, LinkKind::Primary);
         let traced = publication.is_some_and(|pub_| pub_.is_traced(self.browser_trace));
         let label = if copied {
             Text::Copied
         } else if traced {
-            Text::CopyDiagnosticLink
+            diagnostic_label
         } else {
             Text::CopyLink
         };
@@ -99,17 +112,29 @@ impl Desktop {
         } else {
             ButtonStyle::Primary
         };
-        Self::button(
+        let button = Self::button(
             ("copy-share-link", id),
-            language(cx).text(label),
+            locale.text(label),
             if copied { Icon::Check } else { Icon::Copy },
             style,
             Action::CopyLink(id, LinkKind::Primary),
             cx,
-        )
-        .large()
-        .full_width()
-        .disabled(publication.is_none())
+        );
+        match surface {
+            CopySurface::Panel(publication) => {
+                button.large().full_width().disabled(publication.is_none())
+            }
+            CopySurface::Library(_) => {
+                button
+                    .compact()
+                    .min_width(px(LIBRARY_COPY_WIDTH))
+                    .tooltip(locale.text(if traced {
+                        Text::CopyDiagnosticLink
+                    } else {
+                        Text::CopyShareLink
+                    }))
+            }
+        }
     }
 
     pub(super) fn share_link_disclosure(&self, id: usize, cx: &Context<Self>) -> Button {

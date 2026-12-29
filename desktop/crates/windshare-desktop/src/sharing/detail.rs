@@ -1,7 +1,8 @@
 use super::{
-    link_views::{LINK_PANEL_WIDTH, link_columns, share_summary},
+    link_views::{CopySurface, LINK_PANEL_WIDTH, link_columns, share_summary},
     notice::{omission_details, status_notice},
     qr_slot::QrSlot,
+    status::share_status,
 };
 use crate::{
     desktop::Desktop,
@@ -85,14 +86,14 @@ impl Desktop {
                                     theme.badge(locale.text(Text::BrowserTrace), Tone::Lavender),
                                 )
                             })
-                            .child(theme.badge(locale.text(share.status().0), share.status().1)),
+                            .child(share_status(theme, share, locale)),
                     ),
             )
             .children(status_notice(theme, share, locale))
             .child(
                 column()
                     .gap(px(8.))
-                    .child(self.share_copy_button(id, publication, cx))
+                    .child(self.share_copy_button(id, CopySurface::Panel(publication), cx))
                     .when(publication.is_some(), |el| {
                         el.child(self.share_link_disclosure(id, cx))
                     }),
@@ -123,7 +124,6 @@ impl Desktop {
 
     fn settled_share_detail(theme: Theme, share: &Share, cx: &Context<Self>) -> Div {
         let locale = language(cx);
-        let (status_text, status_tone) = share.status();
         let (control_text, control_icon, control_action) = share.control();
         let tile_tone = share.visual_tone();
         let control_style = if matches!(control_action, Action::StopShare(_)) {
@@ -140,7 +140,7 @@ impl Desktop {
                     .flex_wrap()
                     .gap(px(8.))
                     .child(theme.caption(locale.created(&share.age.description(locale))))
-                    .child(theme.badge(locale.text(status_text), status_tone)),
+                    .child(share_status(theme, share, locale)),
             )
             .children(status_notice(theme, share, locale))
             .child(

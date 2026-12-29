@@ -346,7 +346,7 @@ impl Desktop {
             revision,
         };
         let overlay = self.overlays.last().map(|frame| &frame.content);
-        let on_share_surface = match overlay {
+        let on_link_panel = match overlay {
             Some(Overlay::Detail(share_id)) => *share_id == id,
             None => {
                 self.page == Page::Share
@@ -355,11 +355,10 @@ impl Desktop {
             _ => false,
         };
         let inline_feedback = match kind {
-            LinkKind::Primary => on_share_surface,
-            LinkKind::Backup => on_share_surface && self.link_disclosure.expanded(id),
+            LinkKind::Primary => on_link_panel || (overlay.is_none() && self.page == Page::Shares),
+            LinkKind::Backup => on_link_panel && self.link_disclosure.expanded(id),
         };
-        // The result button acknowledges its own action; other surfaces still
-        // need a toast because they have no inline confirmation.
+        // Surfaces with a visible copy button acknowledge the action in place.
         if !inline_feedback {
             self.notify(
                 match (kind, traced) {

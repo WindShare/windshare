@@ -69,6 +69,15 @@ impl Theme {
     pub fn accent_text(self) -> Hsla {
         self.color(0x37_64_53, 0xa4_d8_ba)
     }
+    pub fn live_surface(self) -> Hsla {
+        self.color(0xef_fb_f4, 0x19_34_29)
+    }
+    pub fn live_border(self) -> Hsla {
+        self.color(0x83_d3_ac, 0x3f_87_66)
+    }
+    pub fn live_accent(self) -> Hsla {
+        self.color(0x08_7a_50, 0x78_e0_ac)
+    }
     pub fn action_surface(self) -> Hsla {
         self.color(0xb4_eb_cd, 0x9c_d9_b8)
     }
