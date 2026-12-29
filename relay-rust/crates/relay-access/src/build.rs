@@ -10,6 +10,37 @@ pub use format::{COMMIT_HEX_LEN, MAX_RELEASE_LEN, is_valid_commit, is_valid_rele
 
 pub const SHORT_COMMIT_LEN: usize = 8;
 
+/// Public Gossip only needs a release label or a short revision. Keep the
+/// complete build identity and working-tree state on the authority channel.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct PublicVersion(String);
+
+impl From<&NodeBuild> for PublicVersion {
+    fn from(build: &NodeBuild) -> Self {
+        Self(
+            build
+                .release_str()
+                .unwrap_or_else(|| build.short_commit())
+                .to_string(),
+        )
+    }
+}
+
+impl TryFrom<String> for PublicVersion {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if is_valid_release(&value)
+            || (value.len() == SHORT_COMMIT_LEN && format::is_lower_hex(&value))
+        {
+            Ok(Self(value))
+        } else {
+            Err("expected a release tag or short commit")
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BuildError {
     InvalidCommit,

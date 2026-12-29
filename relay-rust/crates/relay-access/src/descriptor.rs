@@ -1,5 +1,5 @@
 //! Distinct signing purposes keep cached peer exchanges out of live authority checks.
-use crate::{build::NodeBuild, trust};
+use crate::trust;
 use alloc::{string::String, vec::Vec};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use core::fmt;
@@ -18,6 +18,10 @@ pub const SIGNATURE_B64_LEN: usize = 86;
 // strings are URL-safe base64 without JSON-escaped characters.
 pub const ENVELOPE_JSON_FRAMING: usize = r#"{"version":2,"descriptor":"","signature":""}"#.len();
 const _: () = assert!(DESCRIPTOR_VERSION < 10);
+// Unpadded base64url needs ceil(4n/3) bytes. Reserve the signature and JSON
+// before signing so optional hints can never crowd out service discovery.
+pub const MAX_PAYLOAD_BYTES: usize =
+    (MAX_DESCRIPTOR_BYTES - ENVELOPE_JSON_FRAMING - SIGNATURE_B64_LEN) * 3 / 4;
 
 /// Upper bound in bytes for a compact JSON array of `count` verified `Envelope`s
 /// (`[` + up to `count` records of at most `MAX_DESCRIPTOR_BYTES` separated by commas + `]`).
@@ -166,8 +170,6 @@ struct Payload {
     operator: String,
     #[serde(default)]
     public_capacity_bytes_per_second: Option<u64>,
-    #[serde(default)]
-    build: Option<NodeBuild>,
     issued_at: u64,
     expires_at: u64,
 }
@@ -187,7 +189,6 @@ pub struct VerifiedDescriptor {
     pub provider: String,
     pub operator: String,
     pub public_capacity_bytes_per_second: Option<u64>,
-    pub build: Option<NodeBuild>,
     pub issued_at: u64,
     pub expires_at: u64,
 }
@@ -364,6 +365,20 @@ impl Envelope {
         purpose: Purpose,
         now: u64,
     ) -> Result<VerifiedDescriptor, VerificationError> {
+        self.verify_with_payload(purpose, now)
+            .map(|(descriptor, _)| descriptor)
+    }
+
+    /// Returns the original signed bytes alongside the validated discovery fields.
+    /// Observers can decode optional hints without making them admission criteria.
+    ///
+    /// # Errors
+    /// Enforces the same checks as [`Self::verify`].
+    pub fn verify_with_payload(
+        &self,
+        purpose: Purpose,
+        now: u64,
+    ) -> Result<(VerifiedDescriptor, Vec<u8>), VerificationError> {
         if self.version != DESCRIPTOR_VERSION {
             return Err(VerificationError::UnsupportedEnvelopeVersion(self.version));
         }
@@ -405,7 +420,7 @@ impl Envelope {
             payload.public_relay,
         )
         .map_err(VerificationError::ServiceInvariant)?;
-        Ok(VerifiedDescriptor {
+        let descriptor = VerifiedDescriptor {
             node_id: payload.node_id,
             node_key: payload.node_key,
             key_bytes,
@@ -419,10 +434,10 @@ impl Envelope {
             provider: payload.provider,
             operator: payload.operator,
             public_capacity_bytes_per_second: payload.public_capacity_bytes_per_second,
-            build: payload.build,
             issued_at: payload.issued_at,
             expires_at: payload.expires_at,
-        })
+        };
+        Ok((descriptor, payload_bytes))
     }
 }
 

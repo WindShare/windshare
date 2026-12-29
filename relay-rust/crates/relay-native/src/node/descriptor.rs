@@ -4,10 +4,10 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::SigningKey;
 use hyper::body::Bytes;
 use std::sync::atomic::Ordering;
-use windshare_relay_access::{Credential, trust};
+use windshare_relay_access::{Credential, build::PublicVersion, trust};
 
 use windshare_relay_access::descriptor::{
-    DESCRIPTOR_VERSION, Envelope, NODE_PLATFORM_NATIVE, PublicRelay, Purpose,
+    DESCRIPTOR_VERSION, Envelope, MAX_PAYLOAD_BYTES, NODE_PLATFORM_NATIVE, PublicRelay, Purpose,
     offers_community_service,
 };
 
@@ -416,14 +416,24 @@ impl Runtime {
             "console_url": self.console.get().map(crate::console::Console::origin),
             "authority": snapshot.authority,
         });
-        // Only contributing peers publish a build. Live enrollment and private
-        // nodes have no reason to expose the binary revision.
         if purpose == Purpose::Gossip
             && let Some(build) = self.build.get()
         {
-            descriptor["build"] = serde_json::to_value(build)?;
+            descriptor["software_version"] = serde_json::to_value(PublicVersion::from(build))?;
         }
-        let payload = serde_json::to_vec(&descriptor)?;
+        let mut payload = serde_json::to_vec(&descriptor)?;
+        if payload.len() > MAX_PAYLOAD_BYTES
+            && let Some(fields) = descriptor.as_object_mut()
+            && fields.remove("software_version").is_some()
+        {
+            tracing::debug!(
+                event = "discovery_version_omitted",
+                node_id = identity.id(),
+                reason = "descriptor_size",
+                payload_bytes = payload.len(),
+            );
+            payload = serde_json::to_vec(&descriptor)?;
+        }
         let signed = trust::sign(purpose.domain(), &payload, identity.signing_key());
         Ok(Envelope {
             version: DESCRIPTOR_VERSION,

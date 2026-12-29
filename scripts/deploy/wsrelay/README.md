@@ -8,6 +8,8 @@ sh scripts/deploy/wsrelay/install.sh relay.example.com
 
 Open the one-time initialization URL from the relay log, set the console password, then add the relay address in WindShare to pair an owner device. Public traffic defaults to `relay_budget / 60` per UTC day (20 GiB/day without a monthly budget) and unlimited bandwidth. The relay [sizes public connections at startup](../../../relay-rust/crates/relay-native/README.md#configuration). Clear the connection field in the console to restore automatic sizing. Keep the identity file, SQLite database and WAL together in the relay state volume.
 
+Contributing nodes publicly advertise the release tag or, for a development build, the first eight characters of its commit. Unstamped builds omit the version.
+
 Open TCP 443 for HTTPS and WebSockets, UDP 3478 for STUN, and preferably TCP 80 for HTTP-01. A public IP address also works as the installer argument. The pinned Caddy obtains Let's Encrypt's 160-hour `shortlived` IP certificates, uses ACME Renewal Info for automatic renewal and can validate on port 443 using TLS-ALPN-01 when port 80 is blocked. Keep the Caddy data volume across upgrades.
 
 The [Compose bundle](../../../deploy/wsrelay/compose.yaml) uses Linux host networking. Caddy overwrites the source-IP header and proxies to the loopback listener. Edit `deploy/wsrelay/instance/node.json` for services, billing ceilings and untrusted bootstrap URLs. Add independent seeds there as they become available. Rerunning the installer preserves the configuration and volumes. To apply an edit to `deploy/wsrelay/caddy/Caddyfile` without dropping listeners:

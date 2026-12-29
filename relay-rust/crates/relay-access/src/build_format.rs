@@ -2,10 +2,13 @@ pub const COMMIT_HEX_LEN: usize = 40;
 pub const MAX_RELEASE_LEN: usize = 64;
 
 pub fn is_valid_commit(value: &str) -> bool {
-    value.len() == COMMIT_HEX_LEN
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    value.len() == COMMIT_HEX_LEN && is_lower_hex(value)
+}
+
+pub fn is_lower_hex(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
 pub fn is_valid_release(value: &str) -> bool {

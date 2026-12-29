@@ -101,7 +101,7 @@ export interface ObservedPeer {
   stun: string[]
   public_relay: PublicRelayState
   capacity_mbps: number | null
-  build?: NodeBuild
+  software_version?: string
   zone: string | null
   region: string | null
   provider: string | null

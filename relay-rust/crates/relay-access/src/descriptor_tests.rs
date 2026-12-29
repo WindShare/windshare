@@ -55,18 +55,22 @@ fn verifies_live_and_gossip_envelopes_with_distinct_domains() {
 }
 
 #[test]
-fn gossip_rejects_invalid_build_claims_even_with_a_valid_signature() {
-    let invalid = signed(1, Purpose::Gossip, |p| {
-        p["build"] = json!({
-            "release": "v0.1.7",
-            "commit": "0123456789abcdef0123456789abcdef01234567",
-            "dirty": true,
+fn optional_version_formats_do_not_gate_discovery_but_remain_signed() {
+    for purpose in [Purpose::Live, Purpose::Gossip] {
+        let mut envelope = signed(1, purpose, |p| {
+            p["build"] = json!({ "channel": "custom" });
+            p["software_version"] = json!({ "revision": "custom" });
         });
-    });
-    assert_eq!(
-        invalid.verify(Purpose::Gossip, NOW),
-        Err(VerificationError::InvalidPayloadJson)
-    );
+        let (peer, bytes) = envelope.verify_with_payload(purpose, NOW).unwrap();
+        assert!(peer.offers_community_service());
+        let mut changed: Value = serde_json::from_slice(&bytes).unwrap();
+        changed["software_version"] = json!("v0.1.7");
+        envelope.descriptor = B64.encode(serde_json::to_vec(&changed).unwrap());
+        assert_eq!(
+            envelope.verify(purpose, NOW),
+            Err(VerificationError::InvalidSignature)
+        );
+    }
 }
 
 #[test]

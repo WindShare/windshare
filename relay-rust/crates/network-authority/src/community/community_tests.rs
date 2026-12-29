@@ -202,12 +202,8 @@ fn stale_seeds_use_tighter_sample_timeout_than_healthy_seeds() {
 
 #[test]
 fn aggregate_merges_observers_keeps_fresher_descriptor_and_ranks_peers() {
-    let release = json!({
-        "release": "v0.1.7",
-        "commit": "fedcba9876543210fedcba9876543210fedcba98",
-    });
     let dns_old = signed_gossip(1, "wss://tokyo.example/v2/ws", Purpose::Gossip, |p| {
-        p["build"] = json!({ "commit": "0123456789abcdef0123456789abcdef01234567", "dirty": true });
+        p["software_version"] = json!("01234567");
         p["services"] = json!({ "relay": true, "stun": true });
         p["stun"] = json!(["stun:tokyo.example:3478"]);
         p["public_capacity_bytes_per_second"] = json!(2_500_000u64);
@@ -215,7 +211,7 @@ fn aggregate_merges_observers_keeps_fresher_descriptor_and_ranks_peers() {
         p["expires_at"] = json!(NOW + 1800);
     });
     let dns_fresh = signed_gossip(1, "wss://tokyo.example/v2/ws", Purpose::Gossip, |p| {
-        p["build"] = release.clone();
+        p["software_version"] = json!("v0.1.7");
         p["services"] = json!({ "relay": true, "stun": true });
         p["stun"] = json!(["stun:tokyo.example:3478"]);
         p["public_capacity_bytes_per_second"] = json!(6_250_000u64);
@@ -223,6 +219,7 @@ fn aggregate_merges_observers_keeps_fresher_descriptor_and_ranks_peers() {
         p["expires_at"] = json!(NOW + 7200);
     });
     let inflated_capacity = signed_gossip(2, "wss://single.example/v2/ws", Purpose::Gossip, |p| {
+        p["software_version"] = json!("89abcdef");
         p["public_capacity_bytes_per_second"] = json!(500_000_000_000u64);
     });
     let ipv6_stun_only = signed_gossip(
@@ -270,12 +267,13 @@ fn aggregate_merges_observers_keeps_fresher_descriptor_and_ranks_peers() {
     assert_eq!(first.relay, "https://tokyo.example");
     assert!(!first.ip_literal);
     assert_eq!(first.capacity_mbps, Some(50));
-    assert_eq!(json!(first)["build"], release);
+    assert_eq!(json!(first)["software_version"], "v0.1.7");
     assert_eq!(first.observed_by, vec!["cn1", "us1"]);
     assert_eq!(first.roles, vec![Role::Relay, Role::Stun]);
     assert_eq!(first.stun, vec!["stun:tokyo.example:3478"]);
 
     assert_eq!(snapshot.peers[1].relay, "https://single.example");
+    assert_eq!(json!(snapshot.peers[1])["software_version"], "89abcdef");
     assert_eq!(snapshot.peers[1].observed_by, vec!["us1"]);
 
     let third = &snapshot.peers[2];
@@ -284,7 +282,54 @@ fn aggregate_merges_observers_keeps_fresher_descriptor_and_ranks_peers() {
     assert_eq!(third.roles, vec![Role::Stun]);
     assert_eq!(third.public_relay, PublicRelay::Unavailable);
     assert_eq!(third.capacity_mbps, None);
-    assert!(json!(third).get("build").is_none());
+    assert!(json!(third).get("software_version").is_none());
+}
+
+#[test]
+fn invalid_version_hints_never_remove_a_peer_or_count_as_rejections() {
+    let hints = [
+        json!({ "channel": "stable" }),
+        json!("0123456789abcdef0123456789abcdef01234567"),
+        json!("0123ABCD"),
+        json!("v1.0.0-dirty"),
+    ];
+    let endpoint = "wss://peer.example/v2/ws";
+    let peers: Vec<_> = (1u8..)
+        .zip(hints)
+        .map(|(seed, hint)| {
+            signed_gossip(seed, endpoint, Purpose::Gossip, |p| {
+                p["software_version"] = hint;
+            })
+        })
+        .collect();
+    // A newer observation without a usable version must not inherit a stale release.
+    let previous = signed_gossip(1, endpoint, Purpose::Gossip, |p| {
+        p["issued_at"] = json!(NOW - 120);
+        p["software_version"] = json!("v0.1.6");
+    });
+    let snapshot = aggregate(
+        vec![
+            SeedSample {
+                seed: target("us1", "https://us1.example"),
+                outcome: SeedFetchOutcome::Ok(serde_json::to_vec(&[previous]).unwrap()),
+            },
+            SeedSample {
+                seed: target("cn1", "https://cn1.example"),
+                outcome: SeedFetchOutcome::Ok(serde_json::to_vec(&peers).unwrap()),
+            },
+        ],
+        2,
+        NOW,
+    );
+    assert_eq!(snapshot.seeds[1].valid_count, peers.len());
+    assert_eq!(snapshot.seeds[1].rejected_count, 0);
+    assert_eq!(snapshot.peers.len(), peers.len());
+    assert!(
+        snapshot
+            .peers
+            .iter()
+            .all(|peer| peer.software_version.is_none())
+    );
 }
 
 #[test]

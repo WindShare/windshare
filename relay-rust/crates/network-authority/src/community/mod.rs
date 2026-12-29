@@ -7,14 +7,14 @@ use crate::{
     endpoints::{community_relay_base, public_origin, stun_host},
     fleet::{NodeState, topology::Role},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
 };
 use windshare_relay_access::{
-    build::NodeBuild,
+    build::PublicVersion,
     descriptor::{
         Envelope, MAX_DESCRIPTOR_BYTES, PublicRelay, Purpose, VerificationError, json_array_bound,
     },
@@ -99,7 +99,7 @@ pub struct ObservedPeer {
     pub public_relay: PublicRelay,
     pub capacity_mbps: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub build: Option<NodeBuild>,
+    pub software_version: Option<PublicVersion>,
     pub zone: Option<String>,
     pub region: Option<String>,
     pub provider: Option<String>,
@@ -202,9 +202,28 @@ fn validate_stun_list(
     Ok(validated)
 }
 
+fn reported_version(payload: &[u8], node_key: &str) -> Option<PublicVersion> {
+    #[derive(Deserialize)]
+    struct Hints {
+        software_version: Option<PublicVersion>,
+    }
+
+    // Only the console needs this hint. A fork's unknown format must not
+    // invalidate a reachable peer or inflate a seed's rejection count.
+    let Ok(hints) = serde_json::from_slice::<Hints>(payload) else {
+        tracing::debug!(
+            event = "community_version_ignored",
+            node_key,
+            reason = "invalid_format"
+        );
+        return None;
+    };
+    hints.software_version
+}
+
 fn inspect_envelope(envelope: &Envelope, now: u64) -> Result<ObservedPeer, &'static str> {
-    let verified = envelope
-        .verify(Purpose::Gossip, now)
+    let (verified, payload) = envelope
+        .verify_with_payload(Purpose::Gossip, now)
         .map_err(VerificationError::reason)?;
     if !verified.offers_community_service() {
         return Err("not_community_service");
@@ -228,6 +247,7 @@ fn inspect_envelope(envelope: &Envelope, now: u64) -> Result<ObservedPeer, &'sta
         .filter(|&bytes| bytes > 0)
         .and_then(|bytes| u32::try_from(bytes.div_ceil(BYTES_PER_MBPS)).ok());
     Ok(ObservedPeer {
+        software_version: reported_version(&payload, &verified.node_key),
         node_key: verified.node_key,
         relay,
         ip_literal,
@@ -235,7 +255,6 @@ fn inspect_envelope(envelope: &Envelope, now: u64) -> Result<ObservedPeer, &'sta
         stun,
         public_relay: verified.public_relay,
         capacity_mbps,
-        build: verified.build,
         zone: clean_hint(&verified.zone),
         region: clean_hint(&verified.region),
         provider: clean_hint(&verified.provider),
@@ -421,7 +440,10 @@ fn aggregate_with_stats(
         verifications = cache.verifications,
         cache_hits = cache.hits,
         peers = peers.len(),
-        peers_with_build = peers.iter().filter(|peer| peer.build.is_some()).count(),
+        peers_with_version = peers
+            .iter()
+            .filter(|peer| peer.software_version.is_some())
+            .count(),
     );
     (
         CommunitySnapshot {

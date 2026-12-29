@@ -76,10 +76,10 @@ export function PeerDialog({ peer, onClose }: { peer: ObservedPeer; onClose: () 
       <dl className="facts community-dialog-facts">
         <dt>{t.relayUrl}</dt><dd><code>{peer.relay}</code></dd>
         <dt>{t.publicNodeKey}</dt><dd><code>{peer.node_key}</code></dd>
-        <dt>{t.reportedVersion}</dt><dd><NodeVersion build={peer.build} format="full" /></dd>
         <dt>{t.services}</dt><dd>{services}</dd>
         <dt>{t.advertisedCapacity}</dt>
         <dd>{peer.capacity_mbps === null ? '—' : t.mbpsValue(peer.capacity_mbps)}</dd>
+        <dt>{t.reportedVersion}</dt><dd><NodeVersion reported={peer.software_version} format="full" /></dd>
         {peer.stun.length > 0 && <>
           <dt>{t.stunEndpoints}</dt>
           <dd><div className="community-stun-list">{peer.stun.map(endpoint => <code key={endpoint}>{endpoint}</code>)}</div></dd>

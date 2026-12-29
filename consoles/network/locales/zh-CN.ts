@@ -58,7 +58,7 @@ export const zhCN = {
   acceptingRelayPeers: '可用匿名中转',
   respondingSeeds: '响应种子',
   mbpsValue: (mbps: number) => `${number.format(mbps)} Mbps`,
-  sampledSeeds: '采样种子',
+  sampledSeeds: '按观察种子筛选节点',
   allSeeds: '全部种子',
   showAllSeeds: '显示全部种子',
   seedUnreachable: '未响应',

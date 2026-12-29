@@ -3,7 +3,7 @@ use crate::{
     Endpoint,
     node::{Settings, now},
 };
-use windshare_relay_access::Attribution;
+use windshare_relay_access::{Attribution, build::NodeBuild};
 use windshare_relay_core::identifiers::ShareId;
 
 fn verify_envelope(bytes: &[u8], identity: &Identity) -> serde_json::Value {
@@ -221,33 +221,68 @@ fn live_observes_authority_and_login_changes_within_the_same_second() {
 }
 
 #[test]
-fn stamped_build_is_advertised_only_in_community_gossip() {
-    use windshare_relay_access::build::NodeBuild;
-
+fn gossip_publishes_only_the_public_version_and_live_omits_it() {
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
     let endpoint = Endpoint::parse("wss://peer.example/v2/ws").unwrap();
     let identity = Identity::generate().unwrap();
-    let node = Runtime::default();
-    node.identify(identity.clone()).unwrap();
-    node.report_stun_ports(std::iter::once(3478)).unwrap();
     let issued = now();
-    let gossip = || {
-        let GossipDescriptor::Advertise(envelope) =
-            node.gossip_descriptor_at(&endpoint, issued).unwrap()
-        else {
-            panic!("expected community advertisement");
+    for (release, dirty, expected) in [(Some("v0.1.7"), false, "v0.1.7"), (None, true, "01234567")]
+    {
+        let node = Runtime::default();
+        node.identify(identity.clone()).unwrap();
+        node.report_stun_ports(std::iter::once(3478)).unwrap();
+        let gossip = || {
+            let GossipDescriptor::Advertise(envelope) =
+                node.gossip_descriptor_at(&endpoint, issued).unwrap()
+            else {
+                panic!("expected community advertisement");
+            };
+            let (_, bytes) = envelope
+                .verify_with_payload(Purpose::Gossip, issued.unsigned_abs())
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
         };
-        envelope
-            .verify(Purpose::Gossip, issued.unsigned_abs())
+        let mut expected_payload = gossip();
+        assert!(expected_payload.get("software_version").is_none());
+        node.set_build(NodeBuild::from_parts(release, COMMIT, dirty).unwrap())
+            .unwrap();
+        expected_payload["software_version"] = serde_json::json!(expected);
+        assert_eq!(gossip(), expected_payload);
+        let live = verify_envelope(&node.descriptor(&endpoint).unwrap(), &identity);
+        assert!(live.get("software_version").is_none());
+        assert!(live.get("build").is_none());
+    }
+}
+
+#[test]
+fn version_yields_to_discovery_at_the_envelope_size_limit() {
+    let endpoint = Endpoint::parse("wss://peer.example/v2/ws").unwrap();
+    let node = Runtime::default();
+    node.identify(Identity::generate().unwrap()).unwrap();
+    node.report_stun_ports(std::iter::once(3478)).unwrap();
+    let timestamp = now();
+    let mut snapshot = node.descriptor_snapshot(timestamp, &endpoint).unwrap();
+    let issued = timestamp.unsigned_abs();
+    let sign = |snapshot: &DescriptorSnapshot| {
+        node.sign_envelope(&endpoint, Purpose::Gossip, issued, snapshot)
             .unwrap()
     };
-    assert_eq!(gossip().build, None);
-
-    let build =
-        NodeBuild::from_parts(None, "0123456789abcdef0123456789abcdef01234567", true).unwrap();
-    node.set_build(build.clone()).unwrap();
-    assert_eq!(gossip().build, Some(build));
-    let live = verify_envelope(&node.descriptor(&endpoint).unwrap(), &identity);
-    assert!(live.get("build").is_none());
+    let (_, bytes) = sign(&snapshot)
+        .verify_with_payload(Purpose::Gossip, issued)
+        .unwrap();
+    snapshot
+        .provider
+        .push_str(&"x".repeat(MAX_PAYLOAD_BYTES - bytes.len()));
+    let original = sign(&snapshot);
+    let (_, bytes) = original
+        .verify_with_payload(Purpose::Gossip, issued)
+        .unwrap();
+    assert_eq!(bytes.len(), MAX_PAYLOAD_BYTES);
+    node.set_build(
+        NodeBuild::from_parts(None, "0123456789abcdef0123456789abcdef01234567", false).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sign(&snapshot), original);
 }
 
 #[test]

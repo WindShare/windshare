@@ -57,7 +57,7 @@ export const en = {
   acceptingRelayPeers: 'Anonymous relay',
   respondingSeeds: 'Responding seeds',
   mbpsValue: (mbps: number) => `${number.format(mbps)} Mbps`,
-  sampledSeeds: 'Sampled seeds',
+  sampledSeeds: 'Filter nodes by observing seed',
   allSeeds: 'All seeds',
   showAllSeeds: 'Show all seeds',
   seedUnreachable: 'Unreachable',

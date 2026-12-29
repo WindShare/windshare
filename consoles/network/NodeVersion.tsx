@@ -5,10 +5,17 @@ import type { NodeBuild } from './model'
 
 const SHORT_COMMIT_LENGTH = 8
 
-export function NodeVersion({ build, format }: { build?: NodeBuild; format: 'short' | 'full' }) {
+type NodeVersionProps = { format: 'short' | 'full' } & (
+  | { build: NodeBuild | undefined }
+  | { reported: string | undefined }
+)
+
+export function NodeVersion(props: NodeVersionProps) {
   const t = useCopy(networkCopy)
-  const compact = format === 'short'
+  const compact = props.format === 'short'
+  const build = 'reported' in props ? props.reported : props.build
   if (!build) return compact ? <span title={t.unreportedVersion}>—</span> : <>{t.unreportedVersion}</>
+  if (typeof build === 'string') return <code>{build}</code>
 
   const title = compact ? build.commit : undefined
   const commit = <code title={title}>{compact ? build.commit.slice(0, SHORT_COMMIT_LENGTH) : build.commit}</code>

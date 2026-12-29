@@ -83,6 +83,7 @@ after 1,000 accounts and to email verification after 4,000. Both milestones prom
 If email is required and the sender is missing or unverified, new registrations pause.
 Policy changes preserve existing logins and unexpired codes. A verified mailbox still recovers its account. Select **Proof of work** to admit new accounts without email.
 Use **Community** to sample community nodes currently observed by enrolled official Gossip seeds (read-only, on demand, without Durable Object writes).
+Filtering by seed selects nodes it observed. Each row shows the newest announcement across all sampled seeds, including its self-reported version when available.
 Use **Accounts** to find an account by ID or username and inspect its daily usage.
 **Restrictions** manages active account and share restrictions.
 

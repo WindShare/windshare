@@ -91,7 +91,7 @@ authority changes require restart. Unknown fields and invalid policies fail vali
 ## Runtime
 
 `/.well-known/windshare` publishes the five-minute signed node descriptor. `/discovery/v1/peers` exchanges separately signed, one-day gossip records.
-Contributing community nodes with stamped builds publish their commit, optional release tag and dirty status in these public records.
+Contributing nodes may include a public `software_version` hint in Gossip. Missing or unrecognized versions do not affect discovery.
 `/healthz` reports
 HTTP liveness independently of relay capacity; UDP STUN has its own private health
 endpoint. Ctrl-C or SIGTERM joins relay, reporter and STUN teardown.

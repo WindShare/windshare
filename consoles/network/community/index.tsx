@@ -97,7 +97,7 @@ function CommunityTable({ peers, onInspect }: { peers: ObservedPeer[]; onInspect
   const t = useCopy(networkCopy)
   return <div className="table-wrap panel" role="region" aria-labelledby="community-heading" tabIndex={0}>
     <table className="nodes-table"><caption className="sr-only">{t.communityTable}</caption>
-      <thead><tr>{[t.communityPeer, t.reportedVersion, t.publicRelay, t.advertisedCapacity, t.observedBy, t.descriptorExpires].map(title =>
+      <thead><tr>{[t.communityPeer, t.publicRelay, t.advertisedCapacity, t.reportedVersion, t.observedBy, t.descriptorExpires].map(title =>
         <th scope="col" key={title}>{title}</th>,
       )}</tr></thead>
       <tbody>{peers.map(peer => {
@@ -117,7 +117,6 @@ function CommunityTable({ peers, onInspect }: { peers: ObservedPeer[]; onInspect
               </span>
             </button>
           </th>
-          <td data-label={t.reportedVersion}><div><NodeVersion build={peer.build} format="short" /></div></td>
           <td data-label={t.publicRelay}><div>
             <Badge tone={badge.tone}>{t[badge.key]}</Badge>
             {hasStunWithRelay && <small>+ STUN</small>}
@@ -125,6 +124,7 @@ function CommunityTable({ peers, onInspect }: { peers: ObservedPeer[]; onInspect
           <td data-label={t.advertisedCapacity}>
             <div className="community-capacity">{peer.capacity_mbps === null ? '—' : t.mbpsValue(peer.capacity_mbps)}</div>
           </td>
+          <td data-label={t.reportedVersion}><div><NodeVersion reported={peer.software_version} format="short" /></div></td>
           <td data-label={t.observedBy}><PeerObservers aliases={peer.observed_by} /></td>
           <td data-label={t.descriptorExpires}><DateStamp millis={peer.expires_at * 1000} /></td>
         </tr>
