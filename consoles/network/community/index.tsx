@@ -93,13 +93,24 @@ function PeerObservers({ aliases }: { aliases: string[] }) {
   </div>
 }
 
-function CommunityTable({ peers, onInspect }: { peers: ObservedPeer[]; onInspect: (peer: ObservedPeer) => void }) {
+function CommunityTable({ peers, selectedSeed, onInspect }: {
+  peers: ObservedPeer[]
+  selectedSeed: string | null
+  onInspect: (peer: ObservedPeer) => void
+}) {
   const t = useCopy(networkCopy)
+  const crossSeed = selectedSeed !== null && peers.some(peer => peer.observed_by.length > 1)
   return <div className="table-wrap panel" role="region" aria-labelledby="community-heading" tabIndex={0}>
+    {crossSeed && <p className="community-announcement-scope" role="status">{t.announcementScope}</p>}
     <table className="nodes-table"><caption className="sr-only">{t.communityTable}</caption>
-      <thead><tr>{[t.communityPeer, t.publicRelay, t.advertisedCapacity, t.reportedVersion, t.observedBy, t.descriptorExpires].map(title =>
-        <th scope="col" key={title}>{title}</th>,
-      )}</tr></thead>
+      <thead><tr>
+        <th scope="col">{t.communityPeer}</th>
+        <th scope="col">{t.publicRelay}</th>
+        <th scope="col">{t.advertisedCapacity}</th>
+        <th scope="col" className="community-version-column">{t.reportedVersion}</th>
+        <th scope="col">{t.observedBy}</th>
+        <th scope="col">{t.descriptorExpires}</th>
+      </tr></thead>
       <tbody>{peers.map(peer => {
         const badge = relayStatusBadge(peer)
         const location = peerLocationSummary(peer)
@@ -113,7 +124,12 @@ function CommunityTable({ peers, onInspect }: { peers: ObservedPeer[]; onInspect
                   <span>{displayAddress(peer.relay)}</span>
                   {peer.ip_literal && <span className="ip-pill">IP</span>}
                 </span>
-                <small>{location ? `${location} · ` : ''}<code>{peer.node_key.slice(0, 8)}</code></small>
+                <small>
+                  <span>{location ? `${location} · ` : ''}<code>{peer.node_key.slice(0, 8)}</code></span>
+                  {peer.software_version && <span className="community-card-version">
+                    {t.reportedVersion} <code>{peer.software_version}</code>
+                  </span>}
+                </small>
               </span>
             </button>
           </th>
@@ -124,7 +140,7 @@ function CommunityTable({ peers, onInspect }: { peers: ObservedPeer[]; onInspect
           <td data-label={t.advertisedCapacity}>
             <div className="community-capacity">{peer.capacity_mbps === null ? '—' : t.mbpsValue(peer.capacity_mbps)}</div>
           </td>
-          <td data-label={t.reportedVersion}><div><NodeVersion reported={peer.software_version} format="short" /></div></td>
+          <td className="community-version-column"><div><NodeVersion reported={peer.software_version} view="list" /></div></td>
           <td data-label={t.observedBy}><PeerObservers aliases={peer.observed_by} /></td>
           <td data-label={t.descriptorExpires}><DateStamp millis={peer.expires_at * 1000} /></td>
         </tr>
@@ -217,7 +233,7 @@ export function Community({ resource }: { resource: CommunityResource }) {
         <SeedFilterBar seeds={snapshot.seeds} totalPeers={snapshot.peers.length}
           selectedSeed={selectedSeed} onSelect={setSelectedSeed} />
         {visiblePeers.length > 0
-          ? <CommunityTable peers={visiblePeers} onInspect={setInspected} />
+          ? <CommunityTable peers={visiblePeers} selectedSeed={selectedSeed} onInspect={setInspected} />
           : <CommunityEmpty snapshot={snapshot} summary={summary} selectedSeed={selectedSeed} busy={busy}
             onResetFilter={() => setSelectedSeed(null)} onResample={() => { void reload() }} />}
       </>)}

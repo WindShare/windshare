@@ -180,6 +180,9 @@ fieldset legend { font-size: 1.15rem; font-weight: 610; margin-bottom: 1rem; pad
   .nodes-table tbody th { max-width: none; padding: .25rem 0 .7rem; }
   .nodes-table tbody td { display: grid; grid-template-columns: minmax(5rem, .85fr) minmax(0, 1.4fr); align-items: baseline; gap: .75rem; padding: .4rem 0; }
   .nodes-table tbody td::before { content: attr(data-label); color: var(--muted); font-size: .81rem; }
+  .nodes-table .community-version-column { display: none; }
+  .nodes-table .community-card-version { display: inline; }
+  .nodes-table .community-card-version code { white-space: normal; }
 }
 @container (max-width: 47rem) {
   table, tbody, tbody tr, tbody th { display: block; }

@@ -75,6 +75,12 @@ button.seed-chip.active:enabled:hover {
 .seed-chip.active .seed-chip-count { color: var(--accent); }
 .seed-chip.degraded .seed-chip-count { background: transparent; color: inherit; padding-inline: 0; }
 
+.community-announcement-scope {
+  padding: .75rem 1.15rem;
+  font-size: .85rem;
+  border-bottom: 1px solid var(--line);
+}
+
 .community-peer-trigger {
   display: inline-flex;
   align-items: center;
@@ -98,7 +104,14 @@ button.seed-chip.active:enabled:hover {
 
 .community-peer-name { min-width: 0; display: grid; gap: .15rem; }
 .community-peer-host { display: inline-flex; align-items: center; flex-wrap: wrap; gap: .45rem; overflow-wrap: anywhere; }
-.community-peer-name small { color: var(--muted); font-size: .79rem; font-weight: 420; }
+.community-peer-name small {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: .85rem;
+  font-size: .79rem;
+  font-weight: 420;
+}
+.community-card-version { display: none; }
 
 .ip-pill {
   padding: .08rem .42rem;

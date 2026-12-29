@@ -120,7 +120,7 @@ function NodeTable({ rows, directoryFor }: { rows: FleetSummary['rows']; directo
               <small><RefusalBreakdown counts={connectionRefusals.active} compact /></small>}
           </div></td>
           <td data-label={t.directory}><div><DirectoryStatus directory={directoryFor(id)} listed={listed} state={node.state} /></div></td>
-          <td data-label={t.version}><div><NodeVersion build={node.report?.build} format="short" /></div></td>
+          <td data-label={t.version}><div><NodeVersion build={node.report?.build} view="list" /></div></td>
         </tr>
       })}</tbody>
     </table>
@@ -227,7 +227,7 @@ function NodeDetail({ node, directory, api, policySaved, managed }: NodeDetailPr
             : <MissingMetric label={t.noInterval} />}</dd>
           <dt>{t.connectionRefusals}</dt><dd><RefusalBreakdown counts={connectionRefusals?.all} /></dd>
         </>}
-        {report && <><dt>{t.runningVersion}</dt><dd><NodeVersion build={report.build} format="full" /></dd>
+        {report && <><dt>{t.runningVersion}</dt><dd><NodeVersion build={report.build} view="detail" /></dd>
           {report.load.relay_budget && <><dt>{t.relayBudget}</dt><dd><Bytes value={report.load.relay_budget.bytes} /> · {t.resetsDay(report.load.relay_budget.reset_day_utc)}</dd></>}
           <dt>{t.residentShares}</dt><dd>{report.load.resident_shares}</dd>
           {hasRelay && report.load.connections && <>

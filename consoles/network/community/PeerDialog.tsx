@@ -79,7 +79,7 @@ export function PeerDialog({ peer, onClose }: { peer: ObservedPeer; onClose: () 
         <dt>{t.services}</dt><dd>{services}</dd>
         <dt>{t.advertisedCapacity}</dt>
         <dd>{peer.capacity_mbps === null ? '—' : t.mbpsValue(peer.capacity_mbps)}</dd>
-        <dt>{t.reportedVersion}</dt><dd><NodeVersion reported={peer.software_version} format="full" /></dd>
+        <dt>{t.reportedVersion}</dt><dd><NodeVersion reported={peer.software_version} view="detail" /></dd>
         {peer.stun.length > 0 && <>
           <dt>{t.stunEndpoints}</dt>
           <dd><div className="community-stun-list">{peer.stun.map(endpoint => <code key={endpoint}>{endpoint}</code>)}</div></dd>
@@ -87,7 +87,7 @@ export function PeerDialog({ peer, onClose }: { peer: ObservedPeer; onClose: () 
         <SelfReportedHints peer={peer} />
         <dt>{t.observedBy}</dt>
         <dd><div className="community-seed-tags">{peer.observed_by.map(alias => <span className="seed-tag" key={alias}>{alias}</span>)}</div></dd>
-        <dt>{t.issuedAt}</dt><dd><DateStamp millis={peer.issued_at * 1000} /></dd>
+        <dt>{t.latestAnnouncement}</dt><dd><DateStamp millis={peer.issued_at * 1000} /></dd>
         <dt>{t.descriptorExpires}</dt><dd><DateStamp millis={peer.expires_at * 1000} /></dd>
       </dl>
 
