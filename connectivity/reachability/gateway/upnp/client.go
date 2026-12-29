@@ -206,8 +206,8 @@ func seconds(lifetime time.Duration) string {
 	return strconv.FormatInt(int64(lifetime/time.Second), 10)
 }
 
-// UPnP Device Architecture 1.0/1.1/2.0 §2.5 defines boolean values as
-// "0", "false", or "no" for false and "1", "true", or "yes" for true.
+// Older gateways still return textual booleans. UPnP Device Architecture
+// 1.1 and 2.0 §2.5 require accepting them even though senders must use 0 or 1.
 func parseUPnPBool(raw string) (value, ok bool) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "1", "true", "yes":

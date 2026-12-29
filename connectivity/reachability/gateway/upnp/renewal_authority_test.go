@@ -19,7 +19,13 @@ func installedMapping(seconds string) *http.Response {
 }
 
 func describedMapping(seconds, description string) *http.Response {
-	body := "<NewLeaseDuration>" + seconds + "</NewLeaseDuration><NewInternalClient>192.168.1.2</NewInternalClient><NewInternalPort>4000</NewInternalPort><NewEnabled>1</NewEnabled>"
+	return mappingEntry(seconds, "1", description)
+}
+
+func mappingEntry(seconds, enabled, description string) *http.Response {
+	body := "<NewLeaseDuration>" + seconds + "</NewLeaseDuration>" +
+		"<NewInternalClient>192.168.1.2</NewInternalClient><NewInternalPort>4000</NewInternalPort>" +
+		"<NewEnabled>" + enabled + "</NewEnabled>"
 	if description != "" {
 		body += "<NewPortMappingDescription>" + description + "</NewPortMappingDescription>"
 	}

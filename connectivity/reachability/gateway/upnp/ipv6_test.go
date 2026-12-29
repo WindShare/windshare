@@ -310,7 +310,9 @@ func TestFirewallPolicyStopsImmediatelyAndCoolsDownRoute(t *testing.T) {
 		wantErr        error
 	}{
 		{"firewall disabled", "<FirewallEnabled>0</FirewallEnabled><InboundPinholeAllowed>0</InboundPinholeAllowed>", "", 0, "upnp-firewall-disabled", errFirewallDisabled},
+		{"firewall disabled by no", "<FirewallEnabled>no</FirewallEnabled><InboundPinholeAllowed>yes</InboundPinholeAllowed>", "", 0, "upnp-firewall-disabled", errFirewallDisabled},
 		{"inbound prohibited", "<FirewallEnabled>1</FirewallEnabled><InboundPinholeAllowed>0</InboundPinholeAllowed>", "", 0, "upnp-pinhole-prohibited", errInboundPinholeProhibited},
+		{"inbound prohibited by no", "<FirewallEnabled>yes</FirewallEnabled><InboundPinholeAllowed>No</InboundPinholeAllowed>", "", 0, "upnp-pinhole-prohibited", errInboundPinholeProhibited},
 		{"add pinhole firewall disabled", "", "702", soapFirewallDisabled, "upnp-firewall-disabled", errFirewallDisabled},
 		{"add pinhole inbound prohibited", "", "703", soapInboundPinholeNotAllowed, "upnp-pinhole-prohibited", errInboundPinholeProhibited},
 	} {
