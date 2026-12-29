@@ -556,29 +556,27 @@ func TestUPnPAlternatePortRequiresItsOwnWrite(t *testing.T) {
 }
 
 func TestUPnPUnconfirmedRenewalWithOmittedOrRewrittenDescription(t *testing.T) {
-	disabled := func(description string) *http.Response {
-		body := "<NewLeaseDuration>120</NewLeaseDuration><NewInternalClient>192.168.1.2</NewInternalClient><NewInternalPort>4000</NewInternalPort><NewEnabled>0</NewEnabled>"
-		if description != "" {
-			body += "<NewPortMappingDescription>" + description + "</NewPortMappingDescription>"
-		}
-		return soapSuccess("GetSpecificPortMappingEntry", body)
-	}
 	for _, tc := range []struct {
-		name     string
-		initial  string
-		reply    func(original string) *http.Response
-		wantLost bool
+		name       string
+		initial    string
+		reply      *http.Response
+		wantStatus r.LeaseStatus
 	}{
-		{"omitted stays omitted", "", func(string) *http.Response { return installedMapping("60") }, false},
-		{"rewritten stays rewritten", "NAT", func(string) *http.Response { return describedMapping("60", "NAT") }, false},
-		{"omitted replaced by foreign", "", func(string) *http.Response { return describedMapping("120", "another-program") }, true},
-		{"rewritten replaced by foreign", "NAT", func(string) *http.Response { return describedMapping("120", "another-program") }, true},
-		{"rewritten cleared", "NAT", func(string) *http.Response { return installedMapping("120") }, true},
-		{"verified replaced by foreign", "$original", func(string) *http.Response { return describedMapping("120", "another-program") }, true},
-		{"verified cleared", "$original", func(string) *http.Response { return installedMapping("120") }, true},
-		{"omitted disabled", "", func(string) *http.Response { return disabled("") }, true},
-		{"omitted permanent", "", func(string) *http.Response { return installedMapping("0") }, true},
-		{"omitted conflicting target", "", func(string) *http.Response { return foreignMapping() }, true},
+		{"omitted stays omitted", "", installedMapping("60"), r.LeaseUnchanged},
+		{"omitted true", "", mappingEntry("60", "true", ""), r.LeaseUnchanged},
+		{"omitted yes", "", mappingEntry("60", "yes", ""), r.LeaseUnchanged},
+		{"omitted disabled", "", mappingEntry("120", "0", ""), r.LeaseLost},
+		{"omitted false", "", mappingEntry("120", "false", ""), r.LeaseLost},
+		{"omitted no", "", mappingEntry("120", "no", ""), r.LeaseLost},
+		{"omitted invalid", "", mappingEntry("120", "maybe", ""), r.LeaseLost},
+		{"rewritten stays rewritten", "NAT", describedMapping("60", "NAT"), r.LeaseUnchanged},
+		{"omitted replaced by foreign", "", describedMapping("120", "another-program"), r.LeaseLost},
+		{"rewritten replaced by foreign", "NAT", describedMapping("120", "another-program"), r.LeaseLost},
+		{"rewritten cleared", "NAT", installedMapping("120"), r.LeaseLost},
+		{"verified replaced by foreign", "$original", describedMapping("120", "another-program"), r.LeaseLost},
+		{"verified cleared", "$original", installedMapping("120"), r.LeaseLost},
+		{"omitted permanent", "", installedMapping("0"), r.LeaseLost},
+		{"omitted conflicting target", "", foreignMapping(), r.LeaseLost},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var original string
@@ -598,7 +596,7 @@ func TestUPnPUnconfirmedRenewalWithOmittedOrRewrittenDescription(t *testing.T) {
 					if !renewing {
 						return describedMapping("120", strings.Replace(tc.initial, "$original", original, 1)), nil
 					}
-					return tc.reply(original), nil
+					return tc.reply, nil
 				}
 				return successfulMapping(req), nil
 			}}
@@ -614,8 +612,12 @@ func TestUPnPUnconfirmedRenewalWithOmittedOrRewrittenDescription(t *testing.T) {
 			if !slices.Equal(actions, []string{"AddPortMapping", "GetSpecificPortMappingEntry"}) {
 				t.Fatal("unexpected actions", actions)
 			}
-			if (renewedResult.Status == r.LeaseLost) != tc.wantLost || (renewedResult.Retry == r.RetryWithBackoff) == tc.wantLost {
-				t.Fatalf("status=%v wantLost=%v (err=%v)", renewedResult.Status, tc.wantLost, err)
+			wantRetry := r.RetryNormally
+			if tc.wantStatus == r.LeaseUnchanged {
+				wantRetry = r.RetryWithBackoff
+			}
+			if renewedResult.Status != tc.wantStatus || renewedResult.Retry != wantRetry {
+				t.Fatalf("status=%v retry=%v, want %v/%v (err=%v)", renewedResult.Status, renewedResult.Retry, tc.wantStatus, wantRetry, err)
 			}
 		})
 	}

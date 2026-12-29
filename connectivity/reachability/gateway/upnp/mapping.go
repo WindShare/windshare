@@ -223,7 +223,8 @@ func (w mappingWrite) assess(previous mappingToken, renewing bool, limit time.Du
 	lifetime := readMappingLifetime(entry["NewLeaseDuration"])
 	result := mappingAssessment{decision: rejectMapping, lifetime: lifetime}
 	confirmedTarget := w.err == nil && target == targetMatch
-	if target == targetMatch && entry["NewEnabled"] == "1" && lifetime.kind == lifetimeFinite && lifetime.duration <= limit {
+	enabled, enabledOK := parseUPnPBool(entry["NewEnabled"])
+	if target == targetMatch && enabledOK && enabled && lifetime.kind == lifetimeFinite && lifetime.duration <= limit {
 		switch {
 		case confirmedTarget || currentMarker:
 			result.decision = publishMapping
