@@ -5,7 +5,8 @@ pub mod dns;
 
 use crate::Fault;
 use anyhow::{Result, ensure};
-use std::net::IpAddr;
+use percent_encoding::percent_decode_str;
+use std::net::{IpAddr, Ipv4Addr};
 use url::{Host, Url};
 use windshare_relay_access::endpoint::validate_mount_path;
 
@@ -62,10 +63,17 @@ fn is_public_domain(domain: &str) -> bool {
 fn base(raw: &str) -> Result<Url> {
     let authority = raw.strip_prefix("https://").ok_or(Fault::Invalid)?;
     let (authority, path) = authority.split_once('/').unwrap_or((authority, ""));
+    // Like Go's net/url, allow escaped UTF-8 host bytes but reject escaped
+    // ASCII before URL parsing loses the original spelling.
+    let escaped_ascii = authority
+        .as_bytes()
+        .windows(2)
+        .any(|pair| matches!(pair, [b'%', b'0'..=b'7']));
     ensure!(
         !authority.is_empty()
             && !authority.ends_with(':')
             && !authority.contains('@')
+            && !escaped_ascii
             && !raw.contains(['?', '#', '\\'])
             && !raw.bytes().any(|byte| byte.is_ascii_control())
             && !raw.chars().any(|c| c.is_whitespace() || c == '\u{feff}'),
@@ -76,10 +84,17 @@ fn base(raw: &str) -> Result<Url> {
     ensure!(url.port() != Some(0), Fault::Invalid);
     match url.host().ok_or(Fault::Invalid)? {
         Host::Domain(domain) => ensure!(valid_domain(domain), Fault::Invalid),
-        Host::Ipv4(ip) => ensure!(
-            authority.split(':').next() == Some(ip.to_string().as_str()),
-            Fault::Invalid
-        ),
+        Host::Ipv4(ip) => {
+            // URL parsing also expands numeric aliases. Only IDNA mapping
+            // may change the spelling before the strict dotted-quad check.
+            let host = authority.split(':').next().ok_or(Fault::Invalid)?;
+            let ascii = idna::domain_to_ascii_from_cow(
+                percent_decode_str(host).into(),
+                idna::AsciiDenyList::URL,
+            )
+            .map_err(|_| Fault::Invalid)?;
+            ensure!(ascii.parse::<Ipv4Addr>() == Ok(ip), Fault::Invalid);
+        }
         Host::Ipv6(ip) => {
             if let Some(v4) = ip.to_ipv4_mapped() {
                 url.set_ip_host(v4.into()).map_err(|()| Fault::Invalid)?;

@@ -1,20 +1,18 @@
-import punycode from 'punycode/punycode.js'
-
 import { concatBytes, encodeBase64Url } from '../../crypto/bytes'
 import { sha256 } from '../../crypto/digest'
 import { type CryptoRuntime, defaultCryptoRuntime } from '../../crypto/webcrypto'
 import { SUITE02_SHARE_ID_BYTES as RELAY_SHARE_ID_BYTES } from '../../crypto/suite02-link'
 import { stripRawUrlCredentials } from '../../security/url-sanitizer'
+import { canonicalNetworkHostname } from './network-host'
 
 export const RELAY_WEBSOCKET_PATH = '/v2/ws'
 export const RELAY_SHARE_ROUTE_QUERY = 'share_id'
 
 const TEXT_ENCODER = new TextEncoder()
 const RELAY_IDENTITY_DOMAIN = TEXT_ENCODER.encode('windshare/v2 relay-identity\0')
-const PUNYCODE_PREFIX = 'xn--'
+const ASCII_HOST_ESCAPE = /%[0-7][0-9A-Fa-f]/u
 const INVALID_PERCENT_ENCODING = /%(?![0-9A-Fa-f]{2})/u
 const QUERY_CHARACTER = /^[A-Za-z0-9\-._~!$&()*+,;=:@/?]$/u
-const IPV4_LITERAL = /^\d+\.\d+\.\d+\.\d+$/u
 
 export interface RelayEndpoint {
   readonly dialEndpoint: string
@@ -39,36 +37,6 @@ function forbiddenWhitespace(character: string | undefined): boolean {
     codePoint === 0x3000 ||
     codePoint === 0xfeff
   )
-}
-
-function validALabel(label: string): boolean {
-  // Some URL runtimes accept invalid ASCII A-labels. Decode first so their
-  // Unicode validation runs, then require the same authenticated host identity.
-  try {
-    const unicode = punycode.decode(label.slice(PUNYCODE_PREFIX.length))
-    return new URL(`https://${unicode}`).hostname === label
-  } catch {
-    return false
-  }
-}
-
-function validDNSName(hostname: string): boolean {
-  const name = hostname.endsWith('.') ? hostname.slice(0, -1) : hostname
-  if (name.length === 0 || name.length > 253) return false
-  for (const label of name.split('.')) {
-    if (
-      label.length === 0 ||
-      label.length > 63 ||
-      label.startsWith('-') ||
-      label.endsWith('-') ||
-      (label.length > 3 && label.slice(2, 4) === '--' && !label.startsWith(PUNYCODE_PREFIX)) ||
-      !/^[a-z0-9-]+$/u.test(label) ||
-      (label.startsWith(PUNYCODE_PREFIX) && !validALabel(label))
-    ) {
-      return false
-    }
-  }
-  return true
 }
 
 function validateQuery(query: string): void {
@@ -144,8 +112,10 @@ function rawUrlParts(raw: string): { readonly authority: string; readonly path: 
   if (authority.includes('@')) {
     throw new TypeError('v2 relay base must not contain userinfo')
   }
-  if (authority.includes('%')) {
-    throw new TypeError('v2 relay host must not contain percent escapes')
+  // Go accepts escaped UTF-8 in internationalized names, but never escaped
+  // ASCII. Leave UTF-8 decoding and IDNA validation to the URL parser.
+  if (ASCII_HOST_ESCAPE.test(authority)) {
+    throw new TypeError('v2 relay host must not contain escaped ASCII')
   }
   let path = ''
   if (pathStart !== -1 && (queryStart === -1 || pathStart < queryStart)) {
@@ -157,16 +127,12 @@ function rawUrlParts(raw: string): { readonly authority: string; readonly path: 
 }
 
 function parseURL(raw: string): URL {
-  let parsed: URL
   try {
-    parsed = new URL(raw)
-  } catch (cause) {
-    throw new TypeError('v2 relay base URL is invalid', { cause })
+    return new URL(raw)
+  } catch {
+    // Browser errors may echo the entire admission query.
+    throw new TypeError('v2 relay base URL is invalid')
   }
-  if (parsed.username !== '' || parsed.password !== '') {
-    throw new TypeError('v2 relay base must not contain userinfo')
-  }
-  return parsed
 }
 
 function canonicalScheme(protocol: string): 'ws' | 'wss' {
@@ -186,31 +152,6 @@ function canonicalScheme(protocol: string): 'ws' | 'wss' {
   return scheme
 }
 
-export function canonicalNetworkHost(parsed: URL): string {
-  const hostname = parsed.hostname.toLowerCase()
-  const unbracketed = hostname.startsWith('[') && hostname.endsWith(']')
-    ? hostname.slice(1, -1)
-    : hostname
-  const isIPv6 = unbracketed.includes(':')
-  const isIPv4 = IPV4_LITERAL.test(unbracketed)
-  if (
-    Array.from(unbracketed).some((character) => character.charCodeAt(0) >= 0x80) ||
-    (!isIPv4 && !isIPv6 && !validDNSName(unbracketed))
-  ) {
-    throw new TypeError('v2 relay host is invalid')
-  }
-  const port = parsed.port
-  if (port === '0') throw new TypeError('Invalid relay port')
-  const mapped = /^::ffff:([a-f\d]+):([a-f\d]+)$/u.exec(unbracketed)
-  if (mapped) {
-    const high = Number.parseInt(mapped[1]!, 16), low = Number.parseInt(mapped[2]!, 16)
-    return [high >>> 8, high & 255, low >>> 8, low & 255].join('.') + (port ? ':' + port : '')
-  }
-  const address = isIPv6 ? `[${unbracketed}]` : unbracketed
-  const portSuffix = port === '' ? '' : ':' + port
-  return address + portSuffix
-}
-
 function canonicalAddress(raw: string): {
   readonly dial: string
   readonly identity: string
@@ -220,17 +161,10 @@ function canonicalAddress(raw: string): {
   validateRawPath(rawParts.path)
   validateQuery(rawParts.query)
   const parsed = parseURL(raw)
-  // WHATWG URL parsing silently rewrites shorthand, octal, hex, integer, and
-  // trailing-dot IPv4 aliases; require canonical dotted-quad spelling to match
-  // Go and Rust relay endpoint validation.
-  if (!rawParts.authority.startsWith('[') && IPV4_LITERAL.test(parsed.hostname)) {
-    const rawHost = rawParts.authority.split(':', 1)[0]
-    if (rawHost !== parsed.hostname) {
-      throw new TypeError('v2 relay IPv4 host must be in canonical dotted-quad form')
-    }
-  }
   const scheme = canonicalScheme(parsed.protocol)
-  const host = canonicalNetworkHost(parsed)
+  if (parsed.port === '0') throw new TypeError('Invalid relay port')
+  const hostname = canonicalNetworkHostname(rawParts.authority, parsed)
+  const host = parsed.port === '' ? hostname : `${hostname}:${parsed.port}`
   const escapedPath = parsed.pathname.endsWith('/')
     ? parsed.pathname.slice(0, -1)
     : parsed.pathname

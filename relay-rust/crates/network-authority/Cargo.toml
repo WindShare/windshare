@@ -25,6 +25,8 @@ ed25519-dalek = { version = "3.0.0", default-features = false, features = ["allo
 tracing = "0.1"
 
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
+idna = "1.1"
+percent-encoding = "2"
 url = "2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

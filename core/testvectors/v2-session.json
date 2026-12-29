@@ -59,6 +59,180 @@
           "relayIdentityB64": "HHSk7i5KuqyZHYIPDR01knFzmv9wZKj86db1SqmPjEA="
         },
         {
+          "name": "ipv4-default-port",
+          "relayBaseUrl": "https://192.0.2.1:0443",
+          "accepted": true,
+          "dialEndpoint": "wss://192.0.2.1/v2/ws",
+          "relayIdentityEndpoint": "wss://192.0.2.1/v2/ws",
+          "relayIdentityB64": "R0ldqm30PdUYSV+6fEoZDRya9XHBEAwRsS7EUqUjM4g="
+        },
+        {
+          "name": "ipv6-port",
+          "relayBaseUrl": "https://[::1]:8443",
+          "accepted": true,
+          "dialEndpoint": "wss://[::1]:8443/v2/ws",
+          "relayIdentityEndpoint": "wss://[::1]:8443/v2/ws",
+          "relayIdentityB64": "08H90fWUXyd0tcsNQuMlnEJkDtZl0n6RfG/wNvZZaWg="
+        },
+        {
+          "name": "ipv4-fullwidth",
+          "relayBaseUrl": "https://１２７.０.０.１",
+          "accepted": true,
+          "dialEndpoint": "wss://127.0.0.1/v2/ws",
+          "relayIdentityEndpoint": "wss://127.0.0.1/v2/ws",
+          "relayIdentityB64": "t+Z1ceNrO2bgk+ot2edmQY6xMgLPOIoHwq5bLxtyvdQ="
+        },
+        {
+          "name": "ipv4-unicode-dot",
+          "relayBaseUrl": "https://192。0。2。1:8443/team",
+          "accepted": true,
+          "dialEndpoint": "wss://192.0.2.1:8443/team/v2/ws",
+          "relayIdentityEndpoint": "wss://192.0.2.1:8443/team/v2/ws",
+          "relayIdentityB64": "k9AF8pyLU10LEMxq62pL+mC2c+T+Z2PNylWpNkkq9cI="
+        },
+        {
+          "name": "ipv4-escaped-unicode-dot",
+          "relayBaseUrl": "https://192%E3%80%820.2.1",
+          "accepted": true,
+          "dialEndpoint": "wss://192.0.2.1/v2/ws",
+          "relayIdentityEndpoint": "wss://192.0.2.1/v2/ws",
+          "relayIdentityB64": "R0ldqm30PdUYSV+6fEoZDRya9XHBEAwRsS7EUqUjM4g="
+        },
+        {
+          "name": "ipv4-shorthand",
+          "relayBaseUrl": "https://127.1",
+          "accepted": false
+        },
+        {
+          "name": "ipv4-shorthand-port",
+          "relayBaseUrl": "https://127.1:8443",
+          "accepted": false
+        },
+        {
+          "name": "ipv4-fullwidth-shorthand",
+          "relayBaseUrl": "https://１２７。１",
+          "accepted": false
+        },
+        {
+          "name": "ipv4-octal",
+          "relayBaseUrl": "https://0177.0.0.1",
+          "accepted": false
+        },
+        {
+          "name": "ipv4-leading-zero",
+          "relayBaseUrl": "https://192.0.02.1",
+          "accepted": false
+        },
+        {
+          "name": "ipv4-fullwidth-leading-zero",
+          "relayBaseUrl": "https://192。0。０２。1",
+          "accepted": false
+        },
+        {
+          "name": "ipv4-hex-component",
+          "relayBaseUrl": "https://0x7f.0.0.1",
+          "accepted": false
+        },
+        {
+          "name": "ipv4-hex-integer",
+          "relayBaseUrl": "https://0x7f000001",
+          "accepted": false
+        },
+        {
+          "name": "ipv4-hex-short",
+          "relayBaseUrl": "https://0xcafe",
+          "accepted": false
+        },
+        {
+          "name": "ipv4-hex-empty",
+          "relayBaseUrl": "https://0x",
+          "accepted": false
+        },
+        {
+          "name": "ipv4-hex-empty-uppercase",
+          "relayBaseUrl": "https://0X",
+          "accepted": false
+        },
+        {
+          "name": "ipv4-integer",
+          "relayBaseUrl": "https://2130706433",
+          "accepted": false
+        },
+        {
+          "name": "ipv4-trailing-dot",
+          "relayBaseUrl": "https://192.0.2.1.",
+          "accepted": false
+        },
+        {
+          "name": "ipv4-trailing-dot-mount",
+          "relayBaseUrl": "https://127.0.0.1./mount",
+          "accepted": false
+        },
+        {
+          "name": "empty-userinfo",
+          "relayBaseUrl": "https://@relay.example",
+          "accepted": false
+        },
+        {
+          "name": "empty-user-password",
+          "relayBaseUrl": "https://:@relay.example",
+          "accepted": false
+        },
+        {
+          "name": "empty-userinfo-ipv4",
+          "relayBaseUrl": "https://@192.0.2.1:8443",
+          "accepted": false
+        },
+        {
+          "name": "escaped-ascii-host",
+          "relayBaseUrl": "https://%72elay.example",
+          "accepted": false
+        },
+        {
+          "name": "escaped-ascii-label",
+          "relayBaseUrl": "https://relay.%65xample",
+          "accepted": false
+        },
+        {
+          "name": "escaped-ascii-ipv4",
+          "relayBaseUrl": "https://192.0.2.%31",
+          "accepted": false
+        },
+        {
+          "name": "escaped-mixed-ascii-utf8-host",
+          "relayBaseUrl": "https://%6d%C3%BCnchen.de",
+          "accepted": false
+        },
+        {
+          "name": "invalid-utf8-host",
+          "relayBaseUrl": "https://m%C3nchen.de",
+          "accepted": false
+        },
+        {
+          "name": "escaped-utf8-host",
+          "relayBaseUrl": "https://m%C3%BCnchen.de/base",
+          "accepted": true,
+          "dialEndpoint": "wss://xn--mnchen-3ya.de/base/v2/ws",
+          "relayIdentityEndpoint": "wss://xn--mnchen-3ya.de/base/v2/ws",
+          "relayIdentityB64": "SrgpWCRteind3nEdRtq0RdtzZm3ctCnchHgIu1YWsPA="
+        },
+        {
+          "name": "escaped-cjk-host",
+          "relayBaseUrl": "https://%E6%96%87%E4%BB%B6.example:8443/base?token=a%20b",
+          "accepted": true,
+          "dialEndpoint": "wss://xn--5nqy36c.example:8443/base/v2/ws?token=a%20b",
+          "relayIdentityEndpoint": "wss://xn--5nqy36c.example:8443/base/v2/ws",
+          "relayIdentityB64": "lhqCWOqyakQBEtOlDZerMOD7aMK0+JMPjEKBYEnSuFc="
+        },
+        {
+          "name": "mount-and-query-delimiters",
+          "relayBaseUrl": "https://relay.example./my%20team@org?user=a@b\u0026token=x%20y",
+          "accepted": true,
+          "dialEndpoint": "wss://relay.example./my%20team@org/v2/ws?user=a@b\u0026token=x%20y",
+          "relayIdentityEndpoint": "wss://relay.example./my%20team@org/v2/ws",
+          "relayIdentityB64": "/aenwufCMvBC4Lr2//ebog/t/rxy+cQQVffCXvCDA8o="
+        },
+        {
           "name": "unicode-latin",
           "relayBaseUrl": "https://münchen.de",
           "accepted": true,

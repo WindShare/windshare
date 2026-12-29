@@ -1,5 +1,6 @@
 import { expect, expectTypeOf, it } from 'vitest'
-import { canonicalRelayDialEndpoint, canonicalRelayEndpoint, canonicalRelayIdentity } from '../../src/network/contracts/relay-endpoint'
+import { resolveLinkRelays } from '../../src/application/network/resolve'
+import { encodeSuite02CapabilityKey, parseSuite02CapabilityLink } from '../../src/crypto/suite02-link'
 import { canonicalSTUN, STUNTarget } from '../../src/network/contracts/stun-endpoint'
 import { strictJSON, timestamp } from '../../src/network/contracts/strict-json'
 
@@ -14,6 +15,8 @@ it('rejects STUN credentials, numeric aliases and non-UDP transports', () => {
   expect(canonicalSTUN('stun:STUN.Example:03478')).toBe('stun:stun.example:3478')
   expect(canonicalSTUN('stun:[2001:db8:0:0::1]:3478')).toBe('stun:[2001:db8::1]:3478')
   expect(canonicalSTUN('stun:[::ffff:192.0.2.1]:3478')).toBe('stun:192.0.2.1:3478')
+  expect(canonicalSTUN('stun:１９２。０。２。１:3478')).toBe('stun:192.0.2.1:3478')
+  expect(() => canonicalSTUN('stun:１２７。１:3478')).toThrow(TypeError)
 })
 it('rejects malformed STUN authorities before URL parsing can silently discard input', () => {
   for (const raw of [
@@ -31,42 +34,19 @@ it('bounds JSON nesting and distinguishes escaped duplicate names from string co
   expect(() => timestamp('2026-01-01T24:00:00Z')).toThrow()
 })
 
-it('rejects non-canonical IPv4 aliases, empty userinfo, and percent-encoded hosts in relay endpoints', async () => {
-  for (const raw of [
-    'https://127.1',
-    'https://127.1:8443',
-    'https://0177.0.0.1',
-    'https://0x7f.0.0.1',
-    'https://0x7f000001',
-    'https://0xcafe',
-    'https://0x',
-    'https://0X',
-    'https://2130706433',
-    'https://192.0.2.1.',
-    'https://192.0.02.1',
-    'https://127.0.0.1./mount',
-    'https://@relay.example',
-    'https://:@relay.example',
-    'https://@192.0.2.1:8443',
-    'https://%72elay.example',
-    'https://relay.%65xample',
-    'https://192.0.2.%31',
-  ]) {
-    expect(() => canonicalRelayIdentity(raw), raw).toThrow(TypeError)
-    expect(() => canonicalRelayDialEndpoint(raw), raw).toThrow(TypeError)
-    await expect(canonicalRelayEndpoint(raw), raw).rejects.toThrow(TypeError)
+it('keeps independent relay routes and deduplicates equivalent internationalized hosts in a share link', async () => {
+  const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(1), new Uint8Array(16).fill(2))
+  const link = new URL(`https://front.example/${key.shareId}#${key.encoded}`)
+  const escaped = 'https://m%C3%BCnchen.de/base?token=a%20b'
+  for (const hint of ['first.example', escaped, 'https://xn--mnchen-3ya.de/base', '192。0。2。1', '192.0.2.1']) {
+    link.searchParams.append('r', hint)
   }
+  const capability = await parseSuite02CapabilityLink(link.href)
+  expect(resolveLinkRelays(capability).bases).toEqual(['https://first.example', escaped, 'https://192。0。2。1'])
 })
 
-it('preserves canonical IPv4, IPv4-mapped IPv6, IDN, and path/query percent-escapes or @ in relay endpoints', async () => {
-  expect(canonicalRelayIdentity('https://192.0.2.1')).toBe('wss://192.0.2.1/v2/ws')
-  expect(canonicalRelayIdentity('https://192.0.2.1:0443')).toBe('wss://192.0.2.1/v2/ws')
-  expect(canonicalRelayIdentity('https://192.0.2.1:8443/team')).toBe('wss://192.0.2.1:8443/team/v2/ws')
-  expect(canonicalRelayIdentity('https://[::ffff:192.0.2.1]:8443')).toBe('wss://192.0.2.1:8443/v2/ws')
-  expect(canonicalRelayIdentity('https://[::ffff:c000:201]')).toBe('wss://192.0.2.1/v2/ws')
-  expect(canonicalRelayIdentity('https://[::1]:8443')).toBe('wss://[::1]:8443/v2/ws')
-  expect(canonicalRelayIdentity('https://relay.example./my%20team')).toBe('wss://relay.example./my%20team/v2/ws')
-  expect(canonicalRelayDialEndpoint('https://relay.example/my%20team?user=a@b&token=x%20y')).toBe(
-    'wss://relay.example/my%20team/v2/ws?user=a@b&token=x%20y',
-  )
+it('classifies a malformed relay hint as an invalid link before starting a connection', async () => {
+  const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(1), new Uint8Array(16).fill(2))
+  const capability = { ...key, relays: ['https://127.1?token=private'], nodeAliases: [] }
+  expect(() => resolveLinkRelays(capability)).toThrow(expect.objectContaining({ code: 'malformed-link' }))
 })
