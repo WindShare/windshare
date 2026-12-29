@@ -100,6 +100,8 @@ func TestBrowserDirectoryVectors(t *testing.T) {
 		replace(invalid.name, "https://jp1.example", invalid.relay, false)
 	}
 	replace("relay_mapped_v4", "https://jp1.example", "https://[::ffff:c000:201]", true)
+	replace("relay_escaped_idn", "https://jp1.example", "https://m%C3%BCnchen.de/base", true)
+	replace("relay_ipv4_unicode_dot", "https://jp1.example", "https://192。0。2。1:8443/team", true)
 	replace("stun_mapped_v4", `"stun":null,"roles":["relay"]`, `"stun":["stun:[::ffff:c000:201]:3478"],"roles":["relay","stun"]`, false)
 	replace("stun_reserved_label", `"stun":null,"roles":["relay"]`, `"stun":["stun:cn--east.example:3478"],"roles":["relay","stun"]`, false)
 	zero := time.Time{}

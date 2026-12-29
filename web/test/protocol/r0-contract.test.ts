@@ -26,7 +26,7 @@ import { MAX_FRAME_BYTES } from '../../src/contracts/channel'
 import { DESCRIPTOR_OBJECT_BYTES } from '../../src/crypto/sender-object'
 import { ENVELOPE_MAXIMUM_BYTES, EnvelopeOpener } from '../../src/session/envelope'
 import { SESSION_WIRE_VERSION } from '../../src/session/version'
-import { canonicalRelayEndpoint } from '../../src/network/contracts/relay-endpoint'
+import { canonicalRelayDialEndpoint, canonicalRelayEndpoint, canonicalRelayIdentity } from '../../src/network/contracts/relay-endpoint'
 import {
   RELAY_ERROR,
   RELAY_MAX_DESCRIPTOR_BYTES,
@@ -492,11 +492,16 @@ describe('R0 relay and ProtocolSession contract', () => {
     )
 
     for (const endpointCase of relayEndpoints.cases) {
+      const { name, relayBaseUrl } = endpointCase
       if (!endpointCase.accepted) {
-        await expect(canonicalRelayEndpoint(endpointCase.relayBaseUrl)).rejects.toThrow(TypeError)
+        expect(() => canonicalRelayIdentity(relayBaseUrl), name).toThrow(TypeError)
+        expect(() => canonicalRelayDialEndpoint(relayBaseUrl), name).toThrow(TypeError)
+        await expect(canonicalRelayEndpoint(relayBaseUrl), name).rejects.toThrow(TypeError)
         continue
       }
-      const normalized = await canonicalRelayEndpoint(endpointCase.relayBaseUrl)
+      expect(canonicalRelayIdentity(relayBaseUrl), name).toBe(endpointCase.relayIdentityEndpoint)
+      expect(canonicalRelayDialEndpoint(relayBaseUrl), name).toBe(endpointCase.dialEndpoint)
+      const normalized = await canonicalRelayEndpoint(relayBaseUrl)
       expect(normalized.dialEndpoint).toBe(endpointCase.dialEndpoint)
       expect(normalized.relayIdentityEndpoint).toBe(endpointCase.relayIdentityEndpoint)
       expect(

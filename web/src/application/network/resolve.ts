@@ -1,3 +1,4 @@
+import { CryptoError } from '../../crypto/errors'
 import type { Suite02CapabilityLink } from '../../crypto/suite02-link'
 import type { NetworkDirectory } from '../../network/directory'
 import type { NetworkSnapshot } from '../../network/contracts/node-directory'
@@ -40,10 +41,21 @@ export function resolveLinkRelays(capability: Suite02CapabilityLink, directory?:
   })
 }
 
+function linkRelayIdentity(endpoint: string): string {
+  try {
+    return canonicalRelayIdentity(endpoint)
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error
+    // Invalid hints cannot be repaired by retrying a connection. Keep the
+    // admission query out of the link error, including its cause.
+    throw new CryptoError('malformed-link', 'Invalid relay address in share link')
+  }
+}
+
 function uniqueEndpoints(endpoints: readonly string[]): string[] {
   const seen = new Set<string>()
   return endpoints.filter(endpoint => {
-    const identity = canonicalRelayIdentity(endpoint)
+    const identity = linkRelayIdentity(endpoint)
     if (seen.has(identity)) return false
     seen.add(identity)
     return true
