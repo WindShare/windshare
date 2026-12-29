@@ -140,8 +140,10 @@ assert_job_precedes "$ci" desktop-macos 'node desktop/install/macos/dmg.mjs debu
 assert_job_precedes "$ci" desktop-macos 'bash scripts/ci/macos/smoke-dmg.sh' 'bash scripts/ci/macos/verify-cli.sh'
 assert_job_precedes "$workflow" publish 'stage_macos_dmgs' '> SHA256SUMS'
 bash scripts/ci/macos/dmg-assets.tests.sh
-assert_contains "$workflow" 'runner: macos-15'
-assert_contains "$workflow" 'runner: macos-15-intel'
+for runner in macos-26 macos-26-intel; do
+  grep -Eq "^[[:space:]]*runner: ${runner}$" "$workflow" ||
+    fail "$workflow is missing the $runner runner"
+done
 assert_contains "$workflow" 'runner: ubuntu-24.04-arm'
 assert_contains "$workflow" 'musl_target: aarch64-unknown-linux-musl'
 assert_contains "$workflow" 'test "$packaged_sha" = "$LINUX_VERIFY_SHA"'
