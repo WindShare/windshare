@@ -69,150 +69,124 @@ func TestExplicitConsoleOriginMatchesDiscoveredConsole(t *testing.T) {
 	}
 }
 
+const (
+	consentRelay = "https://relay.example"
+	pairingPosts = 3 // Enrollment, claim, and installation acknowledgement.
+)
+
+type consolePairingFixture struct {
+	advertisedRelay string
+	consoleOrigin   string
+	posts           int
+}
+
+func (f *consolePairingFixture) run(t *testing.T, store Store, request Request) error {
+	t.Helper()
+	now := time.Unix(100, 0)
+	network := Network{
+		client: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+			if r.Method != http.MethodGet || r.URL.String() != consentRelay+"/.well-known/windshare" {
+				t.Fatalf("unexpected direct request: %s %v", r.Method, r.URL)
+			}
+			return response(http.StatusOK, discovery{Version: 1, Access: "restricted", RelayURL: f.advertisedRelay, ConsoleURL: f.consoleOrigin})
+		}),
+		public: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+			if r.Method != http.MethodPost || r.URL.Scheme+"://"+r.URL.Host != f.consoleOrigin {
+				t.Fatalf("unexpected console request: %s %v", r.Method, r.URL)
+			}
+			f.posts++
+			switch r.URL.Path {
+			case "/api/enrollments":
+				return enrollmentReply(f.consoleOrigin, now)
+			case "/api/enrollments/claim":
+				return response(http.StatusOK, credentialResponse{ID: "id", AccessKey: "device-key"})
+			case "/api/enrollments/installed":
+				return response(http.StatusOK, struct{}{})
+			}
+			return nil, errors.New("unexpected pairing request")
+		}),
+	}
+	service := New(Dependencies{Store: store, Now: func() time.Time { return now }, Network: network})
+	_, err := service.Run(t.Context(), request, nil)
+	return err
+}
+
 // The CLI tells a non-interactive user to retry with --trust-console set to
 // the prompted origin. That grant, or the advertised URL itself, must pair.
 func TestExplicitGrantPairsMappedIPv6Console(t *testing.T) {
-	const relay = "https://relay.example"
-	const console = "https://[::ffff:1.1.1.1]"
-	now := time.Unix(100, 0)
-	posted := 0
-	deps := func(store Store) Dependencies {
-		return Dependencies{
-			Store: store, Now: func() time.Time { return now },
-			Network: Network{
-				client: fakeHTTP(func(r *http.Request) (*http.Response, error) {
-					if r.Method != http.MethodGet || r.URL.String() != relay+"/.well-known/windshare" {
-						t.Fatalf("unexpected direct request: %v", r.URL)
-					}
-					return response(200, discovery{Version: 1, Access: "restricted", RelayURL: relay, ConsoleURL: console})
-				}),
-				public: fakeHTTP(func(r *http.Request) (*http.Response, error) {
-					if r.Method != http.MethodPost || r.URL.Host != "[::ffff:1.1.1.1]" {
-						t.Fatalf("unexpected console request: %s %v", r.Method, r.URL)
-					}
-					posted++
-					switch r.URL.Path {
-					case "/api/enrollments":
-						return response(201, enrollmentResponse{ID: "device", VerificationURL: console + "/?code=PAIR",
-							UserCode: "PAIR", IntervalMS: 1000, ExpiresAt: now.Add(time.Minute).UnixMilli()})
-					case "/api/enrollments/claim":
-						return response(200, credentialResponse{ID: "id", AccessKey: "device-key"})
-					case "/api/enrollments/installed":
-						return response(200, struct{}{})
-					}
-					return nil, errors.New("unexpected pairing request")
-				}),
-			},
-		}
-	}
+	f := consolePairingFixture{advertisedRelay: consentRelay, consoleOrigin: "https://[::ffff:1.1.1.1]"}
 	declined := errors.New("declined")
 	var prompted string
-	request := Request{URL: relay, Operation: AddProfile, DeviceName: "Laptop"}
+	request := Request{URL: consentRelay, Operation: AddProfile, DeviceName: "Laptop"}
 	interactive := request
 	interactive.ConfirmConsole = func(_ context.Context, prompt ConsoleConfirmation) error {
 		prompted = prompt.ConsoleOrigin
 		return declined
 	}
-	if _, err := New(deps(&memoryStore{saved: prior()})).Run(t.Context(), interactive, nil); !errors.Is(err, declined) || posted != 0 {
-		t.Fatalf("declined prompt: %v, posts=%d", err, posted)
+	if err := f.run(t, &memoryStore{saved: prior()}, interactive); !errors.Is(err, declined) || f.posts != 0 {
+		t.Fatalf("declined prompt: %v, posts=%d", err, f.posts)
 	}
-	for _, grant := range []string{prompted, console} {
+	if prompted != "https://[::ffff:101:101]" {
+		t.Fatalf("unexpected console origin in prompt: %q", prompted)
+	}
+	for _, grant := range []string{prompted, f.consoleOrigin} {
 		store := &memoryStore{saved: prior()}
 		explicit := request
 		explicit.TrustedConsoleOrigin = grant
-		before := posted
-		if _, err := New(deps(store)).Run(t.Context(), explicit, nil); err != nil || posted != before+3 {
-			t.Fatalf("--trust-console %s: %v, posts=%d", grant, err, posted-before)
+		before := f.posts
+		if err := f.run(t, store, explicit); err != nil || f.posts != before+pairingPosts {
+			t.Fatalf("--trust-console %s: %v, posts=%d", grant, err, f.posts-before)
 		}
 	}
 }
 
 // Browsers treat an IPv4 host and its IPv4-mapped IPv6 form as distinct origins.
 // Approving one must not authorize pairing with the other.
-func TestExplicitMappedConsoleGrantRejectsAdvertisedIPv4Console(t *testing.T) {
-	const relay = "https://relay.example"
-	const grant = "https://[::ffff:1.1.1.1]"
-	posted := 0
-	deps := Dependencies{
-		Store: &memoryStore{saved: prior()},
-		Network: Network{
-			client: fakeHTTP(func(r *http.Request) (*http.Response, error) {
-				if r.Method != http.MethodGet || r.URL.String() != relay+"/.well-known/windshare" {
-					t.Fatalf("unexpected direct request: %v", r.URL)
-				}
-				return response(200, discovery{Version: 1, Access: "restricted", RelayURL: relay, ConsoleURL: "https://1.1.1.1"})
-			}),
-			public: fakeHTTP(func(r *http.Request) (*http.Response, error) {
-				posted++
-				return nil, errors.New("unexpected console request")
-			}),
-		},
-	}
-	request := Request{URL: relay, Operation: AddProfile, DeviceName: "Laptop", TrustedConsoleOrigin: grant}
-	if _, err := New(deps).Run(t.Context(), request, nil); !errors.Is(err, ErrConsoleMismatch) || posted != 0 {
-		t.Fatalf("--trust-console %s: %v, posts=%d; want ErrConsoleMismatch and no pairing requests", grant, err, posted)
+func TestExplicitConsoleGrantDistinguishesIPv4AndMappedIPv6(t *testing.T) {
+	const ipv4 = "https://1.1.1.1"
+	const mapped = "https://[::ffff:1.1.1.1]"
+	for _, tc := range []struct{ advertised, grant string }{
+		{advertised: ipv4, grant: mapped},
+		{advertised: mapped, grant: ipv4},
+	} {
+		f := consolePairingFixture{advertisedRelay: consentRelay, consoleOrigin: tc.advertised}
+		request := Request{URL: consentRelay, Operation: AddProfile, DeviceName: "Laptop", TrustedConsoleOrigin: tc.grant}
+		if err := f.run(t, &memoryStore{saved: prior()}, request); !errors.Is(err, ErrConsoleMismatch) || f.posts != 0 {
+			t.Errorf("console %s, grant %s: %v, posts=%d; want ErrConsoleMismatch and no pairing requests", tc.advertised, tc.grant, err, f.posts)
+		}
 	}
 }
 
 func TestConsoleConsentPrecedesPublicationAndFollowsPairedRelay(t *testing.T) {
-	const relay = "https://relay.example/team%2Fa/v2/ws"
-	console := "https://console.example"
-	now := time.Unix(100, 0)
+	const relay = consentRelay + "/team%2Fa/v2/ws"
+	f := consolePairingFixture{advertisedRelay: "wss://RELAY.example:443/team%2Fa/v2/ws/", consoleOrigin: "https://console.example"}
 	store := &memoryStore{saved: prior()}
 	request := Request{URL: relay, Operation: AddProfile, DeviceName: "Laptop"}
-	posted := 0
-	deps := Dependencies{
-		Store: store, Now: func() time.Time { return now },
-		Network: Network{
-			client: fakeHTTP(func(r *http.Request) (*http.Response, error) {
-				if r.Method != http.MethodGet || r.URL.String() != "https://relay.example/.well-known/windshare" {
-					t.Fatalf("unexpected direct request: %v", r.URL)
-				}
-				return response(200, discovery{Version: 1, Access: "restricted", RelayURL: "wss://RELAY.example:443/team%2Fa/v2/ws/", ConsoleURL: console})
-			}),
-			public: fakeHTTP(func(r *http.Request) (*http.Response, error) {
-				posted++
-				if r.Method != http.MethodPost || r.URL.Host != "console.example" {
-					t.Fatal("request without a committed destination")
-				}
-				switch r.URL.Path {
-				case "/api/enrollments":
-					return response(201, enrollmentResponse{ID: "device", VerificationURL: console + "/?code=PAIR",
-						UserCode: "PAIR", IntervalMS: 1000, ExpiresAt: now.Add(time.Minute).UnixMilli()})
-				case "/api/enrollments/claim":
-					return response(200, credentialResponse{ID: "id", AccessKey: "device-key"})
-				case "/api/enrollments/installed":
-					return response(200, struct{}{})
-				}
-				return nil, errors.New("unexpected pairing request")
-			}),
-		},
-	}
 	// A manual import may retain the console link. It is not consent to send
 	// the machine name there on a subsequent pairing.
 	manual := request
 	manual.AccessKey = "manual"
-	if _, err := New(deps).Run(t.Context(), manual, nil); err != nil {
+	if err := f.run(t, store, manual); err != nil {
 		t.Fatal(err)
 	}
 	checkBlocked := func() {
 		t.Helper()
-		before := posted
-		if _, err := New(deps).Run(t.Context(), request, nil); !errors.Is(err, ErrConsoleConfirmation) || posted != before || store.saved.onlyInstallation() != nil {
-			t.Fatalf("unconfirmed console: %v, posts %d -> %d", err, before, posted)
+		before := f.posts
+		if err := f.run(t, store, request); !errors.Is(err, ErrConsoleConfirmation) || f.posts != before || store.saved.onlyInstallation() != nil {
+			t.Fatalf("unconfirmed console: %v, posts %d -> %d", err, before, f.posts)
 		}
 	}
 	checkBlocked()
 	confirmed := request
 	confirmed.ConfirmConsole = func(ctx context.Context, prompt ConsoleConfirmation) error {
-		want := ConsoleConfirmation{RelayBaseURL: relay, ConsoleOrigin: console, DeviceName: request.DeviceName}
-		if store.saved.onlyInstallation() != nil || posted != 0 || prompt != want {
+		want := ConsoleConfirmation{RelayBaseURL: relay, ConsoleOrigin: f.consoleOrigin, DeviceName: request.DeviceName}
+		if store.saved.onlyInstallation() != nil || f.posts != 0 || prompt != want {
 			t.Fatalf("incorrect or late prompt: got %+v, want %+v", prompt, want)
 		}
 		return nil
 	}
-	if _, err := New(deps).Run(t.Context(), confirmed, nil); err != nil || posted != 3 {
-		t.Fatalf("approved setup: %v, posts=%d", err, posted)
+	if err := f.run(t, store, confirmed); err != nil || f.posts != pairingPosts {
+		t.Fatalf("approved setup: %v, posts=%d", err, f.posts)
 	}
 	encoded, err := relayconfig.Encode(store.saved.Config)
 	if err != nil {
@@ -230,16 +204,14 @@ func TestConsoleConsentPrecedesPublicationAndFollowsPairedRelay(t *testing.T) {
 	if err := other.Settings.Replace(imported); err != nil {
 		t.Fatal(err)
 	}
-	otherDeps := deps
-	otherDeps.Store = other
-	if _, err := New(otherDeps).Run(t.Context(), request, nil); !errors.Is(err, ErrConsoleConfirmation) || posted != 3 {
+	if err := f.run(t, other, request); !errors.Is(err, ErrConsoleConfirmation) || f.posts != pairingPosts {
 		t.Fatal("import conferred local consent", err)
 	}
 	store.saved.Config = imported
-	if _, err := New(deps).Run(t.Context(), request, nil); err != nil || posted != 6 {
-		t.Fatalf("known console: %v, posts=%d", err, posted)
+	if err := f.run(t, store, request); err != nil || f.posts != 2*pairingPosts {
+		t.Fatalf("known console: %v, posts=%d", err, f.posts)
 	}
-	console = "https://new.example"
+	f.consoleOrigin = "https://new.example"
 	checkBlocked()
 }
 
