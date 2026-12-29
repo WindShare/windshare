@@ -5,6 +5,7 @@ import { Badge, DateStamp, Notice } from '../../ui/layout'
 import { message } from '../../ui/locale'
 import { useCopy } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
+import { NodeVersion } from '../NodeVersion'
 import type { ObservedPeer } from '../model'
 import { displayAddress, relayStatusBadge } from './format'
 
@@ -75,6 +76,7 @@ export function PeerDialog({ peer, onClose }: { peer: ObservedPeer; onClose: () 
       <dl className="facts community-dialog-facts">
         <dt>{t.relayUrl}</dt><dd><code>{peer.relay}</code></dd>
         <dt>{t.publicNodeKey}</dt><dd><code>{peer.node_key}</code></dd>
+        <dt>{t.reportedVersion}</dt><dd><NodeVersion build={peer.build} format="full" /></dd>
         <dt>{t.services}</dt><dd>{services}</dd>
         <dt>{t.advertisedCapacity}</dt>
         <dd>{peer.capacity_mbps === null ? '—' : t.mbpsValue(peer.capacity_mbps)}</dd>

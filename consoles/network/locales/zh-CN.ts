@@ -69,6 +69,7 @@ export const zhCN = {
   sampledSeedSubset: (sampled: number, total: number) => `已采样 ${number.format(sampled)} / ${number.format(total)} 个种子`,
   communityTable: '通过官方种子节点 Gossip 观察到的社区节点',
   communityPeer: '节点',
+  reportedVersion: '自报版本',
   advertisedCapacity: '自报容量',
   observedBy: '观察种子',
   descriptorExpires: '有效期至',

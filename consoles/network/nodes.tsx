@@ -14,16 +14,16 @@ import { message } from '../ui/locale'
 import { useCopy } from '../ui/use-locale'
 import { sharedCopy } from '../ui/locales'
 import { networkCopy } from './locales'
+import { NodeVersion } from './NodeVersion'
 import { BackLink, Badge, Bytes, DateStamp, EmptyState, Notice, ReadError } from '../ui/layout'
 import { Icon } from '../ui/Icon'
 import type {
-  DirectoryRevision, LoadReport, NodeBuild, NodeDetails, NodeSnapshot, NodeSpec, NodeState,
+  DirectoryRevision, LoadReport, NodeDetails, NodeSnapshot, NodeSpec, NodeState,
   PoolLoad, PolicyChange, PublicConnectionLoad,
 } from './model'
 
 type BadgeTone = 'neutral' | 'good' | 'warning' | 'info'
 
-const SHORT_COMMIT_LENGTH = 8
 const STATE_TONES = { canary: 'info', active: 'good', draining: 'warning', disabled: 'neutral' } as const
 
 function poolLimits(pool: PoolLoad, anonymous: boolean, t: typeof networkCopy.en) {
@@ -57,31 +57,6 @@ function PublicConnectionCeiling({ pool, pressured }: { pool: PublicConnectionLo
     {pool.refusals > 0 ? ` · ${t.totalRefusals(pool.refusals)}` : ''}
     <small>{t.publicPoolBreakdown(pool.senders, pool.sender_limit, pool.receivers)}</small>
   </dd></>
-}
-
-function NodeVersionCell({ build }: { build?: NodeBuild }) {
-  const t = useCopy(networkCopy)
-  if (!build) return <span title={t.unreportedVersion}>—</span>
-  const shortCommit = build.commit.slice(0, SHORT_COMMIT_LENGTH)
-  if (build.release) {
-    return <><code title={build.commit}>{build.release}</code><small><code title={build.commit}>{shortCommit}</code></small></>
-  }
-  return <span className="version-inline">
-    <code title={build.commit}>{shortCommit}</code>
-    {build.dirty && <Badge tone="warning">{t.dirtyBuild}</Badge>}
-  </span>
-}
-
-function NodeVersionDetail({ build }: { build: NodeBuild | undefined }) {
-  const t = useCopy(networkCopy)
-  if (!build) return <>{t.unreportedVersion}</>
-  if (build.release) {
-    return <><code>{build.release}</code><small><code>{build.commit}</code></small></>
-  }
-  return <span className="version-inline">
-    <code>{build.commit}</code>
-    {build.dirty && <Badge tone="warning">{t.dirtyBuild}</Badge>}
-  </span>
 }
 
 function relayPolicyStatus(node: NodeDetails, t: typeof networkCopy.en): { tone: BadgeTone; label: string } {
@@ -145,7 +120,7 @@ function NodeTable({ rows, directoryFor }: { rows: FleetSummary['rows']; directo
               <small><RefusalBreakdown counts={connectionRefusals.active} compact /></small>}
           </div></td>
           <td data-label={t.directory}><div><DirectoryStatus directory={directoryFor(id)} listed={listed} state={node.state} /></div></td>
-          <td data-label={t.version}><div><NodeVersionCell build={node.report?.build} /></div></td>
+          <td data-label={t.version}><div><NodeVersion build={node.report?.build} format="short" /></div></td>
         </tr>
       })}</tbody>
     </table>
@@ -252,7 +227,7 @@ function NodeDetail({ node, directory, api, policySaved, managed }: NodeDetailPr
             : <MissingMetric label={t.noInterval} />}</dd>
           <dt>{t.connectionRefusals}</dt><dd><RefusalBreakdown counts={connectionRefusals?.all} /></dd>
         </>}
-        {report && <><dt>{t.runningVersion}</dt><dd><NodeVersionDetail build={report.build} /></dd>
+        {report && <><dt>{t.runningVersion}</dt><dd><NodeVersion build={report.build} format="full" /></dd>
           {report.load.relay_budget && <><dt>{t.relayBudget}</dt><dd><Bytes value={report.load.relay_budget.bytes} /> · {t.resetsDay(report.load.relay_budget.reset_day_utc)}</dd></>}
           <dt>{t.residentShares}</dt><dd>{report.load.resident_shares}</dd>
           {hasRelay && report.load.connections && <>

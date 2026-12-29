@@ -221,6 +221,36 @@ fn live_observes_authority_and_login_changes_within_the_same_second() {
 }
 
 #[test]
+fn stamped_build_is_advertised_only_in_community_gossip() {
+    use windshare_relay_access::build::NodeBuild;
+
+    let endpoint = Endpoint::parse("wss://peer.example/v2/ws").unwrap();
+    let identity = Identity::generate().unwrap();
+    let node = Runtime::default();
+    node.identify(identity.clone()).unwrap();
+    node.report_stun_ports(std::iter::once(3478)).unwrap();
+    let issued = now();
+    let gossip = || {
+        let GossipDescriptor::Advertise(envelope) =
+            node.gossip_descriptor_at(&endpoint, issued).unwrap()
+        else {
+            panic!("expected community advertisement");
+        };
+        envelope
+            .verify(Purpose::Gossip, issued.unsigned_abs())
+            .unwrap()
+    };
+    assert_eq!(gossip().build, None);
+
+    let build =
+        NodeBuild::from_parts(None, "0123456789abcdef0123456789abcdef01234567", true).unwrap();
+    node.set_build(build.clone()).unwrap();
+    assert_eq!(gossip().build, Some(build));
+    let live = verify_envelope(&node.descriptor(&endpoint).unwrap(), &identity);
+    assert!(live.get("build").is_none());
+}
+
+#[test]
 fn gossip_descriptor_caches_without_locking_state_and_invalidates_immediately() {
     use crate::Database;
     use crate::node::contribution::Policy;

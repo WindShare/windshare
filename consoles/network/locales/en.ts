@@ -68,6 +68,7 @@ export const en = {
   sampledSeedSubset: (sampled: number, total: number) => `Sampled ${number.format(sampled)} of ${number.format(total)} seeds`,
   communityTable: 'Community nodes observed through official Gossip seeds',
   communityPeer: 'Node',
+  reportedVersion: 'Reported version',
   advertisedCapacity: 'Advertised capacity',
   observedBy: 'Observed by',
   descriptorExpires: 'Expires',

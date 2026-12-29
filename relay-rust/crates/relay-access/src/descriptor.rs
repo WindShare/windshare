@@ -1,5 +1,5 @@
 //! Distinct signing purposes keep cached peer exchanges out of live authority checks.
-use crate::trust;
+use crate::{build::NodeBuild, trust};
 use alloc::{string::String, vec::Vec};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use core::fmt;
@@ -166,6 +166,8 @@ struct Payload {
     operator: String,
     #[serde(default)]
     public_capacity_bytes_per_second: Option<u64>,
+    #[serde(default)]
+    build: Option<NodeBuild>,
     issued_at: u64,
     expires_at: u64,
 }
@@ -185,6 +187,7 @@ pub struct VerifiedDescriptor {
     pub provider: String,
     pub operator: String,
     pub public_capacity_bytes_per_second: Option<u64>,
+    pub build: Option<NodeBuild>,
     pub issued_at: u64,
     pub expires_at: u64,
 }
@@ -416,6 +419,7 @@ impl Envelope {
             provider: payload.provider,
             operator: payload.operator,
             public_capacity_bytes_per_second: payload.public_capacity_bytes_per_second,
+            build: payload.build,
             issued_at: payload.issued_at,
             expires_at: payload.expires_at,
         })

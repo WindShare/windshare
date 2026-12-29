@@ -110,14 +110,16 @@ impl Runtime {
         Ok(())
     }
 
-    /// Installs the stamped binary build identity reported on live authority heartbeats.
+    /// Installs the binary identity for authority heartbeats and community Gossip.
     ///
     /// # Errors
     /// Rejects installing build identity more than once on the same runtime.
     pub fn set_build(&self, build: windshare_relay_access::build::NodeBuild) -> Result<()> {
         self.build
             .set(build)
-            .map_err(|_| anyhow!("node build already installed"))
+            .map_err(|_| anyhow!("node build already installed"))?;
+        self.bump_descriptor_revision();
+        Ok(())
     }
 
     pub(crate) fn public_key_b64(&self) -> Option<&str> {
@@ -393,7 +395,7 @@ impl Runtime {
             .as_ref()
             .filter(|_| snapshot.services.relay)
             .and_then(|access| self.console.get()?.login_page(access));
-        let descriptor = serde_json::json!({
+        let mut descriptor = serde_json::json!({
             "version": DESCRIPTOR_VERSION,
             "node_id": identity.id(),
             "node_key": identity.key_b64(),
@@ -414,6 +416,13 @@ impl Runtime {
             "console_url": self.console.get().map(crate::console::Console::origin),
             "authority": snapshot.authority,
         });
+        // Only contributing peers publish a build. Live enrollment and private
+        // nodes have no reason to expose the binary revision.
+        if purpose == Purpose::Gossip
+            && let Some(build) = self.build.get()
+        {
+            descriptor["build"] = serde_json::to_value(build)?;
+        }
         let payload = serde_json::to_vec(&descriptor)?;
         let signed = trust::sign(purpose.domain(), &payload, identity.signing_key());
         Ok(Envelope {

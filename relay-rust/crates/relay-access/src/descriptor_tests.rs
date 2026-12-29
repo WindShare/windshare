@@ -55,6 +55,21 @@ fn verifies_live_and_gossip_envelopes_with_distinct_domains() {
 }
 
 #[test]
+fn gossip_rejects_invalid_build_claims_even_with_a_valid_signature() {
+    let invalid = signed(1, Purpose::Gossip, |p| {
+        p["build"] = json!({
+            "release": "v0.1.7",
+            "commit": "0123456789abcdef0123456789abcdef01234567",
+            "dirty": true,
+        });
+    });
+    assert_eq!(
+        invalid.verify(Purpose::Gossip, NOW),
+        Err(VerificationError::InvalidPayloadJson)
+    );
+}
+
+#[test]
 fn rejects_identity_freshness_size_and_service_violations() {
     let mut wrong_version = signed(3, Purpose::Gossip, |_| {});
     wrong_version.version = 1;

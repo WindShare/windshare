@@ -13,8 +13,11 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
 };
-use windshare_relay_access::descriptor::{
-    Envelope, MAX_DESCRIPTOR_BYTES, PublicRelay, Purpose, VerificationError, json_array_bound,
+use windshare_relay_access::{
+    build::NodeBuild,
+    descriptor::{
+        Envelope, MAX_DESCRIPTOR_BYTES, PublicRelay, Purpose, VerificationError, json_array_bound,
+    },
 };
 
 /// Upper bound on official seeds queried per on-demand console sample to stay well
@@ -95,6 +98,8 @@ pub struct ObservedPeer {
     pub stun: Vec<String>,
     pub public_relay: PublicRelay,
     pub capacity_mbps: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build: Option<NodeBuild>,
     pub zone: Option<String>,
     pub region: Option<String>,
     pub provider: Option<String>,
@@ -230,6 +235,7 @@ fn inspect_envelope(envelope: &Envelope, now: u64) -> Result<ObservedPeer, &'sta
         stun,
         public_relay: verified.public_relay,
         capacity_mbps,
+        build: verified.build,
         zone: clean_hint(&verified.zone),
         region: clean_hint(&verified.region),
         provider: clean_hint(&verified.provider),
@@ -414,6 +420,8 @@ fn aggregate_with_stats(
         event = "community_envelopes_verified",
         verifications = cache.verifications,
         cache_hits = cache.hits,
+        peers = peers.len(),
+        peers_with_build = peers.iter().filter(|peer| peer.build.is_some()).count(),
     );
     (
         CommunitySnapshot {

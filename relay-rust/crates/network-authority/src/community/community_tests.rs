@@ -202,7 +202,12 @@ fn stale_seeds_use_tighter_sample_timeout_than_healthy_seeds() {
 
 #[test]
 fn aggregate_merges_observers_keeps_fresher_descriptor_and_ranks_peers() {
+    let release = json!({
+        "release": "v0.1.7",
+        "commit": "fedcba9876543210fedcba9876543210fedcba98",
+    });
     let dns_old = signed_gossip(1, "wss://tokyo.example/v2/ws", Purpose::Gossip, |p| {
+        p["build"] = json!({ "commit": "0123456789abcdef0123456789abcdef01234567", "dirty": true });
         p["services"] = json!({ "relay": true, "stun": true });
         p["stun"] = json!(["stun:tokyo.example:3478"]);
         p["public_capacity_bytes_per_second"] = json!(2_500_000u64);
@@ -210,6 +215,7 @@ fn aggregate_merges_observers_keeps_fresher_descriptor_and_ranks_peers() {
         p["expires_at"] = json!(NOW + 1800);
     });
     let dns_fresh = signed_gossip(1, "wss://tokyo.example/v2/ws", Purpose::Gossip, |p| {
+        p["build"] = release.clone();
         p["services"] = json!({ "relay": true, "stun": true });
         p["stun"] = json!(["stun:tokyo.example:3478"]);
         p["public_capacity_bytes_per_second"] = json!(6_250_000u64);
@@ -264,6 +270,7 @@ fn aggregate_merges_observers_keeps_fresher_descriptor_and_ranks_peers() {
     assert_eq!(first.relay, "https://tokyo.example");
     assert!(!first.ip_literal);
     assert_eq!(first.capacity_mbps, Some(50));
+    assert_eq!(json!(first)["build"], release);
     assert_eq!(first.observed_by, vec!["cn1", "us1"]);
     assert_eq!(first.roles, vec![Role::Relay, Role::Stun]);
     assert_eq!(first.stun, vec!["stun:tokyo.example:3478"]);
@@ -277,6 +284,7 @@ fn aggregate_merges_observers_keeps_fresher_descriptor_and_ranks_peers() {
     assert_eq!(third.roles, vec![Role::Stun]);
     assert_eq!(third.public_relay, PublicRelay::Unavailable);
     assert_eq!(third.capacity_mbps, None);
+    assert!(json!(third).get("build").is_none());
 }
 
 #[test]
