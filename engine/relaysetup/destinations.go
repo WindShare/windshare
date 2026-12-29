@@ -32,14 +32,19 @@ var (
 // ParseConsoleOrigin normalizes an explicit grant with the same rules as
 // the discovered console. A path would imply a narrower grant than we enforce.
 func ParseConsoleOrigin(raw string) (string, error) {
-	if u, err := url.Parse(raw); err == nil && loopbackHost(u.Hostname()) && secureEndpoint(raw) && (u.EscapedPath() == "" || u.EscapedPath() == "/") {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", publicdial.ErrAddress
+	}
+	if loopbackHost(u.Hostname()) && secureEndpoint(raw) && (u.EscapedPath() == "" || u.EscapedPath() == "/") {
 		return urlhost.Origin(u)
 	}
-	origin, err := (publicdial.Policy{}).Origin(raw)
-	if err != nil {
+	if _, err := (publicdial.Policy{}).Origin(raw); err != nil {
 		return "", err
 	}
-	return origin.String(), nil
+	// publicdial unmaps IPv4-mapped IPv6 hosts for dialing, but consent compares
+	// the browser origin that resolveDestination derives from the console URL.
+	return urlhost.Origin(u)
 }
 
 func loopbackHost(host string) bool {

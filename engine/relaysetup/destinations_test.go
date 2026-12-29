@@ -40,6 +40,120 @@ func TestDestinationScope(t *testing.T) {
 	}
 }
 
+// An explicit grant must normalize to the origin derived from the discovered
+// console, including IPv4-mapped IPv6 literals that WHATWG keeps as IPv6.
+func TestExplicitConsoleOriginMatchesDiscoveredConsole(t *testing.T) {
+	for _, tc := range []struct {
+		relay, console string
+	}{
+		{relay: "https://relay.example", console: "https://console.example"},
+		{relay: "https://relay.example", console: "HTTPS://Console.Example:443/"},
+		{relay: "https://relay.example", console: "https://1.1.1.1:8443"},
+		{relay: "https://relay.example", console: "https://[2606:4700::1111]"},
+		{relay: "https://relay.example", console: "https://[::ffff:1.1.1.1]"},
+		{relay: "https://relay.example", console: "https://[::ffff:101:101]:8443/"},
+		{relay: "https://relay.example", console: "https://[0:0:0:0:0:ffff:808:808]"},
+		{relay: "http://127.0.0.1:8787", console: "http://[::ffff:127.0.0.1]:5174"},
+	} {
+		explicit, err := ParseConsoleOrigin(tc.console)
+		if err != nil {
+			t.Fatalf("ParseConsoleOrigin(%q): %v", tc.console, err)
+		}
+		d, err := resolveDestination(tc.relay, tc.console)
+		if err != nil {
+			t.Fatalf("resolveDestination(%q, %q): %v", tc.relay, tc.console, err)
+		}
+		if explicit != d.origin {
+			t.Errorf("ParseConsoleOrigin(%q) = %q, discovered console origin = %q", tc.console, explicit, d.origin)
+		}
+	}
+}
+
+// The CLI tells a non-interactive user to retry with --trust-console set to
+// the prompted origin. That grant, or the advertised URL itself, must pair.
+func TestExplicitGrantPairsMappedIPv6Console(t *testing.T) {
+	const relay = "https://relay.example"
+	const console = "https://[::ffff:1.1.1.1]"
+	now := time.Unix(100, 0)
+	posted := 0
+	deps := func(store Store) Dependencies {
+		return Dependencies{
+			Store: store, Now: func() time.Time { return now },
+			Network: Network{
+				client: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+					if r.Method != http.MethodGet || r.URL.String() != relay+"/.well-known/windshare" {
+						t.Fatalf("unexpected direct request: %v", r.URL)
+					}
+					return response(200, discovery{Version: 1, Access: "restricted", RelayURL: relay, ConsoleURL: console})
+				}),
+				public: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+					if r.Method != http.MethodPost || r.URL.Host != "[::ffff:1.1.1.1]" {
+						t.Fatalf("unexpected console request: %s %v", r.Method, r.URL)
+					}
+					posted++
+					switch r.URL.Path {
+					case "/api/enrollments":
+						return response(201, enrollmentResponse{ID: "device", VerificationURL: console + "/?code=PAIR",
+							UserCode: "PAIR", IntervalMS: 1000, ExpiresAt: now.Add(time.Minute).UnixMilli()})
+					case "/api/enrollments/claim":
+						return response(200, credentialResponse{ID: "id", AccessKey: "device-key"})
+					case "/api/enrollments/installed":
+						return response(200, struct{}{})
+					}
+					return nil, errors.New("unexpected pairing request")
+				}),
+			},
+		}
+	}
+	declined := errors.New("declined")
+	var prompted string
+	request := Request{URL: relay, Operation: AddProfile, DeviceName: "Laptop"}
+	interactive := request
+	interactive.ConfirmConsole = func(_ context.Context, prompt ConsoleConfirmation) error {
+		prompted = prompt.ConsoleOrigin
+		return declined
+	}
+	if _, err := New(deps(&memoryStore{saved: prior()})).Run(t.Context(), interactive, nil); !errors.Is(err, declined) || posted != 0 {
+		t.Fatalf("declined prompt: %v, posts=%d", err, posted)
+	}
+	for _, grant := range []string{prompted, console} {
+		store := &memoryStore{saved: prior()}
+		explicit := request
+		explicit.TrustedConsoleOrigin = grant
+		before := posted
+		if _, err := New(deps(store)).Run(t.Context(), explicit, nil); err != nil || posted != before+3 {
+			t.Fatalf("--trust-console %s: %v, posts=%d", grant, err, posted-before)
+		}
+	}
+}
+
+// Browsers treat an IPv4 host and its IPv4-mapped IPv6 form as distinct origins.
+// Approving one must not authorize pairing with the other.
+func TestExplicitMappedConsoleGrantRejectsAdvertisedIPv4Console(t *testing.T) {
+	const relay = "https://relay.example"
+	const grant = "https://[::ffff:1.1.1.1]"
+	posted := 0
+	deps := Dependencies{
+		Store: &memoryStore{saved: prior()},
+		Network: Network{
+			client: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+				if r.Method != http.MethodGet || r.URL.String() != relay+"/.well-known/windshare" {
+					t.Fatalf("unexpected direct request: %v", r.URL)
+				}
+				return response(200, discovery{Version: 1, Access: "restricted", RelayURL: relay, ConsoleURL: "https://1.1.1.1"})
+			}),
+			public: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+				posted++
+				return nil, errors.New("unexpected console request")
+			}),
+		},
+	}
+	request := Request{URL: relay, Operation: AddProfile, DeviceName: "Laptop", TrustedConsoleOrigin: grant}
+	if _, err := New(deps).Run(t.Context(), request, nil); !errors.Is(err, ErrConsoleMismatch) || posted != 0 {
+		t.Fatalf("--trust-console %s: %v, posts=%d; want ErrConsoleMismatch and no pairing requests", grant, err, posted)
+	}
+}
+
 func TestConsoleConsentPrecedesPublicationAndFollowsPairedRelay(t *testing.T) {
 	const relay = "https://relay.example/team%2Fa/v2/ws"
 	console := "https://console.example"
