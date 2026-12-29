@@ -14,6 +14,7 @@ const RELAY_IDENTITY_DOMAIN = TEXT_ENCODER.encode('windshare/v2 relay-identity\0
 const PUNYCODE_PREFIX = 'xn--'
 const INVALID_PERCENT_ENCODING = /%(?![0-9A-Fa-f]{2})/u
 const QUERY_CHARACTER = /^[A-Za-z0-9\-._~!$&()*+,;=:@/?]$/u
+const IPV4_LITERAL = /^\d+\.\d+\.\d+\.\d+$/u
 
 export interface RelayEndpoint {
   readonly dialEndpoint: string
@@ -125,7 +126,7 @@ function validateSpelling(raw: string): void {
   }
 }
 
-function rawPathAndQuery(raw: string): { readonly path: string; readonly query: string } {
+function rawUrlParts(raw: string): { readonly authority: string; readonly path: string; readonly query: string } {
   const schemeEnd = raw.indexOf('://')
   if (schemeEnd <= 0 || !/^[A-Za-z][A-Za-z0-9+.-]*$/u.test(raw.slice(0, schemeEnd))) {
     throw new TypeError('v2 relay base must be an absolute authority URL')
@@ -140,13 +141,19 @@ function rawPathAndQuery(raw: string): { readonly path: string; readonly query: 
   if (authority.length === 0 || authority.endsWith(':') || queryStart === raw.length - 1) {
     throw new TypeError('v2 relay base must contain an authority without an empty port or query marker')
   }
+  if (authority.includes('@')) {
+    throw new TypeError('v2 relay base must not contain userinfo')
+  }
+  if (authority.includes('%')) {
+    throw new TypeError('v2 relay host must not contain percent escapes')
+  }
   let path = ''
   if (pathStart !== -1 && (queryStart === -1 || pathStart < queryStart)) {
     const pathEnd = queryStart === -1 ? raw.length : queryStart
     path = raw.slice(pathStart, pathEnd)
   }
   const query = queryStart === -1 ? '' : raw.slice(queryStart + 1)
-  return { path, query }
+  return { authority, path, query }
 }
 
 function parseURL(raw: string): URL {
@@ -185,7 +192,7 @@ export function canonicalNetworkHost(parsed: URL): string {
     ? hostname.slice(1, -1)
     : hostname
   const isIPv6 = unbracketed.includes(':')
-  const isIPv4 = /^\d+\.\d+\.\d+\.\d+$/u.test(unbracketed)
+  const isIPv4 = IPV4_LITERAL.test(unbracketed)
   if (
     Array.from(unbracketed).some((character) => character.charCodeAt(0) >= 0x80) ||
     (!isIPv4 && !isIPv6 && !validDNSName(unbracketed))
@@ -209,10 +216,19 @@ function canonicalAddress(raw: string): {
   readonly identity: string
 } {
   validateSpelling(raw)
-  const rawParts = rawPathAndQuery(raw)
+  const rawParts = rawUrlParts(raw)
   validateRawPath(rawParts.path)
   validateQuery(rawParts.query)
   const parsed = parseURL(raw)
+  // WHATWG URL parsing silently rewrites shorthand, octal, hex, integer, and
+  // trailing-dot IPv4 aliases; require canonical dotted-quad spelling to match
+  // Go and Rust relay endpoint validation.
+  if (!rawParts.authority.startsWith('[') && IPV4_LITERAL.test(parsed.hostname)) {
+    const rawHost = rawParts.authority.split(':', 1)[0]
+    if (rawHost !== parsed.hostname) {
+      throw new TypeError('v2 relay IPv4 host must be in canonical dotted-quad form')
+    }
+  }
   const scheme = canonicalScheme(parsed.protocol)
   const host = canonicalNetworkHost(parsed)
   const escapedPath = parsed.pathname.endsWith('/')
