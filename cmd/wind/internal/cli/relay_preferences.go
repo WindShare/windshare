@@ -107,14 +107,18 @@ func (app *App) relayPreferences(ctx context.Context, args []string) int {
 		app.writeCompleteLine("Community nodes: %s (applies in automatic mode)", relayEnabledLabel(view.CommunityNodes))
 	}
 	for _, relay := range view.Relays {
-		app.writeCompleteLine("%s (%s)", relay.URL, relayEnabledLabel(relay.Enabled))
+		label := relayEnabledLabel(relay.Enabled)
+		if relay.NeedsReauthorization() {
+			label = "disabled, remove and add again"
+		}
+		app.writeCompleteLine("%s (%s)", relay.URL, label)
 	}
 	if view.AtCapacity && view.Mode == relayconfig.Automatic {
 		app.writeCompleteLine("All eight relay slots are selected. Disable a relay to make room for the built-in network.")
 	}
 	// Selected mode excludes the built-in network, so without an enabled relay
 	// every later share would stop before publishing a link.
-	if view.Mode == relayconfig.Selected && !view.HasEnabledRelay() {
+	if view.Mode == relayconfig.Selected && !view.HasEnabledRelay() && !saved.AllRelaysNeedReauthorization() {
 		app.writeCompleteLine("%s", selectedModeNoEnabledRelayWarning(view.Relays, hostShellIsWindows()))
 	}
 	return ExitOK

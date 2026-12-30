@@ -166,6 +166,8 @@ func (a *App) parseShareRequest(args []string) (shareRequest, requestParseOutcom
 
 func shareRelaySelectionFailure(err error, saved relayconfig.Config, configuredOnlyFlag bool) string {
 	switch {
+	case errors.Is(err, relayconfig.ErrRelayReauthorization):
+		return relayconfig.ErrRelayReauthorization.Error()
 	case errors.Is(err, relayconfig.ErrRelayURL):
 		return relayconfig.SafeValidationMessage(err)
 	case errors.Is(err, relayconfig.ErrDuplicateRelayIdentity):

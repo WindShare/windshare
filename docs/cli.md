@@ -49,6 +49,8 @@ wind config import <file|-> [--front-url <url>] [-v|--verbose]
 - A separate console requires a public HTTPS origin. For proxied requests, the proxy resolves the destination and WindShare cannot verify its final IP. Direct connections to a separate console or a relay discovered on a public IP must stay public, including on retry and cancellation. Loopback addresses may use different ports with the same scheme.
 - For browser pairing without a terminal prompt, pass `--trust-console https://console.example.com`. The origin including port must match even on retries or after prior approval. `--no-browser` leaves the approval link for you to open.
 - `relay add` opens owner pairing for a native relay with a console. Use `--anonymous` for guest access to an open relay, or `--access-key` for a manual credential. `relay onboard` explicitly pairs this device through the owner or service account.
+- `config import` reports skipped entries by their original `active_relays` indices. Check `wind relay list`. Use `relay enable` for a disabled relay or reauthorize it if marked `remove and add again`.
+- Ambiguous paths can route a key to another service. Verify the target and percent-encode the path consistently in `profiles[].url` and `active_relays[]`. Importing the corrected configuration authorizes the supplied key, even if unchanged.
 - New relays are enabled while a slot is free. `relay community off` keeps the official network available in automatic mode. `relay list` shows the shared CLI and desktop settings.
 - Ctrl+C abandons active pairing. SIGHUP and SIGTERM preserve a claimed key for the next attempt. `relay cleanup <url>` retries revocations without cancelling a newer installation. If records are unreadable, check the relay consoles for unused credentials.
 - `config import` validates and replaces the saved sharing configuration from a JSON file or stdin (`-`). This invalidates unfinished pairings. If local records still need updating, the import reports success with a warning. If the result is uncertain, check `wind relay list` before retrying.
@@ -143,7 +145,7 @@ Canceling `share` before publication exits 0 after successful cleanup and report
 - `--trace <file>` writes one run's NDJSON trace to a new file.
 - `--trace-dir <directory>` generates a trace file in that directory.
 
-Traces record lifecycle, connectivity, catalog, content, and provider diagnostics while redacting links, keys, credentials, and file content.
+Traces record lifecycle, connectivity, catalog, content, and provider diagnostics while redacting links, keys, credentials, relay routing queries, and file content.
 
 ## Code
 

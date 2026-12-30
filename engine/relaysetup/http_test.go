@@ -224,6 +224,20 @@ func TestConfirmHonors5xxRetryAfterMS(t *testing.T) {
 }
 
 func TestStructuredFailureLogsRetainUnderlyingDiagnostics(t *testing.T) {
+	t.Run("manual credentials keep private routing data out of failure logs", func(t *testing.T) {
+		var logs bytes.Buffer
+		service := New(Dependencies{
+			Store: &memoryStore{saved: prior(), failInstall: true},
+			Log:   slog.New(slog.NewJSONHandler(&logs, nil)),
+		})
+		_, err := service.Run(t.Context(), Request{
+			URL: "https://own.example/site?route=private-query", Operation: AddProfile, AccessKey: "private-key",
+		}, nil)
+		if err == nil || !strings.Contains(logs.String(), "https://own.example/site") || strings.Contains(logs.String(), "private-") {
+			t.Fatal("expected a failed installation logged without query or credential")
+		}
+	})
+
 	t.Run("setup transport failure logs cause", func(t *testing.T) {
 		var logs bytes.Buffer
 		store := &memoryStore{saved: prior()}

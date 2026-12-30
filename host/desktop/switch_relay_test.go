@@ -3,7 +3,9 @@ package desktop
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/windshare/windshare/engine"
@@ -277,6 +279,54 @@ func TestSwitchRelayValidatesAgainstCurrentDiskSettings(t *testing.T) {
 	})
 }
 
+func TestSwitchRelayRejectsAmbiguousPathBeforeCancelling(t *testing.T) {
+	const address = "https://relay.example/é%2Fx?ticket=private"
+	a, original, starts := fixture(t)
+	original.state.Startup = engine.ShareAwaitingAuthorization
+	original.state.Authorization = &engine.ShareAuthorization{Kind: engine.ShareOfficialAuthorization}
+	store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "settings.json")}
+	if err := store.Replace(relayconfig.Config{
+		Profiles:     []relayprofile.Candidate{{PublicURL: address}},
+		ActiveRelays: []string{address},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.deps.load = store.Load
+	a.deps.setup = newNativeSetup(store, &recordingSetupEngine{}).run
+	create := createRequest()
+	a.execute(create)
+	waiting := awaitShare(t, a, create.OperationID, func(s Share) bool { return s.State == AwaitingAuthorization })
+
+	reply := a.execute(Request{Command: "switch_relay", OperationID: create.OperationID, RelayURL: address})
+	if reply.Error == nil || strings.Contains(reply.Error.Message, "private") {
+		t.Fatal("ambiguous switch was accepted or disclosed the routing ticket")
+	}
+	if original.Snapshot().State != engine.TaskRunning {
+		t.Fatal("rejected switch cancelled the authorization wait")
+	}
+
+	// Removing the record would make a retained URL look like a new, unsaved
+	// override when a frontend edit retries blocked shares.
+	for _, edit := range []relayconfig.PreferenceEdit{
+		{Action: "remove", Value: address},
+		{Action: "frontend", Value: "https://other.example"},
+	} {
+		if reply := a.execute(Request{Command: "configure", Setup: &SetupInput{ID: edit.Action, Preference: &edit}}); reply.Error != nil {
+			t.Fatal(reply.Error)
+		}
+		a.work.Wait()
+		snapshot := a.snapshot()
+		if snapshot.Setup.State != "finished" || starts.Load() != 1 || snapshot.Shares[0].TaskID != waiting.TaskID || snapshot.Shares[0].State != AwaitingAuthorization {
+			t.Fatalf("%s failed or replaced the waiting share", edit.Action)
+		}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.operations[create.OperationID].explicitRelays) != 0 {
+		t.Fatal("rejected switch pinned the routing ticket for a future retry")
+	}
+}
+
 func TestSwitchRelayAdmitsRepeatedAwaitingAuthorizationShare(t *testing.T) {
 	a, original, starts := fixture(t)
 	original.finish()
@@ -287,6 +337,8 @@ func TestSwitchRelayAdmitsRepeatedAwaitingAuthorizationShare(t *testing.T) {
 	saved := configured()
 	address := saved.ActiveRelays[0]
 	saved.ActiveRelays = nil
+	const ambiguous = "https://other.example/é%2Fx"
+	saved.Profiles = append(saved.Profiles, relayprofile.Candidate{PublicURL: ambiguous, AccessKey: "old"})
 	a.deps.load = func() (relayconfig.Config, error) { return saved, nil }
 
 	create := createRequest()
@@ -300,6 +352,9 @@ func TestSwitchRelayAdmitsRepeatedAwaitingAuthorizationShare(t *testing.T) {
 	repeated := awaitShare(t, a, repeat.OperationID, func(s Share) bool { return s.State == AwaitingAuthorization })
 	if repeated.TaskID != "" {
 		t.Fatalf("repeated authorization share unexpectedly started a task: %+v", repeated)
+	}
+	if reply := a.execute(Request{Command: "switch_relay", OperationID: repeat.OperationID, RelayURL: ambiguous}); reply.Error == nil {
+		t.Fatal("repeated share accepted an ambiguous relay before authorization")
 	}
 
 	replacement := &fakeShare{

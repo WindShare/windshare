@@ -5,9 +5,11 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
+	"strings"
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
 	"github.com/windshare/windshare/cmd/wind/internal/commandinput"
@@ -76,7 +78,7 @@ func (runner Runner) runImport(ctx context.Context, args []string) command.ExitC
 		runner.writeLine("config import: cancelled; saved configuration was not changed")
 		return command.ExitFailure
 	}
-	config, err := commandinput.Read(ctx, func() (relayconfig.Config, error) {
+	decoded, err := commandinput.Read(ctx, func() (relayconfig.DecodeResult, error) {
 		return runner.read(request.source)
 	})
 	if ctx.Err() != nil {
@@ -88,7 +90,11 @@ func (runner Runner) runImport(ctx context.Context, args []string) command.ExitC
 		return runner.reportReadError(log, err)
 	}
 	if request.frontURL != "" {
-		config.FrontURL = request.frontURL
+		decoded.Config.FrontURL = request.frontURL
+	}
+	config := decoded.Config
+	if len(decoded.AmbiguousSelectionIndices) > 0 {
+		log = log.With("ambiguous_selection_count", len(decoded.AmbiguousSelectionIndices))
 	}
 	log.Info("validated", "candidate_count", len(config.Profiles), "front_url", config.FrontURL, "frontend_override", request.frontURL != "")
 	if ctx.Err() != nil {
@@ -101,30 +107,50 @@ func (runner Runner) runImport(ctx context.Context, args []string) command.ExitC
 		runner.writeLine("config import: configuration storage is unavailable")
 		return command.ExitFailure
 	}
-	if err := runner.Save(config); err != nil {
-		switch {
-		case errors.Is(err, relayconfig.ErrCommitPending):
-			// Re-importing creates a new approval revision. Scripts must not retry
-			// a configuration that is already active.
-			log.Warn("committed", "recovery_pending", true, "candidate_count", len(config.Profiles))
-			runner.writeLine("%s", relayconfig.FormatSaveError(err))
-			return command.ExitOK
-		case errors.Is(err, relayconfig.ErrCommitUnknown):
-			log.Warn("commit_unknown", "stage", "save")
-			runner.writeLine("config import: %s", relayconfig.FormatSaveError(err))
-			return command.ExitFailure
-		default:
-			return runner.reportSaveError(log, err)
+	err = runner.Save(config)
+	switch {
+	case err == nil:
+		log.Info("committed", "candidate_count", len(config.Profiles), "frontend_configured", config.FrontURL != "")
+		runner.writeLine("Saved sharing configuration with %d relay candidate(s).", len(config.Profiles))
+		if config.FrontURL == "" {
+			runner.writeLine("Sharing uses the built-in receiver website.")
+		} else {
+			runner.writeLine("Frontend: %s. Future shares use these defaults.", config.FrontURL)
 		}
+	case errors.Is(err, relayconfig.ErrCommitPending):
+		// Re-importing creates a new approval revision. Scripts must not retry
+		// a configuration that is already active.
+		log.Warn("committed", "recovery_pending", true, "candidate_count", len(config.Profiles))
+		runner.writeLine("%s", relayconfig.FormatSaveError(err))
+	case errors.Is(err, relayconfig.ErrCommitUnknown):
+		log.Warn("commit_unknown", "stage", "save")
+		runner.writeLine("config import: %s", relayconfig.FormatSaveError(err))
+		return command.ExitFailure
+	default:
+		return runner.reportSaveError(log, err)
 	}
-	log.Info("committed", "candidate_count", len(config.Profiles), "frontend_configured", config.FrontURL != "")
-	runner.writeLine("Saved sharing configuration with %d relay candidate(s).", len(config.Profiles))
-	if config.FrontURL == "" {
-		runner.writeLine("Sharing uses the built-in receiver website.")
-	} else {
-		runner.writeLine("Frontend: %s. Future shares use these defaults.", config.FrontURL)
-	}
+	runner.reportSkippedSelections(decoded)
 	return command.ExitOK
+}
+
+func (runner Runner) reportSkippedSelections(decoded relayconfig.DecodeResult) {
+	indices := decoded.AmbiguousSelectionIndices
+	if len(indices) == 0 {
+		return
+	}
+	fields := make([]string, len(indices))
+	for i, index := range indices {
+		fields[i] = fmt.Sprintf("active_relays[%d]", index)
+	}
+	if len(fields) == 1 {
+		runner.writeLine("Warning: Skipped 1 relay selection from the input (%s) due to an ambiguous path.", fields[0])
+	} else {
+		runner.writeLine("Warning: Skipped %d relay selections from the input (%s) due to ambiguous paths.", len(fields), strings.Join(fields, ", "))
+	}
+	if decoded.Config.ConfiguredOnly && len(decoded.Config.ActiveRelays) == 0 {
+		runner.writeLine("No relay is enabled, so shares cannot start with the saved defaults.")
+	}
+	runner.writeLine("Run %s relay list to review your settings.", command.Name)
 }
 
 func (runner Runner) reportReadError(log *slog.Logger, err error) command.ExitCode {
@@ -210,21 +236,21 @@ func (runner Runner) writeLine(format string, args ...any) {
 	command.WriteLinef(runner.Output, format, args...)
 }
 
-func (runner Runner) read(source string) (relayconfig.Config, error) {
+func (runner Runner) read(source string) (relayconfig.DecodeResult, error) {
 	if source == "-" {
 		if runner.Input == nil {
-			return relayconfig.Config{}, io.ErrUnexpectedEOF
+			return relayconfig.DecodeResult{}, io.ErrUnexpectedEOF
 		}
-		return relayconfig.Decode(runner.Input)
+		return relayconfig.DecodeWithReport(runner.Input)
 	}
 	file, err := os.Open(source)
 	if err != nil {
-		return relayconfig.Config{}, err
+		return relayconfig.DecodeResult{}, err
 	}
-	candidates, decodeErr := relayconfig.Decode(file)
+	decoded, decodeErr := relayconfig.DecodeWithReport(file)
 	// Close the source before replacement so importing the saved file itself
 	// also works on hosts that deny renaming an open destination.
-	return candidates, errors.Join(decodeErr, file.Close())
+	return decoded, errors.Join(decodeErr, file.Close())
 }
 
 type importRequest struct {
