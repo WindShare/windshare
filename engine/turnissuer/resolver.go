@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	d "github.com/windshare/windshare/core/diagnostics"
 	p "github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/session/turngrant"
@@ -50,6 +51,8 @@ func (sources Sources) Open(owner context.Context, options Options) *Resolver {
 	var client http.Client
 	if options.HTTP != nil {
 		client = *options.HTTP
+	} else {
+		client.Transport = proxyroute.DefaultTransport()
 	}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	options.HTTP = &client
@@ -101,6 +104,8 @@ func (r *Resolver) discover(s source) <-chan struct{} {
 		err := r.request(ctx, http.MethodGet, s.origin+"/.well-known/windshare", "", nil, &capability)
 		if err == nil {
 			r.options.Trace.Event("turn_capability_discovered", s.ID, d.Fields{"enabled": d.Bool(capability.Managed)})
+		} else if !errors.Is(ctx.Err(), context.Canceled) {
+			traceIssuerFailure(r.options.Trace, "turn_capability_failed", s, err)
 		}
 		r.mu.Lock()
 		if err == nil {
@@ -198,11 +203,21 @@ func (r *Resolver) issueSelected(ctx context.Context, request turngrant.IssueReq
 	if limit, ok := errors.AsType[*turngrant.QuotaDenied](err); ok && limit != nil && !limit.Until.IsZero() {
 		request.Trace.Event("turn_issuer_limited", target.ID, d.Fields{"kind": d.Text(target.Kind), "retry_after_ms": d.Millis(limit.Until.Sub(r.options.Now()))})
 	} else if err != nil {
-		request.Trace.Event("turn_grant_failed", target.ID, d.Fields{"kind": d.Text(target.Kind), "role": d.Text(target.EffectiveRole()), "reason": d.Text("issuer_unavailable")})
+		traceIssuerFailure(request.Trace, "turn_grant_failed", target, err)
 	} else {
 		return outcome{target: target, credential: credential}
 	}
 	return outcome{target: target}
+}
+
+func traceIssuerFailure(trace turngrant.Trace, event string, target source, err error) {
+	fields := d.Fields{"kind": d.Text(target.Kind), "role": d.Text(target.EffectiveRole())}
+	if proxy, ok := errors.AsType[*proxyroute.Failure](err); ok {
+		proxy.AddDiagnosticFields(fields)
+	} else {
+		fields["reason"] = d.Text("issuer_unavailable")
+	}
+	trace.Event(event, target.ID, fields)
 }
 
 func summarizeIssuance(request turngrant.IssueRequest, issued []outcome, view availability, missingFallback bool) turngrant.IssueResult {
