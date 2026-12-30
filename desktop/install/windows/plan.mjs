@@ -101,22 +101,21 @@ export function resolveWindowsPackagingPlan({
     signing: resolveSigning(thumbprint, timestampUrl, tag),
     forTarget(architecture) {
       if (architecture !== 'x64' && architecture !== 'arm64') throw new Error('Unsupported Explorer architecture');
-      const goArch = architecture === 'arm64' ? 'arm64' : 'amd64';
       // Only public identity and payload facts belong in the installed metadata.
       return {
         config: { ...identity, ...payload, version, channel, architecture },
-        filename: installerFilename(tag, channel, profile, payload.payloadKind, goArch),
+        filename: installerFilename(tag, channel, profile, payload.payloadKind, architecture),
       };
     },
   };
 }
 
-function installerFilename(releaseVersion, channel, profile, payloadKind, goArch) {
-  if (releaseVersion) return `windshare-desktop-${releaseVersion}-windows-${goArch}.exe`;
+function installerFilename(releaseVersion, channel, profile, payloadKind, architecture) {
+  if (releaseVersion) return `windshare-desktop-${releaseVersion}-windows-${architecture}.exe`;
   const mode = payloadKind === 'classic' ? 'classic' : 'sparse-msix';
   if (channel === 'release') {
-    return `windshare-desktop-release-windows-${goArch}-${profile}-${mode}.exe`;
+    return `windshare-desktop-release-windows-${architecture}-${profile}-${mode}.exe`;
   }
   const suffix = mode === 'classic' ? '' : '-sparse-msix';
-  return `windshare-desktop-windows-${goArch}-${profile}${suffix}.exe`;
+  return `windshare-desktop-windows-${architecture}-${profile}${suffix}.exe`;
 }

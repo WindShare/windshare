@@ -392,8 +392,9 @@ func (s eligibilityAuthSource) EligibleForShare() bool {
 
 func TestSharePublicationRetiresAnonymousIneligibleOfficialRouteAndDefersReadyAvailability(t *testing.T) {
 	const (
-		euURL = "https://eu1.example"
-		cnURL = "https://cn1.example"
+		euURL   = "https://eu1.example"
+		cnMount = "https://cn1.example/team%2Fone"
+		cnURL   = cnMount + "?ticket=private-route"
 	)
 	var cnEligible atomic.Bool
 	cnEligible.Store(true)
@@ -501,8 +502,8 @@ func TestSharePublicationRetiresAnonymousIneligibleOfficialRouteAndDefersReadyAv
 	if got := prePublishStateNotifications.Load(); got > 1 {
 		t.Fatalf("pre-publish StateChanged count = %d, want <= 1 (unfrozen EverReady leaked)", got)
 	}
-	if !slices.Equal(retiredRelays, []string{cnURL}) {
-		t.Fatalf("retired ineligible diagnostic = %v, want [%s]", retiredRelays, cnURL)
+	if !slices.Equal(retiredRelays, []string{cnMount}) {
+		t.Fatalf("retired ineligible diagnostic = %v, want [%s]", retiredRelays, cnMount)
 	}
 }
 

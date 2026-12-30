@@ -98,8 +98,15 @@ func RetryAfter(failure error) time.Duration {
 }
 
 func dialFailure(address string, response *http.Response, err error) error {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return err
+	// The HTTP client's error can include the entire handshake URL. Preserve
+	// cancellation and timeout semantics without forwarding its routing query.
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
 	}
 	failure := &WebSocketDialError{Cause: err}
 	if response == nil {

@@ -24,6 +24,9 @@ func TestNewRelaysUseOnlyAvailableAutomaticSlots(t *testing.T) {
 		t.Fatal(view)
 	}
 	last := view.Relays[relayprofile.MaximumEndpoints].URL
+	if err := view.ValidateRelaySwitch(last); err != nil {
+		t.Fatal("full default selection blocked a one-share override", err)
+	}
 	if c.SetEnabled(last, true) == nil {
 		t.Fatal("enabled a ninth endpoint")
 	}

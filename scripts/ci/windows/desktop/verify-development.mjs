@@ -5,11 +5,11 @@ import { readdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { verifySingleArtifactManifest, writeArtifactChecksums } from '../../../../desktop/install/checksums.mjs';
 
-const manifest = 'SHA256SUMS-desktop-windows-amd64';
+const manifest = 'SHA256SUMS-desktop-windows-x64';
 const sparseManifest = manifest + '-sparse-msix';
 const installers = [
-  { filename: 'windshare-desktop-windows-amd64-debug.exe', checksum: manifest },
-  { filename: 'windshare-desktop-windows-amd64-debug-sparse-msix.exe', checksum: sparseManifest },
+  { filename: 'windshare-desktop-windows-x64-debug.exe', checksum: manifest },
+  { filename: 'windshare-desktop-windows-x64-debug-sparse-msix.exe', checksum: sparseManifest },
 ];
 const pwsh = ['pwsh', '-NoProfile', '-NonInteractive', '-File'];
 
@@ -51,7 +51,7 @@ export async function verifyDevelopmentInstallers(directory, run = runProcess) {
   const checks = await Promise.allSettled([
     run('smoke_classic', [...pwsh, 'scripts/ci/windows/smoke-desktop-installer.ps1',
       '-AssetsDir', directory, '-Channel', 'development', '-RegistrationMode', 'classic',
-      '-Profile', 'debug', '-Arch', 'amd64']),
+      '-Profile', 'debug', '-Arch', 'x64']),
     packageSparseAndTestSigning(),
   ]);
   const errors = checks.filter(check => check.status === 'rejected').map(check => check.reason);

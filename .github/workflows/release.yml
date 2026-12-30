@@ -33,18 +33,41 @@ jobs:
     name: Bind release authority
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env: &release-authority
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      WORKFLOW_REF: ${{ github.ref }}
+      WORKFLOW_SHA: ${{ github.workflow_sha }}
     outputs:
       commit_sha: ${{ steps.release.outputs.commit_sha }}
       version: ${{ steps.release.outputs.version }}
     steps:
-      # Resolution runs code from the protected default branch, not from the
-      # revision requesting promotion.
+      # A manual dispatch can select a tag or side branch. Reject it before checkout.
+      - &check-release-dispatch
+        name: Verify default-branch dispatch
+        run: |
+          set -euo pipefail
+          if [[ -z "$DEFAULT_BRANCH" || "$WORKFLOW_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "::error::Run the release workflow from the default branch ($DEFAULT_BRANCH)." >&2
+            exit 1
+          fi
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          ref: ${{ github.workflow_sha }}
           fetch-depth: 0
           fetch-tags: true
           persist-credentials: false
+      # Keep helpers in sync with this run's YAML across retries, even as the branch advances.
+      - &check-release-checkout
+        name: Verify release workflow revision
+        run: |
+          set -euo pipefail
+          default_ref="refs/remotes/origin/$DEFAULT_BRANCH"
+          head_sha="$(git rev-parse HEAD)"
+          printf 'release workflow: ref=%s sha=%s checkout=%s\n' "$WORKFLOW_REF" "$WORKFLOW_SHA" "$head_sha"
+          if [[ "$head_sha" != "$WORKFLOW_SHA" ]] || ! git merge-base --is-ancestor HEAD "$default_ref"; then
+            echo "::error::Expected workflow commit $WORKFLOW_SHA in the history of $default_ref." >&2
+            exit 1
+          fi
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -78,9 +101,17 @@ jobs:
         env:
           INPUT_COMMIT_SHA: ${{ inputs.commit_sha }}
           INPUT_VERSION: ${{ inputs.version }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          WORKFLOW_REF: ${{ github.ref }}
         run: bash scripts/ci/release-ref.sh resolve
+      - name: Check candidate archive layout before platform builds
+        env:
+          RELEASE_SHA: ${{ steps.release.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          # Compare the producer's declared contract without executing candidate code here.
+          if ! git diff --quiet HEAD "$RELEASE_SHA" -- scripts/ci/_releaseassets/layout; then
+            echo "::error::Commit $RELEASE_SHA uses a different release asset layout. Choose a revision with the client archive rename."
+            exit 1
+          fi
 
   console-bundle:
     name: Embedded console bundle consistency
@@ -252,7 +283,7 @@ jobs:
         include:
           - arch: arm64
             runner: macos-26
-          - arch: amd64
+          - arch: x64
             runner: macos-26-intel
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
@@ -273,7 +304,7 @@ jobs:
           ASSETS_DIR: ${{ runner.temp }}/release-cli
         run: |
           set -euo pipefail
-          archive="windshare-$RELEASE_VERSION-darwin-$CLI_ARCH.tar.gz"
+          archive="windshare-cli-$RELEASE_VERSION-darwin-$CLI_ARCH.tar.gz"
           (
             cd "$ASSETS_DIR"
             checksum_line="$(awk -v target="$archive" '$2 == target && NF == 2 { print; count++ } END { if (count != 1) exit 1 }' SHA256SUMS-cli)"
@@ -468,7 +499,7 @@ jobs:
           if-no-files-found: error
 
   desktop-windows:
-    name: Windows desktop installer (amd64)
+    name: Windows desktop installer (x64)
     needs: release
     runs-on: windows-latest
     timeout-minutes: 45
@@ -528,7 +559,7 @@ jobs:
           $env:WINDSHARE_WINDOWS_REGISTRATION_MODE = 'classic'
           $env:WINDSHARE_RELEASE_VERSION = $env:RELEASE_VERSION
           $env:WINDSHARE_DESKTOP_OUT = $env:WINDSHARE_RELEASE_ASSETS
-          $env:WINDSHARE_DESKTOP_CHECKSUM_MANIFEST = 'SHA256SUMS-desktop-windows-amd64'
+          $env:WINDSHARE_DESKTOP_CHECKSUM_MANIFEST = 'SHA256SUMS-desktop-windows-x64'
           $env:GOENV = 'off'
           $env:CARGO_BUILD_JOBS = '2'
           node desktop/package.mjs release rustup run stable cargo
@@ -542,10 +573,10 @@ jobs:
           ./scripts/ci/windows/smoke-desktop-installer.ps1 `
             -AssetsDir $env:WINDSHARE_RELEASE_ASSETS `
             -Version $env:RELEASE_VERSION `
-            -Arch amd64
+            -Arch x64
       - uses: actions/upload-artifact@v7
         with:
-          name: release-desktop-windows-amd64
+          name: release-desktop-windows-x64
           path: ${{ runner.temp }}/release-assets/*
           if-no-files-found: error
 
@@ -705,7 +736,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - arch: amd64
+          - arch: x64
             runner: ubuntu-latest
           - arch: arm64
             runner: ubuntu-24.04-arm
@@ -797,14 +828,16 @@ jobs:
     concurrency:
       group: release-publish-${{ needs.release.outputs.version }}
       cancel-in-progress: false
+    env: *release-authority
     steps:
-      # The write token is exposed only to the protected default-branch helper.
+      - *check-release-dispatch
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          ref: ${{ github.workflow_sha }}
           fetch-depth: 0
           fetch-tags: true
           persist-credentials: true
+      - *check-release-checkout
       - uses: ./.github/actions/setup-go
         with:
           cache: false
@@ -831,8 +864,8 @@ jobs:
           (cd "$ASSET_ROOT/release-relay-linux-amd64" && sha256sum -c SHA256SUMS-relay-linux-amd64)
           (cd "$ASSET_ROOT/release-relay-linux-arm64" && sha256sum -c SHA256SUMS-relay-linux-arm64)
           (cd "$ASSET_ROOT/release-cloudflare" && sha256sum -c SHA256SUMS-cloudflare)
-          (cd "$ASSET_ROOT/release-desktop-windows-amd64" && sha256sum -c SHA256SUMS-desktop-windows-amd64)
-          (cd "$ASSET_ROOT/release-desktop-linux-amd64" && sha256sum -c SHA256SUMS-desktop-linux-amd64)
+          (cd "$ASSET_ROOT/release-desktop-windows-x64" && sha256sum -c SHA256SUMS-desktop-windows-x64)
+          (cd "$ASSET_ROOT/release-desktop-linux-x64" && sha256sum -c SHA256SUMS-desktop-linux-x64)
           (cd "$ASSET_ROOT/release-desktop-linux-arm64" && sha256sum -c SHA256SUMS-desktop-linux-arm64)
           packaged_sha="$(sha256sum "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-source.zip" | cut -d ' ' -f 1)"
           test "$packaged_sha" = "$LINUX_VERIFY_SHA"
@@ -840,19 +873,19 @@ jobs:
 
           cli_assets=(
             "windshare-$RELEASE_VERSION-source.zip"
-            "windshare-$RELEASE_VERSION-darwin-arm64.tar.gz"
-            "windshare-$RELEASE_VERSION-darwin-amd64.tar.gz"
-            "windshare-$RELEASE_VERSION-linux-amd64.tar.gz"
-            "windshare-$RELEASE_VERSION-linux-arm64.tar.gz"
-            "windshare-$RELEASE_VERSION-windows-amd64.zip"
-            "windshare-$RELEASE_VERSION-windows-arm64.zip"
+            "windshare-cli-$RELEASE_VERSION-darwin-arm64.tar.gz"
+            "windshare-cli-$RELEASE_VERSION-darwin-x64.tar.gz"
+            "windshare-cli-$RELEASE_VERSION-linux-x64.tar.gz"
+            "windshare-cli-$RELEASE_VERSION-linux-arm64.tar.gz"
+            "windshare-cli-$RELEASE_VERSION-windows-x64.zip"
+            "windshare-cli-$RELEASE_VERSION-windows-arm64.zip"
           )
           relay_amd64="wsrelay-$RELEASE_VERSION-linux-amd64.tar.gz"
           relay_arm64="wsrelay-$RELEASE_VERSION-linux-arm64.tar.gz"
           cloudflare_bundle="windshare-cloudflare-$RELEASE_VERSION.tar.gz"
-          desktop_windows_amd64="windshare-desktop-$RELEASE_VERSION-windows-amd64.exe"
-          desktop_linux_amd64_deb="windshare-desktop-$RELEASE_VERSION-linux-amd64.deb"
-          desktop_linux_amd64_tar="windshare-desktop-$RELEASE_VERSION-linux-amd64.tar.gz"
+          desktop_windows_x64="windshare-desktop-$RELEASE_VERSION-windows-x64.exe"
+          desktop_linux_x64_deb="windshare-desktop-$RELEASE_VERSION-linux-x64.deb"
+          desktop_linux_x64_tar="windshare-desktop-$RELEASE_VERSION-linux-x64.tar.gz"
           desktop_linux_arm64_deb="windshare-desktop-$RELEASE_VERSION-linux-arm64.deb"
           desktop_linux_arm64_tar="windshare-desktop-$RELEASE_VERSION-linux-arm64.tar.gz"
 
@@ -866,9 +899,9 @@ jobs:
           cp -- "$ASSET_ROOT/release-relay-linux-amd64/$relay_amd64" "$PUBLISH_ROOT/$relay_amd64"
           cp -- "$ASSET_ROOT/release-relay-linux-arm64/$relay_arm64" "$PUBLISH_ROOT/$relay_arm64"
           cp -- "$ASSET_ROOT/release-cloudflare/$cloudflare_bundle" "$PUBLISH_ROOT/$cloudflare_bundle"
-          cp -- "$ASSET_ROOT/release-desktop-windows-amd64/$desktop_windows_amd64" "$PUBLISH_ROOT/$desktop_windows_amd64"
-          cp -- "$ASSET_ROOT/release-desktop-linux-amd64/$desktop_linux_amd64_deb" "$PUBLISH_ROOT/$desktop_linux_amd64_deb"
-          cp -- "$ASSET_ROOT/release-desktop-linux-amd64/$desktop_linux_amd64_tar" "$PUBLISH_ROOT/$desktop_linux_amd64_tar"
+          cp -- "$ASSET_ROOT/release-desktop-windows-x64/$desktop_windows_x64" "$PUBLISH_ROOT/$desktop_windows_x64"
+          cp -- "$ASSET_ROOT/release-desktop-linux-x64/$desktop_linux_x64_deb" "$PUBLISH_ROOT/$desktop_linux_x64_deb"
+          cp -- "$ASSET_ROOT/release-desktop-linux-x64/$desktop_linux_x64_tar" "$PUBLISH_ROOT/$desktop_linux_x64_tar"
           cp -- "$ASSET_ROOT/release-desktop-linux-arm64/$desktop_linux_arm64_deb" "$PUBLISH_ROOT/$desktop_linux_arm64_deb"
           cp -- "$ASSET_ROOT/release-desktop-linux-arm64/$desktop_linux_arm64_tar" "$PUBLISH_ROOT/$desktop_linux_arm64_tar"
 
@@ -880,16 +913,40 @@ jobs:
                 "$relay_amd64" \
                 "$relay_arm64" \
                 "$cloudflare_bundle" \
-                "$desktop_windows_amd64" \
+                "$desktop_windows_x64" \
                 "${macos_assets[@]}" \
-                "$desktop_linux_amd64_deb" \
-                "$desktop_linux_amd64_tar" \
+                "$desktop_linux_x64_deb" \
+                "$desktop_linux_x64_tar" \
                 "$desktop_linux_arm64_deb" \
                 "$desktop_linux_arm64_tar" | LC_ALL=C sort
             )
             sha256sum "${sorted_assets[@]}" > SHA256SUMS
             sha256sum -c SHA256SUMS
           )
+
+          # Link the verified installers directly so the alphabetical CLI archives
+          # aren't mistaken for portable desktop builds.
+          repo_url="$GITHUB_SERVER_URL/$REPOSITORY"
+          download="$repo_url/releases/download/$RELEASE_VERSION"
+          guide="$repo_url/blob/$RELEASE_VERSION/docs/installation.md"
+          mac_arm="$(expected_macos_dmg "$RELEASE_VERSION" arm64 "$MACOS_DISTRIBUTION")"
+          mac_intel="$(expected_macos_dmg "$RELEASE_VERSION" x64 "$MACOS_DISTRIBUTION")"
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          ## Download WindShare Desktop
+
+          | Platform | Installer |
+          | --- | --- |
+          | Windows | [x64]($download/$desktop_windows_x64) |
+          | macOS ($MACOS_DISTRIBUTION) | [Apple Silicon]($download/$mac_arm) · [Intel]($download/$mac_intel) |
+          | Debian / Ubuntu | [x64]($download/$desktop_linux_x64_deb) · [ARM64]($download/$desktop_linux_arm64_deb) |
+          | Linux tarball | [x64]($download/$desktop_linux_x64_tar) · [ARM64]($download/$desktop_linux_arm64_tar) |
+
+          [Installation and first launch]($guide) · [SHA256SUMS]($download/SHA256SUMS)
+
+          For the [command line]($guide#release-archives), choose a **windshare-cli** archive. Refresh saved copies of [get-wind.sh]($repo_url/blob/$RELEASE_VERSION/scripts/install/get-wind.sh) to recognize the new names.
+
+          Assets also include Linux wsrelay (amd64 and arm64), the Cloudflare deployment bundle, source with pinned Pion dependencies and Sigstore build provenance.
+          EOF
 
           go run ./scripts/ci/_homebrewformula \
             -version "$RELEASE_VERSION" \
@@ -913,8 +970,9 @@ jobs:
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
-            ${{ runner.temp }}/publish-assets/windshare-${{ needs.release.outputs.version }}-*.tar.gz
-            ${{ runner.temp }}/publish-assets/windshare-${{ needs.release.outputs.version }}-*.zip
+            ${{ runner.temp }}/publish-assets/windshare-${{ needs.release.outputs.version }}-source.zip
+            ${{ runner.temp }}/publish-assets/windshare-cli-${{ needs.release.outputs.version }}-*.tar.gz
+            ${{ runner.temp }}/publish-assets/windshare-cli-${{ needs.release.outputs.version }}-*.zip
             ${{ runner.temp }}/publish-assets/windshare-desktop-${{ needs.release.outputs.version }}-*.exe
             ${{ runner.temp }}/publish-assets/windshare-desktop-${{ needs.release.outputs.version }}-*.dmg
             ${{ runner.temp }}/publish-assets/windshare-desktop-${{ needs.release.outputs.version }}-*.deb
@@ -940,8 +998,6 @@ jobs:
         env:
           RELEASE_VERSION: ${{ needs.release.outputs.version }}
           RELEASE_COMMIT_SHA: ${{ needs.release.outputs.commit_sha }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          WORKFLOW_REF: ${{ github.ref }}
         run: bash scripts/ci/release-ref.sh publish
       - name: Publish source and binary release
         env:
@@ -953,7 +1009,7 @@ jobs:
           set -euo pipefail
           assets=()
           while read -r _ filename; do
-            assets+=("$PUBLISH_ROOT/$filename")
+            assets+=("$PUBLISH_ROOT/${filename#\*}")
           done < "$PUBLISH_ROOT/SHA256SUMS"
           assets+=("$PUBLISH_ROOT/SHA256SUMS")
           attestation_asset="$ASSET_ROOT/windshare-release-$RELEASE_VERSION.attestation.json"
@@ -963,7 +1019,7 @@ jobs:
             assets+=("$ASSET_ROOT/windshare-network.json")
           fi
           gh release create "$RELEASE_VERSION" --verify-tag --title "WindShare $RELEASE_VERSION" \
-            --notes "Includes the Windows desktop installer (amd64, with Explorer integration), macOS desktop disk images ($MACOS_DISTRIBUTION .dmg for Apple Silicon and Intel), Linux desktop packages (.deb and .tar.gz for amd64 and arm64, with GNOME Nautilus 43+, KDE Dolphin, Cinnamon Nemo, and XFCE Thunar integration), standalone wind CLI archives for macOS, Linux, and Windows (amd64 and arm64), standalone Linux wsrelay server archives (amd64 and arm64), the prebuilt Cloudflare relay deployment bundle, the complete source bundle with pinned Pion dependencies, a unified SHA256SUMS manifest, and a Sigstore build provenance attestation bundle. See [Installation and first launch]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$RELEASE_VERSION/docs/installation.md)." \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
             "${assets[@]}"
 
   homebrew-tap:

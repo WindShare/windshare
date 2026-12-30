@@ -26,9 +26,9 @@ stub_bin="$tmp_dir/bin"
 assets_dir="$tmp_dir/assets"
 mkdir -p "$stub_bin" "$assets_dir"
 
-deb_name="windshare-desktop-dev-linux-amd64-debug.deb"
-archive_name="windshare-desktop-dev-linux-amd64-debug.tar.gz"
-checksum_name="SHA256SUMS-desktop-linux-amd64"
+deb_name="windshare-desktop-dev-linux-x64-debug.deb"
+archive_name="windshare-desktop-dev-linux-x64-debug.tar.gz"
+checksum_name="SHA256SUMS-desktop-linux-x64"
 
 real_tar="$(command -v tar || true)"
 
@@ -140,7 +140,7 @@ run_smoke() {
     STUB_DEB_DEPENDS="$depends" \
     bash "$smoke_script" \
     --assets-dir "$assets_dir" \
-    --arch amd64 \
+    --arch x64 \
     --channel development \
     --profile debug \
     --max-glibc 2.35 \

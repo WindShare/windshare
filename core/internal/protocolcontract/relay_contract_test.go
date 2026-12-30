@@ -156,6 +156,12 @@ func v2RelayEndpointCases() []v2RelayEndpointVector {
 		accepted("escaped-space-path", "https://relay.example/my%20team", "wss://relay.example/my%20team/v2/ws", "wss://relay.example/my%20team/v2/ws"),
 		accepted("escaped-utf8-path", "https://relay.example/%E6%96%87%E4%BB%B6", "wss://relay.example/%E6%96%87%E4%BB%B6/v2/ws", "wss://relay.example/%E6%96%87%E4%BB%B6/v2/ws"),
 		accepted("escaped-path-preserves-spelling", "https://relay.example/a%2Fb/%252e", "wss://relay.example/a%2Fb/%252e/v2/ws", "wss://relay.example/a%2Fb/%252e/v2/ws"),
+		accepted("raw-utf8-path-preserves-escapes", "https://relay.example/文件%2Fteam%41", "wss://relay.example/%E6%96%87%E4%BB%B6%2Fteam%41/v2/ws", "wss://relay.example/%E6%96%87%E4%BB%B6%2Fteam%41/v2/ws"),
+		accepted("raw-utf8-path-preserves-escape-case", "https://relay.example/é/a%2fb", "wss://relay.example/%C3%A9/a%2fb/v2/ws", "wss://relay.example/%C3%A9/a%2fb/v2/ws"),
+		accepted("ascii-quote-path-preserves-escapes", `https://relay.example/a"%2Fb`, "wss://relay.example/a%22%2Fb/v2/ws", "wss://relay.example/a%22%2Fb/v2/ws"),
+		accepted("raw-utf8-path-keeps-subdelims", "https://relay.example/é(beta)'", "wss://relay.example/%C3%A9(beta)'/v2/ws", "wss://relay.example/%C3%A9(beta)'/v2/ws"),
+		accepted("raw-utf8-path-keeps-apostrophe", "https://relay.example/é's", "wss://relay.example/%C3%A9's/v2/ws", "wss://relay.example/%C3%A9's/v2/ws"),
+		accepted("raw-utf8-path-escapes-braces", "https://relay.example/é{x}", "wss://relay.example/%C3%A9%7Bx%7D/v2/ws", "wss://relay.example/%C3%A9%7Bx%7D/v2/ws"),
 		rejected("invalid-path-escape", "https://relay.example/%ZZ"),
 		rejected("truncated-path-escape", "https://relay.example/base%2"),
 		rejected("invalid-utf8-path", "https://relay.example/%c3%28"),
@@ -200,7 +206,7 @@ func canonicalV2RelayEndpoints(raw string) (string, string, error) {
 	if err := canonicalizeV2RelayAuthority(u); err != nil {
 		return "", "", err
 	}
-	escapedPath := u.EscapedPath()
+	escapedPath := spelledV2RelayPath(u)
 	for segment := range strings.SplitSeq(escapedPath, "/") {
 		decoded, err := url.PathUnescape(segment)
 		if err != nil || !utf8.ValidString(decoded) || decoded == "." || decoded == ".." {
@@ -223,6 +229,23 @@ func canonicalV2RelayEndpoints(raw string) (string, string, error) {
 	identity.RawQuery = ""
 	identity.ForceQuery = false
 	return u.String(), identity.String(), nil
+}
+
+// Use the literal bytes that need escaping as an independent reference for
+// the signed path. Existing escapes, including hex case, belong to the mount.
+func spelledV2RelayPath(u *url.URL) string {
+	if u.RawPath == "" {
+		return u.EscapedPath()
+	}
+	var escaped strings.Builder
+	for _, character := range []byte(u.RawPath) {
+		if character >= utf8.RuneSelf || strings.IndexByte("\"<>`{}|^", character) >= 0 {
+			fmt.Fprintf(&escaped, "%%%02X", character)
+		} else {
+			escaped.WriteByte(character)
+		}
+	}
+	return escaped.String()
 }
 
 func isForbiddenRelayEndpointWhitespace(character rune) bool {

@@ -13,7 +13,7 @@ const manifest = collectReleaseDownloads(macosRelease.version, macosRelease.imag
 describe('Mac download architecture', () => {
   afterEach(() => { vi.useRealTimers() })
 
-  it.each([['arm', 'arm64'], ['x86', 'amd64']])('resolves %s once on demand and retains the other choices', async (architecture, arch) => {
+  it.each([['arm', 'arm64'], ['x86', 'x64']])('resolves %s once on demand and retains the other choices', async (architecture, arch) => {
     const getHighEntropyValues = vi.fn(async () => ({ architecture, bitness: '64' }))
     const source = createDownloadVisitor(mac, { platform: 'macOS', getHighEntropyValues })
     expect(getHighEntropyValues).not.toHaveBeenCalled()

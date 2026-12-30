@@ -13,6 +13,7 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/liveshare"
+	"github.com/windshare/windshare/core/networkendpoint"
 
 	sendersession "github.com/windshare/windshare/core/session/sendersession"
 	"github.com/windshare/windshare/engine/internal/nativeconnectivity"
@@ -348,12 +349,8 @@ func emitRetiredRoutesDiagnostic(sink diagnostics.Sink, event string, retired []
 		return
 	}
 	slices.Sort(retired)
-	items := make([]diagnostics.Value, len(retired))
-	for i, url := range retired {
-		items[i] = diagnostics.Text(url)
-	}
 	sink.Emit(diagnostics.New(event, diagnostics.Fields{
-		"retired_relays": diagnostics.Array(items...),
+		"retired_relays": networkendpoint.RelayDiagnosticList(retired),
 	}))
 }
 

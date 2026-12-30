@@ -9,7 +9,7 @@ source "$(dirname "$0")/dmg-assets.sh"
 image="$(expected_macos_dmg "$version" "$arch" "$distribution")"
 case "$arch" in
   arm64) cpu=arm64 ;;
-  amd64) cpu=x86_64 ;;
+  x64) cpu=x86_64 ;;
   *) echo "Unexpected macOS architecture: $arch" >&2; exit 1 ;;
 esac
 if [[ "$version" == dev ]]; then

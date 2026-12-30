@@ -12,6 +12,7 @@ func installationResult(saved relayconfig.Config, address, credentialID string) 
 	result := Result{RelayURL: address, CredentialID: credentialID, FrontURL: saved.FrontURL, ActiveRelays: saved.ActiveRelays, ConfiguredOnly: saved.ConfiguredOnly}
 	for _, relay := range saved.Preferences("").Relays {
 		if sameRelay(relay.URL, address) {
+			result.RelayURL = relay.URL
 			result.Enabled, result.ConsoleURL, result.OfferedFrontend = relay.Enabled, relay.ConsoleURL, relay.OfferedFrontend
 			break
 		}

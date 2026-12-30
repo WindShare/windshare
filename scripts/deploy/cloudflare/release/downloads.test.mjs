@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import clientReleases from '../../../../testdata/release/client-downloads.json' with { type: 'json' };
 import macosRelease from '../../../../testdata/release/macos-dmg.json' with { type: 'json' };
 import { buildDownloadsManifest, parseCliArgs, writeCloudflareDownloadsMetadata } from './downloads.mjs';
 
@@ -11,11 +12,11 @@ test('release downloads metadata generator filters client packages from SHA256SU
   const checksums = [
     `${sha}  windshare-v0.1.9-source.zip`,
     `${sha}  wsrelay-v0.1.9-linux-amd64.tar.gz`,
-    `${sha}  windshare-v0.1.9-windows-amd64.zip`,
-    `${sha}  windshare-v0.1.9-darwin-arm64.tar.gz`,
+    `${sha}  windshare-cli-v0.1.9-windows-x64.zip`,
+    `${sha}  windshare-cli-v0.1.9-darwin-arm64.tar.gz`,
     `${sha}  windshare-desktop-v0.1.9-darwin-arm64.dmg`,
-    `${sha}  windshare-desktop-v0.1.9-linux-amd64.deb`,
-    `${sha}  windshare-desktop-v0.1.9-linux-amd64.tar.gz`,
+    `${sha}  windshare-desktop-v0.1.9-linux-x64.deb`,
+    `${sha}  windshare-desktop-v0.1.9-linux-x64.tar.gz`,
     `${sha}  windshare-desktop-v0.1.9-linux-arm64.deb`,
     `${sha}  windshare-desktop-v0.1.9-linux-arm64.tar.gz`,
   ].join('\n') + '\n';
@@ -24,13 +25,13 @@ test('release downloads metadata generator filters client packages from SHA256SU
   assert.deepEqual(manifest, {
     version: 'v0.1.9',
     files: [
+      'windshare-cli-v0.1.9-darwin-arm64.tar.gz',
+      'windshare-cli-v0.1.9-windows-x64.zip',
       'windshare-desktop-v0.1.9-darwin-arm64.dmg',
-      'windshare-desktop-v0.1.9-linux-amd64.deb',
-      'windshare-desktop-v0.1.9-linux-amd64.tar.gz',
       'windshare-desktop-v0.1.9-linux-arm64.deb',
       'windshare-desktop-v0.1.9-linux-arm64.tar.gz',
-      'windshare-v0.1.9-darwin-arm64.tar.gz',
-      'windshare-v0.1.9-windows-amd64.zip',
+      'windshare-desktop-v0.1.9-linux-x64.deb',
+      'windshare-desktop-v0.1.9-linux-x64.tar.gz',
     ],
   });
 
@@ -49,6 +50,14 @@ test('release downloads metadata generator filters client packages from SHA256SU
     assert.deepEqual(JSON.parse(readFileSync(join(outDir, 'manifest.json'), 'utf8')), manifest);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('mirrors all and only client assets across the CLI rename', () => {
+  for (const { version, cli, desktop, excluded } of clientReleases) {
+    const files = [...desktop, ...cli];
+    const sums = [...files, ...excluded].map(name => `${'a'.repeat(64)}  ${name}`).join('\n');
+    assert.deepEqual(buildDownloadsManifest(version, sums), { version, files: files.toSorted() });
   }
 });
 

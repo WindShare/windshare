@@ -20,7 +20,7 @@ for distribution in notarized unnotarized; do
   publish="$work/$distribution"
   mkdir "$publish"
   expected=()
-  for arch in amd64 arm64; do
+  for arch in x64 arm64; do
     dir="$work/release-desktop-macos-$arch"
     mkdir -p "$dir"
     image="$(jq -er --arg arch "$arch" --arg mode "$distribution" \
@@ -32,8 +32,8 @@ for distribution in notarized unnotarized; do
   done
 
   names="$(stage_macos_dmgs "$work" "$publish" "$version" "$distribution")"
-  [[ "$(LC_ALL=C sort <<< "$names")" == "$(printf '%s\n' "${expected[@]}")" ]] || fail "unexpected release set: $names"
-  for arch in amd64 arm64; do
+  [[ "$(LC_ALL=C sort <<< "$names")" == "$(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)" ]] || fail "unexpected release set: $names"
+  for arch in x64 arm64; do
     dir="$work/release-desktop-macos-$arch"
     (cd "$publish" && sha256sum -c "$dir/SHA256SUMS-desktop-macos-$arch")
   done
@@ -55,11 +55,11 @@ expect_rejection() {
 expect_rejection 'wrong distribution' "$version" notarized
 expect_rejection 'wrong version' "${version}0" unnotarized
 arm="$work/release-desktop-macos-arm64"
-intel="$work/release-desktop-macos-amd64"
+intel="$work/release-desktop-macos-x64"
 manifest="$arm/SHA256SUMS-desktop-macos-arm64"
 entry="$(cat "$manifest")"
 cp "$intel/${expected[0]}" "$arm/"
-cp "$intel/SHA256SUMS-desktop-macos-amd64" "$manifest"
+cp "$intel/SHA256SUMS-desktop-macos-x64" "$manifest"
 expect_rejection 'wrong architecture with valid checksum' "$version" unnotarized
 printf '%s\n%s\n' "$entry" "$entry" > "$manifest"
 expect_rejection 'duplicate entry' "$version" unnotarized

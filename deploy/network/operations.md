@@ -212,6 +212,24 @@ sync independently via `windshare-install-downloads`. The `Publish official netw
 workflow can retry a released SHA/version.
 Concurrent regional uploads are not globally atomic; rerun a failed destination.
 
+Before the first `windshare-cli-*` release, update **both host installers** on every node
+from the workflow revision (root-owned, mode 0755). When moving to the new layout,
+CI checks both scripts' SHA-256 before installing the frontend. Deploy the frontend
+first, then switch the mirrors. To roll back to a pre-rename frontend, first run
+`sudo /usr/local/sbin/windshare-install-downloads activate <old-version>` on each node.
+
+After each independent mirror `install` or `activate`, run this from the deployment
+checkout with Bash, curl and Node 24. Use the node's address, bypassing split DNS.
+
+```sh
+bash scripts/deploy/network/verify-mainland.sh downloads "$NODE_HOST" "$VERSION"
+```
+
+The probe checks the target version, matches the full client manifest against
+`SHA256SUMS` and reads a byte from a CLI archive. If CLI files are missing, update
+the installer, repeat `install` with all client files and the original `SHA256SUMS`,
+then rerun the probe.
+
 ## Test a new node
 
 Enroll the node as Canary in the authority console. Wait for a heartbeat showing the current policy version. On the sender, use a separate `WINDSHARE_CONFIG_FILE` for the test. Pair a restricted relay once with `wind relay onboard <url>`, then run `wind share <small-file> --relay <url>`. On another device, run `wind get <link> --connectivity relay-only` and compare the downloaded file. Test a STUN-only node with a UDP Binding request from outside its network. Choose **Activate** when the intended services work.

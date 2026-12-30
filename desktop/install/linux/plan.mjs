@@ -7,7 +7,7 @@ import { linuxIdentity } from './entries.mjs';
 const DEBUG_DEB_COMPRESSION_LEVEL = 6;
 
 function artifactBaseName(releaseVersion, channel, profile, identity) {
-  const arch = identity.debArchitecture;
+  const arch = identity.architecture;
   if (releaseVersion) {
     return `windshare-desktop-${releaseVersion}-linux-${arch}`;
   }

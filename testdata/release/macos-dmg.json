@@ -2,14 +2,14 @@
   "version": "v1.2.3",
   "images": [
     {
-      "arch": "amd64",
+      "arch": "x64",
       "distribution": "unnotarized",
-      "filename": "windshare-desktop-v1.2.3-darwin-amd64-unnotarized.dmg"
+      "filename": "windshare-desktop-v1.2.3-darwin-x64-unnotarized.dmg"
     },
     {
-      "arch": "amd64",
+      "arch": "x64",
       "distribution": "notarized",
-      "filename": "windshare-desktop-v1.2.3-darwin-amd64.dmg"
+      "filename": "windshare-desktop-v1.2.3-darwin-x64.dmg"
     },
     {
       "arch": "arm64",
