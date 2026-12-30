@@ -7,6 +7,7 @@ import (
 	"github.com/windshare/windshare/connectivity/relayplan"
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/engine/internal/community"
 	"github.com/windshare/windshare/engine/relayprofile"
 )
@@ -63,13 +64,12 @@ func (r *Runtime) startupDiscovery(input relayplan.Input, scope community.Scope,
 	return &community.Startup{Lookup: func(ctx context.Context) (relayplan.Candidate, relayprofile.Registration) {
 		c, ok := r.community.Discover(ctx, scope, seeds, eligible)
 		if r.diagnostics.Enabled() {
-			r.diagnostics.Emit(diagnostics.New("share_community_discovery", diagnostics.Fields{
-				"share_sequence":     diagnostics.Uint(input.ShareSequence),
-				"network_generation": diagnostics.Text(input.NetworkGeneration),
-				"verified":           diagnostics.Bool(ok),
-				"canceled":           diagnostics.Bool(ctx.Err() != nil),
-				"endpoint":           diagnostics.Text(c.URL),
-			}).At(r.now()))
+			fields := networkendpoint.RelayDiagnosticFields(c.URL)
+			fields["share_sequence"] = diagnostics.Uint(input.ShareSequence)
+			fields["network_generation"] = diagnostics.Text(input.NetworkGeneration)
+			fields["verified"] = diagnostics.Bool(ok)
+			fields["canceled"] = diagnostics.Bool(ctx.Err() != nil)
+			r.diagnostics.Emit(diagnostics.New("share_community_discovery", fields).At(r.now()))
 		}
 		if !ok {
 			return relayplan.Candidate{}, relayprofile.Registration{}

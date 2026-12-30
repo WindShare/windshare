@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/core/diagnostics"
-	"github.com/windshare/windshare/engine/relayconfig"
+	"github.com/windshare/windshare/core/networkendpoint"
 )
 
 type Operation string
@@ -216,7 +216,7 @@ func (service *Service) Commit(ctx context.Context, request Request, progress fu
 	}
 	if resultErr != nil {
 		logFailure(service.dependencies.Log, "relay_setup_failed", resultErr,
-			"operation", request.Operation, "relay_url", relayconfig.DisplayRelayAddress(request.URL),
+			"operation", request.Operation, "relay_url", networkendpoint.DisplayRelayAddress(request.URL),
 			"suggest_access_key", SuggestAccessKey(resultErr), "reason", resultErr)
 	}
 	return result, resultErr

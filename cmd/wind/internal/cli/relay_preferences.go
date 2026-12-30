@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
+	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relaysetup"
 )
@@ -22,7 +23,7 @@ func (app *App) defaultFrontend() (string, error) {
 }
 
 func savedRelayLabel(address string, enabled bool) string {
-	base := relayconfig.DisplayRelayAddress(address)
+	base := networkendpoint.DisplayRelayAddress(address)
 	state := relayEnabledLabel(enabled)
 	if base != address {
 		return base + " (" + state + ", query hidden)  " + relayconfig.SavedRelayTarget(address)

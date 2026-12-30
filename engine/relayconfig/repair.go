@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+
+	"github.com/windshare/windshare/core/networkendpoint"
 )
 
 type MountRepairKind string
@@ -44,7 +46,7 @@ const (
 // A redacted route must not look like a complete, queryless address
 // when the user decides whether to keep the original authorization.
 func repairAddressLabel(address string) string {
-	base := DisplayRelayAddress(address)
+	base := networkendpoint.DisplayRelayAddress(address)
 	if base != address {
 		return base + hiddenQuerySuffix
 	}

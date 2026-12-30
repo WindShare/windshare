@@ -11,13 +11,6 @@ import (
 	"github.com/windshare/windshare/engine/relayprofile"
 )
 
-// DisplayRelayAddress is for validated relay addresses only. Routing queries
-// can contain secrets and must not reach diagnostics or terminal output.
-func DisplayRelayAddress(address string) string {
-	base, _, _ := strings.Cut(address, "?")
-	return base
-}
-
 // SavedRelayTarget keeps routing queries out of commands and terminal history.
 // An address without its query is a different target, never a usable shortcut.
 func SavedRelayTarget(address string) string {
