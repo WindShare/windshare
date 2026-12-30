@@ -10,10 +10,11 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/windshare/windshare/connectivity/relayplan"
 	"github.com/windshare/windshare/transport/relayv2"
 )
 
-const MaximumEndpoints = 8
+const MaximumEndpoints = relayplan.MaximumEndpoints
 
 var ErrConfig = errors.New("invalid sender relay set configuration")
 
