@@ -73,24 +73,20 @@ func TestNormalizeRelayPreservesPathEscapesAcrossLiteralBytes(t *testing.T) {
 	}
 }
 
-func TestRelayBaseFormsKeepReadableMountsAndSeparateAmbiguousTargets(t *testing.T) {
+func TestRelayPathSpellingsPreserveAuthorityAndQuery(t *testing.T) {
 	const origin = "https://RELAY.example:0443"
 	const query = "?route=a%2fb"
-	if RelayBasePaths(origin+"/a|b^"+query).Published != origin+"/a%7Cb%5E"+query {
-		t.Fatal("browser-dependent literals leaked into a published mount")
-	}
-	for _, tc := range []struct{ raw, stored, legacy string }{
-		{"/文件", "/文件", "/文件"},
-		{"/文件%20夹", "/文件%20夹", "/文件%20夹"},
+	for _, tc := range []struct{ raw, wire, native string }{
+		{"/文件", "/%E6%96%87%E4%BB%B6", "/%E6%96%87%E4%BB%B6"},
+		{"/文件%20夹", "/%E6%96%87%E4%BB%B6%20%E5%A4%B9", "/%E6%96%87%E4%BB%B6%20%E5%A4%B9"},
 		{"/a%2fb", "/a%2fb", "/a%2fb"},
-		{"/a|b^", "/a|b^", "/a|b^"},
+		{"/a|b^", "/a%7Cb%5E", "/a%7Cb%5E"},
 		{"/é%2Fx", "/%C3%A9%2Fx", "/%C3%A9/x"},
 		{"/é's", "/%C3%A9's", "/%C3%A9%27s"},
 		{"/a{x}%41", "/a%7Bx%7D%41", "/a%7Bx%7DA"},
 	} {
 		forms := RelayBasePaths(origin + tc.raw + query)
-		if forms.Stored != origin+tc.stored+query || forms.Legacy != origin+tc.legacy+query ||
-			forms.Ambiguous() != (tc.stored != tc.legacy) {
+		if forms.Wire != origin+tc.wire+query || forms.NetURL != origin+tc.native+query {
 			t.Errorf("unexpected forms for %q: %+v", tc.raw, forms)
 		}
 	}
@@ -186,9 +182,9 @@ func FuzzNormalizeRelayPathRoundTrip(f *testing.F) {
 func assertRelayPathInvariants(t *testing.T, raw string, rel Relay) {
 	t.Helper()
 
-	wire := RelayBasePaths(raw).Published
+	wire := RelayBasePaths(raw).Wire
 	if wire != raw {
-		if portable, err := NormalizeRelay(wire); err != nil || portable != rel || RelayBasePaths(wire).Published != wire {
+		if portable, err := NormalizeRelay(wire); err != nil || portable != rel || RelayBasePaths(wire).Wire != wire {
 			t.Fatalf("portable spelling %q changed the route for %q: %v", wire, raw, err)
 		}
 	}

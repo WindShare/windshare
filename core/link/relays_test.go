@@ -98,6 +98,24 @@ func TestExplicitMountIsPortableAcrossLinkReaders(t *testing.T) {
 	}
 }
 
+func TestRelayHintEscapesBrowserDependentLiteralsOnlyWhenNeeded(t *testing.T) {
+	for _, tc := range []struct{ path, want string }{
+		{"/文件", "/文件"},
+		{"/文件%20夹", "/文件%20夹"},
+		{"/a|b^", "/a%7Cb%5E"},
+	} {
+		const base = "https://relay.example"
+		full, err := newLink(base + tc.path).URL("https://share.example")
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := link.Parse(full)
+		if err != nil || !slices.Equal(parsed.Relays, []string{base + tc.want}) {
+			t.Fatalf("unexpected hint for %q: %v", tc.path, err)
+		}
+	}
+}
+
 func TestImplicitRelayUsesOnlyTheCapabilityOrigin(t *testing.T) {
 	for _, test := range []struct {
 		base string

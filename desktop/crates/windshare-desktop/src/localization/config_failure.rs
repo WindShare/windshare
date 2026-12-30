@@ -574,7 +574,7 @@ impl Language {
                 "Confirm the previous address in relay settings or choose another relay.".into(),
             ),
             (Self::SimplifiedChinese, ConfigFailureReason::AmbiguousRelayMount) => Some(
-                "请在中转设置中确认原授权地址，或选择其他中转。".into(),
+                "请在中转设置中确认原地址，或选择其他中转。".into(),
             ),
             (Self::English, ConfigFailureReason::ActiveRelaySelection) => Some(
                 "Use the same URL as the saved relay, including its path and query. Select each relay only once.".into(),

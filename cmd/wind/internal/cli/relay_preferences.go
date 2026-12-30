@@ -111,7 +111,7 @@ func (app *App) relayPreferences(ctx context.Context, args []string) int {
 	}
 	for _, repair := range view.Repairs {
 		kind := "relay"
-		if repair.SelectionOnly {
+		if repair.Kind == relayconfig.RepairSelection {
 			kind = "selection"
 		}
 		state := "disabled"
@@ -120,7 +120,11 @@ func (app *App) relayPreferences(ctx context.Context, args []string) int {
 		}
 		app.writeCompleteLine("%s (%s %s, check address)", repair.Address, kind, state)
 		if repair.Previous != "" {
-			app.writeCompleteLine("  Only if you authorized %s, run %s relay confirm-previous %s", repair.Previous, command.Name, repair.Reference)
+			if repair.Kind == relayconfig.RepairCredential {
+				app.writeCompleteLine("  Only if you authorized %s, run %s relay confirm-previous %s", repair.Previous, command.Name, repair.Reference)
+			} else {
+				app.writeCompleteLine("  To keep using %s, run %s relay confirm-previous %s", repair.Previous, command.Name, repair.Reference)
+			}
 		}
 		app.writeCompleteLine("  Remove this %s with %s relay remove %s", kind, command.Name, repair.Reference)
 	}

@@ -4,14 +4,17 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/windshare/windshare/core/networkendpoint"
+	"github.com/windshare/windshare/engine/internal/relaymount"
 	"github.com/windshare/windshare/engine/relayprofile"
 )
 
 // A selection can itself be ambiguous even when the profile is explicit.
 // Keep that reference separate so a known profile still works with --relay.
 type pendingMount struct {
+	targets        relaymount.Targets
 	profile        savedRelay
 	profileIndex   int
 	selection      string
@@ -22,8 +25,14 @@ func (p pendingMount) matchesProfile(dial string) bool {
 	if p.profile.URL == "" {
 		return false
 	}
-	forms := networkendpoint.RelayBasePaths(p.profile.URL)
-	return matchesDialURL(forms.Stored, dial) || matchesDialURL(forms.Legacy, dial)
+	return matchesDialURL(p.targets.Current, dial) || matchesDialURL(p.targets.Previous, dial)
+}
+
+// Only a bare guest address has no authority or discovery data to move.
+// Even without an access key, a query can itself be a routing credential.
+func (p pendingMount) addressOnly() bool {
+	return p.profile.URL != "" && !strings.Contains(p.profile.URL, "?") &&
+		p.profile == (savedRelay{URL: p.profile.URL})
 }
 
 func (p savedRelay) candidate() relayprofile.Candidate {
@@ -44,7 +53,8 @@ func (c *Config) resolveMounts(disk document) error {
 	c.Profiles = make([]relayprofile.Candidate, 0, len(disk.Profiles))
 	held := map[string]int{}
 	for i, p := range disk.Profiles {
-		if !networkendpoint.RelayBasePaths(p.URL).Ambiguous() {
+		targets := relaymount.Inspect(p.URL)
+		if !targets.Ambiguous() {
 			c.Profiles = append(c.Profiles, p.candidate())
 			continue
 		}
@@ -64,10 +74,10 @@ func (c *Config) resolveMounts(disk document) error {
 			return duplicateProfileError(first, i)
 		}
 		held[ep.IdentityURL] = i
-		c.pending = append(c.pending, pendingMount{profile: p, profileIndex: i})
+		c.pending = append(c.pending, pendingMount{targets: targets, profile: p, profileIndex: i})
 	}
 	for i, raw := range disk.ActiveRelays {
-		forms := networkendpoint.RelayBasePaths(raw)
+		forms := relaymount.Inspect(raw)
 		if !forms.Ambiguous() && (len(c.pending) == 0 || c.profileIndex(raw) >= 0) {
 			c.ActiveRelays = append(c.ActiveRelays, raw)
 			continue
@@ -79,7 +89,7 @@ func (c *Config) resolveMounts(disk document) error {
 	return nil
 }
 
-func (c *Config) holdSelection(index int, raw string, forms networkendpoint.RelayBaseForms) error {
+func (c *Config) holdSelection(index int, raw string, forms relaymount.Targets) error {
 	ep, err := validateRelayAddress(raw)
 	if err != nil {
 		return invalidRelayFieldError(fmt.Sprintf("active_relays[%d]", index), err)
@@ -103,13 +113,21 @@ func (c *Config) holdSelection(index int, raw string, forms networkendpoint.Rela
 		if p.selection != "" {
 			return activeRelayError(index)
 		}
+		if !forms.Ambiguous() && p.addressOnly() {
+			// The selection already names one exact target. Restore the
+			// profile at its original position, excluding earlier held rows.
+			c.Profiles = slices.Insert(c.Profiles, p.profileIndex-match, relayprofile.Candidate{PublicURL: raw})
+			c.ActiveRelays = append(c.ActiveRelays, raw)
+			c.pending = slices.Delete(c.pending, match, match+1)
+			return nil
+		}
 		p.selection, p.selectionIndex = raw, index
 		return nil
 	}
-	if !forms.Ambiguous() || (c.profileIndex(forms.Stored) < 0 && c.profileIndex(forms.Legacy) < 0) {
+	if !forms.Ambiguous() || (c.profileIndex(forms.Current) < 0 && c.profileIndex(forms.Previous) < 0) {
 		return activeRelayError(index)
 	}
-	c.pending = append(c.pending, pendingMount{selection: raw, selectionIndex: index})
+	c.pending = append(c.pending, pendingMount{targets: forms, selection: raw, selectionIndex: index})
 	return nil
 }
 
@@ -142,12 +160,12 @@ func (c Config) validatePendingReferences(saved map[string]bool) error {
 		if p.selection == "" {
 			continue
 		}
-		forms := networkendpoint.RelayBasePaths(p.selection)
-		ep, _ := networkendpoint.NormalizeRelay(forms.Stored)
+		forms := relaymount.Inspect(p.selection)
+		ep, _ := networkendpoint.NormalizeRelay(forms.Current)
 		if !forms.Ambiguous() && saved[ep.DialURL] {
 			return ambiguousMountError(fmt.Sprintf("active_relays[%d]", p.selectionIndex))
 		}
-		if p.profile.URL == "" && !saved[ep.DialURL] && c.profileIndex(forms.Legacy) < 0 {
+		if p.profile.URL == "" && !saved[ep.DialURL] && c.profileIndex(forms.Previous) < 0 {
 			return activeRelayError(p.selectionIndex)
 		}
 	}

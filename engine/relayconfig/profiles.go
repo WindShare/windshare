@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/windshare/windshare/core/networkendpoint"
+	"github.com/windshare/windshare/engine/internal/relaymount"
 	"github.com/windshare/windshare/engine/relayprofile"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 )
@@ -162,7 +162,7 @@ func (c Config) ReplaceIdentity(p relayprofile.Candidate) (Config, error) {
 	}
 	// The committed view and the next CLI or desktop read must name the
 	// same mount, even when the input required explicit escaping.
-	p.PublicURL = networkendpoint.RelayBasePaths(p.PublicURL).Stored
+	p.PublicURL = relaymount.Explicit(p.PublicURL)
 	index := c.profileIndexByDialURL(endpoint.DialURL)
 	c.Profiles = slices.Clone(c.Profiles)
 	if index < 0 {

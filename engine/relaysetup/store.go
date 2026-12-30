@@ -7,8 +7,8 @@ import (
 	"maps"
 	"os"
 
-	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/serviceauthority"
+	"github.com/windshare/windshare/engine/internal/relaymount"
 	"github.com/windshare/windshare/engine/internal/statefile"
 	"github.com/windshare/windshare/engine/relayconfig"
 )
@@ -154,7 +154,7 @@ func (snapshot *Snapshot) loadRecord(tx *statefile.Transaction, name string) err
 		switch {
 		case disk.Installation != nil && disk.Revocation == nil:
 			pending := disk.Installation
-			pending.RelayURL = networkendpoint.RelayBasePaths(pending.RelayURL).Legacy
+			pending.RelayURL = relaymount.Inspect(pending.RelayURL).Previous
 			if name == recordName(pending.OperationID) && pending.validate() == nil {
 				pending.RelayRevision.Profile = snapshot.RestoreRelayRevision(pending.RelayURL, pending.RelayRevision.Profile)
 				if snapshot.installationFor(pending.RelayURL) != nil {
@@ -165,7 +165,7 @@ func (snapshot *Snapshot) loadRecord(tx *statefile.Transaction, name string) err
 			}
 		case disk.Revocation != nil && disk.Installation == nil:
 			work := disk.Revocation
-			work.RelayURL = networkendpoint.RelayBasePaths(work.RelayURL).Legacy
+			work.RelayURL = relaymount.Inspect(work.RelayURL).Previous
 			if name == recordName(work.OperationID) && work.valid() {
 				snapshot.trackRevocation(*work)
 				return nil

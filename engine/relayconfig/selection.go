@@ -85,7 +85,7 @@ func SelectRelays(config Config, override []string) ([]relayprofile.Candidate, e
 		// retain those queries so another routing target cannot inherit authority.
 		profile, found := profiles[endpoint.DialURL]
 		if !found {
-			if p := config.pendingProfile(endpoint.DialURL); p != nil {
+			if p := config.pendingProfile(endpoint.DialURL); p != nil && !p.addressOnly() {
 				return nil, ambiguousMountError(fmt.Sprintf("profiles[%d].url", p.profileIndex))
 			}
 		}

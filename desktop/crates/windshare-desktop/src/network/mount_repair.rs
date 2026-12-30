@@ -1,6 +1,6 @@
 use crate::localization::{Text, language};
 use gpui::{Context, Div, PromptButton, PromptLevel, Window, prelude::*, px};
-use windshare_host::{MountRepair, PreferenceEdit};
+use windshare_host::{MountRepair, MountRepairKind, PreferenceEdit};
 use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, row};
 
 type Apply<V> = fn(&mut V, PreferenceEdit, &mut Context<V>);
@@ -14,7 +14,8 @@ pub(super) fn repair_row<V: 'static>(
     cx: &Context<V>,
 ) -> Div {
     let locale = language(cx);
-    let label = if repair.selection_only {
+    let selection_only = repair.kind == MountRepairKind::Selection;
+    let label = if selection_only {
         Text::RelaySelectionPaused
     } else if repair.previous.is_none() {
         Text::RelayAddressConflict
@@ -25,6 +26,11 @@ pub(super) fn repair_row<V: 'static>(
     };
     let mut actions = row().gap(px(8.)).flex_wrap();
     if let Some(previous) = repair.previous.clone() {
+        let detail = match repair.kind {
+            MountRepairKind::Credential => Text::RelayCredentialDetail,
+            MountRepairKind::Address => Text::RelayAddressDetail,
+            MountRepairKind::Selection => Text::RelaySelectionDetail,
+        };
         let edit = PreferenceEdit::ConfirmPrevious(repair.reference.clone());
         actions = actions.child(
             Button::new(
@@ -36,13 +42,21 @@ pub(super) fn repair_row<V: 'static>(
             .style(ButtonStyle::Secondary)
             .disabled(busy)
             .on_press(cx.listener(move |_, (), window, cx| {
-                confirm(&previous, edit.clone(), apply, window, cx);
+                let prompt = format!("{previous}\n\n{}", language(cx).text(detail));
+                ask(
+                    Text::RelayAddressConfirm,
+                    &prompt,
+                    edit.clone(),
+                    apply,
+                    window,
+                    cx,
+                );
             })),
         );
     }
     let repair = repair.clone();
     let address = repair.address.clone();
-    let remove = if repair.selection_only {
+    let remove = if selection_only {
         Text::RemoveRelaySelection
     } else {
         Text::Remove
@@ -53,7 +67,7 @@ pub(super) fn repair_row<V: 'static>(
             .style(ButtonStyle::Quiet)
             .disabled(busy)
             .on_press(cx.listener(move |_, (), window, cx| {
-                let detail = if repair.selection_only {
+                let detail = if selection_only {
                     Text::RemoveSelectionDetail
                 } else {
                     Text::RemoveRelayDetail
@@ -81,20 +95,6 @@ pub(super) fn repair_row<V: 'static>(
         )
         .child(theme.label(address, 14.).line_clamp(2))
         .child(actions)
-}
-
-fn confirm<V: 'static>(
-    previous: &str,
-    edit: PreferenceEdit,
-    apply: Apply<V>,
-    window: &mut Window,
-    cx: &mut Context<V>,
-) {
-    let prompt = format!(
-        "{previous}\n\n{}",
-        language(cx).text(Text::RelayAddressDetail)
-    );
-    ask(Text::RelayAddressConfirm, &prompt, edit, apply, window, cx);
 }
 
 fn ask<V: 'static>(

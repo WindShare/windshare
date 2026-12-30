@@ -18,10 +18,13 @@ func TestEverySettingsSourceSuspendsUnconfirmedMounts(t *testing.T) {
 	store := FileStore{Path: path}
 	const ambiguous = "https://relay.example/é%2Fx?route=canary"
 	const previous = "https://relay.example/%C3%A9/x?route=canary"
-	for _, tc := range []struct{ profile, active, key, field string }{
-		{ambiguous, ambiguous, "canary", "profiles[0].url"},
-		{ambiguous, previous, "", "profiles[0].url"},
-		{previous, ambiguous, "canary", "active_relays[0]"},
+	for _, tc := range []struct {
+		profile, active, key string
+		kind                 MountRepairKind
+	}{
+		{ambiguous, ambiguous, "canary", RepairCredential},
+		{ambiguous, previous, "", RepairCredential},
+		{previous, ambiguous, "canary", RepairSelection},
 	} {
 		data := []byte(`{"profiles":[{"url":"` + tc.profile + `","access_key":"` + tc.key + `"}],"active_relays":["` + tc.active + `"]}`)
 		if err := os.WriteFile(path, data, privateFileMode); err != nil {
@@ -32,16 +35,16 @@ func TestEverySettingsSourceSuspendsUnconfirmedMounts(t *testing.T) {
 		} {
 			config, err := load()
 			repairs := config.MountRepairs()
-			if err != nil || len(repairs) != 1 || !repairs[0].Selected || repairs[0].SelectionOnly != (tc.profile == previous) ||
+			if err != nil || len(repairs) != 1 || !repairs[0].Selected || repairs[0].Kind != tc.kind ||
 				strings.Contains(repairs[0].Address+repairs[0].Previous, "canary") || len(config.ActiveRelays) != 0 {
-				t.Fatalf("did not isolate %s: %v", tc.field, err)
+				t.Fatalf("did not isolate %s: %v", tc.kind, err)
 			}
 			if err := (PreferenceEdit{Action: "confirm-previous", Value: repairs[0].Reference}).Apply(&config); err != nil {
 				t.Fatal(err)
 			}
 			selected, err := SelectRelays(config, nil)
 			if err != nil || len(selected) != 1 || selected[0].PublicURL != previous || selected[0].AccessKey != tc.key {
-				t.Fatalf("failed to restore the original authorized mount for %s: %v", tc.field, err)
+				t.Fatalf("failed to restore the original authorized mount for %s: %v", tc.kind, err)
 			}
 		}
 		if after, err := os.ReadFile(path); err != nil || !bytes.Equal(data, after) {

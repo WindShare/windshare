@@ -82,7 +82,12 @@ func relayHints(page *url.URL, capability Link) (url.Values, error) {
 
 func encodeRelayHint(raw, pageOrigin string) string {
 	// A path or query can select a different service on the same origin.
-	raw = networkendpoint.RelayBasePaths(raw).Published
+	paths := networkendpoint.RelayBasePaths(raw)
+	// Browsers can retain literal pipes and carets even when both native
+	// encoders escape them. Keep other readable hints when all agree.
+	if paths.Wire != paths.NetURL || strings.ContainsAny(raw, "|^") {
+		raw = paths.Wire
+	}
 	relay, err := url.Parse(raw)
 	if err != nil || relay.Host == "" || relay.Host == originRelayHint || relay.User != nil ||
 		relay.RawQuery != "" || relay.ForceQuery || strings.ContainsRune(raw, '#') ||

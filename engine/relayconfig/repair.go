@@ -5,20 +5,39 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/windshare/windshare/core/networkendpoint"
+	"github.com/windshare/windshare/engine/internal/relaymount"
+)
+
+type MountRepairKind string
+
+const (
+	RepairAddress    MountRepairKind = "address"
+	RepairCredential MountRepairKind = "credential"
+	RepairSelection  MountRepairKind = "selection"
 )
 
 // Reference binds the confirmation to the record the user reviewed, not
 // its position in a settings file another process can edit concurrently.
 type MountRepair struct {
-	Reference     string `json:"reference"`
-	Address       string `json:"address"`
-	Previous      string `json:"previous,omitempty"`
-	Selected      bool   `json:"selected"`
-	SelectionOnly bool   `json:"selection_only"`
+	Reference string          `json:"reference"`
+	Address   string          `json:"address"`
+	Previous  string          `json:"previous,omitempty"`
+	Selected  bool            `json:"selected"`
+	Kind      MountRepairKind `json:"kind"`
 }
 
 const repairPrefix = "mount-"
+
+func (p pendingMount) repairKind() MountRepairKind {
+	switch {
+	case p.profile.URL == "":
+		return RepairSelection
+	case p.profile.AccessKey != "" || strings.Contains(p.profile.URL, "?"):
+		return RepairCredential
+	default:
+		return RepairAddress
+	}
+}
 
 func (p pendingMount) address() string {
 	if p.profile.URL != "" {
@@ -31,7 +50,7 @@ func (p pendingMount) reference(c Config) string {
 	const referenceLength = 22
 	var binding string
 	if p.profile.URL == "" {
-		binding = c.RelayRevision(networkendpoint.RelayBasePaths(p.selection).Legacy)
+		binding = c.RelayRevision(p.targets.Previous)
 	}
 	digest := revisionDigest(struct {
 		Profile   savedRelay
@@ -42,7 +61,7 @@ func (p pendingMount) reference(c Config) string {
 }
 
 func (p pendingMount) previous(c Config) string {
-	previous := networkendpoint.RelayBasePaths(p.address()).Legacy
+	previous := p.targets.Previous
 	ep, err := validateRelayAddress(previous)
 	if err != nil {
 		return ""
@@ -56,7 +75,7 @@ func (p pendingMount) previous(c Config) string {
 	if c.profileIndexByDialURL(ep.DialURL) >= 0 {
 		return ""
 	}
-	if p.selection != "" && !matchesDialURL(networkendpoint.RelayBasePaths(p.selection).Legacy, ep.DialURL) {
+	if p.selection != "" && !matchesDialURL(relaymount.Inspect(p.selection).Previous, ep.DialURL) {
 		return ""
 	}
 	return previous
@@ -71,7 +90,7 @@ func (c Config) MountRepairs() []MountRepair {
 		address, _, _ := strings.Cut(p.address(), "?")
 		previous, _, _ := strings.Cut(p.previous(c), "?")
 		repairs = append(repairs, MountRepair{Reference: p.reference(c), Address: address, Previous: previous,
-			Selected: p.selection != "", SelectionOnly: p.profile.URL == ""})
+			Selected: p.selection != "", Kind: p.repairKind()})
 	}
 	return repairs
 }
@@ -131,13 +150,13 @@ func (c *Config) removeWithPending(address string) error {
 	i := c.ProfileNumber(address) - 1
 	disk.Profiles = slices.Delete(disk.Profiles, i, i+1)
 	disk.ActiveRelays = slices.DeleteFunc(disk.ActiveRelays, func(raw string) bool {
-		forms := networkendpoint.RelayBasePaths(raw)
+		forms := relaymount.Inspect(raw)
 		if !forms.Ambiguous() {
 			return matchesDialURL(raw, dial)
 		}
 		for _, p := range c.pending {
 			if p.selection == raw && p.profile.URL == "" {
-				return matchesDialURL(forms.Legacy, dial) || matchesDialURL(forms.Stored, dial)
+				return matchesDialURL(forms.Previous, dial) || matchesDialURL(forms.Current, dial)
 			}
 		}
 		return false

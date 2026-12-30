@@ -31,7 +31,12 @@ func (config Config) RelayRevision(address string) string {
 	i := config.profileIndexByDialURL(endpoint.DialURL)
 	if i < 0 {
 		if p := config.pendingProfile(endpoint.DialURL); p != nil {
-			return pairingRevisionPrefix + "pending:" + revisionDigest(p.profile)
+			// An unresolved profile can match two targets. Approval to add a
+			// fresh credential at one must never be valid for the other.
+			return pairingRevisionPrefix + "pending:" + revisionDigest(struct {
+				DialURL string
+				Profile savedRelay
+			}{endpoint.DialURL, p.profile})
 		}
 		// A first installation has no prior authority. The claim already
 		// binds its mount, so the only precondition here is still absent.

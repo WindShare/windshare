@@ -292,13 +292,21 @@ const fn enabled_by_default() -> bool {
     true
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MountRepairKind {
+    Address,
+    Credential,
+    Selection,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct MountRepair {
     pub reference: String,
     pub address: String,
     pub previous: Option<String>,
     pub selected: bool,
-    pub selection_only: bool,
+    pub kind: MountRepairKind,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]

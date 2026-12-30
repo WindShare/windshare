@@ -12,21 +12,16 @@ func relayPath(u url.URL) string {
 	return u.EscapedPath()
 }
 
-// RelayBaseForms keeps the authority and query verbatim. Stored preserves
-// readable input for native settings. Published also accounts for browser
-// URL parsers. Legacy is only for receipts issued by the old native dialer.
-type RelayBaseForms struct {
-	Stored    string
-	Published string
-	Legacy    string
+// RelayPathSpellings compares the protocol's path bytes with net/url's
+// default encoding. Both bases retain the input authority and query verbatim.
+type RelayPathSpellings struct {
+	Wire   string
+	NetURL string
 }
 
-func (forms RelayBaseForms) Ambiguous() bool { return forms.Stored != forms.Legacy }
-
-// RelayBasePaths leaves readable paths alone whenever parsers agree. It does
-// not validate the endpoint or add the WebSocket suffix.
-func RelayBasePaths(base string) RelayBaseForms {
-	forms := RelayBaseForms{Stored: base, Published: base, Legacy: base}
+// RelayBasePaths does not validate the endpoint or add the WebSocket suffix.
+func RelayBasePaths(base string) RelayPathSpellings {
+	forms := RelayPathSpellings{Wire: base, NetURL: base}
 	_, rest, ok := strings.Cut(base, "://")
 	if !ok {
 		return forms
@@ -49,15 +44,10 @@ func RelayBasePaths(base string) RelayBaseForms {
 	if err != nil || u.Host == "" || u.Opaque != "" {
 		return forms
 	}
-	legacy := u.EscapedPath()
-	if legacy != escaped {
-		forms.Stored = base[:start] + escaped + base[end:]
-		forms.Legacy = base[:start] + legacy + base[end:]
-		forms.Published = forms.Stored
-	} else if strings.ContainsAny(path, "|^") {
-		// Only browsers disagree on these literals. Native clients can
-		// retain the original spelling without retargeting existing keys.
-		forms.Published = base[:start] + escaped + base[end:]
+	forms.Wire = base[:start] + escaped + base[end:]
+	forms.NetURL = forms.Wire
+	if native := u.EscapedPath(); native != escaped {
+		forms.NetURL = base[:start] + native + base[end:]
 	}
 	return forms
 }
