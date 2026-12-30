@@ -24,6 +24,8 @@ getrandom = "0.4"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+idna = "1.1"
+percent-encoding = "2"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 sha2 = "0.11.1"

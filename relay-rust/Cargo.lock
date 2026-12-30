@@ -2376,6 +2376,8 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "idna",
+ "percent-encoding",
  "reqwest",
  "rusqlite",
  "serde",

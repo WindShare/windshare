@@ -836,3 +836,26 @@ async fn exchange_skips_post_when_get_fails() {
     assert_eq!(requests[0].0, Method::GET);
     server.abort();
 }
+
+#[test]
+fn exchange_targets_deduplicates_ipv4_mapped_ipv6_seeds_against_self_and_peers() {
+    let now = crate::node::now().unsigned_abs();
+    let (discovery, _receiver) = Discovery::new();
+    let self_ep = Endpoint::parse("wss://1.1.1.1/v2/ws").unwrap();
+    let peer_env = signed_endpoint("wss://8.8.8.8/v2/ws", Purpose::Gossip);
+    let peer_record = Record::verify(peer_env, Purpose::Gossip, now).unwrap();
+    discovery
+        .book
+        .lock()
+        .unwrap()
+        .insert(peer_record, "8.8.8.8".parse().unwrap(), now)
+        .unwrap();
+
+    let seeds = vec![
+        "https://[::ffff:1.1.1.1]".to_owned(),
+        "https://[::ffff:8.8.8.8]/".to_owned(),
+        "https://8.8.8.8".to_owned(),
+    ];
+    let targets = discovery.exchange_targets(now, &self_ep, &seeds);
+    assert_eq!(targets, vec!["https://8.8.8.8".to_owned()]);
+}

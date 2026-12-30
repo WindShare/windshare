@@ -1,8 +1,10 @@
 use anyhow::{Context, Result, ensure};
+use percent_encoding::percent_decode_str;
 use reqwest::{Client, Response, redirect::Policy};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 use url::Url;
+use windshare_relay_access::endpoint::validate_mount_path;
 
 pub(super) const TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_CANDIDATES_PER_FAMILY: usize = 4;
@@ -50,16 +52,73 @@ pub(super) fn public(ip: IpAddr) -> bool {
 /// Validates a public HTTPS relay base URL, permitting valid subpath mounts
 /// because `/.well-known/windshare` and `/discovery/v1/peers` live at origin root.
 pub(super) fn relay_origin(raw: &str) -> Result<Url> {
-    let url = Url::parse(raw)?;
+    parse_origin(raw, true)
+}
+
+/// Validates a configured discovery seed URL, rejecting non-root paths while
+/// still tolerating a trailing slash copied from a browser address bar.
+pub(super) fn seed_origin(raw: &str) -> Result<Url> {
+    parse_origin(raw, false)
+}
+
+// URL parsing can erase whitespace, empty credentials and dot segments. Diagnose
+// the original spelling without including potentially sensitive input in errors.
+fn https_authority_and_path(raw: &str) -> Result<(&str, &str)> {
     ensure!(
-        url.scheme() == "https"
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.port() != Some(0)
-            && url.query().is_none()
-            && url.fragment().is_none(),
-        "expected HTTPS node address"
+        raw.trim() == raw,
+        "remove leading or trailing whitespace from the node address"
     );
+    ensure!(
+        !raw.chars()
+            .any(|c| c.is_ascii_control() || c.is_whitespace() || c == '\u{feff}'),
+        "node address contains whitespace, a control character or a byte order mark"
+    );
+    ensure!(
+        !raw.contains(['?', '#']),
+        "node address must not include a query or fragment"
+    );
+    ensure!(
+        !raw.contains('\\'),
+        "use forward slashes in the node address"
+    );
+    let (_, after_scheme) = raw
+        .split_once("://")
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+        .context("expected an https:// node address")?;
+    let (authority, raw_path) = after_scheme
+        .find('/')
+        .map_or((after_scheme, ""), |index| after_scheme.split_at(index));
+    ensure!(!authority.is_empty(), "missing node host");
+    ensure!(
+        !authority.contains('@'),
+        "remove credentials and the @ separator from the node address"
+    );
+    ensure!(!authority.ends_with(':'), "missing port after ':'");
+    // Like Go's net/url and network-authority, allow escaped UTF-8 host bytes
+    // while rejecting escaped ASCII before URL parsing loses the original spelling.
+    let escaped_ascii = authority
+        .as_bytes()
+        .windows(2)
+        .any(|pair| matches!(pair, [b'%', b'0'..=b'7']));
+    ensure!(
+        !escaped_ascii,
+        "do not percent-encode ASCII characters in the node host"
+    );
+    Ok((authority, raw_path))
+}
+
+fn parse_origin(raw: &str, allow_subpath: bool) -> Result<Url> {
+    let (authority, raw_path) = https_authority_and_path(raw)?;
+    if allow_subpath {
+        validate_mount_path(raw_path)?;
+    } else {
+        ensure!(
+            matches!(raw_path, "" | "/"),
+            "expected HTTPS origin without path"
+        );
+    }
+    let mut url = Url::parse(raw)?;
+    ensure!(url.port() != Some(0), "node port must be in 1..=65535");
     match url.host().context("missing node host")? {
         url::Host::Domain(name) => {
             crate::config::validate_dns(name)?;
@@ -68,21 +127,35 @@ pub(super) fn relay_origin(raw: &str) -> Result<Url> {
                 "expected public DNS name"
             );
         }
-        url::Host::Ipv4(ip) => ensure!(public(ip.into()), "non-public node address"),
-        url::Host::Ipv6(ip) => ensure!(public(ip.into()), "non-public node address"),
+        url::Host::Ipv4(ip) => {
+            let raw_host = authority.split(':').next().context("missing node host")?;
+            validate_canonical_ipv4(raw_host, ip)?;
+            ensure!(public(ip.into()), "non-public node address");
+        }
+        url::Host::Ipv6(ip) => {
+            ensure!(public(ip.into()), "non-public node address");
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                url.set_ip_host(v4.into())
+                    .map_err(|()| anyhow::anyhow!("noncanonical node address"))?;
+            }
+        }
     }
     Ok(url)
 }
 
-/// Validates a configured discovery seed URL, rejecting non-root paths while
-/// still tolerating a trailing slash copied from a browser address bar.
-pub(super) fn seed_origin(raw: &str) -> Result<Url> {
-    let url = relay_origin(raw)?;
+fn validate_canonical_ipv4(raw_host: &str, ip: Ipv4Addr) -> Result<()> {
+    // Only IDNA mapping may change the spelling. URL parsing also expands
+    // shorthand, octal, hexadecimal and integer IPv4 aliases.
+    let ascii = idna::domain_to_ascii_from_cow(
+        percent_decode_str(raw_host).into(),
+        idna::AsciiDenyList::URL,
+    )
+    .context("invalid IPv4 node host")?;
     ensure!(
-        matches!(url.path(), "" | "/"),
-        "expected HTTPS origin without path"
+        ascii.parse::<Ipv4Addr>() == Ok(ip),
+        "use four decimal octets without leading zeros for the IPv4 node address"
     );
-    Ok(url)
+    Ok(())
 }
 
 /// Canonicalizes a validated node URL into its `scheme://host[:port]` origin
