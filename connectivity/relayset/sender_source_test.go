@@ -24,7 +24,7 @@ func TestCommunityStandbyRunsInOriginalShare(t *testing.T) {
 		{name: "429 and 503"},
 		{name: "verified IP before cold hostname", mixedStandby: true},
 		{name: "local quota", busy: true},
-		{name: "normal startup", firstReady: true},
+		{name: "first ready while another registration is pending", firstReady: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -57,8 +57,11 @@ func TestCommunityStandbyRunsInOriginalShare(t *testing.T) {
 						}
 						return newEndpoint(), nil
 					}
-					if tc.firstReady && url == peers[0].URL {
-						return newEndpoint(), nil
+					if tc.firstReady {
+						if url == peers[0].URL {
+							return newEndpoint(), nil
+						}
+						return pendingStartupRegistration(), nil
 					}
 					dialer := &senderRelayTestDialer{dial: func(context.Context, relayv2.SenderConfig) (SenderConnection, error) {
 						attempts.Add(1)

@@ -12,12 +12,10 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/connectivity/relayset"
-	"github.com/windshare/windshare/core/liveshare"
 	"github.com/windshare/windshare/core/nodedirectory"
 	"github.com/windshare/windshare/engine/networkconfig"
 	"github.com/windshare/windshare/engine/networkdirectory"
 	"github.com/windshare/windshare/engine/relayprofile"
-	"github.com/windshare/windshare/osfs"
 )
 
 type doubleSpeedClock struct{ origin, started time.Time }
@@ -51,10 +49,7 @@ func TestSharesHonorNodeDeadlineOnEngineClock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root := t.TempDir()
-	source := liveshare.FileSourceFactoryFunc(func(ctx context.Context, scope liveshare.FileSourceContext) (liveshare.FileSource, error) {
-		return osfs.NewSelectedFileSource(ctx, osfs.SelectedCatalogSourceConfig{Paths: []string{root}, SyntheticRoot: scope.SyntheticRoot, Identities: osfs.CatalogIdentitySourceFunc(scope.NewIdentity)})
-	})
+	source := tempShareSource(t)
 	synctest.Test(t, func(t *testing.T) {
 		transport := &unavailableTransport{}
 		previous := http.DefaultClient.Transport

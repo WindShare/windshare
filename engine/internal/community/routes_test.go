@@ -22,13 +22,78 @@ import (
 	"github.com/windshare/windshare/core/serviceauthority"
 )
 
-// Report the same synthetic remote address that a TUN socket exposes to Go.
+// The socket stays on loopback while the client observes the selected DNS address.
 type mappedConn struct {
 	net.Conn
 	remote net.Addr
 }
 
 func (c mappedConn) RemoteAddr() net.Addr { return c.remote }
+
+func (node *fakeCommunityNode) dialAs(ip netip.Addr, sockets *atomic.Int32) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		remote, err := netip.ParseAddrPort(addr)
+		if err != nil || remote.Addr() != ip {
+			return nil, fmt.Errorf("unmapped destination %q", addr)
+		}
+		sockets.Add(1)
+		c, err := (&net.Dialer{}).DialContext(ctx, network, node.server.Listener.Addr().String())
+		if err != nil {
+			return nil, err
+		}
+		return mappedConn{Conn: c, remote: net.TCPAddrFromAddrPort(remote)}, nil
+	}
+}
+
+func TestPublicCommunityRegistrationReusesVerification(t *testing.T) {
+	now := time.Now()
+	scope := Scope{Origin: "https://share.example", Generation: 1}
+	node := newFakeCommunityNode(t, "example.com", 1, scope.Origin, now, true)
+	public := netip.MustParseAddr("1.1.1.1")
+	var lookups, sockets atomic.Int32
+	routes := publicdial.Routes{Policy: testPolicy(node.server)}
+	routes.Permit = nil
+	routes.Proxy = proxyroute.Selector(func(string) string { return "" })
+	routes.Lookup = func(context.Context, string, string) ([]netip.Addr, error) {
+		lookups.Add(1)
+		return []netip.Addr{netip.MustParseAddr("198.18.0.57"), public}, nil
+	}
+	routes.Snapshot = func(context.Context) (networkstate.Snapshot, error) {
+		t.Error("public DNS answer triggered a Fake-IP interface check")
+		return networkstate.Snapshot{}, publicdial.ErrAddress
+	}
+	routes.Dial = node.dialAs(public, &sockets)
+	pool := New("", routes.CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
+	defer pool.Close()
+	if !pool.accept(node.gossip, "seed") {
+		t.Fatal("seed rejected")
+	}
+	if err := pool.Verify(t.Context(), scope, node.identity); err != nil {
+		t.Fatal(err)
+	}
+	if got := pool.STUN(scope.Generation); len(got) != 1 || got[0].URL != "stun:"+public.String()+":3478" {
+		t.Fatalf("public peer lost STUN eligibility: %+v", got)
+	}
+	// Only the signed descriptor and the Origin upgrade need a connection.
+	// Preparing this same node for a share must reuse both proofs.
+	const maxProbeDials = 2
+	dns, dials := lookups.Load(), sockets.Load()
+	if dns > maxProbeDials || dials > maxProbeDials || node.probes.Load() != 1 {
+		t.Fatalf("verification: lookups=%d dials=%d descriptors=%d", dns, dials, node.probes.Load())
+	}
+	reserve, err := pool.Registration(t.Context(), scope, node.identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, _ := reserve()
+	if release == nil {
+		t.Fatal("verified public node could not register immediately")
+	}
+	release()
+	if lookups.Load() != dns || sockets.Load() != dials || node.probes.Load() != 1 {
+		t.Fatalf("registration repeated verification: extra lookups=%d dials=%d descriptors=%d", lookups.Load()-dns, sockets.Load()-dials, node.probes.Load()-1)
+	}
+}
 
 func TestDelegatedCommunityRelay(t *testing.T) {
 	const front = "https://share.example"
@@ -68,24 +133,14 @@ func TestDelegatedCommunityRelay(t *testing.T) {
 					return nil, errors.New("proxy target was resolved locally")
 				}
 			case publicdial.BenchmarkDNS:
+				synthetic := netip.MustParseAddr("198.18.0.57")
 				routes.Permit = nil
 				routes.Lookup = func(context.Context, string, string) ([]netip.Addr, error) {
-					return []netip.Addr{netip.MustParseAddr("198.18.0.57")}, nil
+					return []netip.Addr{synthetic}, nil
 				}
 				snapshot, _ := (&networkstate.Observer{}).Observe(networkstate.State{Addresses: []networkstate.Address{tc.addr}}, now)
 				routes.Snapshot = func(context.Context) (networkstate.Snapshot, error) { return snapshot, nil }
-				routes.Dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
-					remote, err := netip.ParseAddrPort(addr)
-					if err != nil || remote.Addr() != netip.MustParseAddr("198.18.0.57") {
-						return nil, fmt.Errorf("unmapped destination %q", addr)
-					}
-					sockets.Add(1)
-					c, err := (&net.Dialer{}).DialContext(ctx, network, node.server.Listener.Addr().String())
-					if err != nil {
-						return nil, err
-					}
-					return mappedConn{Conn: c, remote: net.TCPAddrFromAddrPort(remote)}, nil
-				}
+				routes.Dial = node.dialAs(synthetic, &sockets)
 			}
 			pool := New("", routes.CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 			defer pool.Close()

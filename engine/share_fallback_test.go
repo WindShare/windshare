@@ -73,6 +73,17 @@ func signedCanaryDirectory(t *testing.T, now time.Time, activeURLs []string, can
 	return roots, envelope
 }
 
+func tempShareSource(t *testing.T) liveshare.FileSourceFactory {
+	t.Helper()
+	root := t.TempDir()
+	return liveshare.FileSourceFactoryFunc(func(ctx context.Context, scope liveshare.FileSourceContext) (liveshare.FileSource, error) {
+		return osfs.NewSelectedFileSource(ctx, osfs.SelectedCatalogSourceConfig{
+			Paths: []string{root}, SyntheticRoot: scope.SyntheticRoot,
+			Identities: osfs.CatalogIdentitySourceFunc(scope.NewIdentity),
+		})
+	})
+}
+
 func TestShareEmitsCanaryFallbackDiagnosticWithoutSlog(t *testing.T) {
 	var slogOutput bytes.Buffer
 	previousLogger := slog.Default()
@@ -83,13 +94,7 @@ func TestShareEmitsCanaryFallbackDiagnosticWithoutSlog(t *testing.T) {
 	const canaryURL = "https://canary.example"
 	now := time.Date(2026, 11, 23, 0, 0, 0, 0, time.UTC)
 	roots, envelope := signedCanaryDirectory(t, now, activeURLs, canaryURL)
-	rootDir := t.TempDir()
-	source := liveshare.FileSourceFactoryFunc(func(ctx context.Context, scope liveshare.FileSourceContext) (liveshare.FileSource, error) {
-		return osfs.NewSelectedFileSource(ctx, osfs.SelectedCatalogSourceConfig{
-			Paths: []string{rootDir}, SyntheticRoot: scope.SyntheticRoot,
-			Identities: osfs.CatalogIdentitySourceFunc(scope.NewIdentity),
-		})
-	})
+	source := tempShareSource(t)
 
 	synctest.Test(t, func(t *testing.T) {
 		transport := &unavailableTransport{}
@@ -229,13 +234,7 @@ func TestShareReadyAndSnapshotStayImmutableAfterRetiringUnverifiedCommunityRoute
 	app := newTestEngine(t, Config{})
 	controller := share.NewController()
 	var communityPrepared atomic.Bool
-	rootDir := t.TempDir()
-	source := liveshare.FileSourceFactoryFunc(func(ctx context.Context, scope liveshare.FileSourceContext) (liveshare.FileSource, error) {
-		return osfs.NewSelectedFileSource(ctx, osfs.SelectedCatalogSourceConfig{
-			Paths: []string{rootDir}, SyntheticRoot: scope.SyntheticRoot,
-			Identities: osfs.CatalogIdentitySourceFunc(scope.NewIdentity),
-		})
-	})
+	source := tempShareSource(t)
 	rawTask, err := task.Start(t.Context(), task.Config[ShareResult]{
 		ID:                  "share-freeze-community",
 		Now:                 time.Now,
