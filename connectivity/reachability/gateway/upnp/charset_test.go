@@ -192,6 +192,7 @@ func TestUPnPCreateWithXMLDeclarations(t *testing.T) {
 		{"padded probe", utf, "Café", " \n" + utf, utf},
 		{"padded readback", utf, "Café", utf, "\r\n" + utf},
 		{"nonstandard standalone in description", nonstandardStandalone, "Café", utf, utf},
+		{"nonstandard standalone in probe and create", utf, "Café", nonstandardStandalone, utf},
 		{"nonstandard standalone in readback", utf, "Café", utf, nonstandardStandalone},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -241,8 +242,7 @@ func verifyXMLMapping(t *testing.T, desc, prolog, readback string) {
 	t.Helper()
 	route := testUPnPRoute()
 
-	var marker string
-	var rolledBack bool
+	var actions []string
 	auto := Auto{
 		Gateway: route.gateway,
 		Egress:  route.egress,
@@ -262,27 +262,22 @@ func verifyXMLMapping(t *testing.T, desc, prolog, readback string) {
 			if err != nil {
 				return nil, err
 			}
-			switch action {
-			case "GetExternalIPAddress":
-				return withXMLProlog(prolog, successfulMapping(req)), nil
-			case "AddPortMapping":
-				marker = args["NewPortMappingDescription"]
-				return withXMLProlog(prolog, soapSuccess(action, "")), nil
-			case "GetSpecificPortMappingEntry":
-				if marker == "" {
-					return nil, errors.New("readback without an issued mapping marker")
-				}
-				return withXMLProlog(readback, describedMapping("120", marker)), nil
-			case "DeletePortMapping":
-				rolledBack = true
-				return soapSuccess(action, ""), nil
-			default:
-				return nil, fmt.Errorf("unexpected SOAPAction %q", action)
+			actions = append(actions, action)
+			if action == "AddPortMapping" && args["NewPortMappingDescription"] == "" {
+				return nil, errors.New("missing mapping marker")
 			}
+			if action == "GetSpecificPortMappingEntry" {
+				// Echoing the marker could recover an undecodable AddPortMapping
+				// reply and hide a regression in the creation acknowledgment.
+				return withXMLProlog(readback, installedMapping("120")), nil
+			}
+			return withXMLProlog(prolog, successfulMapping(req)), nil
 		},
 	}
 	result := auto.Create(t.Context(), request())
-	if rolledBack || result.Status != r.LeaseGranted || result.Err != nil || result.Lease.External.Addr().String() != "8.8.8.8" {
-		t.Fatalf("Create status=%v external=%v rolledBack=%t err=%v", result.Status, result.Lease.External, rolledBack, result.Err)
+	want := []string{"GetExternalIPAddress", "AddPortMapping", "GetSpecificPortMappingEntry"}
+	if result.Status != r.LeaseGranted || result.Err != nil ||
+		result.Lease.External.Addr().String() != "8.8.8.8" || !slices.Equal(actions, want) {
+		t.Fatalf("Create status=%v external=%v actions=%v err=%v", result.Status, result.Lease.External, actions, result.Err)
 	}
 }
