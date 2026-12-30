@@ -79,7 +79,7 @@ func NormalizeRelay(raw string) (Relay, error) {
 	if err := canonicalizeRelayAuthority(parsed); err != nil {
 		return Relay{}, err
 	}
-	escapedPath := parsed.EscapedPath()
+	escapedPath := spelledEscapedPath(parsed)
 	for segment := range strings.SplitSeq(escapedPath, "/") {
 		decoded, decodeErr := url.PathUnescape(segment)
 		if decodeErr != nil || !utf8.ValidString(decoded) || decoded == "." || decoded == ".." {
@@ -105,6 +105,36 @@ func NormalizeRelay(raw string) (Relay, error) {
 	digest := sha256.Sum256(append([]byte(relayIdentityDomain), identityASCII...))
 	return Relay{DialURL: parsed.String(), IdentityURL: identityASCII, Identity: digest}, nil
 }
+
+// spelledEscapedPath escapes only the bytes the caller left literal. Go's
+// EscapedPath decodes and re-escapes the whole path once any byte (such as a
+// raw non-ASCII letter) is outside its valid set, which turns %2F into a
+// separator and drops other escapes that Web, the native relay and the network
+// authority keep verbatim in the signed identity.
+func spelledEscapedPath(parsed *url.URL) string {
+	raw := parsed.RawPath
+	if raw == "" {
+		// url.Parse leaves RawPath empty only when Go's escaping equals the input.
+		return parsed.EscapedPath()
+	}
+	var escaped strings.Builder
+	for index := range len(raw) {
+		character := raw[index]
+		if character == '%' || character == '/' || asciiAlphaNumeric(character) ||
+			strings.IndexByte(literalPathBytes, character) >= 0 {
+			escaped.WriteByte(character)
+			continue
+		}
+		fmt.Fprintf(&escaped, "%%%02X", character)
+	}
+	return escaped.String()
+}
+
+// literalPathBytes are the punctuation bytes Go's net/url validEncoded (in
+// encodePath mode) keeps unescaped in a raw path. This set must stay identical
+// to Go's validEncoded so the rebuilt RawPath is accepted by url.URL.EscapedPath
+// and round-trips verbatim through URL.String.
+const literalPathBytes = "-._~!$&'()*+,;=:@[]"
 
 func forbiddenWhitespace(character rune) bool {
 	// Copied URLs can carry BOM even though Unicode does not classify it as space.
