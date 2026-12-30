@@ -97,25 +97,32 @@ func (c Config) MountRepairs() []MountRepair {
 	return repairs
 }
 
-func (c *Config) confirmPrevious(ref string) error {
+func (c Config) repairByReference(ref string) (pendingMount, error) {
 	for _, p := range c.pending {
-		if ref != p.reference(*c) {
-			continue
+		if ref == p.reference(c) {
+			return p, nil
 		}
-		previous := p.previous(*c)
-		if previous == "" {
-			break
-		}
-		disk := c.document()
-		if p.profile.URL != "" {
-			disk.Profiles[p.profileIndex].URL = previous
-		}
-		if p.selection != "" {
-			disk.ActiveRelays[p.selectionIndex] = previous
-		}
-		return c.applyRepair(disk, "confirm_previous", p)
 	}
-	return preferenceError{message: "relay has changed or the previous address cannot be confirmed. Review the saved relays again"}
+	return pendingMount{}, errRelayChanged
+}
+
+func (c *Config) confirmPrevious(ref string) error {
+	p, err := c.repairByReference(ref)
+	if err != nil {
+		return err
+	}
+	previous := p.previous(*c)
+	if previous == "" {
+		return preferenceError{message: "the previous address cannot be confirmed. Review the saved relays again"}
+	}
+	disk := c.document()
+	if p.profile.URL != "" {
+		disk.Profiles[p.profileIndex].URL = previous
+	}
+	if p.selection != "" {
+		disk.ActiveRelays[p.selectionIndex] = previous
+	}
+	return c.applyRepair(disk, "confirm_previous", p)
 }
 
 func (c *Config) applyRepair(disk document, action string, p pendingMount) error {
@@ -128,52 +135,77 @@ func (c *Config) applyRepair(disk document, action string, p pendingMount) error
 	return nil
 }
 
-func (c *Config) removeWithPending(address string) (RelayRemoval, error) {
+func (c Config) pausedAddressConflict(address string) *pendingMount {
+	if len(c.pending) == 0 || !relaymount.Inspect(address).Ambiguous() {
+		return nil
+	}
+	ep, err := validateRelayAddress(address)
+	if err != nil {
+		return nil
+	}
+	for i := range c.pending {
+		p := &c.pending[i]
+		if matchesDialURL(p.address(), ep.DialURL) {
+			return p
+		}
+	}
+	return nil
+}
+
+func (c *Config) removeRepair(ref string) (RelayRemoval, error) {
+	p, err := c.repairByReference(ref)
+	if err != nil {
+		return "", err
+	}
 	disk := c.document()
+	removed := RemovedSelection
+	if p.profile.URL != "" {
+		disk.Profiles = slices.Delete(disk.Profiles, p.profileIndex, p.profileIndex+1)
+		removed = RemovedProfile
+	}
+	if p.selection != "" {
+		disk.ActiveRelays = slices.Delete(disk.ActiveRelays, p.selectionIndex, p.selectionIndex+1)
+	}
+	if err := c.applyRepair(disk, "remove", p); err != nil {
+		return "", err
+	}
+	return removed, nil
+}
+
+func (c *Config) removeProfile(location profileLocation) error {
+	disk := c.document()
+	i := c.profilePosition(location.profile)
+	disk.Profiles = slices.Delete(disk.Profiles, i, i+1)
+
+	drop := make([]bool, len(disk.ActiveRelays))
+	if location.selection >= 0 {
+		drop[c.selectionPosition(location.selection)] = true
+	}
+	// A paused selection without its own profile can still refer to another
+	// saved mount. Keep its slot until the last possible target disappears.
 	for _, p := range c.pending {
-		if address != p.reference(*c) && address != p.address() {
+		if p.profile.URL != "" {
 			continue
 		}
-		removed := RemovedSelection
-		if p.profile.URL != "" {
-			disk.Profiles = slices.Delete(disk.Profiles, p.profileIndex, p.profileIndex+1)
-			removed = RemovedProfile
-		}
-		if p.selection != "" {
-			disk.ActiveRelays = slices.Delete(disk.ActiveRelays, p.selectionIndex, p.selectionIndex+1)
-		}
-		if err := c.applyRepair(disk, "remove", p); err != nil {
-			return "", err
-		}
-		return removed, nil
+		drop[p.selectionIndex] = !c.hasOtherProfile(p.targets.Previous, location.profile) &&
+			!c.hasOtherProfile(p.targets.Current, location.profile)
 	}
-	if strings.HasPrefix(address, repairPrefix) {
-		return "", preferenceError{message: "relay has changed. Review the saved relays again"}
-	}
-	_, dial, err := c.savedProfileIndex(address)
-	if err != nil {
-		return "", err
-	}
-	i := c.ProfileNumber(address) - 1
-	disk.Profiles = slices.Delete(disk.Profiles, i, i+1)
-	disk.ActiveRelays = slices.DeleteFunc(disk.ActiveRelays, func(raw string) bool {
-		forms := relaymount.Inspect(raw)
-		if !forms.Ambiguous() {
-			return matchesDialURL(raw, dial)
+	for i := len(disk.ActiveRelays) - 1; i >= 0; i-- {
+		if drop[i] {
+			disk.ActiveRelays = slices.Delete(disk.ActiveRelays, i, i+1)
 		}
-		for _, p := range c.pending {
-			if p.selection == raw && p.profile.URL == "" {
-				return matchesDialURL(forms.Previous, dial) || matchesDialURL(forms.Current, dial)
-			}
-		}
-		return false
-	})
+	}
 	next, err := configFromDocument(disk)
 	if err != nil {
-		return "", err
+		return err
 	}
 	*c = next
-	return RemovedProfile, nil
+	return nil
+}
+
+func (c Config) hasOtherProfile(address string, removed int) bool {
+	i := c.profileIndex(address)
+	return i >= 0 && i != removed
 }
 
 func (c Config) pendingProfile(dial string) *pendingMount {

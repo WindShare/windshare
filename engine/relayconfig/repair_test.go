@@ -149,15 +149,88 @@ func TestPendingMountRepairRequiresCurrentRecord(t *testing.T) {
 	if err := c.confirmPrevious(c.MountRepairs()[0].Reference); err != nil || !slices.Equal(c.ActiveRelays, []string{normalA}) {
 		t.Fatal("disabled mount became active", err)
 	}
-	for _, target := range []string{uncertain, readMixed(t, mixedDocument(uncertain, normalA)).MountRepairs()[0].Reference} {
-		c = readMixed(t, mixedDocument(uncertain, normalA))
-		if err := c.RemoveRelay(target); err != nil || len(c.MountRepairs()) != 0 || c.ProfileCount() != 2 || c.ReservedSlots() != 0 {
-			t.Fatal("pending removal failed", err)
+	c = readMixed(t, mixedDocument(uncertain, normalA))
+	if err := c.RemoveRelay(uncertain); !errors.Is(err, errRemovalNeedsReference) || len(c.MountRepairs()) != 1 {
+		t.Fatal("an address alone removed a pending credential", err)
+	}
+	if err := c.RemoveRelay(c.MountRepairs()[0].Reference); err != nil || len(c.MountRepairs()) != 0 || c.ProfileCount() != 2 || c.ReservedSlots() != 0 {
+		t.Fatal("pending removal failed", err)
+	}
+	data, err := Encode(c)
+	if err != nil || strings.Contains(string(data), "private-key") {
+		t.Fatal("removed credential survived")
+	}
+}
+
+func TestRemovalCannotSwitchBetweenSavedAndPausedRelays(t *testing.T) {
+	for _, raw := range []string{uncertain, "https://private.example/é%2Fx"} {
+		explicit := strings.Replace(raw, "é", "%C3%A9", 1)
+		d := mixedDocument(normalB, raw, normalA)
+		d.Profiles[1].URL = raw
+		original := readMixed(t, d)
+		ref := original.MountRepairs()[0].Reference
+		updated, err := original.ReplaceIdentity(original.CredentialProfile(raw, "fresh"))
+		if err != nil {
+			t.Fatal(err)
 		}
-		data, err := Encode(c)
-		if err != nil || strings.Contains(string(data), "private-key") {
-			t.Fatal("removed credential survived")
+		c := readMixed(t, updated.document())
+		for _, enable := range []bool{false, true} {
+			if err := c.SetEnabled(raw, enable); err != nil || (c.enabledIndex(explicit) >= 0) != enable {
+				t.Fatal("toggle missed the newly authorized profile", err)
+			}
+			before := c.document()
+			for _, alias := range []string{raw, strings.Replace(raw, "https://private.example", "wss://PRIVATE.example:443", 1)} {
+				if err := c.RemoveRelay(alias); !errors.Is(err, errRemovalNeedsReference) || !reflect.DeepEqual(c.document(), before) {
+					t.Fatal("ambiguous removal must leave both records intact", err)
+				}
+			}
 		}
+		keepNew := c
+		if err := keepNew.RemoveRelay(ref); err != nil || keepNew.ReservedSlots() != 0 || len(keepNew.Profiles) != 3 || keepNew.Profiles[2].AccessKey != "fresh" {
+			t.Fatal("explicit repair removal affected the fresh authorization", err)
+		}
+		if err := keepNew.RemoveRelay(ref); !errors.Is(err, ErrInvalidPreference) {
+			t.Fatal("stale repair reference accepted", err)
+		}
+		for _, target := range slices.Compact([]string{explicit, SavedRelayTarget(explicit)}) {
+			next := c
+			if err := next.RemoveRelay(target); err != nil || !reflect.DeepEqual(next.document(), d) {
+				t.Fatal("explicit removal changed the original settings", err)
+			}
+			for _, retry := range []string{target, raw} {
+				if err := next.RemoveRelay(retry); !errors.Is(err, ErrInvalidPreference) || !reflect.DeepEqual(next.document(), d) {
+					t.Fatal("removal retry consumed a different record", err)
+				}
+			}
+		}
+	}
+}
+
+func TestRemoveProfilePreservesRecoverableSelection(t *testing.T) {
+	d := mixedDocument(normalB, uncertain, normalA)
+	d.Profiles[1].URL = originalMount
+	d.Profiles = append(d.Profiles, savedRelay{URL: newMount, AccessKey: "fresh"})
+	for _, pair := range [][2]string{{originalMount, newMount}, {newMount, originalMount}} {
+		c := readMixed(t, d)
+		if err := c.RemoveRelay(pair[0]); err != nil || !slices.Equal(c.document().ActiveRelays, d.ActiveRelays) || c.ReservedSlots() != 1 {
+			t.Fatal("removal discarded a selection with another possible target", err)
+		}
+		if err := c.RemoveRelay(pair[1]); err != nil || c.ReservedSlots() != 0 || !slices.Equal(c.ActiveRelays, []string{normalB, normalA}) {
+			t.Fatal("removal left an orphaned selection or reordered unrelated relays", err)
+		}
+	}
+}
+
+func TestPausedAddressDoesNotBlockRemovalOnAnotherRoute(t *testing.T) {
+	d := mixedDocument(normalB, uncertain, normalA)
+	c := readMixed(t, d)
+	const other = "https://private.example/é%2Fx?route=other"
+	next, err := c.ReplaceIdentity(c.CredentialProfile(other, "other-key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := next.RemoveRelay(other); err != nil || !reflect.DeepEqual(next.document(), d) {
+		t.Fatal("unrelated routing query was treated as the paused credential", err)
 	}
 }
 

@@ -3,6 +3,7 @@ package relayconfig
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 
@@ -36,7 +37,7 @@ func (c Config) resolveSavedTarget(target string) (string, error) {
 			return profile.PublicURL, nil
 		}
 	}
-	return "", preferenceError{message: "relay has changed. Review the saved relays again"}
+	return "", errRelayChanged
 }
 
 type RelayView struct {
@@ -82,6 +83,11 @@ type preferenceError struct{ message string }
 
 func (err preferenceError) Error() string        { return err.message }
 func (err preferenceError) Is(target error) bool { return target == ErrInvalidPreference }
+
+var (
+	errRelayChanged          = preferenceError{message: "relay has changed. Review the saved relays again"}
+	errRemovalNeedsReference = preferenceError{message: "address matches a paused record. Check relay list for the exact saved URL or relay-… reference. Use mount-… to remove the paused record"}
+)
 
 func matchesDialURL(address, dialURL string) bool {
 	endpoint, err := v2.NormalizeRelayEndpoint(address)
@@ -182,7 +188,7 @@ func (c Config) RefreshMetadata(p relayprofile.Candidate) (Config, error) {
 func (c Config) CommunityEnabled() bool { return c.CommunityNodes == nil || *c.CommunityNodes }
 
 func (c Config) ReplaceIdentity(p relayprofile.Candidate) (Config, error) {
-	endpoint, err := validateRelayAddress(p.PublicURL)
+	location, err := c.locateProfile(p.PublicURL)
 	if err != nil {
 		return Config{}, err
 	}
@@ -192,9 +198,8 @@ func (c Config) ReplaceIdentity(p relayprofile.Candidate) (Config, error) {
 	// The committed view and the next CLI or desktop read must name the
 	// same mount, even when the input required explicit escaping.
 	p.PublicURL = relaymount.Explicit(p.PublicURL)
-	index := c.profileIndexByDialURL(endpoint.DialURL)
 	c.Profiles = slices.Clone(c.Profiles)
-	if index < 0 {
+	if location.profile < 0 {
 		if c.ProfileCount() >= MaximumProfiles {
 			return Config{}, ErrProfileLimitReached
 		}
@@ -207,11 +212,11 @@ func (c Config) ReplaceIdentity(p relayprofile.Candidate) (Config, error) {
 	} else {
 		// Keep the selected spelling in sync with the profile it names, even
 		// when discovery returns an equivalent address in another form.
-		if active := c.enabledIndexByDialURL(endpoint.DialURL); active >= 0 {
+		if active := location.selection; active >= 0 {
 			c.ActiveRelays = slices.Clone(c.ActiveRelays)
 			c.ActiveRelays[active] = p.PublicURL
 		}
-		c.Profiles[index] = p
+		c.Profiles[location.profile] = p
 	}
 	return c, c.Validate()
 }
@@ -228,38 +233,51 @@ func (c *Config) SetMode(mode string) error {
 	return nil
 }
 
-// savedProfileIndex resolves a caller-supplied relay address to its saved
-// profile and canonical dial URL. An address that is not a valid relay URL can
-// never name a saved profile, so report the address problem instead of
-// claiming that the relay is not saved.
-func (c Config) savedProfileIndex(address string) (int, string, error) {
+// Profile and selection order are independent. An address can only name a
+// resolved profile by its full dial URL, including any routing credential.
+type profileLocation struct {
+	profile   int
+	selection int
+}
+
+func (c Config) locateProfile(address string) (profileLocation, error) {
 	endpoint, err := validateRelayAddress(address)
 	if err != nil {
-		return -1, "", err
+		return profileLocation{}, err
 	}
-	index := c.profileIndexByDialURL(endpoint.DialURL)
-	if index < 0 {
-		return -1, "", preferenceError{message: "relay is not saved"}
+	return profileLocation{
+		profile:   c.profileIndexByDialURL(endpoint.DialURL),
+		selection: c.enabledIndexByDialURL(endpoint.DialURL),
+	}, nil
+}
+
+func (c Config) savedProfile(target string) (profileLocation, error) {
+	address, err := c.resolveSavedTarget(target)
+	if err != nil {
+		return profileLocation{}, err
 	}
-	return index, endpoint.DialURL, nil
+	location, err := c.locateProfile(address)
+	if err != nil {
+		return profileLocation{}, err
+	}
+	if location.profile < 0 {
+		return profileLocation{}, preferenceError{message: "relay is not saved"}
+	}
+	return location, nil
 }
 
 func (c *Config) SetEnabled(target string, enabled bool) error {
-	address, err := c.resolveSavedTarget(target)
+	location, err := c.savedProfile(target)
 	if err != nil {
 		return err
 	}
-	index, dialURL, err := c.savedProfileIndex(address)
-	if err != nil {
-		return err
-	}
-	active := c.enabledIndexByDialURL(dialURL)
+	active := location.selection
 	switch {
 	case enabled && active < 0:
 		if c.selectedCount() >= relayprofile.MaximumEndpoints {
 			return preferenceError{message: fmt.Sprintf("select at most %d relays", relayprofile.MaximumEndpoints)}
 		}
-		c.ActiveRelays = append(slices.Clone(c.ActiveRelays), c.Profiles[index].PublicURL)
+		c.ActiveRelays = append(slices.Clone(c.ActiveRelays), c.Profiles[location.profile].PublicURL)
 	case !enabled && active >= 0:
 		c.dropEnabled(active)
 	}
@@ -279,20 +297,22 @@ func (c *Config) RemoveRelay(target string) error {
 }
 
 func (c *Config) removeTarget(target string) (RelayRemoval, error) {
-	address, err := c.resolveSavedTarget(target)
+	if strings.HasPrefix(target, repairPrefix) {
+		return c.removeRepair(target)
+	}
+	// Retrying a removal after the resolved profile is gone must never
+	// retarget a paused credential that supplied the original spelling.
+	if p := c.pausedAddressConflict(target); p != nil {
+		slog.Debug("relay_removal_rejected", "reason", "paused_address", "kind", p.repairKind(),
+			"profile_index", p.profileIndex, "selection_index", p.selectionIndex, "selected", p.selection != "")
+		return "", errRemovalNeedsReference
+	}
+	location, err := c.savedProfile(target)
 	if err != nil {
 		return "", err
 	}
-	if len(c.pending) > 0 {
-		return c.removeWithPending(address)
-	}
-	index, dialURL, err := c.savedProfileIndex(address)
-	if err != nil {
+	if err := c.removeProfile(location); err != nil {
 		return "", err
-	}
-	c.Profiles = slices.Delete(slices.Clone(c.Profiles), index, index+1)
-	if active := c.enabledIndexByDialURL(dialURL); active >= 0 {
-		c.ActiveRelays = slices.Delete(slices.Clone(c.ActiveRelays), active, active+1)
 	}
 	return RemovedProfile, nil
 }

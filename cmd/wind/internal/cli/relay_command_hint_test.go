@@ -253,6 +253,19 @@ func TestSavedRelayQueryStaysPrivateAcrossRepairAndUse(t *testing.T) {
 	if !strings.Contains(run("list"), repair) {
 		t.Fatal("missing repair reference")
 	}
+	const current = "https://own.example/%C3%A9%2Fx?route=private%20token"
+	currentRef := relayconfig.SavedRelayTarget(current)
+	if !strings.Contains(run("add", saved, "--access-key", "private-new-key"), currentRef) {
+		t.Fatal("missing reference for separately authorized relay")
+	}
+	stderr.Reset()
+	if code := app.Run(t.Context(), []string{"relay", "remove", saved}); code != ExitUsage ||
+		strings.Contains(stderr.String(), "private") || strings.Contains(stderr.String(), "route=") {
+		t.Fatal("ambiguous removal succeeded or exposed routing data")
+	}
+	if !strings.Contains(run("remove", currentRef), repair) {
+		t.Fatal("removing the current relay lost the original credential")
+	}
 	target := relayconfig.SavedRelayTarget(previous)
 	if !strings.Contains(run("confirm-previous", repair), target) || !strings.Contains(run("list"), target) {
 		t.Fatal("missing saved relay reference after confirmation")

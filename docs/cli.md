@@ -55,7 +55,8 @@ wind config import <file|-> [--front-url <url>] [-v|--verbose]
 - `config import` validates and replaces the saved sharing configuration from a JSON file or stdin (`-`). This invalidates unfinished pairings. If local records still need updating, the import reports success with a warning. If the result is uncertain, check `wind relay list` before retrying.
 - Settings live in `windshare/config.json` under the user configuration directory (or `WINDSHARE_CONFIG_FILE`). `bootstrap_nodes` accepts independent HTTPS gossip seeds. `config.json.state/` holds enrollment, network rollback protection and the signed peer cache.
 - `wind relay list` hides routing queries. Use the displayed `relay-…` reference with `--relay`, `enable`, `disable` or `remove`.
-- A paused selection keeps its slot. Use its `mount-…` reference with `confirm-previous` only if the credential belongs to the prior address, or with `remove` to discard the listed selection or relay.
+- A paused selection keeps its slot. Use `confirm-previous <mount-ref>` only if the credential belongs to the prior address.
+- Removing a paused relay or selection requires its `mount-…` reference. If the original address also names a newly authorized relay, remove the new relay using the exact URL or `relay-…` reference shown by `wind relay list`.
 
 ```json
 {
