@@ -2,43 +2,65 @@ package relayconfig
 
 import (
 	"fmt"
-	"net/url"
 	"strings"
 
 	"github.com/windshare/windshare/core/networkendpoint"
+	"github.com/windshare/windshare/engine/relayprofile"
 )
 
-type documentSource uint8
+const pairingRevisionPrefix = "relay:"
 
-const (
-	localSettings documentSource = iota
-	portableImport
-)
-
-// RestoreRelayBase pins a local record to the mount that originally received
-// its credentials. Old writers stored literal paths but dialed EscapedPath.
-// New records already contain the wire spelling. Never try both targets.
-func RestoreRelayBase(raw string) string {
-	wire := networkendpoint.EscapeRelayBasePath(raw)
-	if wire == raw {
-		return raw
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.RawPath == "" || u.Host == "" || u.Opaque != "" {
-		return raw
-	}
-	head, _, _ := strings.Cut(raw, "?")
-	bound := strings.TrimSuffix(head, u.RawPath) + u.EscapedPath() + raw[len(head):]
-	if bound == wire {
-		return raw
-	}
-	return bound
+// Only the dial target and fields a pairing can replace belong in the
+// approval check. In particular, the routing query matters and the address
+// spelling, selection order and storage format do not.
+type profileBinding struct {
+	DialURL         string
+	AccessKey       string
+	Role            relayprofile.CredentialRole
+	Node            relayprofile.NodeIdentity
+	ConsoleURL      string
+	OfferedFrontend string
+	ManagedTurn     bool
 }
 
-func ambiguousImportError(field string) error {
+func (config Config) RelayRevision(address string) string {
+	endpoint, err := networkendpoint.NormalizeRelay(address)
+	if err != nil {
+		return ""
+	}
+	i := config.profileIndexByDialURL(endpoint.DialURL)
+	if i < 0 {
+		// A first installation has no prior authority. The claim already
+		// binds its mount, so the only precondition here is still absent.
+		return pairingRevisionPrefix + "absent"
+	}
+	p := config.Profiles[i]
+	return pairingRevisionPrefix + revisionDigest(profileBinding{
+		DialURL: endpoint.DialURL, AccessKey: p.AccessKey, Role: p.Role, Node: p.Node,
+		ConsoleURL: p.ConsoleURL, OfferedFrontend: p.OfferedFrontend, ManagedTurn: p.ManagedTurn,
+	})
+}
+
+// RestoreRelayRevision upgrades a native receipt only if its original
+// single-profile document still matches. Never rebase a stale approval.
+func (config Config) RestoreRelayRevision(address, recorded string) string {
+	if strings.HasPrefix(recorded, pairingRevisionPrefix) {
+		return recorded
+	}
+	var original Config
+	if i := config.profileIndex(address); i >= 0 {
+		original.Profiles = config.Profiles[i : i+1]
+	}
+	if recorded != original.SettingsRevision() {
+		return recorded
+	}
+	return config.RelayRevision(address)
+}
+
+func ambiguousMountError(field string) error {
 	return configDiagnosticError{
-		field:  field,
-		detail: fmt.Sprintf("%s has an ambiguous relay path. Use the percent-encoded mount from the relay's advertised URL in both profiles and active_relays", field),
+		field: field, reason: ReasonAmbiguousRelayMount,
+		detail: fmt.Sprintf("%s has an ambiguous relay path. Use the percent-encoded path authorized for this relay in profiles and active_relays. Authorize a different path separately", field),
 	}
 }
 

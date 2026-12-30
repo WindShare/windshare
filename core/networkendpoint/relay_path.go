@@ -12,17 +12,28 @@ func relayPath(u url.URL) string {
 	return u.EscapedPath()
 }
 
-// EscapeRelayBasePath makes the mount portable across URL parsers. It keeps
-// the authority, routing query and existing escapes byte-for-byte. It does
-// not validate a relay or add the WebSocket suffix.
-func EscapeRelayBasePath(base string) string {
+// RelayBaseForms keeps the authority and query verbatim. Stored preserves
+// readable input for native settings. Published also accounts for browser
+// URL parsers. Legacy is only for receipts issued by the old native dialer.
+type RelayBaseForms struct {
+	Stored    string
+	Published string
+	Legacy    string
+}
+
+func (forms RelayBaseForms) Ambiguous() bool { return forms.Stored != forms.Legacy }
+
+// RelayBasePaths leaves readable paths alone whenever parsers agree. It does
+// not validate the endpoint or add the WebSocket suffix.
+func RelayBasePaths(base string) RelayBaseForms {
+	forms := RelayBaseForms{Stored: base, Published: base, Legacy: base}
 	_, rest, ok := strings.Cut(base, "://")
 	if !ok {
-		return base
+		return forms
 	}
 	start := strings.IndexAny(rest, "/?#")
 	if start < 0 || rest[start] != '/' {
-		return base
+		return forms
 	}
 	start += len(base) - len(rest)
 	end := len(base)
@@ -30,10 +41,25 @@ func EscapeRelayBasePath(base string) string {
 		end = start + i
 	}
 	path := base[start:end]
-	if escaped := escapeRelayPath(path); escaped != path && validateRelaySpelling(base) == nil {
-		return base[:start] + escaped + base[end:]
+	escaped := escapeRelayPath(path)
+	if escaped == path || validateRelaySpelling(base) != nil {
+		return forms
 	}
-	return base
+	u, err := url.Parse(base)
+	if err != nil || u.Host == "" || u.Opaque != "" {
+		return forms
+	}
+	legacy := u.EscapedPath()
+	if legacy != escaped {
+		forms.Stored = base[:start] + escaped + base[end:]
+		forms.Legacy = base[:start] + legacy + base[end:]
+		forms.Published = forms.Stored
+	} else if strings.ContainsAny(path, "|^") {
+		// Only browsers disagree on these literals. Native clients can
+		// retain the original spelling without retargeting existing keys.
+		forms.Published = base[:start] + escaped + base[end:]
+	}
+	return forms
 }
 
 // The signed path retains RFC 3986 path characters and literal brackets.

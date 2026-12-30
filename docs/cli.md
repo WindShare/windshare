@@ -53,7 +53,7 @@ wind config import <file|-> [--front-url <url>] [-v|--verbose]
 - Ctrl+C abandons active pairing. SIGHUP and SIGTERM preserve a claimed key for the next attempt. `relay cleanup <url>` retries revocations without cancelling a newer installation. If records are unreadable, check the relay consoles for unused credentials.
 - `config import` validates and replaces the saved sharing configuration from a JSON file or stdin (`-`). This invalidates unfinished pairings. If local records still need updating, the import reports success with a warning. If the result is uncertain, check `wind relay list` before retrying.
 - Settings live in `windshare/config.json` under the user configuration directory (or `WINDSHARE_CONFIG_FILE`). `bootstrap_nodes` accepts independent HTTPS gossip seeds. `config.json.state/` holds enrollment, network rollback protection and the signed peer cache.
-- In JSON, use the same percent-encoded mount in `profiles[].url` and `active_relays`. For example, write `/é%2Fx` as `/%C3%A9%2Fx`. Existing settings retain the previous dial target. Add the new mount separately to authorize it.
+- If settings report an ambiguous path, specify the authorized mount in both `profiles[].url` and `active_relays`. For `/é%2Fx`, older native clients dialed `/%C3%A9/x`. Keep that path for an existing key. Authorize `/%C3%A9%2Fx` separately to preserve the encoded slash.
 
 ```json
 {

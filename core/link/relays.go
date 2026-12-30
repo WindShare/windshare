@@ -82,7 +82,7 @@ func relayHints(page *url.URL, capability Link) (url.Values, error) {
 
 func encodeRelayHint(raw, pageOrigin string) string {
 	// A path or query can select a different service on the same origin.
-	raw = networkendpoint.EscapeRelayBasePath(raw)
+	raw = networkendpoint.RelayBasePaths(raw).Published
 	relay, err := url.Parse(raw)
 	if err != nil || relay.Host == "" || relay.Host == originRelayHint || relay.User != nil ||
 		relay.RawQuery != "" || relay.ForceQuery || strings.ContainsRune(raw, '#') ||

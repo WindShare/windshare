@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 
+	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/internal/statefile"
 	"github.com/windshare/windshare/engine/relayconfig"
@@ -148,11 +149,14 @@ func (snapshot *Snapshot) loadRecord(tx *statefile.Transaction, name string) err
 	}
 	var disk checkpointDocument
 	if err == nil && len(data) <= maximumCheckpointBytes && strictDecode(data, &disk) == nil {
+		// Only native writers create receipts. New ones already specify an
+		// unambiguous path, so a literal ambiguous mount belongs to the old dialer.
 		switch {
 		case disk.Installation != nil && disk.Revocation == nil:
 			pending := disk.Installation
-			pending.RelayURL = relayconfig.RestoreRelayBase(pending.RelayURL)
+			pending.RelayURL = networkendpoint.RelayBasePaths(pending.RelayURL).Legacy
 			if name == recordName(pending.OperationID) && pending.validate() == nil {
+				pending.RelayRevision.Profile = snapshot.RestoreRelayRevision(pending.RelayURL, pending.RelayRevision.Profile)
 				if snapshot.installationFor(pending.RelayURL) != nil {
 					return errors.New("multiple interrupted installations for the same relay")
 				}
@@ -161,7 +165,7 @@ func (snapshot *Snapshot) loadRecord(tx *statefile.Transaction, name string) err
 			}
 		case disk.Revocation != nil && disk.Installation == nil:
 			work := disk.Revocation
-			work.RelayURL = relayconfig.RestoreRelayBase(work.RelayURL)
+			work.RelayURL = networkendpoint.RelayBasePaths(work.RelayURL).Legacy
 			if name == recordName(work.OperationID) && work.valid() {
 				snapshot.trackRevocation(*work)
 				return nil

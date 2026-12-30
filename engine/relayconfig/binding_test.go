@@ -8,15 +8,48 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/windshare/windshare/engine/relayprofile"
 )
 
-func TestStoredKeysStayOnThePreviouslyDialedMount(t *testing.T) {
+func TestEverySettingsSourceRequiresTheSameExplicitMount(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	t.Setenv(ConfigFileEnvironment, path)
+	store := FileStore{Path: path}
+	const ambiguous = "https://relay.example/é%2Fx?route=canary"
+	const previous = "https://relay.example/%C3%A9/x?route=canary"
+	for _, tc := range []struct{ profile, active, key, field string }{
+		{ambiguous, ambiguous, "canary", "profiles[0].url"},
+		{ambiguous, previous, "", "profiles[0].url"},
+		{previous, ambiguous, "canary", "active_relays[0]"},
+	} {
+		data := []byte(`{"profiles":[{"url":"` + tc.profile + `","access_key":"` + tc.key + `"}],"active_relays":["` + tc.active + `"]}`)
+		if err := os.WriteFile(path, data, privateFileMode); err != nil {
+			t.Fatal(err)
+		}
+		for _, load := range []func() (Config, error){
+			func() (Config, error) { return Decode(bytes.NewReader(data)) }, Load, Inspect, store.Load,
+		} {
+			config, err := load()
+			failure, ok := DescribeError(err)
+			if !errors.Is(err, ErrConfig) || !ok || failure.Detail().Field != tc.field ||
+				failure.Detail().Reason != ReasonAmbiguousRelayMount || strings.Contains(err.Error(), "canary") || len(config.Profiles) != 0 {
+				t.Fatalf("ambiguous settings must identify only %s: %v", tc.field, err)
+			}
+		}
+		if after, err := os.ReadFile(path); err != nil || !bytes.Equal(data, after) {
+			t.Fatal("reading ambiguous settings modified them", err)
+		}
+	}
+}
+
+func TestExplicitMountsKeepTheirOwnCredentials(t *testing.T) {
 	const raw = "https://relay.example/é%2Fx?route=a%2fb"
 	const previous = "https://relay.example/%C3%A9/x?route=a%2fb"
 	const separate = "https://relay.example/%C3%A9%2Fx?route=a%2fb"
-	for _, active := range []string{raw, previous} {
+	for _, active := range []string{"https://relay.example/é/x?route=a%2fb", previous} {
 		store := FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
-		data := []byte(`{"profiles":[{"url":"` + raw + `","access_key":"old"},{"url":"` + separate + `","access_key":"other"}],"active_relays":["` + active + `"]}`)
+		data := []byte(`{"profiles":[{"url":"` + previous + `","access_key":"old"},{"url":"` + separate + `","access_key":"other"}],"active_relays":["` + active + `"]}`)
 		if err := os.WriteFile(store.Path, data, privateFileMode); err != nil {
 			t.Fatal(err)
 		}
@@ -41,8 +74,8 @@ func TestStoredKeysStayOnThePreviouslyDialedMount(t *testing.T) {
 				if err != nil || len(selected) != 1 || selected[0].AccessKey != tc.wantKey {
 					t.Fatalf("incorrect credential selection for %q: %v", tc.address, err)
 				}
-				if tc.address == "" && selected[0].PublicURL != previous {
-					t.Fatal("default target changed on upgrade")
+				if tc.address == "" && selected[0].PublicURL != active {
+					t.Fatal("default target changed")
 				}
 			}
 		}
@@ -67,8 +100,8 @@ func TestNewCredentialsPersistAnUnambiguousMount(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, err := Encode(c)
-	if err != nil || !slices.Equal(c.ActiveRelays, []string{raw}) {
-		t.Fatal("encoding mutated the active selection", err)
+	if err != nil || !slices.Equal(c.ActiveRelays, []string{wire}) || c.Profiles[0].PublicURL != wire {
+		t.Fatal("committed selection did not use the explicit mount", err)
 	}
 	saved, err := Decode(bytes.NewReader(data))
 	if err != nil || !slices.Equal(saved.ActiveRelays, []string{wire}) || saved.Profiles[0].PublicURL != wire ||
@@ -83,11 +116,37 @@ func TestNewCredentialsPersistAnUnambiguousMount(t *testing.T) {
 	}
 }
 
-func TestStoredMountRecoveryDoesNotRepairForbiddenInput(t *testing.T) {
+func TestStoredMountDoesNotRepairForbiddenInput(t *testing.T) {
 	for _, path := range []string{"/é %2Fx", "/é\\%2Fx", "/é%2Fx#fragment", "/é%ZZ"} {
 		raw := "https://relay.example" + path
-		if RestoreRelayBase(raw) != raw || ValidateRelayURL(raw) == nil {
+		if _, err := Encode(Config{Profiles: []relayprofile.Candidate{{PublicURL: raw}}}); !errors.Is(err, ErrRelayURL) {
 			t.Errorf("invalid record was repaired: %q", raw)
+		}
+	}
+}
+
+func TestPairingRevisionTracksAuthorityIndependentlyOfSettingsSpelling(t *testing.T) {
+	const address = "https://relay.example/文件?route=one"
+	config := Config{Profiles: []relayprofile.Candidate{{PublicURL: address, AccessKey: "original"}}}
+	initial := config.RelayRevision(address)
+	config.Profiles[0].PublicURL = "wss://RELAY.example:443/%E6%96%87%E4%BB%B6/?route=one"
+	if config.RelayRevision(address) != initial {
+		t.Fatal("equivalent spelling invalidated approval")
+	}
+	for _, change := range []func(*relayprofile.Candidate){
+		func(p *relayprofile.Candidate) { p.AccessKey = "replacement" },
+		func(p *relayprofile.Candidate) { p.PublicURL = "https://relay.example/文件?route=two" },
+		func(p *relayprofile.Candidate) { p.Role = relayprofile.Owner },
+		func(p *relayprofile.Candidate) { p.Node.NodeKey = "different" },
+		func(p *relayprofile.Candidate) { p.ConsoleURL = "https://console.example" },
+		func(p *relayprofile.Candidate) { p.OfferedFrontend = "https://front.example" },
+		func(p *relayprofile.Candidate) { p.ManagedTurn = true },
+	} {
+		changed := config.Profiles[0]
+		change(&changed)
+		next := Config{Profiles: []relayprofile.Candidate{changed}}
+		if next.RelayRevision(changed.PublicURL) == initial || next.RelayRevision(address) == initial {
+			t.Fatal("changed profile retained approval")
 		}
 	}
 }

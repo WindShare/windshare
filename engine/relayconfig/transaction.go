@@ -14,19 +14,13 @@ import (
 func (config Config) SettingsRevision() string {
 	// Revision equality must cover every persisted setting. Runtime relay values
 	// omit access keys from JSON, which would hide credential-only replacements.
-	data, _ := json.Marshal(config.document())
-	digest := sha256.Sum256(data)
-	return base64.RawURLEncoding.EncodeToString(digest[:])
+	return revisionDigest(config.document())
 }
 
-// RelayRevision fences the profile being changed, including its key. Selection,
-// capacity and all other profiles are read afresh in the committing transaction.
-func (config Config) RelayRevision(address string) string {
-	var target Config
-	if index := config.profileIndex(address); index >= 0 {
-		target.Profiles = config.Profiles[index : index+1]
-	}
-	return target.SettingsRevision()
+func revisionDigest(value any) string {
+	data, _ := json.Marshal(value)
+	digest := sha256.Sum256(data)
+	return base64.RawURLEncoding.EncodeToString(digest[:])
 }
 
 // Read observes settings and sidecar state without acquiring a write lock or

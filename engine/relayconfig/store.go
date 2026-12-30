@@ -22,12 +22,12 @@ func Replace(config Config) error {
 func (config Config) document() document {
 	disk := document{BootstrapNodes: config.BootstrapNodes, TURNServices: config.TURNServices, FrontURL: config.FrontURL, Profiles: make([]savedRelay, 0, len(config.Profiles)), CommunityNodes: config.CommunityNodes, ConfiguredOnly: config.ConfiguredOnly}
 	for _, address := range config.ActiveRelays {
-		disk.ActiveRelays = append(disk.ActiveRelays, networkendpoint.EscapeRelayBasePath(address))
+		disk.ActiveRelays = append(disk.ActiveRelays, networkendpoint.RelayBasePaths(address).Stored)
 	}
 	for _, candidate := range config.Profiles {
 		disk.Profiles = append(disk.Profiles, savedRelay{
 			Role: candidate.Role, Node: candidate.Node, ManagedTurn: candidate.ManagedTurn,
-			URL: networkendpoint.EscapeRelayBasePath(candidate.PublicURL), AccessKey: candidate.AccessKey,
+			URL: networkendpoint.RelayBasePaths(candidate.PublicURL).Stored, AccessKey: candidate.AccessKey,
 			ConsoleURL: candidate.ConsoleURL, OfferedFrontend: candidate.OfferedFrontend,
 		})
 	}

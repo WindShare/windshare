@@ -73,6 +73,29 @@ func TestNormalizeRelayPreservesPathEscapesAcrossLiteralBytes(t *testing.T) {
 	}
 }
 
+func TestRelayBaseFormsKeepReadableMountsAndSeparateAmbiguousTargets(t *testing.T) {
+	const origin = "https://RELAY.example:0443"
+	const query = "?route=a%2fb"
+	if RelayBasePaths(origin+"/a|b^"+query).Published != origin+"/a%7Cb%5E"+query {
+		t.Fatal("browser-dependent literals leaked into a published mount")
+	}
+	for _, tc := range []struct{ raw, stored, legacy string }{
+		{"/文件", "/文件", "/文件"},
+		{"/文件%20夹", "/文件%20夹", "/文件%20夹"},
+		{"/a%2fb", "/a%2fb", "/a%2fb"},
+		{"/a|b^", "/a|b^", "/a|b^"},
+		{"/é%2Fx", "/%C3%A9%2Fx", "/%C3%A9/x"},
+		{"/é's", "/%C3%A9's", "/%C3%A9%27s"},
+		{"/a{x}%41", "/a%7Bx%7D%41", "/a%7Bx%7DA"},
+	} {
+		forms := RelayBasePaths(origin + tc.raw + query)
+		if forms.Stored != origin+tc.stored+query || forms.Legacy != origin+tc.legacy+query ||
+			forms.Ambiguous() != (tc.stored != tc.legacy) {
+			t.Errorf("unexpected forms for %q: %+v", tc.raw, forms)
+		}
+	}
+}
+
 func TestWebSocketRepairUsesOnlyLiteralSeparators(t *testing.T) {
 	const base = "wss://relay.example/é%2fx"
 	const target = "wss://relay.example/%C3%A9%2fx"
@@ -163,9 +186,9 @@ func FuzzNormalizeRelayPathRoundTrip(f *testing.F) {
 func assertRelayPathInvariants(t *testing.T, raw string, rel Relay) {
 	t.Helper()
 
-	wire := EscapeRelayBasePath(raw)
+	wire := RelayBasePaths(raw).Published
 	if wire != raw {
-		if portable, err := NormalizeRelay(wire); err != nil || portable != rel || EscapeRelayBasePath(wire) != wire {
+		if portable, err := NormalizeRelay(wire); err != nil || portable != rel || RelayBasePaths(wire).Published != wire {
 			t.Fatalf("portable spelling %q changed the route for %q: %v", wire, raw, err)
 		}
 	}

@@ -56,20 +56,28 @@ func (candidate Candidate) validatedEndpoint() (v2.RelayEndpoint, error) {
 	return endpoint, nil
 }
 
+// DuplicateRelayError locates both entries without exposing admission queries.
+type DuplicateRelayError struct {
+	First, Second int
+}
+
+func (*DuplicateRelayError) Error() string { return ErrDuplicateRelayIdentity.Error() }
+func (*DuplicateRelayError) Unwrap() error { return ErrDuplicateRelayIdentity }
+
 // PublicURLs validates the entire publication before any candidate can register.
 // Aliases of the same relay identity would compete for one share's ownership.
 func PublicURLs(candidates []Candidate) ([]string, error) {
 	urls := make([]string, 0, len(candidates))
-	seen := make(map[v2.RelayIdentity]bool, len(candidates))
-	for _, candidate := range candidates {
+	seen := make(map[v2.RelayIdentity]int, len(candidates))
+	for i, candidate := range candidates {
 		endpoint, err := candidate.validatedEndpoint()
 		if err != nil {
 			return nil, err
 		}
-		if seen[endpoint.Identity] {
-			return nil, errors.Join(ErrCandidate, ErrDuplicateRelayIdentity)
+		if previous, duplicate := seen[endpoint.Identity]; duplicate {
+			return nil, errors.Join(ErrCandidate, &DuplicateRelayError{First: previous, Second: i})
 		}
-		seen[endpoint.Identity] = true
+		seen[endpoint.Identity] = i
 		urls = append(urls, candidate.PublicURL)
 	}
 	return urls, nil
