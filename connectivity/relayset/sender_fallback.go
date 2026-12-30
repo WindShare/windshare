@@ -152,9 +152,25 @@ func (s *Sender) advanceWaveLocked(url string, allowZoneSubstitute bool) (func()
 	if len(added) == 0 {
 		return nil, false
 	}
-	active := f.active
-	s.startWaveLocked(f, added)
-	return f.notification(FallbackReasonWaveFallback, active, added), true
+	// Recheck spare capacity under the same lock. A slow registration in
+	// the new wave may not produce another transition for a long time.
+	var notifications []func()
+	for len(added) > 0 {
+		active := f.active
+		s.startWaveLocked(f, added)
+		if notify := f.notification(FallbackReasonWaveFallback, active, added); notify != nil {
+			notifications = append(notifications, notify)
+		}
+		added = f.takeNextWave("", s.routes)
+	}
+	if len(notifications) == 0 {
+		return nil, true
+	}
+	return func() {
+		for _, notify := range notifications {
+			notify()
+		}
+	}, true
 }
 
 func (f *startupFallback) takeNextWave(failed string, registrations map[string]routeRegistration) []string {
@@ -162,42 +178,55 @@ func (f *startupFallback) takeNextWave(failed string, registrations map[string]r
 		return nil
 	}
 	wave := f.standbyWaves[0]
-	// Eligibility can change after planning in either direction. Count a
-	// resumed first handshake again, but never wait on a sleeping route.
-	if slices.ContainsFunc(f.active, func(url string) bool { return !registrations[url].canYield() }) {
-		slots := f.officialFallbackSlots(failed, wave[0], registrations)
-		if slots == 0 {
-			return nil
-		}
-		if slots < len(wave) {
-			f.standbyWaves[0] = wave[slots:]
-			return wave[:slots:slots]
-		}
+	slots := f.fallbackSlots(failed, wave[0], registrations)
+	if slots == 0 {
+		return nil
+	}
+	if slots < len(wave) {
+		f.standbyWaves[0] = wave[slots:]
+		return wave[:slots:slots]
 	}
 	f.standbyWaves = f.standbyWaves[1:]
 	return wave
 }
 
-// A supplemental community attempt can still publish independently. Once the
-// official group has failed, let dialable official standbys use spare slots
-// without displacing that attempt or any routes still capable of recovery.
-func (f *startupFallback) officialFallbackSlots(failed, next string, registrations map[string]routeRegistration) int {
-	candidate := f.routes[next]
-	if f.routes[failed].Source != relayplan.Official || candidate.Source != relayplan.Official || !candidate.ServerRetryAt.IsZero() {
-		return 0
-	}
+// When all active routes yield, the next wave may replace them. While a
+// handshake is in progress only terminal or unused slots are available.
+func (f *startupFallback) fallbackSlots(failed, next string, registrations map[string]routeRegistration) int {
+	spare := f.limit
+	parallel := false
 	for _, url := range f.active {
-		if !registrations[url].canYield() && f.routes[url].Source != relayplan.Community {
+		reg := registrations[url]
+		if reg.terminal {
+			continue
+		}
+		spare--
+		if reg.canYield() {
+			continue
+		}
+		if !canRaceFallback(f.routes[failed], f.routes[url], f.routes[next]) {
 			return 0
 		}
+		parallel = true
 	}
-	slots := f.limit - len(f.active)
-	for _, url := range f.active {
-		if registrations[url].terminal {
-			slots++
-		}
+	if parallel {
+		return spare
 	}
-	return slots
+	return f.limit
+}
+
+func canRaceFallback(failed, pending, next relayplan.Candidate) bool {
+	switch next.Source {
+	case relayplan.Official:
+		// A supplemental community attempt must not hold up official fallback.
+		return failed.Source == relayplan.Official && pending.Source == relayplan.Community && next.ServerRetryAt.IsZero()
+	case relayplan.Community:
+		// The IP fallback already owns its slots. A verified reserve can
+		// now race it without delaying either route.
+		return pending.Tier() == relayplan.TierCommunityIPLiteral && next.Tier() == relayplan.TierCommunityNamed && next.Verified
+	default:
+		return false
+	}
 }
 
 func (s *Sender) startWaveLocked(f *startupFallback, added []string) {

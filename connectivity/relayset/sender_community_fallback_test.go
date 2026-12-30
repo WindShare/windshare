@@ -12,6 +12,86 @@ import (
 	"github.com/windshare/windshare/connectivity/relayplan"
 )
 
+func TestCommunityFallbackReachesIPWithinOriginalProbeBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const ip = "https://8.8.8.8"
+		var in relayplan.Input
+		for _, url := range []string{"https://a.example", "https://b.example", "https://c.example", "https://d.example", ip} {
+			in.Community = append(in.Community, relayplan.Candidate{URL: url, Source: relayplan.Community})
+		}
+		plan, err := relayplan.Build(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		checks := make(chan string, len(in.Community))
+		set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
+			checks <- url
+			switch url {
+			case ip:
+				return newEndpoint(), nil
+			case in.Community[2].URL, in.Community[3].URL:
+				time.Sleep(4 * time.Second)
+			}
+			return nil, context.DeadlineExceeded
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanupSet(t, set)
+		if err := set.WaitReady(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if len(checks) != relayplan.TargetNetworkRegistrations+1 || !time.Now().Equal(start) || set.ReadyRelayURL() != ip {
+			t.Fatalf("checks=%d elapsed=%v winner=%s", len(checks), time.Since(start), set.ReadyRelayURL())
+		}
+	})
+}
+
+func TestCommunityReserveUsesOnlySpareFallbackSlots(t *testing.T) {
+	for _, winner := range []string{"https://8.8.8.8", "https://c.example"} {
+		t.Run(winner, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var in relayplan.Input
+				for _, url := range []string{"https://a.example", "https://b.example", "https://c.example", "https://d.example", "https://8.8.8.8"} {
+					in.Community = append(in.Community, relayplan.Candidate{URL: url, Source: relayplan.Community, Verified: true})
+				}
+				plan, err := relayplan.Build(in)
+				if err != nil {
+					t.Fatal(err)
+				}
+				a, b := pendingStartupRegistration(), pendingStartupRegistration()
+				set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
+					switch url {
+					case in.Community[0].URL:
+						return a, nil
+					case in.Community[1].URL:
+						return b, nil
+					case winner:
+						return newEndpoint(), nil
+					default:
+						return pendingStartupRegistration(), nil
+					}
+				}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cleanupSet(t, set)
+				<-a.observed
+				<-b.observed
+				a.publish(RegistrationDeferred)
+				b.publish(RegistrationRetrying)
+				synctest.Wait()
+				got := set.FreezeRegistrations(nil)
+				want := []string{in.Community[4].URL, in.Community[0].URL, in.Community[1].URL, in.Community[2].URL}
+				if set.ReadyRelayURL() != winner || !slices.Equal(got.Candidates, want) {
+					t.Fatalf("winner=%s frozen=%+v, want %s with %v", set.ReadyRelayURL(), got, winner, want)
+				}
+			})
+		})
+	}
+}
+
 func TestOfficialFallbackDuringSupplementalCommunityAttempt(t *testing.T) {
 	const probeTimeout = 4 * time.Second
 	for _, tc := range []struct {

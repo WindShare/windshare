@@ -58,18 +58,7 @@ func (p *Plan) addCommunity(peers []Candidate, limit int, seen map[string]bool, 
 		p.Network = append(p.Network, named[0])
 		named = named[1:]
 	}
-	startsWithCommunity := len(p.Network) == 0
-	standbyStart := len(p.Standby)
 	p.appendCommunityWaves(limit, named, literal)
-	if startsWithCommunity && len(named) > 0 && len(literal) > 0 {
-		// Standby tiers run sequentially. A cold hostname in the extra
-		// community wave must not hold up a verified IP relay. Keep the
-		// existing address and quality ordering within each verification class.
-		standby := p.Standby[standbyStart:]
-		sort.SliceStable(standby, func(i, j int) bool {
-			return standby[i].Verified && !standby[j].Verified
-		})
-	}
 	p.Standby = append(p.Standby, deferred...)
 }
 
@@ -215,23 +204,30 @@ func (p *Plan) filterCooledCommunity(cooled ...Candidate) {
 
 func (p *Plan) appendCommunityWaves(limit int, waves ...[]Candidate) {
 	width := min(TargetNetworkRegistrations, limit)
+	var reserve []Candidate
 	for _, group := range waves {
 		if len(group) == 0 {
 			continue
 		}
-		if len(p.Network) == 0 {
-			n := min(len(group), width)
-			p.Network = slices.Clone(group[:n])
-			// Last-resort retries keep their existing probe and backoff budget.
-			if group[0].cooling() {
-				continue
-			}
-			group = group[n:]
+		n := min(len(group), width)
+		if len(p.Network) > 0 {
+			p.Standby = append(p.Standby, group[:n]...)
+			continue
 		}
-		// A community-only start needs a reserve of its own. Keep just one
-		// additional wave, activated only if the first wave cannot publish.
-		p.Standby = append(p.Standby, group[:min(len(group), width)]...)
+		p.Network = slices.Clone(group[:n])
+		// Each address class keeps its original probe budget. Only the
+		// verified prefix of the initial class can supply extra routes.
+		if group[0].cooling() {
+			continue
+		}
+		reserve = group[n:min(n+width, len(group))]
+		if cold := slices.IndexFunc(reserve, func(c Candidate) bool { return !c.Verified }); cold >= 0 {
+			reserve = reserve[:cold]
+		}
 	}
+	// Verification cannot predict registration latency. The original IP
+	// fallback must have first claim on slots even when reserves are warm.
+	p.Standby = append(p.Standby, reserve...)
 }
 
 func (order selectionOrder) communityLess(a, b Candidate) bool {

@@ -110,7 +110,7 @@ func TestCommunityDiversityPreservesRankingAndBoundsStandby(t *testing.T) {
 	}
 }
 
-func TestCommunityStartupKeepsColdStandbysBehindVerifiedRoutes(t *testing.T) {
+func TestCommunityReservePreservesOriginalIPFallback(t *testing.T) {
 	a := Candidate{URL: "https://a.example.org", Source: Community, Verified: true}
 	b := Candidate{URL: "https://b.example.org", Source: Community, Verified: true}
 	warmName := Candidate{URL: "https://c.example.org", Source: Community, Verified: true}
@@ -125,8 +125,28 @@ func TestCommunityStartupKeepsColdStandbysBehindVerifiedRoutes(t *testing.T) {
 	for _, c := range plan.Standby {
 		standby = append(standby, c.URL)
 	}
-	if !slices.Equal(standby, []string{warmName.URL, warmIP.URL, coldName.URL, coldIP.URL}) {
+	if !slices.Equal(standby, []string{warmIP.URL, coldIP.URL, warmName.URL}) {
 		t.Fatalf("standby order: %v", standby)
+	}
+}
+
+func TestCommunityReserveDoesNotExtendColdProbes(t *testing.T) {
+	for _, host := range []string{"n%d.example.org", "8.8.8.%d"} {
+		var in Input
+		for i := 1; i <= MaximumNetworkCandidates; i++ {
+			in.Community = append(in.Community, Candidate{URL: fmt.Sprintf("https://"+host, i), Source: Community})
+		}
+		p := selected(t, in)
+		if len(p.Network) != TargetNetworkRegistrations || len(p.Standby) != 0 || p.CommunityStandbySlots() != TargetNetworkRegistrations {
+			t.Fatalf("cold %s consumed the reserve: %+v", host, p)
+		}
+		for i := range in.Community {
+			in.Community[i].Verified = true
+		}
+		p = selected(t, in)
+		if len(p.Standby) != TargetNetworkRegistrations || p.CommunityStandbySlots() != 0 {
+			t.Fatalf("verified %s did not fill the reserve: %+v", host, p)
+		}
 	}
 }
 

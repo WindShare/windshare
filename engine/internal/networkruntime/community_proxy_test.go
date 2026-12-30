@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -133,12 +134,24 @@ func TestPublishedRouteSharesQuotaWithNewEgress(t *testing.T) {
 		}
 	}
 	second := plan()
-	if len(second.Relays) != 2 || len(second.Standby) != 1 || second.Standby[0].PublicURL != first.Relays[0].PublicURL {
+	if len(second.Relays) != 2 || len(second.Standby) != 0 {
 		t.Fatal(second.Plan)
 	}
 	releaseB := occupy(prepare(second.Relays[0]))
 	defer occupy(prepare(second.Relays[1]))()
-	fresh := prepare(second.Standby[0])
+
+	// The old proof cannot earn a reserve slot on the new egress. Once
+	// reverified, the same endpoint can rank anywhere in the next share.
+	if err := r.community.Verify(t.Context(), r.scope(r.config.LinkHost), ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	third := plan()
+	routes := slices.Concat(third.Relays, third.Standby)
+	i := slices.IndexFunc(routes, func(reg relayprofile.Registration) bool { return reg.PublicURL == first.Relays[0].PublicURL })
+	if i < 0 {
+		t.Fatal("reverified route missing from new share")
+	}
+	fresh := prepare(routes[i])
 	newWait, oldWait := fresh(), resume()
 	if newWait.Release != nil || oldWait.Release != nil || newWait.Changed == nil || oldWait.Changed != newWait.Changed {
 		t.Fatal("old and new routes did not share current egress capacity")
