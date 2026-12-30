@@ -12,6 +12,7 @@ import (
 	"github.com/windshare/windshare/engine/account"
 	"github.com/windshare/windshare/engine/recovery"
 	"github.com/windshare/windshare/engine/relayconfig"
+	"github.com/windshare/windshare/engine/relayprofile"
 	"github.com/windshare/windshare/engine/relaysetup"
 )
 
@@ -89,7 +90,7 @@ type admission struct{ cancelling bool }
 type running struct {
 	task             shareTask
 	frontURL         string
-	selectedRelays   bool
+	relayMode        relayprofile.IntentMode
 	publicationError error
 }
 type terminal struct {

@@ -144,15 +144,12 @@ func (a *Application) prepareAdmission(ctx context.Context, op *operation, trace
 		Source:     filesystem.ShareSource(op.paths), RelayIntent: intent, TURNServices: config.TURNServices, Frontend: config.FrontURL, Diagnostics: trace,
 	})
 	if task != nil {
-		return running{task: task, frontURL: config.FrontURL, selectedRelays: intent.Mode() != relayprofile.Planned}
+		return running{task: task, frontURL: config.FrontURL, relayMode: intent.Mode()}
 	}
 	if err == nil {
 		err = errors.New("engine returned no share task")
 	}
-	if errors.Is(err, engine.ErrNetworkUnavailable) {
-		return networkBlocked(err)
-	}
-	return terminal{result: Completion{Outcome: OutcomeFailed, StopReason: NoStopReason, Error: errorText(err)}, error: engineFailure("creation_failed", err)}
+	return admissionFailed(err)
 }
 
 func (a *Application) validateFrontendAdmission(operationID, explicitFrontend string, intent relayprofile.Intent) operationPhase {
@@ -166,7 +163,7 @@ func (a *Application) validateFrontendAdmission(operationID, explicitFrontend st
 		// its advertised receiver website before prompting for one.
 		if intent.Mode() == relayprofile.Planned && len(intent.Candidates()) == 0 && a.deps.networkUnavailability != nil {
 			if unavailable := a.deps.networkUnavailability(); unavailable != nil {
-				return networkBlocked(unavailable)
+				return admissionFailed(unavailable)
 			}
 		}
 		a.deps.log("host.share_frontend_required", map[string]string{"operation_id": operationID})

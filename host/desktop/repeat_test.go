@@ -83,52 +83,55 @@ func TestExplicitRelayOutageRetainsFilesAndRetriesTheOriginalSelection(t *testin
 	}{
 		{"relay offline", one, offline, "selected_relays_unavailable"},
 		{"proxy authentication", one, auth, "proxy_auth"},
-		{"proxy configuration", one, config, "proxy_config"},
 		{"proxy offline", one, &proxyroute.Failure{Problem: proxyroute.Connection}, "proxy_unavailable"},
 		{"shared authentication failure", both, errors.Join(auth, auth), "proxy_auth"},
 		{"different proxy problems", both, errors.Join(auth, config), "selected_relays_unavailable"},
 		{"independent outage", both, errors.Join(auth, offline), "selected_relays_unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			checkExplicitRelayRetry(t, tc.relays, tc.cause, tc.reason)
+			a, task, _ := fixture(t)
+			failRegistration(task, tc.cause)
+			create := createRequest()
+			create.Relays = tc.relays
+			checkRelayRetry(t, a, create, relayprofile.Explicit, tc.relays, CreationBlock{Reason: tc.reason, Recovery: RetryCreation})
 		})
 	}
 }
 
-func checkExplicitRelayRetry(t *testing.T, relays []string, cause error, reason CreationBlockingReason) {
+func checkRelayRetry(t *testing.T, a *Application, create Request, mode relayprofile.IntentMode, relays []string, want CreationBlock) {
 	t.Helper()
-	a, task, _ := fixture(t)
-	task.finish()
-	task.state.Startup = engine.ShareStartupFailed
-	task.state.Result.Outcome = engine.OutcomeFailed
-	task.state.Result.FailureClass = engine.FailureNetwork
-	task.state.Result.Err = cause
-	create := createRequest()
-	create.Relays = relays
 	path, err := filepath.Abs(create.Paths[0])
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.execute(create)
-	waiting := awaitShare(t, a, create.OperationID, func(s Share) bool { return s.State == AwaitingNetwork })
+	if reply := a.execute(create); reply.Error != nil {
+		t.Fatal(reply.Error)
+	}
 	a.work.Wait()
-	if waiting.Blocking == nil || waiting.Blocking.Reason != reason || waiting.Blocking.Recovery != RetryCreation || waiting.TaskID != "" {
-		t.Fatalf("expected %s with retry, got block=%+v task=%q", reason, waiting.Blocking, waiting.TaskID)
+	snapshot := a.snapshot()
+	waiting := snapshot.Shares[0]
+	if waiting.State != AwaitingNetwork || waiting.Blocking == nil || *waiting.Blocking != want || waiting.TaskID != "" || snapshot.active() {
+		t.Fatalf("expected %+v, got state=%s block=%+v task=%q", want, waiting.State, waiting.Blocking, waiting.TaskID)
+	}
+	if want.Recovery == CheckProxySettings && (waiting.Error == nil || waiting.Error.EngineCode != string(engine.FailureProxyConfig)) {
+		t.Fatalf("proxy diagnosis lost: %+v", waiting.Error)
 	}
 	var retry relayprofile.Intent
 	a.deps.start = func(_ context.Context, req engine.ShareRequest) (shareTask, error) {
 		retry = req.RelayIntent
 		return nil, errors.New("retry observed")
 	}
-	a.execute(Request{Command: "resume", OperationID: create.OperationID})
+	if reply := a.execute(Request{Command: "resume", OperationID: create.OperationID}); reply.Error != nil {
+		t.Fatal(reply.Error)
+	}
 	a.work.Wait()
 	retried, err := relayprofile.PublicURLs(retry.Candidates())
-	if err != nil || retry.Mode() != relayprofile.Explicit || !slices.Equal(retried, relays) {
-		t.Fatalf("retry mode=%v relays=%v, want explicit %v, err=%v", retry.Mode(), retried, relays, err)
+	if err != nil || retry.Mode() != mode || !slices.Equal(retried, relays) {
+		t.Fatalf("retry mode=%v relays=%v, want %v %v, err=%v", retry.Mode(), retried, mode, relays, err)
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if got := a.operations[create.OperationID].paths; !slices.Equal(got, []string{path}) {
+	if got := a.operations[create.OperationID].paths; len(a.operations) != 1 || !slices.Equal(got, []string{path}) {
 		t.Fatalf("retained files=%v, want %q", got, path)
 	}
 }

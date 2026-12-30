@@ -186,6 +186,7 @@ pub enum BlockingReason {
 #[serde(rename_all = "snake_case")]
 pub enum RecoveryAction {
     Retry,
+    CheckProxySettings,
     Configure,
     RepairSettings,
     RepairTrustState,

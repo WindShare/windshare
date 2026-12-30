@@ -249,13 +249,16 @@ impl Desktop {
         let show_reason_caption =
             config_recovery.is_none_or(ConfigurationRecovery::uses_reason_caption);
         let allow_configure = config_recovery.is_none_or(ConfigurationRecovery::can_configure);
+        let check_proxy = blocking.recovery == RecoveryAction::CheckProxySettings;
         let continuation = match config_recovery {
             Some(recovery) => recovery.can_retry_saved_settings().then_some((
                 Text::RetryConnection,
                 Icon::Refresh,
                 Action::UseSavedSettings(share.id),
             )),
-            None if blocking.recovery == RecoveryAction::Retry => Some(share.control()),
+            None if check_proxy || blocking.recovery == RecoveryAction::Retry => {
+                Some(share.control())
+            }
             None => None,
         };
         let cooling_down = retry_deadline(blocking).is_some_and(|at| at > SystemTime::now());
@@ -301,7 +304,7 @@ impl Desktop {
         let actions = row().gap(px(10.)).flex_wrap();
         // The process snapshots proxy addresses, but a protocol mismatch can
         // also be fixed on the proxy itself without restarting WindShare.
-        let actions = if blocking.reason == BlockingReason::ProxyConfig {
+        let actions = if check_proxy {
             actions
                 .children(configure)
                 .children(retry.map(|button| button.style(ButtonStyle::Secondary)))

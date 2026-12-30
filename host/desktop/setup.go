@@ -370,7 +370,7 @@ func (a *Application) publishSetupResultLocked(input SetupInput, result SetupRes
 	// still needs the settings. A late cancellation may concern only one share.
 	if err == nil && !a.closing {
 		for _, pending := range a.operations {
-			if setupResumesPhase(pending.phase) && result.affectsAdmission(pending.explicitRelays) {
+			if pending.acceptsSetup(a.setup.OperationID) && result.affectsAdmission(pending.explicitRelays) {
 				a.admit(pending)
 			}
 		}

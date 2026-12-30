@@ -427,7 +427,7 @@ func TestHostFailuresOmitEngineClassificationWhileEngineBoundariesPreserveIt(t *
 	}
 	retainApp.operations["selected-op"] = &operation{
 		id:    "selected-op",
-		phase: running{task: selectedTask, selectedRelays: true},
+		phase: running{task: selectedTask, relayMode: relayprofile.Explicit},
 	}
 	retainSnap := retainApp.snapshot()
 	if len(retainSnap.Shares) != 1 || retainSnap.Shares[0].State != AwaitingNetwork ||
