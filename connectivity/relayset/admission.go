@@ -103,6 +103,7 @@ const (
 
 type admissionState struct {
 	eligible, admitted bool
+	standby            bool
 	softUntil          time.Time
 	health             candidateHealth
 }
@@ -137,7 +138,9 @@ func NewNetworkAdmissions(plan relayplan.Plan, clock Clock, serverRetryAt func(s
 	// Only Begin can establish eligibility. A route that stops before dialing
 	// must never occupy backup ranking.
 	if !plan.Decision.CooldownFallback {
-		for i, candidate := range a.candidates {
+		// Only initial backups wait for a preferred primary. Promotion to a
+		// fallback wave already establishes that the primary was unavailable.
+		for i, candidate := range plan.Network {
 			a.states[i].softUntil = candidate.CooldownUntil
 		}
 	}
@@ -159,6 +162,10 @@ func (a *NetworkAdmissions) Control(url string) AttemptControl {
 func (a *NetworkAdmissions) route(url string) (relayplan.Candidate, int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	return a.routeLocked(url)
+}
+
+func (a *NetworkAdmissions) routeLocked(url string) (relayplan.Candidate, int) {
 	for i, candidate := range a.candidates {
 		if candidate.URL == url {
 			return candidate, i
@@ -218,6 +225,20 @@ func (a *NetworkAdmissions) BindCommunity(c relayplan.Candidate) {
 	a.states = append(a.states, admissionState{softUntil: c.CooldownUntil})
 }
 
+// A displaced registration keeps its retry clock and resume authority. Its
+// deadline expiring cannot by itself grant another slot in the startup wave.
+func (a *NetworkAdmissions) setStandby(url string, standby bool) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, index := a.routeLocked(url)
+	if index < 0 || a.states[index].admitted || a.states[index].eligible {
+		return false
+	}
+	a.states[index].standby = standby
+	a.notify()
+	return true
+}
+
 func (c admissionControl) Begin(ctx context.Context, onDeferred func()) (AttemptPermit, error) {
 	a := c.owner
 	a.mu.Lock()
@@ -235,7 +256,7 @@ func (c admissionControl) Begin(ctx context.Context, onDeferred func()) (Attempt
 		server := a.deadline(a.candidates[c.index])
 		now := a.clock.Now()
 		delay := max(state.softUntil.Sub(now), server.Sub(now))
-		if eligible := delay <= 0; state.eligible != eligible {
+		if eligible := !state.standby && delay <= 0; state.eligible != eligible {
 			state.eligible = eligible
 			a.notify()
 		}

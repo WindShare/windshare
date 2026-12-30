@@ -32,6 +32,7 @@ type startupFallback struct {
 	routes       map[string]relayplan.Candidate
 	active       []string
 	standbyWaves [][]string
+	suspended    map[string]routeRegistration
 	limit        int
 	dial         SenderFactory
 	observe      func(Fallback)
@@ -69,7 +70,7 @@ func NewPlannedSender(ctx context.Context, plan relayplan.Plan, dial SenderFacto
 		return newSender(ctx, urls, nil, dial, startup.Admissions)
 	}
 	limit := min(relayplan.MaximumNetworkCandidates, MaximumEndpoints-len(plan.Configured))
-	if limit == 0 || len(active) == 0 && len(plan.Standby) != 0 || len(active) > limit {
+	if limit == 0 || len(active) > limit {
 		return nil, ErrConfig
 	}
 	fallback := &startupFallback{
@@ -176,6 +177,14 @@ func (s *Sender) advanceWaveLocked(url string, allowZoneSubstitute bool) (func()
 }
 
 func (s *Sender) takeNextWaveLocked(f *startupFallback, failed string) (added, retired []string) {
+	if len(f.active) == 0 {
+		// An automatic plan can have only configured routes in its first wave.
+		for _, reg := range s.routes {
+			if !reg.canYield() {
+				return nil, nil
+			}
+		}
+	}
 	for i, wave := range f.standbyWaves {
 		slots := f.fallbackSlots(failed, wave[0], s.routes)
 		if slots == 0 {
@@ -283,7 +292,21 @@ func (s *Sender) rankServerRetriesLocked(f *startupFallback, order []string) {
 			waiting = append(waiting, c)
 		}
 	}
-	slices.SortStableFunc(waiting, relayplan.CompareServerRetry)
+	slices.SortStableFunc(waiting, func(a, b relayplan.Candidate) int {
+		if cmp := relayplan.CompareServerRetry(a, b); cmp != 0 {
+			return cmp
+		}
+		// Exchanging equivalent waits would immediately reselect the loser.
+		_, left := s.routes[a.URL]
+		_, right := s.routes[b.URL]
+		if left == right {
+			return 0
+		}
+		if left {
+			return -1
+		}
+		return 1
+	})
 	for i, c := range waiting {
 		order[positions[i]] = c.URL
 	}
@@ -301,10 +324,10 @@ func (s *Sender) startupDeadline(c relayplan.Candidate) time.Time {
 
 func (s *Sender) startWaveLocked(f *startupFallback, added, retired []string) {
 	for _, url := range retired {
-		s.retireRouteLocked(url)
+		s.yieldRouteLocked(f, url)
 	}
 	for _, standby := range added {
-		s.startLocked(standby, f.dial)
+		s.activateRouteLocked(f, standby)
 	}
 	if f.hasPendingWork() || s.cancelDiscovery != nil {
 		var retained []string
@@ -315,6 +338,41 @@ func (s *Sender) startWaveLocked(f *startupFallback, added, retired []string) {
 		}
 		f.active = slices.Concat(retained, added)
 	}
+}
+
+// Selection owns wave slots. The endpoint owns the lifetime of a registration,
+// including any ambiguous delivery and the eventual STOP. Never start a second
+// lifecycle for the same identity just because a faster route took its slot.
+func (s *Sender) yieldRouteLocked(f *startupFallback, url string) {
+	reg := s.routes[url]
+	c := f.routes[url]
+	waiting := reg.state == RegistrationRetryAfter || reg.state == RegistrationDeferred
+	if !waiting || reg.terminal || s.admissions == nil {
+		s.retireRouteLocked(url)
+		return
+	}
+	c.ServerRetryAt = s.startupDeadline(c)
+	if c.ServerRetryAt.IsZero() || !s.admissions.setStandby(url, true) {
+		s.retireRouteLocked(url)
+		return
+	}
+	if f.suspended == nil {
+		f.suspended = make(map[string]routeRegistration)
+	}
+	f.suspended[url] = reg
+	delete(s.routes, url)
+	f.routes[url] = c
+	f.standbyWaves = append(f.standbyWaves, []string{url})
+}
+
+func (s *Sender) activateRouteLocked(f *startupFallback, url string) {
+	if reg, ok := f.suspended[url]; ok {
+		delete(f.suspended, url)
+		s.routes[url] = reg
+		s.admissions.setStandby(url, false)
+		return
+	}
+	s.startLocked(url, f.dial)
 }
 
 // Replace a failed active official zone while another route is still starting.
@@ -392,7 +450,9 @@ func (s *Sender) communityDuringAuthorizationLocked(f *startupFallback) func() {
 			return nil
 		}
 	}
-	next := f.takeStandby(func(c relayplan.Candidate) bool { return c.Source == relayplan.Community })
+	next := f.takeStandby(func(c relayplan.Candidate) bool {
+		return c.Source == relayplan.Community && s.startupDeadline(c).IsZero()
+	})
 	if next == "" {
 		return nil
 	}
@@ -401,7 +461,7 @@ func (s *Sender) communityDuringAuthorizationLocked(f *startupFallback) func() {
 
 func (s *Sender) probeBeforeLoginLocked(f *startupFallback, replace string) func() {
 	next := f.takeStandby(func(c relayplan.Candidate) bool {
-		return c.Source == relayplan.Community && c.Verified && c.ServerRetryAt.IsZero()
+		return c.Source == relayplan.Community && c.Verified && s.startupDeadline(c).IsZero()
 	})
 	if next != "" {
 		f.authorizationProbe = next
@@ -423,7 +483,7 @@ func (s *Sender) startAlternativeLocked(f *startupFallback, replace, next string
 		s.replaceActiveLocked(f, replace, next)
 	} else {
 		f.active = append(f.active, next)
-		s.startLocked(next, f.dial)
+		s.activateRouteLocked(f, next)
 	}
 	return f.notification(reason, before, []string{next})
 }
@@ -443,9 +503,9 @@ func (s *Sender) failedOfficialToRetireLocked(f *startupFallback) string {
 }
 
 func (s *Sender) replaceActiveLocked(f *startupFallback, old, next string) {
-	s.retireRouteLocked(old)
+	s.yieldRouteLocked(f, old)
 	f.active[slices.Index(f.active, old)] = next
-	s.startLocked(next, f.dial)
+	s.activateRouteLocked(f, next)
 }
 
 func (f *startupFallback) dropActive(url string) {

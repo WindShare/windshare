@@ -112,8 +112,8 @@ func TestColdStartPreservesMeasuredAndDeferredPriorities(t *testing.T) {
 		input.SelectionSeed = strconv.Itoa(i)
 		p := selected(t, input)
 		if p.Network[0].Alias != nodes[0].Alias || p.Network[1].Alias != nodes[1].Alias ||
-			len(p.Standby) != 3 || p.Standby[0].Alias != nodes[3].Alias || p.Standby[1].Alias != nodes[2].Alias ||
-			!p.Standby[2].Canary || len(p.Decision.Filters) != 2 {
+			len(p.Standby) != 4 || p.Standby[0].Alias != nodes[3].Alias || p.Standby[1].Alias != nodes[2].Alias ||
+			!p.Standby[2].Canary || p.Standby[3].Alias != nodes[6].Alias || len(p.Decision.Filters) != 1 {
 			t.Fatalf("seed %d displaced a higher priority: %+v", i, p)
 		}
 	}

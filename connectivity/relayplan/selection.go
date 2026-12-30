@@ -120,7 +120,51 @@ func (o selectionOrder) retryPriority(a, b Candidate) int {
 	return a.CooldownUntil.Compare(b.CooldownUntil)
 }
 
-func (o selectionOrder) selectNetwork(plan *Plan, available int, ready, cooled []Candidate) {
+// A ready first wave can still receive a longer Retry-After. Keep one bounded
+// retry wave behind the dialable alternatives, without admitting cold probes
+// or promoting a local health penalty to a server deadline.
+func (p *Plan) reserveRetries(directory, peers []Candidate, limit int, order selectionOrder) {
+	if len(directory)+len(peers) == 0 {
+		return
+	}
+	var waiting []Candidate
+	for _, c := range directory {
+		if !c.ServerRetryAt.IsZero() {
+			waiting = append(waiting, c)
+		} else {
+			p.Decision.Filters = append(p.Decision.Filters, Filter{c.URL, "cooldown"})
+		}
+	}
+	var verified []Candidate
+	for _, c := range peers {
+		if c.Verified && !c.ServerRetryAt.IsZero() {
+			verified = append(verified, c)
+		} else {
+			p.filterCooledCommunity(c)
+		}
+	}
+	if len(waiting)+len(verified) == 0 {
+		return
+	}
+	// Directory routes deferred by a dialable community wave compete for
+	// the same reserve. Never append a second budget for a different source.
+	previous := len(p.Standby)
+	p.Standby = slices.DeleteFunc(p.Standby, func(c Candidate) bool {
+		if c.Source != Official || c.ServerRetryAt.IsZero() {
+			return false
+		}
+		waiting = append(waiting, c)
+		return true
+	})
+	// Existing dialable tiers (including IP fallback) have first claim. A
+	// previously planned retry wave can be reordered but must not shrink.
+	slots := max(limit, previous) - len(p.Standby)
+	slices.SortStableFunc(waiting, CompareServerRetry)
+	order.rankCooledCommunity(verified)
+	p.Standby = append(p.Standby, retryWave(waiting, verified, slots)...)
+}
+
+func (o selectionOrder) selectNetwork(plan *Plan, available int, ready, cooled []Candidate) []Candidate {
 	sort.Slice(ready, func(i, j int) bool { return o.less(ready[i], ready[j]) })
 	o.spreadColdStarts(ready)
 	sort.Slice(cooled, func(i, j int) bool {
@@ -172,11 +216,9 @@ func (o selectionOrder) selectNetwork(plan *Plan, available int, ready, cooled [
 		n := min(len(cooled), available-len(plan.Network))
 		plan.Network = append(plan.Network, cooled[:n]...)
 		// Remaining fallback nodes exceed the link limit. None were filtered for cooldown.
-		return
+		return nil
 	}
-	for _, candidate := range cooled {
-		plan.Decision.Filters = append(plan.Decision.Filters, Filter{Endpoint: candidate.URL, Reason: "cooldown"})
-	}
+	return cooled
 }
 
 // Local expiry jitter of less than one retry second does not justify losing

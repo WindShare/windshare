@@ -19,7 +19,8 @@ func (state RegistrationState) reportsFailedAttempt() bool {
 }
 
 func (r routeRegistration) canYield() bool {
-	return r.terminal || r.state.reportsFailedAttempt() || r.state == RegistrationDeferred || r.state == RegistrationWaitingSource
+	return r.terminal || r.state.reportsFailedAttempt() || r.state == registrationProbeDeferred ||
+		r.state == RegistrationDeferred || r.state == RegistrationWaitingSource
 }
 
 func (r routeRegistration) retryInFlight() bool {
@@ -123,6 +124,15 @@ func (s *Sender) setRegistration(url string, registration routeRegistration) {
 }
 
 func (s *Sender) setRegistrationLocked(url string, registration routeRegistration) func() {
+	if f := s.startup; f != nil {
+		if previous, ok := f.suspended[url]; ok {
+			// A retry clock can expire while its substitute is handshaking.
+			// Keep the transition local until the route wins a slot again.
+			registration.attemptFailed = previous.attemptFailed || registration.state.reportsFailedAttempt()
+			f.suspended[url] = registration
+			return nil
+		}
+	}
 	notifyFallback, _ := s.transitionRegistrationLocked(url, registration, false)
 	return notifyFallback
 }

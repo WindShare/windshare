@@ -44,10 +44,12 @@ func TestCommunityDiscoveryAfterCachedRelayRefusesRegistration(t *testing.T) {
 		name, directory string
 		intent          relayprofile.Intent
 		lastResort      bool
+		serverWait      time.Duration
 	}{
-		{"official", "valid", relayprofile.Plan(nil), false},
-		{"configured", "draining", relayprofile.Plan([]relayprofile.Candidate{{PublicURL: "https://own.example"}}), false},
-		{"community only", "draining", relayprofile.Plan(nil), true},
+		{"official", "valid", relayprofile.Plan(nil), false, 0},
+		{"official and throttled peer", "valid", relayprofile.Plan(nil), false, time.Minute},
+		{"configured", "draining", relayprofile.Plan([]relayprofile.Candidate{{PublicURL: "https://own.example"}}), false, 0},
+		{"community only", "draining", relayprofile.Plan(nil), true, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
@@ -68,8 +70,12 @@ func TestCommunityDiscoveryAfterCachedRelayRefusesRegistration(t *testing.T) {
 				t.Fatalf("healthy cached relay should supersede discovery: %+v", first.Plan)
 			}
 			observe := r.Observer(first, diagnostics.Sink{})
+			var until time.Time
+			if tc.serverWait > 0 {
+				until = r.now().Add(tc.serverWait)
+			}
 			observe(cached, relayset.Attempt{State: relayset.AttemptStarted})
-			observe(cached, relayset.Attempt{State: relayset.AttemptFailed,
+			observe(cached, relayset.Attempt{State: relayset.AttemptFailed, ServerRetryAt: until,
 				Failure: &relayv2.WebSocketDialError{StatusCode: http.StatusServiceUnavailable}})
 
 			next, err := r.Plan(ctx, tc.intent, "")
@@ -82,6 +88,13 @@ func TestCommunityDiscoveryAfterCachedRelayRefusesRegistration(t *testing.T) {
 			}
 			if slices.Contains(next.Plan.Decision.Candidates, cached) != tc.lastResort {
 				t.Fatalf("cooled relay should remain only as a last resort: %+v", next.Plan)
+			}
+			if tc.serverWait > 0 {
+				route, found := next.registrationLookup()(cached)
+				if !found || !route.ServerRetryAt.Equal(until) || !next.communityVerified(cached) ||
+					len(next.Plan.UncooledCommunityCandidates()) != 0 {
+					t.Fatalf("scheduled retry missing or eligible for discovery: %+v", next.Plan)
+				}
 			}
 			if tc.lastResort {
 				// A concurrent registration can clear the soft cooldown after

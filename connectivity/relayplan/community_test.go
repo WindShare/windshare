@@ -62,7 +62,8 @@ func TestCommunityDiscoveryFollowsEligibilityAcrossStartupWaves(t *testing.T) {
 	// An unverified IP relay can still run in a later wave.
 	standby := Candidate{Source: Community, URL: "https://1.1.1.1"}
 	in.Community = append(in.Community, standby)
-	if p := selected(t, in); len(p.DiscoverySeeds) != 0 || len(p.Standby) != 1 || p.Standby[0].URL != standby.URL {
+	if p := selected(t, in); len(p.DiscoverySeeds) != 0 || len(p.Standby) != 2 || p.Standby[0].URL != standby.URL ||
+		p.Standby[1].URL != cached.URL || !p.Standby[1].ServerRetryAt.Equal(backoff.ServerRetryAt) {
 		t.Fatalf("standby relay should supersede discovery: %+v", p)
 	}
 
@@ -519,6 +520,36 @@ func TestThrottledConfiguredRouteAllowsVerifiedCommunityFallback(t *testing.T) {
 	}
 }
 
+func TestRetryReserveSharesTheStandbyBudget(t *testing.T) {
+	in := Input{Now: time.Now(), NetworkGeneration: "wifi"}
+	for i := range 8 {
+		node := planNode(i, "global")
+		in.Directory.Nodes = append(in.Directory.Nodes, node)
+		if i >= TargetNetworkRegistrations+1 {
+			fact := observed(t, in, node)
+			fact.ServerRetryAt = in.Now.Add(time.Duration(i) * time.Minute)
+			in.Observations = append(in.Observations, fact)
+		}
+	}
+	for i := range 5 {
+		c := Candidate{URL: fmt.Sprintf("https://peer%d.example", i), Source: Community, Verified: i != 0}
+		in.Community = append(in.Community, c)
+		fact := communityObservation(t, in, c.URL)
+		fact.ServerRetryAt = in.Now.Add(time.Duration(i+1) * time.Second)
+		in.Observations = append(in.Observations, fact)
+	}
+	for range 2 {
+		p := selected(t, in)
+		if len(p.Network) != TargetNetworkRegistrations || len(p.Standby) != MaximumNetworkCandidates ||
+			!p.Standby[0].ServerRetryAt.IsZero() || p.Standby[1].URL != "https://peer1.example" ||
+			p.Standby[2].URL != "https://peer2.example" || !p.Standby[3].ServerRetryAt.Equal(in.Now.Add(3*time.Minute)) {
+			t.Fatalf("unexpected bounded retry reserve: %+v", p.Standby)
+		}
+		slices.Reverse(in.Directory.Nodes)
+		slices.Reverse(in.Community)
+	}
+}
+
 func TestMixedRetryWavePreservesIndependentDeadlinesAndBudgets(t *testing.T) {
 	in := Input{Now: time.Now(), NetworkGeneration: "wifi"}
 	for i, delay := range []time.Duration{time.Minute, 10 * time.Second, time.Hour, 30 * time.Second} {
@@ -550,7 +581,8 @@ func TestMixedRetryWavePreservesIndependentDeadlinesAndBudgets(t *testing.T) {
 	in.Observations[0].ServerRetryAt = time.Time{}
 	in.Observations[0].CooldownUntil = in.Now.Add(time.Minute)
 	plan = selected(t, in)
-	if plan.Network[0].URL != nodes[0].Relay || len(plan.DirectoryCandidates()) != len(plan.NetworkCandidates()) {
+	if plan.Network[0].URL != nodes[0].Relay || len(plan.DirectoryCandidates()) != len(plan.Network) ||
+		len(plan.Standby) != TargetNetworkRegistrations || plan.Standby[0].URL != in.Community[2].URL || plan.Standby[1].URL != in.Community[3].URL {
 		t.Fatalf("dialable official displaced by a server retry: %+v", plan)
 	}
 }

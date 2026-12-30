@@ -300,8 +300,9 @@ func Build(input Input) (Plan, error) {
 			ready = append(ready, candidate)
 		}
 	}
-	order.selectNetwork(&plan, available, ready, cooled)
-	plan.addCommunity(input.Community, available, seen, order)
+	directoryWaits := order.selectNetwork(&plan, available, ready, cooled)
+	communityWaits := plan.addCommunity(input.Community, available, seen, order)
+	plan.reserveRetries(directoryWaits, communityWaits, available, order)
 	return finish(plan), nil
 }
 

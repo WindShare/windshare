@@ -158,7 +158,7 @@ func (s *Sender) prepareEndpoint(ctx context.Context, url string, dial SenderFac
 		if !deferred || endpoint != nil || s.admissions == nil {
 			return endpoint, err
 		}
-		s.setRegistration(url, routeRegistration{state: RegistrationDeferred})
+		s.setRegistration(url, routeRegistration{state: registrationProbeDeferred})
 		clock := s.admissions.clock
 		if err := clock.Wait(ctx, max(0, wait.Until.Sub(clock.Now())), nil); err != nil {
 			return nil, err
@@ -185,18 +185,26 @@ func (s *Sender) finishRegistration(url string, err error) (bool, func()) {
 	defer s.mu.Unlock()
 	_, selected := s.routes[url]
 	var notifyFallback func()
-	if selected && err == nil {
-		if s.firstReady == "" {
-			s.firstReady = url
-			if s.cancelDiscovery != nil {
-				s.cancelDiscovery()
-			}
-		}
-	} else if selected {
+	if selected && err != nil {
 		notifyFallback = s.recordRegistrationFailureLocked(url, err)
+	} else if selected && s.firstReady == "" {
+		s.firstReady = url
+		s.endStartupLocked()
 	}
 	s.finishPendingLocked()
 	return selected, notifyFallback
+}
+
+func (s *Sender) endStartupLocked() {
+	if s.cancelDiscovery != nil {
+		s.cancelDiscovery()
+	}
+	if s.startup != nil {
+		for standby := range s.startup.suspended {
+			s.retireRouteLocked(standby)
+		}
+		s.startup = nil
+	}
 }
 
 func (s *Sender) recordRegistrationFailureLocked(url string, err error) func() {
@@ -268,9 +276,7 @@ func (s *Sender) FreezeRegistrations(keep func(string) bool) SenderRegistrations
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.frozen = true
-	if s.cancelDiscovery != nil {
-		s.cancelDiscovery()
-	}
+	s.endStartupLocked()
 	var retired bool
 	if keep != nil {
 		for url, registration := range s.routes {
@@ -280,9 +286,6 @@ func (s *Sender) FreezeRegistrations(keep func(string) bool) SenderRegistrations
 			s.retireRouteLocked(url)
 			retired = true
 		}
-	}
-	if s.firstReady != "" {
-		s.startup = nil
 	}
 	if retired {
 		s.notifyObserverLocked()

@@ -122,6 +122,8 @@ const (
 	RegistrationPending RegistrationState = iota
 	RegistrationNeedsUserAuthorization
 	RegistrationWaitingAuthorization
+	// A cold verification has no lifecycle or admission gate to suspend yet.
+	registrationProbeDeferred
 	// A shared deadline or source reservation can delay even the first dial.
 	RegistrationDeferred
 	RegistrationWaitingSource
