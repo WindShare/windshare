@@ -3,7 +3,7 @@ import { resolvePackagingReleaseContext } from '../plan-validation.mjs';
 import { AD_HOC_SIGNING_IDENTITY, runTool } from './signing.mjs';
 import { macosBundleVersions, macosChannelIdentity } from './entries.mjs';
 
-const MACH_O_TARGETS = new Map([['x86_64', 'amd64'], ['arm64', 'arm64']]);
+const MACH_O_TARGETS = new Map([['x86_64', 'x64'], ['arm64', 'arm64']]);
 
 // Node and Cargo can run under different architectures on the same Mac.
 export function macosPayloadArchitecture({ executable, library }, run = runTool) {

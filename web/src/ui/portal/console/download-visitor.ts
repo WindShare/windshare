@@ -11,7 +11,7 @@ const WINDOWS_PATTERN = /\bwin/i
 const MACOS_PATTERN = /mac|darwin/i
 const LINUX_PATTERN = /linux|x11/i
 const ARM64_PATTERN = /arm64|aarch64/i
-const AMD64_PATTERN = /x86_64|x64|win64|wow64|amd64/i
+const X64_PATTERN = /x86_64|x64|win64|wow64|amd64/i
 
 // A slow or restricted browser must never hold up the choice of installers.
 const CHIP_LOOKUP_TIMEOUT_MS = 250
@@ -48,7 +48,7 @@ async function resolveMacChip(visitor: VisitorEnvironment, hints: ClientHints): 
     ])
     if (result?.bitness !== '64') return visitor
     if (result.architecture === 'arm') return { ...visitor, arch: 'arm64' }
-    if (result.architecture === 'x86') return { ...visitor, arch: 'amd64' }
+    if (result.architecture === 'x86') return { ...visitor, arch: 'x64' }
   } catch {
     // Browsers may deny high-entropy hints even when the API exists.
   } finally {
@@ -86,6 +86,6 @@ function detectDesktopPlatform(text: string): ReleaseDownloadPlatform | undefine
 
 function detectArch(userAgent: string): ReleaseDownloadArch | undefined {
   if (ARM64_PATTERN.test(userAgent)) return 'arm64'
-  if (AMD64_PATTERN.test(userAgent)) return 'amd64'
+  if (X64_PATTERN.test(userAgent)) return 'x64'
   return undefined
 }

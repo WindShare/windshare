@@ -9,7 +9,7 @@ import tempfile
 
 
 async def boot(binary, config, expected_build, arch):
-    if arch == "amd64":
+    if arch == "x64":
         command = ["qemu-x86_64", "-cpu", "qemu64", str(binary), "--config", str(config)]
     elif arch == "arm64":
         command = [str(binary), "--config", str(config)]
@@ -83,7 +83,7 @@ def main():
     parser = argparse.ArgumentParser(description="Verify packaged Linux wsrelay archive across restarts.")
     parser.add_argument("assets", type=Path, help="directory containing packaged wsrelay tar.gz")
     parser.add_argument("version", help="release version (vX.Y.Z)")
-    parser.add_argument("--arch", choices=("amd64", "arm64"), default="amd64", help="Linux CPU architecture")
+    parser.add_argument("--arch", choices=("x64", "arm64"), default="x64", help="Linux CPU architecture")
     args = parser.parse_args()
     asyncio.run(verify(args.assets, args.version, args.arch))
 

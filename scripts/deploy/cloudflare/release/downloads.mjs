@@ -35,8 +35,7 @@ export function parseChecksumsFile(text) {
 export function isClientDownloadAsset(version, filename) {
   if (!RELEASE_VERSION_PATTERN.test(version)) return false;
   if (!SAFE_ASSET_NAME_PATTERN.test(filename) || filename === '.' || filename === '..') return false;
-  if (filename === `windshare-${version}-source.zip`) return false;
-  return filename.startsWith(`windshare-${version}-`) || filename.startsWith(`windshare-desktop-${version}-`);
+  return filename.startsWith(`windshare-cli-${version}-`) || filename.startsWith(`windshare-desktop-${version}-`);
 }
 
 export function buildDownloadsManifest(version, checksumsText) {

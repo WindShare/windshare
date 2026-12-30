@@ -190,7 +190,7 @@ class InstallWebTests(unittest.TestCase):
             root = Path(tmp)
             downloads = root / "downloads"
             (downloads / "v0.1.3").mkdir(parents=True)
-            (downloads / "v0.1.3/windshare-v0.1.3-linux-amd64.tar.gz").write_bytes(b"binary")
+            (downloads / "v0.1.3/windshare-cli-v0.1.3-linux-x64.tar.gz").write_bytes(b"binary")
             (downloads / "latest").write_text("v0.1.3\n", encoding="utf-8")
 
             r1, p1 = self._install_release(root, tag_index=1, mtime_ns=1_000_000_000)
@@ -206,7 +206,7 @@ class InstallWebTests(unittest.TestCase):
             # Independent regional downloads remain completely untouched by web deploys.
             self.assertEqual((downloads / "latest").read_text(encoding="utf-8"), "v0.1.3\n")
             self.assertEqual(
-                (downloads / "v0.1.3/windshare-v0.1.3-linux-amd64.tar.gz").read_bytes(),
+                (downloads / "v0.1.3/windshare-cli-v0.1.3-linux-x64.tar.gz").read_bytes(),
                 b"binary",
             )
 

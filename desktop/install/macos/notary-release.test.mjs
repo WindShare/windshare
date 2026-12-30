@@ -124,7 +124,7 @@ test('wrong release, workflow, CPU, submission ID or image is rejected before co
   let invocations = 0;
   const resume = () => completeSubmission({ plan, directory, outputDir: output, notary }, () => { invocations++; });
   for (const [field, value] of Object.entries({
-    version: 'v1.2.4', commitSha: 'b'.repeat(40), runId: '12346', arch: 'amd64', submissionId: 'invalid',
+    version: 'v1.2.4', commitSha: 'b'.repeat(40), runId: '12346', arch: 'x64', submissionId: 'invalid',
   })) {
     await writeFile(path, JSON.stringify({ ...receipt, [field]: value }));
     await assert.rejects(resume(), /submission mismatch|invalid Apple/u);
@@ -168,7 +168,7 @@ test('CI submissions require an explicit release context and supported architect
   for (const name of ['RELEASE_COMMIT_SHA', 'GITHUB_RUN_ID', 'WINDSHARE_RELEASE_VERSION', 'ARCH', 'MACOS_DISTRIBUTION']) {
     assert.throws(() => resolveNotarizationPlan({ ...env, [name]: undefined }));
   }
-  const intel = resolveNotarizationPlan({ ...env, ARCH: 'amd64' });
-  assert.equal(intel.imageName, 'windshare-desktop-v1.2.3-darwin-amd64.dmg');
+  const intel = resolveNotarizationPlan({ ...env, ARCH: 'x64' });
+  assert.equal(intel.imageName, 'windshare-desktop-v1.2.3-darwin-x64.dmg');
   assert.throws(() => resolveNotarizationPlan({ ...env, MACOS_DISTRIBUTION: 'unnotarized' }), /notarized/u);
 });

@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/windshare/windshare/scripts/ci/_releaseassets/assetname"
 )
 
 const (
@@ -124,14 +126,6 @@ func parseCLITargets(raw string) ([]releaseTarget, error) {
 	return result, nil
 }
 
-func archiveName(product, version string, target releaseTarget) string {
-	extension := ".tar.gz"
-	if target.goos == "windows" {
-		extension = ".zip"
-	}
-	return fmt.Sprintf("%s-%s-%s-%s%s", product, version, target.goos, target.goarch, extension)
-}
-
 func buildAssets(source, archive, out, version, commit, kind string, cliTargets []releaseTarget) error {
 	if source == "" || archive == "" || out == "" {
 		return errors.New("source, source-zip, and out are required")
@@ -185,9 +179,9 @@ func checksumFilename(kind string) string {
 	case kindCLI:
 		return "SHA256SUMS-cli"
 	case kindRelay:
-		return "SHA256SUMS-relay-" + runtime.GOOS + "-" + runtime.GOARCH
+		return "SHA256SUMS-relay-" + assetname.Platform(runtime.GOOS, runtime.GOARCH)
 	default:
-		return "SHA256SUMS-all-" + runtime.GOOS + "-" + runtime.GOARCH
+		return "SHA256SUMS-all-" + assetname.Platform(runtime.GOOS, runtime.GOARCH)
 	}
 }
 
@@ -221,7 +215,7 @@ func buildCLIArchive(source, out, version, commit string, target releaseTarget) 
 		}
 	}
 
-	name := archiveName("windshare", version, target)
+	name := assetname.CLI(version, target.goos, target.goarch)
 	if err := writeArchive(filepath.Join(out, name), staging, "windshare-"+version+"/", target.goos, executables); err != nil {
 		return "", err
 	}
@@ -352,7 +346,7 @@ func buildRelayArchive(source, out, version, commit string) (string, error) {
 		return "", err
 	}
 
-	name := archiveName("wsrelay", version, target)
+	name := assetname.Relay(version, target.goos, target.goarch)
 	executables := map[string]struct{}{binaryRel: {}}
 	if err := writeArchive(filepath.Join(out, name), staging, "wsrelay-"+version+"/", target.goos, executables); err != nil {
 		return "", err

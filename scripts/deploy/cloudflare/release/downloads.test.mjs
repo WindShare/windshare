@@ -10,12 +10,12 @@ test('release downloads metadata generator filters client packages from SHA256SU
   const sha = 'a'.repeat(64);
   const checksums = [
     `${sha}  windshare-v0.1.9-source.zip`,
-    `${sha}  wsrelay-v0.1.9-linux-amd64.tar.gz`,
-    `${sha}  windshare-v0.1.9-windows-amd64.zip`,
-    `${sha}  windshare-v0.1.9-darwin-arm64.tar.gz`,
+    `${sha}  wsrelay-v0.1.9-linux-x64.tar.gz`,
+    `${sha}  windshare-cli-v0.1.9-windows-x64.zip`,
+    `${sha}  windshare-cli-v0.1.9-darwin-arm64.tar.gz`,
     `${sha}  windshare-desktop-v0.1.9-darwin-arm64.dmg`,
-    `${sha}  windshare-desktop-v0.1.9-linux-amd64.deb`,
-    `${sha}  windshare-desktop-v0.1.9-linux-amd64.tar.gz`,
+    `${sha}  windshare-desktop-v0.1.9-linux-x64.deb`,
+    `${sha}  windshare-desktop-v0.1.9-linux-x64.tar.gz`,
     `${sha}  windshare-desktop-v0.1.9-linux-arm64.deb`,
     `${sha}  windshare-desktop-v0.1.9-linux-arm64.tar.gz`,
   ].join('\n') + '\n';
@@ -24,13 +24,13 @@ test('release downloads metadata generator filters client packages from SHA256SU
   assert.deepEqual(manifest, {
     version: 'v0.1.9',
     files: [
+      'windshare-cli-v0.1.9-darwin-arm64.tar.gz',
+      'windshare-cli-v0.1.9-windows-x64.zip',
       'windshare-desktop-v0.1.9-darwin-arm64.dmg',
-      'windshare-desktop-v0.1.9-linux-amd64.deb',
-      'windshare-desktop-v0.1.9-linux-amd64.tar.gz',
       'windshare-desktop-v0.1.9-linux-arm64.deb',
       'windshare-desktop-v0.1.9-linux-arm64.tar.gz',
-      'windshare-v0.1.9-darwin-arm64.tar.gz',
-      'windshare-v0.1.9-windows-amd64.zip',
+      'windshare-desktop-v0.1.9-linux-x64.deb',
+      'windshare-desktop-v0.1.9-linux-x64.tar.gz',
     ],
   });
 

@@ -22,7 +22,7 @@ function plan(arch, env = release, profile = 'release') {
 }
 
 test('macOS release tags bind the app, intermediate archive, and public DMG to one version and CPU', () => {
-  for (const [cpu, arch] of [['x86_64', 'amd64'], ['arm64', 'arm64']]) {
+  for (const [cpu, arch] of [['x86_64', 'x64'], ['arm64', 'arm64']]) {
     const { macosConfig } = plan(cpu === 'arm64' ? 'x64' : 'arm64');
     const { archiveName } = macosConfig.forPayload({ executable: 'bin', library: 'lib' }, () => cpu);
     const stem = `windshare-desktop-${macosRelease.version}-darwin-${arch}`;
@@ -59,11 +59,11 @@ test('macOS packaging rejects mismatched, unsupported and multi-CPU payloads', (
 test('DMG assembly selects exactly one matching archive independently of the Node CPU', () => {
   const options = { channel: 'release', profile: 'release', env: release };
   const choose = files => resolveMacosDiskImagePlan(options, 'unnotarized', files);
-  const intel = 'windshare-desktop-v1.2.3-darwin-amd64.tar.gz';
+  const intel = 'windshare-desktop-v1.2.3-darwin-x64.tar.gz';
   const arm = 'windshare-desktop-v1.2.3-darwin-arm64.tar.gz';
   assert.throws(() => choose([]), /exactly one archive/u);
   assert.throws(() => choose([intel, arm]), /exactly one archive/u);
-  assert.equal(choose([intel, arm.replace('1.2.3', '1.2.2')]).arch, 'amd64');
+  assert.equal(choose([intel, arm.replace('1.2.3', '1.2.2')]).arch, 'x64');
 });
 
 function inspectArchive(image, archived, cpu = 'arm64') {
@@ -84,7 +84,7 @@ test('a valid archive checksum cannot substitute for the extracted app CPU or re
   const options = { channel: 'release', profile: 'release', env: release };
   const image = resolveMacosDiskImagePlan(options, 'notarized', [archiveName]);
   const archived = plan('arm64').macosConfig.appIdentity;
-  assert.throws(() => inspectArchive(image, archived, 'x86_64'), /amd64 payload/u);
+  assert.throws(() => inspectArchive(image, archived, 'x86_64'), /x64 payload/u);
   assert.throws(() => inspectArchive(image, { ...archived, bundleId: 'wrong' }), /CFBundleIdentifier/u);
   assert.throws(() => inspectArchive(image, { ...archived, bundleVersion: '1.2.2' }), /CFBundleVersion/u);
   assert.throws(() => inspectArchive(image, { ...archived, version: '1.2.2' }), /CFBundleShortVersionString/u);

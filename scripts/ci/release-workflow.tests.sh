@@ -148,27 +148,27 @@ assert_contains "$workflow" 'runner: ubuntu-24.04-arm'
 assert_contains "$workflow" 'musl_target: aarch64-unknown-linux-musl'
 assert_contains "$workflow" 'test "$packaged_sha" = "$LINUX_VERIFY_SHA"'
 assert_contains "$workflow" 'test "$packaged_sha" = "$WINDOWS_VERIFY_SHA"'
-assert_contains "$workflow" 'windshare-$RELEASE_VERSION-darwin-arm64.tar.gz'
-assert_contains "$workflow" 'windshare-$RELEASE_VERSION-darwin-amd64.tar.gz'
-assert_contains "$workflow" 'windshare-$RELEASE_VERSION-linux-amd64.tar.gz'
-assert_contains "$workflow" 'windshare-$RELEASE_VERSION-linux-arm64.tar.gz'
-assert_contains "$workflow" 'windshare-$RELEASE_VERSION-windows-amd64.zip'
-assert_contains "$workflow" 'windshare-$RELEASE_VERSION-windows-arm64.zip'
-assert_contains "$workflow" 'wsrelay-$RELEASE_VERSION-linux-amd64.tar.gz'
+assert_contains "$workflow" 'windshare-cli-$RELEASE_VERSION-darwin-arm64.tar.gz'
+assert_contains "$workflow" 'windshare-cli-$RELEASE_VERSION-darwin-x64.tar.gz'
+assert_contains "$workflow" 'windshare-cli-$RELEASE_VERSION-linux-x64.tar.gz'
+assert_contains "$workflow" 'windshare-cli-$RELEASE_VERSION-linux-arm64.tar.gz'
+assert_contains "$workflow" 'windshare-cli-$RELEASE_VERSION-windows-x64.zip'
+assert_contains "$workflow" 'windshare-cli-$RELEASE_VERSION-windows-arm64.zip'
+assert_contains "$workflow" 'wsrelay-$RELEASE_VERSION-linux-x64.tar.gz'
 assert_contains "$workflow" 'wsrelay-$RELEASE_VERSION-linux-arm64.tar.gz'
 assert_contains "$workflow" 'windshare-cloudflare-$RELEASE_VERSION.tar.gz'
 assert_contains "$workflow" 'SHA256SUMS-cloudflare'
-assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-windows-amd64.exe'
-assert_contains "$workflow" 'SHA256SUMS-desktop-windows-amd64'
-assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-linux-amd64.deb'
-assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-linux-amd64.tar.gz'
+assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-windows-x64.exe'
+assert_contains "$workflow" 'SHA256SUMS-desktop-windows-x64'
+assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-linux-x64.deb'
+assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-linux-x64.tar.gz'
 assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-linux-arm64.deb'
 assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-linux-arm64.tar.gz'
-assert_contains "$workflow" 'SHA256SUMS-desktop-linux-amd64'
+assert_contains "$workflow" 'SHA256SUMS-desktop-linux-x64'
 assert_contains "$workflow" 'SHA256SUMS-desktop-linux-arm64'
 assert_contains "$workflow" "WINDSHARE_WINDOWS_REGISTRATION_MODE = 'classic'"
 assert_not_contains "$workflow" "WINDSHARE_DESKTOP_ARCHIVE"
-assert_contains "$workflow" "WINDSHARE_DESKTOP_CHECKSUM_MANIFEST = 'SHA256SUMS-desktop-windows-amd64'"
+assert_contains "$workflow" "WINDSHARE_DESKTOP_CHECKSUM_MANIFEST = 'SHA256SUMS-desktop-windows-x64'"
 assert_contains "$workflow" 'WINDSHARE_DESKTOP_CHECKSUM_MANIFEST="SHA256SUMS-desktop-linux-$LINUX_ARCH"'
 assert_contains "$workflow" 'node desktop/package.mjs release rustup run stable cargo'
 assert_contains "$workflow" './scripts/ci/windows/smoke-desktop-installer.ps1'
@@ -192,7 +192,7 @@ assert_job_precedes "$ci" desktop-windows-package \
   'WINDSHARE_INSTALL_CHANNEL: release' \
   './scripts/ci/windows/desktop/smoke-channels.ps1'
 assert_job_precedes "$ci" desktop-windows-package \
-  '-DevelopmentInstaller dist/desktop/windshare-desktop-windows-amd64-debug.exe' \
+  '-DevelopmentInstaller dist/desktop/windshare-desktop-windows-x64-debug.exe' \
   'name: windshare-desktop-windows'
 assert_contains "$ci" 'linux-desktop-build-image-v1-'
 assert_contains "$ci" "if: always() && steps.linux-desktop-image-cache.outcome == 'success' && steps.linux-desktop-image-cache.outputs.cache-hit != 'true'"
@@ -291,6 +291,9 @@ for cf_test_runner in \
   scripts/ci/windows/hygiene.ps1; do
   assert_contains "$cf_test_runner" "node --test 'scripts/deploy/cloudflare/**/*.test.mjs'"
 done
+assert_contains "$workflow" 'windshare-${{ needs.release.outputs.version }}-source.zip'
+assert_contains "$workflow" 'windshare-cli-${{ needs.release.outputs.version }}-*.tar.gz'
+assert_contains "$workflow" 'windshare-cli-${{ needs.release.outputs.version }}-*.zip'
 assert_contains "$workflow" 'windshare-desktop-${{ needs.release.outputs.version }}-*.exe'
 assert_contains "$workflow" 'windshare-desktop-${{ needs.release.outputs.version }}-*.deb'
 assert_contains "$workflow" 'windshare-desktop-${{ needs.release.outputs.version }}-*.dmg'

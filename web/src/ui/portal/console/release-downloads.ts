@@ -1,6 +1,6 @@
 export type ReleaseDownloadKind = 'desktop' | 'cli'
 export type ReleaseDownloadPlatform = 'windows' | 'macos' | 'linux'
-export type ReleaseDownloadArch = 'amd64' | 'arm64'
+export type ReleaseDownloadArch = 'x64' | 'arm64'
 
 type DownloadFormat = keyof typeof EXTENSION_PRIORITY
 
@@ -62,9 +62,9 @@ const PLATFORM_ALIASES: Readonly<Record<string, ReleaseDownloadPlatform>> = {
 }
 
 const ARCH_ALIASES: Readonly<Record<string, ReleaseDownloadArch>> = {
-  amd64: 'amd64',
-  x64: 'amd64',
-  x86_64: 'amd64',
+  x64: 'x64',
+  amd64: 'x64',
+  x86_64: 'x64',
   arm64: 'arm64',
   aarch64: 'arm64',
 }
@@ -72,11 +72,11 @@ const ARCH_ALIASES: Readonly<Record<string, ReleaseDownloadArch>> = {
 const KIND_PRIORITY: Readonly<Record<ReleaseDownloadKind, number>> = { desktop: 0, cli: 1 }
 const PLATFORM_PRIORITY: Readonly<Record<ReleaseDownloadPlatform, number>> = { windows: 0, macos: 1, linux: 2 }
 // macOS browsers freeze User-Agent as "Intel Mac OS X", hiding CPU architecture;
-// prefer Apple Silicon (arm64) first for macOS while keeping amd64 first elsewhere.
+// prefer Apple Silicon (arm64) first for macOS while keeping x64 first elsewhere.
 const PLATFORM_ARCH_PRIORITY: Readonly<Record<ReleaseDownloadPlatform, Readonly<Record<ReleaseDownloadArch, number>>>> = {
-  windows: { amd64: 0, arm64: 1 },
-  macos: { arm64: 0, amd64: 1 },
-  linux: { amd64: 0, arm64: 1 },
+  windows: { x64: 0, arm64: 1 },
+  macos: { arm64: 0, x64: 1 },
+  linux: { x64: 0, arm64: 1 },
 }
 const EXTENSION_PRIORITY = {
   msi: 0, exe: 1, msix: 2, dmg: 3, appimage: 4, deb: 5, rpm: 6, zip: 7, 'tar.gz': 8,
@@ -89,7 +89,7 @@ const PLATFORM_LABELS: Readonly<Record<ReleaseDownloadPlatform, string>> = {
 }
 
 const ARCH_LABELS: Readonly<Record<ReleaseDownloadArch, string>> = {
-  amd64: 'x64',
+  x64: 'x64',
   arm64: 'ARM64',
 }
 
@@ -156,7 +156,7 @@ export function parseReleaseDownloadAsset(
     return undefined
   }
   const desktopPrefix = `windshare-desktop-${version}-`
-  const cliPrefix = `windshare-${version}-`
+  const cliPrefix = `windshare-cli-${version}-`
   let kind: ReleaseDownloadKind
   let remainder: string
   if (filename.startsWith(desktopPrefix)) {

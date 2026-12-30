@@ -14,7 +14,7 @@ usage() {
   cat >&2 <<'EOF'
 usage: scripts/ci/linux/desktop/smoke-installer.sh \
   --assets-dir <dir> \
-  --arch <amd64|arm64> \
+  --arch <x64|arm64> \
   [--channel <release|development>] \
   [--profile <release|debug>] \
   [--version <vX.Y.Z>] \
@@ -29,7 +29,7 @@ EOF
 }
 
 assets_dir=""
-arch=""
+asset_arch=""
 channel="release"
 profile="release"
 version=""
@@ -40,7 +40,7 @@ archive_image="ubuntu:22.04"
 while (( $# > 0 )); do
   case "$1" in
     --assets-dir) (( $# >= 2 )) || usage; assets_dir="$2"; shift 2 ;;
-    --arch) (( $# >= 2 )) || usage; arch="$2"; shift 2 ;;
+    --arch) (( $# >= 2 )) || usage; asset_arch="$2"; shift 2 ;;
     --channel) (( $# >= 2 )) || usage; channel="$2"; shift 2 ;;
     --profile) (( $# >= 2 )) || usage; profile="$2"; shift 2 ;;
     --version) (( $# >= 2 )) || usage; version="$2"; shift 2 ;;
@@ -53,7 +53,12 @@ while (( $# > 0 )); do
 done
 
 [[ -n "$assets_dir" && -d "$assets_dir" ]] || { echo "Missing --assets-dir: $assets_dir" >&2; exit 2; }
-[[ "$arch" == "amd64" || "$arch" == "arm64" ]] || { echo "Unsupported --arch: $arch" >&2; exit 2; }
+# Docker and Debian use the same platform names, independently of the download label.
+case "$asset_arch" in
+  x64) arch=amd64 ;;
+  arm64) arch=arm64 ;;
+  *) echo "Unsupported --arch: $asset_arch" >&2; exit 2 ;;
+esac
 [[ "$channel" == "release" || "$channel" == "development" ]] || { echo "Unsupported --channel: $channel" >&2; exit 2; }
 [[ "$profile" == "release" || "$profile" == "debug" ]] || { echo "Unsupported --profile: $profile" >&2; exit 2; }
 [[ "$max_glibc" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "Invalid --max-glibc: $max_glibc" >&2; exit 2; }
@@ -79,17 +84,17 @@ if [[ -n "$version" ]]; then
     exit 2
   }
   expected_deb_version="${version#v}"
-  artifact_base="windshare-desktop-${version}-linux-${arch}"
+  artifact_base="windshare-desktop-${version}-linux-${asset_arch}"
 else
   [[ "$channel" == "development" ]] || { echo "Release smoke verification requires --version" >&2; exit 2; }
   expected_deb_version=""
-  artifact_base="windshare-desktop-dev-linux-${arch}-${profile}"
+  artifact_base="windshare-desktop-dev-linux-${asset_arch}-${profile}"
 fi
 
 deb_name="${artifact_base}.deb"
 archive_name="${artifact_base}.tar.gz"
 archive_root_dir="windshare-desktop"
-checksum_name="SHA256SUMS-desktop-linux-${arch}"
+checksum_name="SHA256SUMS-desktop-linux-${asset_arch}"
 
 if [[ "$channel" == "release" ]]; then
   pkg_name="windshare-desktop"

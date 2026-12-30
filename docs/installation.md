@@ -4,7 +4,7 @@ Official desktop builds check GitHub daily and retry after an hour if a check fa
 
 ## Windows desktop installer
 
-Download `windshare-desktop-vX.Y.Z-windows-amd64.exe` from GitHub Releases, verify it against `SHA256SUMS`, and run the installer.
+Download `windshare-desktop-vX.Y.Z-windows-x64.exe` from GitHub Releases, verify it against `SHA256SUMS`, and run the installer.
 
 - Installs under `%LOCALAPPDATA%\Programs\WindShare Desktop` for the current user. Use **Location** to choose an empty folder on another drive. Updates reuse your folder.
 - Setup preselects **Add missing firewall rules** for installs, updates and repairs. It adds an all-network inbound rule for TCP or UDP only if this `windshare.exe` has no applicable rule for that protocol. You can uncheck the option or decline administrator permission and still install Desktop.
@@ -25,7 +25,7 @@ Download `windshare-desktop-vX.Y.Z-windows-amd64.exe` from GitHub Releases, veri
 
 If you installed the release app with `install.sh`, [follow the migration steps](../desktop/README.md#switching-to-a-dmg) before copying **WindShare**. **WindShare Dev** can stay installed. The two apps share preferences and have separate SuperShare activations.
 
-1. In **Apple menu → About This Mac**, check the chip or processor. Download `windshare-desktop-vX.Y.Z-darwin-arm64.dmg` for Apple Silicon or `windshare-desktop-vX.Y.Z-darwin-amd64.dmg` for Intel from [GitHub Releases](https://github.com/WindShare/windshare/releases). The `-unnotarized.dmg` suffix marks builds without Apple notarization.
+1. In **Apple menu → About This Mac**, check the chip or processor. Download `windshare-desktop-vX.Y.Z-darwin-arm64.dmg` for Apple Silicon or `windshare-desktop-vX.Y.Z-darwin-x64.dmg` for Intel from [GitHub Releases](https://github.com/WindShare/windshare/releases). The `-unnotarized.dmg` suffix marks builds without Apple notarization.
 2. Verify the image against `SHA256SUMS`, open it, drag **WindShare** to **Applications**, then eject the image. Launch WindShare from Applications.
 3. If macOS cannot verify the developer on first launch, confirm the source and checksum before using **System Settings → Privacy & Security → Open Anyway**. See [Apple’s guidance](https://support.apple.com/102445).
 
@@ -35,19 +35,19 @@ The DMG installs no `windshare` launcher. To open a folder in the app from Termi
 
 ## Linux desktop packages
 
-Download the package for your architecture (`amd64` or `arm64`, built on Ubuntu 22.04 / glibc 2.35 for Ubuntu 22.04+, Debian 12+, and newer distributions) from GitHub Releases and verify it against `SHA256SUMS`:
+Download the package for your architecture (`x64` or `arm64`, built on Ubuntu 22.04 / glibc 2.35 for Ubuntu 22.04+, Debian 12+, and newer distributions) from GitHub Releases and verify it against `SHA256SUMS`:
 
-- Debian / Ubuntu `.deb`: `windshare-desktop-vX.Y.Z-linux-amd64.deb` or `windshare-desktop-vX.Y.Z-linux-arm64.deb`
-- Generic `.tar.gz` archive: `windshare-desktop-vX.Y.Z-linux-amd64.tar.gz` or `windshare-desktop-vX.Y.Z-linux-arm64.tar.gz`
+- Debian / Ubuntu `.deb`: `windshare-desktop-vX.Y.Z-linux-x64.deb` or `windshare-desktop-vX.Y.Z-linux-arm64.deb`
+- Generic `.tar.gz` archive: `windshare-desktop-vX.Y.Z-linux-x64.tar.gz` or `windshare-desktop-vX.Y.Z-linux-arm64.tar.gz`
 
 ```sh
 # Debian / Ubuntu system install (top-level GNOME Nautilus 43+, KDE Dolphin, Cinnamon Nemo)
-sudo apt install ./windshare-desktop-vX.Y.Z-linux-amd64.deb
+sudo apt install ./windshare-desktop-vX.Y.Z-linux-x64.deb
 ```
 
 ```sh
 # Tarball install (current user, including XFCE Thunar and Nautilus Scripts fallback)
-tar -xzf windshare-desktop-vX.Y.Z-linux-amd64.tar.gz
+tar -xzf windshare-desktop-vX.Y.Z-linux-x64.tar.gz
 cd windshare-desktop && ./install.sh
 
 # Or system-wide from the tarball
@@ -80,9 +80,9 @@ brew install windshare/tap/wind
 
 Download the CLI archive for your platform from GitHub Releases and verify it against `SHA256SUMS` (`sha256sum -c --ignore-missing SHA256SUMS` on Linux or `shasum -a 256 -c --ignore-missing SHA256SUMS` on macOS):
 
-- macOS: `windshare-vX.Y.Z-darwin-arm64.tar.gz` (Apple Silicon) or `windshare-vX.Y.Z-darwin-amd64.tar.gz` (Intel)
-- Linux: `windshare-vX.Y.Z-linux-amd64.tar.gz` or `windshare-vX.Y.Z-linux-arm64.tar.gz`
-- Windows: `windshare-vX.Y.Z-windows-amd64.zip` or `windshare-vX.Y.Z-windows-arm64.zip`
+- macOS: `windshare-cli-vX.Y.Z-darwin-arm64.tar.gz` (Apple Silicon) or `windshare-cli-vX.Y.Z-darwin-x64.tar.gz` (Intel)
+- Linux: `windshare-cli-vX.Y.Z-linux-x64.tar.gz` or `windshare-cli-vX.Y.Z-linux-arm64.tar.gz`
+- Windows: `windshare-cli-vX.Y.Z-windows-x64.zip` or `windshare-cli-vX.Y.Z-windows-arm64.zip`
 
 Extract the archive and run its installer:
 
@@ -98,7 +98,7 @@ bash scripts/install/install.sh ~/.local/bin
 
 If macOS Gatekeeper blocks a manually downloaded browser archive before notarized builds are enabled, clear the quarantine attribute (`xattr -d com.apple.quarantine ~/.local/bin/wind`) or use the `curl` / Homebrew installer above.
 
-The standalone Linux relay server is published separately as `wsrelay-vX.Y.Z-linux-amd64.tar.gz` and `wsrelay-vX.Y.Z-linux-arm64.tar.gz` (Windows relay builds are source-only). For server operation see [wsrelay deployment](../scripts/deploy/wsrelay/README.md). The source bundle contains its deployment scripts and templates.
+The standalone Linux relay server is published separately as `wsrelay-vX.Y.Z-linux-x64.tar.gz` and `wsrelay-vX.Y.Z-linux-arm64.tar.gz` (Windows relay builds are source-only). For server operation see [wsrelay deployment](../scripts/deploy/wsrelay/README.md). The source bundle contains its deployment scripts and templates.
 
 ## Network diagnostics
 
@@ -183,7 +183,7 @@ rustup run stable cargo build --locked --release -p windshare-relay-native --bin
 ```
 
 The executable is `.target/release/relay-native` (`.exe` on Windows). Standalone
-`wsrelay-vX.Y.Z-linux-{amd64,arm64}.tar.gz` archives ship this Rust executable as `wsrelay`;
+`wsrelay-vX.Y.Z-linux-{x64,arm64}.tar.gz` archives ship this Rust executable as `wsrelay`;
 see its `--help` and the deployment guide.
 
 Run source commands with `GOWORK=off`. Other Go dependencies are downloaded through

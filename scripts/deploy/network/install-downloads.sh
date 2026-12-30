@@ -350,9 +350,7 @@ def read_bounded_text_in_dir(dir_fd: int, filename: str, *, label: str, max_byte
 def parse_client_checksums(version: str, text: str) -> dict[str, str]:
     client_entries: dict[str, str] = {}
     seen: set[str] = set()
-    source_bundle = f"windshare-{version}-source.zip"
-    cli_prefix = f"windshare-{version}-"
-    desktop_prefix = f"windshare-desktop-{version}-"
+    client_prefixes = (f"windshare-cli-{version}-", f"windshare-desktop-{version}-")
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:
@@ -367,9 +365,7 @@ def parse_client_checksums(version: str, text: str) -> dict[str, str]:
         if filename in seen:
             fail(f"Duplicate SHA256SUMS entry: {filename}")
         seen.add(filename)
-        if filename == source_bundle:
-            continue
-        if filename.startswith(cli_prefix) or filename.startswith(desktop_prefix):
+        if filename.startswith(client_prefixes):
             if len(client_entries) >= MAX_RELEASE_ASSETS:
                 fail(f"Too many client download entries in SHA256SUMS (max {MAX_RELEASE_ASSETS})")
             client_entries[filename] = digest

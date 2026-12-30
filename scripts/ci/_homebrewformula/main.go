@@ -11,14 +11,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/windshare/windshare/scripts/ci/_releaseassets/assetname"
 )
 
 const defaultHomebrewRepo = "WindShare/windshare"
-
-type formulaTarget struct {
-	goos   string
-	goarch string
-}
 
 var (
 	// Match release-ref.sh and relay-native/build.rs: canonical vX.Y.Z without leading zeroes.
@@ -38,10 +35,6 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-}
-
-func archiveName(version string, target formulaTarget) string {
-	return fmt.Sprintf("windshare-%s-%s-%s.tar.gz", version, target.goos, target.goarch)
 }
 
 func writeHomebrewFormula(version, repo, checksumsPath, outPath string) error {
@@ -107,20 +100,16 @@ func renderHomebrewFormula(version, repo string, sums map[string]string) (string
 		return "", fmt.Errorf("invalid GitHub repository %q (expected owner/name)", repo)
 	}
 
-	darwinARM64 := formulaTarget{goos: "darwin", goarch: "arm64"}
-	darwinAMD64 := formulaTarget{goos: "darwin", goarch: "amd64"}
-	linuxARM64 := formulaTarget{goos: "linux", goarch: "arm64"}
-	linuxAMD64 := formulaTarget{goos: "linux", goarch: "amd64"}
+	darwinARM64 := assetname.CLI(version, "darwin", "arm64")
+	darwinAMD64 := assetname.CLI(version, "darwin", "amd64")
+	linuxARM64 := assetname.CLI(version, "linux", "arm64")
+	linuxAMD64 := assetname.CLI(version, "linux", "amd64")
 
-	requiredTargets := []formulaTarget{darwinARM64, darwinAMD64, linuxARM64, linuxAMD64}
-	digests := make(map[formulaTarget]string, len(requiredTargets))
-	for _, target := range requiredTargets {
-		name := archiveName(version, target)
+	for _, name := range []string{darwinARM64, darwinAMD64, linuxARM64, linuxAMD64} {
 		digest, ok := sums[name]
 		if !ok || !sha256HexPattern.MatchString(digest) {
 			return "", fmt.Errorf("missing valid SHA-256 for %s", name)
 		}
-		digests[target] = digest
 	}
 
 	baseURL := fmt.Sprintf("https://github.com/%s/releases/download/%s", repo, version)
@@ -135,21 +124,21 @@ func renderHomebrewFormula(version, repo string, sums map[string]string) (string
 
 	fmt.Fprintf(&out, "  on_macos do\n")
 	fmt.Fprintf(&out, "    if Hardware::CPU.arm?\n")
-	fmt.Fprintf(&out, "      url \"%s/%s\"\n", baseURL, archiveName(version, darwinARM64))
-	fmt.Fprintf(&out, "      sha256 \"%s\"\n", digests[darwinARM64])
+	fmt.Fprintf(&out, "      url \"%s/%s\"\n", baseURL, darwinARM64)
+	fmt.Fprintf(&out, "      sha256 \"%s\"\n", sums[darwinARM64])
 	fmt.Fprintf(&out, "    else\n")
-	fmt.Fprintf(&out, "      url \"%s/%s\"\n", baseURL, archiveName(version, darwinAMD64))
-	fmt.Fprintf(&out, "      sha256 \"%s\"\n", digests[darwinAMD64])
+	fmt.Fprintf(&out, "      url \"%s/%s\"\n", baseURL, darwinAMD64)
+	fmt.Fprintf(&out, "      sha256 \"%s\"\n", sums[darwinAMD64])
 	fmt.Fprintf(&out, "    end\n")
 	fmt.Fprintf(&out, "  end\n\n")
 
 	fmt.Fprintf(&out, "  on_linux do\n")
 	fmt.Fprintf(&out, "    if Hardware::CPU.arm? && Hardware::CPU.is_64_bit?\n")
-	fmt.Fprintf(&out, "      url \"%s/%s\"\n", baseURL, archiveName(version, linuxARM64))
-	fmt.Fprintf(&out, "      sha256 \"%s\"\n", digests[linuxARM64])
+	fmt.Fprintf(&out, "      url \"%s/%s\"\n", baseURL, linuxARM64)
+	fmt.Fprintf(&out, "      sha256 \"%s\"\n", sums[linuxARM64])
 	fmt.Fprintf(&out, "    elsif Hardware::CPU.intel? && Hardware::CPU.is_64_bit?\n")
-	fmt.Fprintf(&out, "      url \"%s/%s\"\n", baseURL, archiveName(version, linuxAMD64))
-	fmt.Fprintf(&out, "      sha256 \"%s\"\n", digests[linuxAMD64])
+	fmt.Fprintf(&out, "      url \"%s/%s\"\n", baseURL, linuxAMD64)
+	fmt.Fprintf(&out, "      sha256 \"%s\"\n", sums[linuxAMD64])
 	fmt.Fprintf(&out, "    end\n")
 	fmt.Fprintf(&out, "  end\n\n")
 

@@ -362,7 +362,7 @@ EOF
   assets_tmp="$(mktemp -d)"
   trap 'rm -rf -- "$assets_tmp"' EXIT
   status=0
-  err="$(WINDSHARE_LINUX_DESKTOP_DOCKER_HOST_NETWORK=bridge bash "$script_dir/smoke-installer.sh" --assets-dir "$assets_tmp" --arch amd64 --channel development --profile debug 2>&1 >/dev/null)" || status=$?
+  err="$(WINDSHARE_LINUX_DESKTOP_DOCKER_HOST_NETWORK=bridge bash "$script_dir/smoke-installer.sh" --assets-dir "$assets_tmp" --arch x64 --channel development --profile debug 2>&1 >/dev/null)" || status=$?
   assert_eq "smoke-installer invalid host network exit" "$status" "2"
   assert_contains "smoke-installer invalid host network message" "$err" "Invalid WINDSHARE_LINUX_DESKTOP_DOCKER_HOST_NETWORK: bridge"
 )

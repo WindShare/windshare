@@ -12,16 +12,16 @@ test('frontend serves assets, refuses absent directory and redirects only versio
   const env = { ASSETS: { fetch: async () => new Response('page', { headers: { 'Content-Type': 'text/html' } }) } };
   assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/share'), env)).status, 200);
   assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/.well-known/windshare-network'), env)).status, 503);
-  const download = await worker.fetch(new Request('https://ws.ourworld.top/downloads/v0.1.3/windshare-v0.1.3-windows-amd64.zip'), env);
+  const download = await worker.fetch(new Request('https://ws.ourworld.top/downloads/v0.1.3/windshare-cli-v0.1.3-windows-x64.zip'), env);
   assert.equal(download.status, 302);
-  assert.equal(download.headers.get('Location'), 'https://github.com/WindShare/windshare/releases/download/v0.1.3/windshare-v0.1.3-windows-amd64.zip');
+  assert.equal(download.headers.get('Location'), 'https://github.com/WindShare/windshare/releases/download/v0.1.3/windshare-cli-v0.1.3-windows-x64.zip');
   const checksums = await worker.fetch(new Request('https://ws.ourworld.top/downloads/v0.1.3/SHA256SUMS'), env);
   assert.equal(checksums.status, 302);
   assert.equal(checksums.headers.get('Location'), 'https://github.com/WindShare/windshare/releases/download/v0.1.3/SHA256SUMS');
   assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/downloads/'), env)).status, 404);
-  assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/downloads/latest/windshare-v0.1.3-windows-amd64.zip'), env)).status, 404);
+  assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/downloads/latest/windshare-cli-v0.1.3-windows-x64.zip'), env)).status, 404);
   assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/downloads/v0.1.3/https:%2F%2Fevil'), env)).status, 404);
-  assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/downloads/v0.1.3/windshare-v0.1.3-windows-amd64.zip', { method: 'POST' }), env)).status, 405);
+  assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/downloads/v0.1.3/windshare-cli-v0.1.3-windows-x64.zip', { method: 'POST' }), env)).status, 405);
   // Missing /get-wind.sh, /downloads/latest, or /downloads/manifest.json must not fall back to SPA HTML.
   assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/get-wind.sh'), env)).status, 404);
   assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/downloads/latest'), env)).status, 404);
@@ -48,7 +48,7 @@ test('frontend serves assets, refuses absent directory and redirects only versio
         }
         if (pathname === '/downloads/latest') return new Response('v0.1.8\n', { headers: { 'Content-Type': 'application/octet-stream' } });
         if (pathname === '/downloads/manifest.json') {
-          return new Response('{"version":"v0.1.8","files":["windshare-v0.1.8-windows-amd64.zip"]}\n', {
+          return new Response('{"version":"v0.1.8","files":["windshare-cli-v0.1.8-windows-x64.zip"]}\n', {
             headers: { 'Content-Type': 'application/json' },
           });
         }
@@ -101,7 +101,7 @@ test('frontend serves assets, refuses absent directory and redirects only versio
   assert.equal(manifestRes.headers.get('Content-Type'), 'application/json; charset=utf-8');
   assert.equal(manifestRes.headers.get('Cache-Control'), 'public, max-age=60');
   assert.equal(manifestRes.headers.get('X-Content-Type-Options'), 'nosniff');
-  assert.deepEqual(await manifestRes.json(), { version: 'v0.1.8', files: ['windshare-v0.1.8-windows-amd64.zip'] });
+  assert.deepEqual(await manifestRes.json(), { version: 'v0.1.8', files: ['windshare-cli-v0.1.8-windows-x64.zip'] });
 
   const headManifest = await worker.fetch(new Request('https://ws.ourworld.top/downloads/manifest.json', { method: 'HEAD' }), hostedEnv);
   assert.equal(headManifest.status, 200);

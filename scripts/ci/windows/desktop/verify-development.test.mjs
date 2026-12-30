@@ -6,9 +6,9 @@ import test from 'node:test';
 import { createArtifactRecorder, verifyArtifactChecksum } from '../../../../desktop/install/checksums.mjs';
 import { verifyDevelopmentInstallers } from './verify-development.mjs';
 
-const manifest = 'SHA256SUMS-desktop-windows-amd64';
-const classic = 'windshare-desktop-windows-amd64-debug.exe';
-const sparse = 'windshare-desktop-windows-amd64-debug-sparse-msix.exe';
+const manifest = 'SHA256SUMS-desktop-windows-x64';
+const classic = 'windshare-desktop-windows-x64-debug.exe';
+const sparse = 'windshare-desktop-windows-x64-debug-sparse-msix.exe';
 
 async function fixture(t) {
   const directory = await mkdtemp(join(tmpdir(), 'windshare-ci-artifacts-'));

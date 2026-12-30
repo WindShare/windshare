@@ -23,7 +23,7 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 	script := filepath.ToSlash(filepath.Join(repository, "scripts", "install", "get-wind.sh"))
 
 	const version = "v0.2.1"
-	const archiveFilename = "windshare-v0.2.1-darwin-arm64.tar.gz"
+	const archiveFilename = "windshare-cli-v0.2.1-darwin-arm64.tar.gz"
 
 	payloadDir := t.TempDir()
 	wantBinary := "#!/usr/bin/env sh\necho WIND_INSTALLED_OK\n"
@@ -303,7 +303,7 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 	})
 
 	t.Run("targets bash_profile on macOS, bashrc on Linux, and conf.d on fish", func(t *testing.T) {
-		linuxArchiveName := "windshare-" + version + "-linux-amd64.tar.gz"
+		linuxArchiveName := "windshare-cli-" + version + "-linux-x64.tar.gz"
 		linuxArchivePath := filepath.Join(t.TempDir(), linuxArchiveName)
 		if err := archiveTarGz(linuxArchivePath, payloadDir, "windshare-"+version+"/", map[string]struct{}{"wind": {}}); err != nil {
 			t.Fatal(err)
@@ -348,7 +348,7 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 		assertInstallerFile(t, filepath.Join(linuxHome, ".bashrc"), "export PATH=\"$HOME/.local/bin:$PATH\"\n")
 
 		fishHome := t.TempDir()
-		fishEnv := baseEnv(fishHome, "WINDSHARE_OS=linux", "WINDSHARE_ARCH=amd64", "SHELL=/usr/bin/fish")
+		fishEnv := baseEnv(fishHome, "WINDSHARE_OS=linux", "WINDSHARE_ARCH=x64", "SHELL=/usr/bin/fish")
 		out, err = runScript(script, fishEnv, "--base-url", multiServer.URL+"/download", "--version", version)
 		if err != nil {
 			t.Fatalf("fish install failed: %v\n%s", err, out)
@@ -621,7 +621,7 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 
 	t.Run("fails closed when checksum entry is missing", func(t *testing.T) {
 		dest := t.TempDir()
-		currentSums = strings.Repeat("a", 64) + "  windshare-v0.2.1-linux-amd64.tar.gz\n"
+		currentSums = strings.Repeat("a", 64) + "  windshare-cli-v0.2.1-linux-x64.tar.gz\n"
 		defer func() { currentSums = validSums }()
 
 		out, err := runInstaller(t, dest, nil, "--version", version)

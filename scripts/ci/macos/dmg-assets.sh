@@ -19,7 +19,7 @@ stage_macos_dmgs() {
   local assets=$1 publish=$2 version=$3 distribution=$4
   local arch dir manifest expected image checksum
   local -a paths=()
-  for arch in amd64 arm64; do
+  for arch in x64 arm64; do
     dir="$assets/release-desktop-macos-$arch"
     manifest="SHA256SUMS-desktop-macos-$arch"
     expected="$(expected_macos_dmg "$version" "$arch" "$distribution")" || return 1

@@ -38,7 +38,7 @@ try {
         }
 
         $suffix = if ($mode -eq 'sparse-msix') { '-sparse-msix' } else { '' }
-        $installer = Join-Path $signedOut "windshare-desktop-windows-amd64-debug$suffix.exe"
+        $installer = Join-Path $signedOut "windshare-desktop-windows-x64-debug$suffix.exe"
         $signature = Get-AuthenticodeSignature -LiteralPath $installer
         if (-not $signature.SignerCertificate -or $signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint -or
             $signature.Status -eq 'HashMismatch') {

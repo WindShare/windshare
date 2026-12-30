@@ -89,12 +89,12 @@ class InstallDownloadsTests(unittest.TestCase):
                     incoming,
                     version,
                     {
-                        f"windshare-{version}-windows-amd64.zip": payload,
-                        f"windshare-{version}-darwin-arm64.tar.gz": payload + b"-mac",
+                        f"windshare-cli-{version}-windows-x64.zip": payload,
+                        f"windshare-cli-{version}-darwin-arm64.tar.gz": payload + b"-mac",
                     },
                     extra_checksum_entries={
                         f"windshare-{version}-source.zip": b"source-not-mirrored",
-                        f"wsrelay-{version}-linux-amd64.tar.gz": b"relay-not-mirrored",
+                        f"wsrelay-{version}-linux-x64.tar.gz": b"relay-not-mirrored",
                     },
                 )
                 result = run_engine("install", downloads, stage, 3, version, str(incoming), sums_sha)
@@ -111,8 +111,8 @@ class InstallDownloadsTests(unittest.TestCase):
                 {
                     "version": "v0.1.6",
                     "files": [
-                        "windshare-v0.1.6-darwin-arm64.tar.gz",
-                        "windshare-v0.1.6-windows-amd64.zip",
+                        "windshare-cli-v0.1.6-darwin-arm64.tar.gz",
+                        "windshare-cli-v0.1.6-windows-x64.zip",
                     ],
                 },
             )
@@ -149,14 +149,14 @@ class InstallDownloadsTests(unittest.TestCase):
             good_in = root / "in-good"
             good_stage = root / "stage-good"
             good_stage.mkdir()
-            good_sha = build_stage_bundle(good_in, "v0.1.8", {"windshare-v0.1.8-linux-amd64.tar.gz": b"good"})
+            good_sha = build_stage_bundle(good_in, "v0.1.8", {"windshare-cli-v0.1.8-linux-x64.tar.gz": b"good"})
             self.assertEqual(run_engine("install", downloads, good_stage, 3, "v0.1.8", str(good_in), good_sha).returncode, 0)
 
             bad_in = root / "in-bad"
             bad_stage = root / "stage-bad"
             bad_stage.mkdir()
-            bad_sha = build_stage_bundle(bad_in, "v0.1.9", {"windshare-v0.1.9-linux-amd64.tar.gz": b"expected"})
-            (bad_in / "windshare-v0.1.9-linux-amd64.tar.gz").write_bytes(b"corrupted")
+            bad_sha = build_stage_bundle(bad_in, "v0.1.9", {"windshare-cli-v0.1.9-linux-x64.tar.gz": b"expected"})
+            (bad_in / "windshare-cli-v0.1.9-linux-x64.tar.gz").write_bytes(b"corrupted")
             res = run_engine("install", downloads, bad_stage, 3, "v0.1.9", str(bad_in), bad_sha)
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("Asset checksum mismatch", res.stderr)
@@ -171,7 +171,7 @@ class InstallDownloadsTests(unittest.TestCase):
             self.assertIn("SHA256SUMS checksum mismatch", res2.stderr)
 
             # Corrupting a retained version prevents rollback activation.
-            (downloads / "v0.1.8/windshare-v0.1.8-linux-amd64.tar.gz").write_bytes(b"tampered")
+            (downloads / "v0.1.8/windshare-cli-v0.1.8-linux-x64.tar.gz").write_bytes(b"tampered")
             rb_stage = root / "stage-rb-fail"
             rb_stage.mkdir()
             rb_fail = run_engine("activate", downloads, rb_stage, 3, "v0.1.8")
@@ -186,7 +186,7 @@ class InstallDownloadsTests(unittest.TestCase):
 
             # Symlinked staging directory is rejected via O_DIRECTORY | O_NOFOLLOW.
             real_stage_in = root / "real-in"
-            sums_sha = build_stage_bundle(real_stage_in, "v0.1.9", {"windshare-v0.1.9-linux-amd64.tar.gz": b"ok"})
+            sums_sha = build_stage_bundle(real_stage_in, "v0.1.9", {"windshare-cli-v0.1.9-linux-x64.tar.gz": b"ok"})
             sym_stage_in = root / "sym-in"
             os.symlink(real_stage_in, sym_stage_in)
             stage_dir = root / "stage-sym-dir"
@@ -209,7 +209,7 @@ class InstallDownloadsTests(unittest.TestCase):
             secret_file.write_bytes(b"root-secret-material")
             sym_asset_in = root / "sym-asset-in"
             sym_asset_in.mkdir()
-            asset_name = "windshare-v0.1.9-linux-amd64.tar.gz"
+            asset_name = "windshare-cli-v0.1.9-linux-x64.tar.gz"
             os.symlink(secret_file, sym_asset_in / asset_name)
             sums_bytes = f"{sha256_bytes(b'root-secret-material')}  {asset_name}\n".encode("utf-8")
             (sym_asset_in / "SHA256SUMS").write_bytes(sums_bytes)
@@ -267,7 +267,7 @@ class InstallDownloadsTests(unittest.TestCase):
             # Production MAX_ASSET_BYTES rejects an oversized sparse asset immediately without writing it out.
             big_asset_in = root / "big-asset-in"
             big_asset_in.mkdir()
-            asset_name = "windshare-v0.1.9-linux-amd64.tar.gz"
+            asset_name = "windshare-cli-v0.1.9-linux-x64.tar.gz"
             with (big_asset_in / asset_name).open("wb") as handle:
                 handle.truncate(512 * 1024 * 1024 + 1)
             sums_bytes = f"{'a' * 64}  {asset_name}\n".encode("utf-8")
@@ -289,8 +289,8 @@ class InstallDownloadsTests(unittest.TestCase):
                 total_in,
                 "v0.1.9",
                 {
-                    "windshare-v0.1.9-linux-amd64.tar.gz": b"0123456789abcdef",
-                    "windshare-v0.1.9-darwin-arm64.tar.gz": b"fedcba9876543210",
+                    "windshare-cli-v0.1.9-linux-x64.tar.gz": b"0123456789abcdef",
+                    "windshare-cli-v0.1.9-darwin-arm64.tar.gz": b"fedcba9876543210",
                 },
             )
             stage_total = root / "stage-total"
@@ -310,8 +310,8 @@ class InstallDownloadsTests(unittest.TestCase):
                 many_in,
                 "v0.1.9",
                 {
-                    "windshare-v0.1.9-linux-amd64.tar.gz": b"a",
-                    "windshare-v0.1.9-darwin-arm64.tar.gz": b"b",
+                    "windshare-cli-v0.1.9-linux-x64.tar.gz": b"a",
+                    "windshare-cli-v0.1.9-darwin-arm64.tar.gz": b"b",
                 },
             )
             stage_many = root / "stage-many"
@@ -369,13 +369,13 @@ class InstallDownloadsTests(unittest.TestCase):
             sums_18 = build_stage_bundle(
                 incoming_18,
                 "v0.1.8",
-                {"windshare-v0.1.8-linux-amd64.tar.gz": b"bin-018"},
+                {"windshare-cli-v0.1.8-linux-x64.tar.gz": b"bin-018"},
             )
             incoming_19 = work / "in-v0.1.9"
             sums_19 = build_stage_bundle(
                 incoming_19,
                 "v0.1.9",
-                {"windshare-v0.1.9-linux-amd64.tar.gz": b"bin-019"},
+                {"windshare-cli-v0.1.9-linux-x64.tar.gz": b"bin-019"},
             )
 
             res1 = subprocess.run(
@@ -397,7 +397,7 @@ class InstallDownloadsTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE((root / "downloads/latest").stat().st_mode), 0o644)
             self.assertEqual(stat.S_IMODE((root / "downloads/manifest.json").stat().st_mode), 0o644)
             self.assertEqual(
-                stat.S_IMODE((root / "downloads/v0.1.8/windshare-v0.1.8-linux-amd64.tar.gz").stat().st_mode),
+                stat.S_IMODE((root / "downloads/v0.1.8/windshare-cli-v0.1.8-linux-x64.tar.gz").stat().st_mode),
                 0o644,
             )
 
@@ -505,7 +505,7 @@ class InstallDownloadsTests(unittest.TestCase):
             sums_sha = build_stage_bundle(
                 rel_stage,
                 "v0.1.8",
-                {"windshare-v0.1.8-linux-amd64.tar.gz": b"bin-isolated"},
+                {"windshare-cli-v0.1.8-linux-x64.tar.gz": b"bin-isolated"},
             )
 
             res_install = subprocess.run(
@@ -794,8 +794,8 @@ class InstallDownloadsTests(unittest.TestCase):
                 incoming,
                 "v0.2.0",
                 {
-                    "windshare-v0.2.0-linux-amd64.tar.gz": b"linux-bin",
-                    "windshare-desktop-v0.2.0-windows-amd64.msi": b"win-msi",
+                    "windshare-cli-v0.2.0-linux-x64.tar.gz": b"linux-bin",
+                    "windshare-desktop-v0.2.0-windows-x64.msi": b"win-msi",
                 },
             )
 
@@ -852,8 +852,8 @@ class InstallDownloadsTests(unittest.TestCase):
                 [
                     ("dir:Staging directory", "uid:1001"),
                     ("file:SHA256SUMS", "uid:1001"),
-                    ("file:windshare-desktop-v0.2.0-windows-amd64.msi", "uid:1001"),
-                    ("file:windshare-v0.2.0-linux-amd64.tar.gz", "uid:1001"),
+                    ("file:windshare-cli-v0.2.0-linux-x64.tar.gz", "uid:1001"),
+                    ("file:windshare-desktop-v0.2.0-windows-x64.msi", "uid:1001"),
                     ("publish", "root"),
                 ],
             )

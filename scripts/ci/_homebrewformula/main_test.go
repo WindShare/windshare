@@ -9,12 +9,12 @@ import (
 
 func TestRenderHomebrewFormula(t *testing.T) {
 	sumsText := strings.Join([]string{
-		strings.Repeat("a", 64) + "  windshare-v0.2.0-darwin-amd64.tar.gz",
-		strings.Repeat("b", 64) + "  windshare-v0.2.0-darwin-arm64.tar.gz",
-		strings.Repeat("c", 64) + "  windshare-v0.2.0-linux-amd64.tar.gz",
-		strings.Repeat("d", 64) + "  windshare-v0.2.0-linux-arm64.tar.gz",
-		strings.Repeat("e", 64) + "  windshare-v0.2.0-windows-amd64.zip",
-		strings.Repeat("f", 64) + "  wsrelay-v0.2.0-linux-amd64.tar.gz",
+		strings.Repeat("a", 64) + "  windshare-cli-v0.2.0-darwin-x64.tar.gz",
+		strings.Repeat("b", 64) + "  windshare-cli-v0.2.0-darwin-arm64.tar.gz",
+		strings.Repeat("c", 64) + "  windshare-cli-v0.2.0-linux-x64.tar.gz",
+		strings.Repeat("d", 64) + "  windshare-cli-v0.2.0-linux-arm64.tar.gz",
+		strings.Repeat("e", 64) + "  windshare-cli-v0.2.0-windows-x64.zip",
+		strings.Repeat("f", 64) + "  wsrelay-v0.2.0-linux-x64.tar.gz",
 		strings.Repeat("9", 64) + "  wsrelay-v0.2.0-linux-arm64.tar.gz",
 	}, "\n") + "\n"
 
@@ -36,13 +36,13 @@ func TestRenderHomebrewFormula(t *testing.T) {
 		`class Wind < Formula`,
 		`version "0.2.0"`,
 		`license "AGPL-3.0-or-later"`,
-		`url "https://github.com/WindShare/windshare/releases/download/v0.2.0/windshare-v0.2.0-darwin-arm64.tar.gz"`,
+		`url "https://github.com/WindShare/windshare/releases/download/v0.2.0/windshare-cli-v0.2.0-darwin-arm64.tar.gz"`,
 		`sha256 "` + strings.Repeat("b", 64) + `"`,
-		`url "https://github.com/WindShare/windshare/releases/download/v0.2.0/windshare-v0.2.0-darwin-amd64.tar.gz"`,
+		`url "https://github.com/WindShare/windshare/releases/download/v0.2.0/windshare-cli-v0.2.0-darwin-x64.tar.gz"`,
 		`sha256 "` + strings.Repeat("a", 64) + `"`,
-		`url "https://github.com/WindShare/windshare/releases/download/v0.2.0/windshare-v0.2.0-linux-arm64.tar.gz"`,
+		`url "https://github.com/WindShare/windshare/releases/download/v0.2.0/windshare-cli-v0.2.0-linux-arm64.tar.gz"`,
 		`sha256 "` + strings.Repeat("d", 64) + `"`,
-		`url "https://github.com/WindShare/windshare/releases/download/v0.2.0/windshare-v0.2.0-linux-amd64.tar.gz"`,
+		`url "https://github.com/WindShare/windshare/releases/download/v0.2.0/windshare-cli-v0.2.0-linux-x64.tar.gz"`,
 		`sha256 "` + strings.Repeat("c", 64) + `"`,
 		`bin.install "wind"`,
 		`assert_match "wind v#{version} (", shell_output("#{bin}/wind --version")`,
@@ -56,10 +56,10 @@ func TestRenderHomebrewFormula(t *testing.T) {
 
 func TestRenderHomebrewFormulaRejectsInvalidInputs(t *testing.T) {
 	validSums := map[string]string{
-		"windshare-v0.2.0-darwin-arm64.tar.gz": strings.Repeat("b", 64),
-		"windshare-v0.2.0-darwin-amd64.tar.gz": strings.Repeat("a", 64),
-		"windshare-v0.2.0-linux-arm64.tar.gz":  strings.Repeat("d", 64),
-		"windshare-v0.2.0-linux-amd64.tar.gz":  strings.Repeat("c", 64),
+		"windshare-cli-v0.2.0-darwin-arm64.tar.gz": strings.Repeat("b", 64),
+		"windshare-cli-v0.2.0-darwin-x64.tar.gz":   strings.Repeat("a", 64),
+		"windshare-cli-v0.2.0-linux-arm64.tar.gz":  strings.Repeat("d", 64),
+		"windshare-cli-v0.2.0-linux-x64.tar.gz":    strings.Repeat("c", 64),
 	}
 
 	for _, badVersion := range []string{"0.2.0", "v01.2.0", "v0.02.0", "v0.2.00", "v0.2"} {
@@ -72,13 +72,13 @@ func TestRenderHomebrewFormulaRejectsInvalidInputs(t *testing.T) {
 	}
 
 	incomplete := map[string]string{
-		"windshare-v0.2.0-darwin-arm64.tar.gz": strings.Repeat("b", 64),
+		"windshare-cli-v0.2.0-darwin-arm64.tar.gz": strings.Repeat("b", 64),
 	}
 	if _, err := renderHomebrewFormula("v0.2.0", "WindShare/windshare", incomplete); err == nil {
 		t.Fatal("accepted missing platform checksum")
 	}
 
-	if _, err := parseSHA256Sums([]byte("not-hex  windshare-v0.2.0-darwin-arm64.tar.gz\n")); err == nil {
+	if _, err := parseSHA256Sums([]byte("not-hex  windshare-cli-v0.2.0-darwin-arm64.tar.gz\n")); err == nil {
 		t.Fatal("accepted invalid hex digest")
 	}
 	dup := strings.Repeat("a", 64) + "  same.tar.gz\n" + strings.Repeat("b", 64) + "  same.tar.gz\n"

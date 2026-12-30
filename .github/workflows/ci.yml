@@ -338,14 +338,14 @@ jobs:
       - name: Package Linux development .deb and .tar.gz
         env:
           # Keep WINDSHARE_INSTALL_CHANNEL unset (matching make desktop-check) so Cargo reuses compiled artifacts.
-          WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: SHA256SUMS-desktop-linux-amd64
+          WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: SHA256SUMS-desktop-linux-x64
           CARGO_BUILD_JOBS: default
         run: bash scripts/ci/linux/desktop/run-in-container.sh node desktop/package.mjs debug rustup run stable cargo
       - name: Smoke-test packaged Linux desktop .deb and .tar.gz
         run: >-
           bash scripts/ci/linux/desktop/smoke-installer.sh
           --assets-dir dist/desktop
-          --arch amd64
+          --arch x64
           --channel development
           --profile debug
           --deb-images ubuntu:22.04
@@ -355,7 +355,7 @@ jobs:
           path: |
             dist/desktop/*.deb
             dist/desktop/*.tar.gz
-            dist/desktop/SHA256SUMS-desktop-linux-amd64
+            dist/desktop/SHA256SUMS-desktop-linux-x64
 
   desktop-windows:
     name: Rust desktop (windows-latest)
@@ -402,7 +402,7 @@ jobs:
         shell: pwsh
         env:
           WINDSHARE_WINDOWS_REGISTRATION_MODE: classic
-          WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: SHA256SUMS-desktop-windows-amd64
+          WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: SHA256SUMS-desktop-windows-x64
         run: |
           $env:CARGO_BUILD_JOBS = [Environment]::ProcessorCount
           "CARGO_BUILD_JOBS=$env:CARGO_BUILD_JOBS" >> $env:GITHUB_ENV
@@ -423,16 +423,16 @@ jobs:
         shell: pwsh
         run: |
           ./scripts/ci/windows/desktop/smoke-channels.ps1 `
-            -DevelopmentInstaller dist/desktop/windshare-desktop-windows-amd64-debug.exe `
-            -ReleaseInstaller "$env:RUNNER_TEMP\desktop-release-channel\windshare-desktop-release-windows-amd64-debug-classic.exe"
+            -DevelopmentInstaller dist/desktop/windshare-desktop-windows-x64-debug.exe `
+            -ReleaseInstaller "$env:RUNNER_TEMP\desktop-release-channel\windshare-desktop-release-windows-x64-debug-classic.exe"
       - uses: actions/upload-artifact@v7
         with:
           name: windshare-desktop-windows
           if-no-files-found: error
           path: |
-            dist/desktop/windshare-desktop-windows-amd64-debug.exe
-            dist/desktop/windshare-desktop-windows-amd64-debug-sparse-msix.exe
-            dist/desktop/SHA256SUMS-desktop-windows-amd64
+            dist/desktop/windshare-desktop-windows-x64-debug.exe
+            dist/desktop/windshare-desktop-windows-x64-debug-sparse-msix.exe
+            dist/desktop/SHA256SUMS-desktop-windows-x64
 
   desktop-windows-sparse:
     name: Windows Sparse installation and removal
@@ -456,7 +456,7 @@ jobs:
           if (-not (Test-Path -LiteralPath $key)) { New-Item -Path $key | Out-Null }
           New-ItemProperty -Path $key -Name AllowDevelopmentWithoutDevLicense -PropertyType DWord -Value 1 -Force | Out-Null
           ./scripts/ci/windows/smoke-desktop-installer.ps1 `
-            -AssetsDir dist/desktop -Channel development -RegistrationMode sparse-msix -Profile debug -Arch amd64
+            -AssetsDir dist/desktop -Channel development -RegistrationMode sparse-msix -Profile debug -Arch x64
 
   desktop-macos:
     name: Rust desktop (macos-26)

@@ -117,8 +117,8 @@ detect_arch() {
   fi
   case "$raw_arch" in
     arm64|aarch64) printf 'arm64\n' ;;
-    x86_64|amd64) printf 'amd64\n' ;;
-    *) fail "unsupported CPU architecture: $raw_arch (supported: arm64, amd64)" ;;
+    x86_64|amd64|x64) printf 'x64\n' ;;
+    *) fail "unsupported CPU architecture: $raw_arch (supported: arm64, x64)" ;;
   esac
 }
 
@@ -257,7 +257,7 @@ if [ -z "$DOWNLOAD_BASE" ]; then
 fi
 DOWNLOAD_BASE="${DOWNLOAD_BASE%/}"
 
-ARCHIVE="windshare-${VERSION}-${OS}-${ARCH}.tar.gz"
+ARCHIVE="windshare-cli-${VERSION}-${OS}-${ARCH}.tar.gz"
 ARCHIVE_URL="${DOWNLOAD_BASE}/${VERSION}/${ARCHIVE}"
 CHECKSUMS_URL="${DOWNLOAD_BASE}/${VERSION}/SHA256SUMS"
 
