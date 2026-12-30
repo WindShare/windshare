@@ -341,7 +341,7 @@ func startPlannedAdmissionSender(
 		cfg.Attempts = admissions.Control(url)
 		cfg.Jitter = func(delay time.Duration) time.Duration { return delay }
 		return NewSenderLifecycle(cfg)
-	}, nil)
+	}, &SenderStartup{Admissions: admissions})
 	if err != nil {
 		t.Fatal(err)
 	}

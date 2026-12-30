@@ -4,6 +4,7 @@ import (
 	"context"
 	"iter"
 	"slices"
+	"time"
 
 	"github.com/windshare/windshare/connectivity/relayplan"
 )
@@ -144,12 +145,12 @@ func (f *startupFallback) hasPendingWork() bool {
 func (s *Sender) advanceWaveLocked(url string, allowZoneSubstitute bool) (func(), bool) {
 	f := s.startup
 	if allowZoneSubstitute {
-		if replacement := f.substitute(url); replacement != "" {
+		if replacement := s.zoneSubstituteLocked(f, url); replacement != "" {
 			s.replaceActiveLocked(f, url, replacement)
 			return f.notification(FallbackReasonZoneSubstitute, []string{url}, []string{replacement}), true
 		}
 	}
-	added := f.takeNextWave(url, s.routes)
+	added, retired := s.takeNextWaveLocked(f, url)
 	if len(added) == 0 {
 		return nil, false
 	}
@@ -158,11 +159,11 @@ func (s *Sender) advanceWaveLocked(url string, allowZoneSubstitute bool) (func()
 	var notifications []func()
 	for len(added) > 0 {
 		active := f.active
-		s.startWaveLocked(f, added)
+		s.startWaveLocked(f, added, retired)
 		if notify := f.notification(FallbackReasonWaveFallback, active, added); notify != nil {
 			notifications = append(notifications, notify)
 		}
-		added = f.takeNextWave("", s.routes)
+		added, retired = s.takeNextWaveLocked(f, "")
 	}
 	if len(notifications) == 0 {
 		return nil, true
@@ -174,21 +175,26 @@ func (s *Sender) advanceWaveLocked(url string, allowZoneSubstitute bool) (func()
 	}, true
 }
 
-func (f *startupFallback) takeNextWave(failed string, registrations map[string]routeRegistration) []string {
-	if len(f.standbyWaves) == 0 {
-		return nil
+func (s *Sender) takeNextWaveLocked(f *startupFallback, failed string) (added, retired []string) {
+	for i, wave := range f.standbyWaves {
+		slots := f.fallbackSlots(failed, wave[0], s.routes)
+		if slots == 0 {
+			break
+		}
+		added, retired = s.selectWaveLocked(f, wave[:min(slots, len(wave))])
+		if len(added) == 0 {
+			// Another tier may recover sooner. Keep unstarted routes eligible
+			// if a later refusal extends one of the selected deadlines.
+			continue
+		}
+		if len(added) == len(wave) {
+			f.standbyWaves = slices.Delete(f.standbyWaves, i, i+1)
+		} else {
+			f.standbyWaves[i] = slices.DeleteFunc(wave, func(url string) bool { return slices.Contains(added, url) })
+		}
+		return added, retired
 	}
-	wave := f.standbyWaves[0]
-	slots := f.fallbackSlots(failed, wave[0], registrations)
-	if slots == 0 {
-		return nil
-	}
-	if slots < len(wave) {
-		f.standbyWaves[0] = wave[slots:]
-		return wave[:slots:slots]
-	}
-	f.standbyWaves = f.standbyWaves[1:]
-	return wave
+	return nil, nil
 }
 
 // When all active routes yield, the next wave may replace them. While a
@@ -232,23 +238,70 @@ func canRaceFallback(failed, pending, next relayplan.Candidate) bool {
 	}
 }
 
-func (s *Sender) startWaveLocked(f *startupFallback, added []string) {
-	// Free terminal routes first, then the lowest-ranked failed routes when the
-	// link is full. Only the surviving candidates may reconnect after publication.
-	drop := len(f.active) + len(added) - f.limit
-	retire := func(url string) {
+// Yielding lets a standby compete, but does not make its retry earlier.
+// Compare both sides before canceling any lifecycle or spending a dial slot.
+func (s *Sender) selectWaveLocked(f *startupFallback, wave []string) (added, retired []string) {
+	drop := len(f.active) + len(wave) - f.limit
+	if drop <= 0 {
+		return slices.Clone(wave), nil
+	}
+	order := slices.Concat(wave, f.active)
+	order = slices.DeleteFunc(order, func(url string) bool {
+		if len(retired) < drop && s.routes[url].terminal {
+			retired = append(retired, url)
+			return true
+		}
+		return false
+	})
+	if len(order) == f.limit {
+		return order[:len(wave)], retired
+	}
+	s.rankServerRetriesLocked(f, order)
+	for i, url := range order {
+		_, active := s.routes[url]
+		switch {
+		case i < f.limit && !active:
+			added = append(added, url)
+		case i >= f.limit && active:
+			retired = append(retired, url)
+		}
+	}
+	return added, retired
+}
+
+// Only server waits have comparable deadlines. Preserve the original slots
+// for fresh attempts, local retries and source waits: a missing deadline on a
+// blocked route must not give it priority over an independent standby.
+func (s *Sender) rankServerRetriesLocked(f *startupFallback, order []string) {
+	var positions []int
+	var waiting []relayplan.Candidate
+	for i, url := range order {
+		c := f.routes[url]
+		c.ServerRetryAt = s.startupDeadline(c)
+		if !c.ServerRetryAt.IsZero() {
+			positions = append(positions, i)
+			waiting = append(waiting, c)
+		}
+	}
+	slices.SortStableFunc(waiting, relayplan.CompareServerRetry)
+	for i, c := range waiting {
+		order[positions[i]] = c.URL
+	}
+}
+
+func (s *Sender) startupDeadline(c relayplan.Candidate) time.Time {
+	if s.admissions == nil {
+		return c.ServerRetryAt
+	}
+	if until := s.admissions.deadline(c); until.After(s.admissions.clock.Now()) {
+		return until
+	}
+	return time.Time{}
+}
+
+func (s *Sender) startWaveLocked(f *startupFallback, added, retired []string) {
+	for _, url := range retired {
 		s.retireRouteLocked(url)
-		drop--
-	}
-	for _, previous := range f.active {
-		if drop > 0 && s.routes[previous].terminal {
-			retire(previous)
-		}
-	}
-	for i := len(f.active) - 1; i >= 0 && drop > 0; i-- {
-		if _, exists := s.routes[f.active[i]]; exists {
-			retire(f.active[i])
-		}
 	}
 	for _, standby := range added {
 		s.startLocked(standby, f.dial)
@@ -268,13 +321,13 @@ func (s *Sender) startWaveLocked(f *startupFallback, added []string) {
 // The replacement is frozen into the link only if it was selected before
 // admission. Official canaries and server-backoff routes stay reserved for
 // standby waves until active routes fail.
-func (f *startupFallback) substitute(failed string) string {
+func (s *Sender) zoneSubstituteLocked(f *startupFallback, failed string) string {
 	c := f.routes[failed]
 	if c.Source != relayplan.Official || c.Canary || c.Zone == "" {
 		return ""
 	}
 	return f.takeStandby(func(other relayplan.Candidate) bool {
-		return other.Source == relayplan.Official && !other.Canary && other.ServerRetryAt.IsZero() && other.Zone == c.Zone
+		return other.Source == relayplan.Official && !other.Canary && other.Zone == c.Zone && s.startupDeadline(other).IsZero()
 	})
 }
 

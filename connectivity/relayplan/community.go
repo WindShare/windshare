@@ -187,7 +187,7 @@ func retryWave(directory, peers []Candidate, limit int) []Candidate {
 	wave := make([]Candidate, 0, width)
 	for range width {
 		// Preserve each source's ranking, including directory diversity on near ties.
-		if len(directory) == 0 || len(peers) > 0 && peers[0].ServerRetryAt.Before(directory[0].ServerRetryAt) {
+		if len(directory) == 0 || len(peers) > 0 && CompareServerRetry(peers[0], directory[0]) < 0 {
 			wave = append(wave, peers[0])
 			peers = peers[1:]
 		} else {

@@ -3,6 +3,8 @@ package relayset
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -11,6 +13,7 @@ import (
 	"github.com/windshare/windshare/connectivity/relayretry"
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/nodedirectory"
+	"github.com/windshare/windshare/transport/relayv2"
 )
 
 func TestConfiguredDeadlineDoesNotConsumeNetworkAdmission(t *testing.T) {
@@ -157,6 +160,141 @@ func TestPlannedSenderRetriesIndependentlyAcrossSources(t *testing.T) {
 				}
 				if got, delay := set.ReadyRelayURL(), time.Since(start); got != tc.wantURL || delay != tc.wantDelay {
 					t.Fatalf("first ready %s at %v, want %s at %v", got, delay, tc.wantURL, tc.wantDelay)
+				}
+			})
+		})
+	}
+}
+
+func TestStartupRetainsEarliestRetryAcrossSources(t *testing.T) {
+	const (
+		soon  = 30 * time.Second
+		later = 5 * time.Minute
+		full  = relayplan.MaximumNetworkCandidates
+	)
+	for _, tc := range []struct {
+		name          string
+		officials     int
+		officialDelay time.Duration
+		peerDelays    []time.Duration
+		wantDelay     time.Duration
+		wantPeers     []int
+	}{
+		{"full directory", full, time.Hour, []time.Duration{soon}, soon, []int{0}},
+		{"earliest peer ranked last", full - 1, time.Hour, []time.Duration{later, soon}, soon, []int{0, 1}},
+		{"earlier officials", full, soon, []time.Duration{later}, soon, nil},
+		{"equal deadlines keep directory priority", full, soon, []time.Duration{soon}, soon, nil},
+		{"deadlines straddle directory", full, later, []time.Duration{time.Hour, soon}, soon, []int{1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				input := relayplan.Input{Now: start}
+				for i := range tc.officials {
+					url := fmt.Sprintf("https://official%d.example", i)
+					ep, err := networkendpoint.NormalizeRelay(url)
+					if err != nil {
+						t.Fatal(err)
+					}
+					input.Directory.Nodes = append(input.Directory.Nodes, nodedirectory.Node{Relay: url, Roles: []string{"relay"}, Status: nodedirectory.Active})
+					input.Observations = append(input.Observations, relayplan.Observation{Identity: ep.IdentityURL, At: start, ServerRetryAt: start.Add(tc.officialDelay)})
+				}
+				for i := range tc.peerDelays {
+					input.Community = append(input.Community, relayplan.Candidate{URL: fmt.Sprintf("https://peer%d.example", i), Source: relayplan.Community, Verified: true})
+				}
+				plan, err := relayplan.Build(input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var deadlines relayretry.Deadlines
+				admissions := NewNetworkAdmissions(plan, nil, func(id string) time.Time { return deadlines.Until(id, time.Now()) })
+				set := startPlannedAdmissionSender(t, t.Context(), plan, admissions, func(_ context.Context, url string) (SenderConnection, error) {
+					for i, peer := range plan.Network {
+						if url == peer.URL && time.Now().Equal(start) {
+							delay := tc.peerDelays[i]
+							deadlines.Extend(peer.Identity, start, start.Add(delay))
+							return SenderConnection{}, &relayv2.RegistrationNotSentError{Cause: &relayv2.WebSocketDialError{StatusCode: http.StatusTooManyRequests, RetryAfter: delay}}
+						}
+					}
+					if time.Since(start) != tc.wantDelay {
+						t.Errorf("unexpected dial of %s at %v", url, time.Since(start))
+					}
+					return blockingTestConnection(), nil
+				}, nil)
+				synctest.Wait()
+				retry := set.Status().StartupRetryAt
+				if err := set.WaitReady(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				got := set.FreezeRegistrations(nil).Candidates
+				if retry.Sub(start) != tc.wantDelay || time.Since(start) != tc.wantDelay || len(got) != full {
+					t.Fatalf("retry=%v ready=%v candidates=%v, want %v with %d candidates", retry.Sub(start), time.Since(start), got, tc.wantDelay, full)
+				}
+				for i, peer := range plan.Network {
+					if slices.Contains(got, peer.URL) != slices.Contains(tc.wantPeers, i) {
+						t.Fatalf("retained %v, want community indices %v", got, tc.wantPeers)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestStartupRechecksStandbyForLastNetworkSlot(t *testing.T) {
+	const (
+		active  = "https://active.example"
+		standby = "https://standby.example"
+		first   = 30 * time.Second
+	)
+	for _, tc := range []struct {
+		name   string
+		source relayplan.Source
+		state  RegistrationState
+	}{
+		{"another refusal extends the peer deadline", relayplan.Community, RegistrationRetryAfter},
+		{"same-zone alternate throttled after planning", relayplan.Official, RegistrationRetryAfter},
+		{"source reservation has no wake time", relayplan.Community, RegistrationWaitingSource},
+		{"transport retry has no server deadline", relayplan.Community, RegistrationRetrying},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				plan := relayplan.Plan{
+					Network: []relayplan.Candidate{{URL: active, Identity: active, Source: tc.source, Zone: "global"}},
+					Standby: []relayplan.Candidate{{URL: standby, Identity: standby, Source: relayplan.Official, Zone: "global"}},
+				}
+				for i := range MaximumEndpoints - 1 {
+					plan.Configured = append(plan.Configured, relayplan.Candidate{URL: fmt.Sprintf("configured%d", i), Source: relayplan.Configured})
+				}
+				var deadlines relayretry.Deadlines
+				a := NewNetworkAdmissions(plan, nil, func(id string) time.Time { return deadlines.Until(id, time.Now()) })
+				route := pendingStartupRegistration()
+				set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
+					if url == active {
+						return route, nil
+					}
+					return pendingStartupRegistration(), nil
+				}, &SenderStartup{Admissions: a})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cleanupSet(t, set)
+				<-route.observed
+				deadlines.Extend(standby, start, start.Add(time.Minute))
+				if tc.state == RegistrationRetryAfter {
+					deadlines.Extend(active, start, start.Add(first))
+					route.publish(RegistrationRetryAfter)
+					if !slices.Contains(set.Registrations().Candidates, active) {
+						t.Fatal("lost the earlier retry")
+					}
+					time.Sleep(first)
+					route.publish(RegistrationPending)
+					deadlines.Extend(active, time.Now(), start.Add(time.Hour))
+				}
+				route.publish(tc.state)
+				got := set.Registrations().Candidates
+				if !slices.Contains(got, standby) || slices.Contains(got, active) || len(got) != MaximumEndpoints {
+					t.Fatalf("standby did not take the last network slot: %v", got)
 				}
 			})
 		})

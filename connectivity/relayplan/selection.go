@@ -87,17 +87,27 @@ func (o selectionOrder) less(a, b Candidate) bool {
 	return o.tieBreak(a, b)
 }
 
+// CompareServerRetry orders automatic candidates at planning and at startup.
+// A zero deadline is immediately dialable. Preserve wave order for those
+// routes and prefer the directory only when two server deadlines tie.
+func CompareServerRetry(a, b Candidate) int {
+	if cmp := a.ServerRetryAt.Compare(b.ServerRetryAt); cmp != 0 || a.ServerRetryAt.IsZero() {
+		return cmp
+	}
+	if a.Source == Official && b.Source == Community {
+		return -1
+	}
+	if a.Source == Community && b.Source == Official {
+		return 1
+	}
+	return 0
+}
+
 // A diversity reservation may break a tie within one retry priority. It must
 // never displace a dialable fallback in favor of a server that asked us to wait.
 func (o selectionOrder) retryPriority(a, b Candidate) int {
-	left, right := !a.ServerRetryAt.IsZero(), !b.ServerRetryAt.IsZero()
-	switch {
-	case left && !right:
-		return 1
-	case !left && right:
-		return -1
-	case left && !a.ServerRetryAt.Equal(b.ServerRetryAt):
-		return a.ServerRetryAt.Compare(b.ServerRetryAt)
+	if cmp := CompareServerRetry(a, b); cmp != 0 {
+		return cmp
 	}
 	l := o.facts[a.Identity].CooldownReason == CooldownNodeRejected
 	r := o.facts[b.Identity].CooldownReason == CooldownNodeRejected
