@@ -33,16 +33,29 @@ type Candidate struct {
 }
 
 func (candidate Candidate) Validate() error {
-	if candidate.Role != "" && (candidate.AccessKey == "" || (candidate.Role != Owner && candidate.Role != Account && candidate.Role != Service)) {
+	if !candidate.validRole() {
 		return relayset.ErrCandidate
 	}
 	return (relayset.Candidate{PublicURL: candidate.PublicURL, Authorization: relayset.StaticKey(candidate.AccessKey)}).Validate()
 }
 
+// The configuration parser has already normalized both possible endpoints.
+// A credential must remain valid independently of which mount is confirmed.
+func (candidate Candidate) ValidCredential() bool {
+	return candidate.validRole() && relayset.StaticKey(candidate.AccessKey).Valid()
+}
+
+func (candidate Candidate) validRole() bool {
+	return candidate.Role == "" || candidate.AccessKey != "" &&
+		(candidate.Role == Owner || candidate.Role == Account || candidate.Role == Service)
+}
+
 func PublicURLs(candidates []Candidate) ([]string, error) {
+	// RegistrationURLs validates each endpoint and key together with the
+	// publication. Credential roles only exist on saved profiles.
 	for _, candidate := range candidates {
-		if err := candidate.Validate(); err != nil {
-			return nil, err
+		if !candidate.validRole() {
+			return nil, relayset.ErrCandidate
 		}
 	}
 	return RegistrationURLs(Registrations(candidates))

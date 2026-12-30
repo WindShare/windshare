@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -167,7 +168,7 @@ func TestRecoveryOffersFollowRelayEditsAndImports(t *testing.T) {
 	}
 	for _, action := range []InstallationAction{ResumeInstallation, RestartInstallation, ReplaceInstallation, AbandonInstallation} {
 		req := Request{URL: p.RelayURL, Installation: InstallationDecision{Action: action, Attempt: withdrawn.Attempt}}
-		_, err := req.target(state)
+		_, err := req.plan(state)
 		if (err == nil) != (action == AbandonInstallation) {
 			t.Fatalf("wrong import permissions for %s: %v", action, err)
 		}
@@ -196,7 +197,7 @@ func TestRecoverySeparatesRevocationsAndMalformedFiles(t *testing.T) {
 		return response(200, struct{}{})
 	})})
 	before, err := service.Recovery()
-	if err != nil || calls != 0 || len(before.Relays) != 1 || !before.Relays[0].RevocationPending ||
+	if err != nil || calls != 0 || len(before.Relays) != 1 || len(before.Relays[0].Revocations) != 1 ||
 		before.Relays[0].Installation == nil || len(before.DamagedRecords) != 1 || before.DamagedRecords[0] != bad {
 		t.Fatalf("unexpected pending work: %+v %v", before, err)
 	}
@@ -209,12 +210,72 @@ func TestRecoverySeparatesRevocationsAndMalformedFiles(t *testing.T) {
 			t.Fatal("private setup state escaped the engine")
 		}
 	}
-	if err := service.RetryRevocations(t.Context(), before.Relays[0].RelayURL); err != nil {
+	if err := service.RetryRevocations(t.Context(), before.Relays[0].Revocations); err != nil {
 		t.Fatal(err)
 	}
 	after, err := service.Recovery()
-	if err != nil || calls != 1 || len(after.Relays) != 1 || after.Relays[0].RevocationPending || after.Relays[0].Installation == nil ||
+	if err != nil || calls != 1 || len(after.Relays) != 1 || len(after.Relays[0].Revocations) != 0 || after.Relays[0].Installation == nil ||
 		*after.Relays[0].Installation != *before.Relays[0].Installation || len(after.DamagedRecords) != 1 {
 		t.Fatal("retry altered unrelated work", err)
+	}
+}
+
+func TestRecoveryRetriesOnlyDisplayedRevocations(t *testing.T) {
+	pending := pendingCredential(time.Now()).onlyInstallation()
+	store := setupFile(t, pending)
+	retire := func(id string) {
+		t.Helper()
+		old := *pending
+		old.OperationID, old.EnrollmentID, old.Credential.AccessKey = id, "grant-"+id, "key-"+id
+		queueRevocation(t, store, &old)
+	}
+	var calls []string
+	deps := Dependencies{Store: store, Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
+		var body map[string]string
+		if r.URL.Path != "/api/enrollments/cancel" || json.NewDecoder(r.Body).Decode(&body) != nil {
+			t.Fatal(r.URL)
+		}
+		calls = append(calls, body["enrollment_id"])
+		return response(http.StatusOK, struct{}{})
+	})}
+	desktop, cli := New(deps), New(deps)
+	displayed := func() []RevocationRef {
+		t.Helper()
+		view, err := desktop.Recovery()
+		if err != nil || len(view.Relays) != 1 || view.Relays[0].Installation == nil {
+			t.Fatal("lost current installation", err)
+		}
+		return view.Relays[0].Revocations
+	}
+
+	retire("first")
+	stale := displayed()
+	if len(stale) != 1 || cli.Cleanup(t.Context(), string(stale[0])) != nil {
+		t.Fatal("could not settle the original grant from another client")
+	}
+	retire("second")
+	if err := desktop.RetryRevocations(t.Context(), stale); err != nil || !slices.Equal(calls, []string{"grant-first"}) {
+		t.Fatalf("a stale retry reached a later grant: %v %v", calls, err)
+	}
+
+	retire("third")
+	batch := displayed()
+	if len(batch) != 2 || !slices.Equal(batch, displayed()) {
+		t.Fatal("unstable recovery batch", batch)
+	}
+	retire("fourth")
+	for _, invalid := range [][]RevocationRef{nil, {batch[0], "revoke-?"}, {RevocationRef(pending.RelayURL)}} {
+		if err := desktop.RetryRevocations(t.Context(), invalid); err == nil || len(calls) != 1 {
+			t.Fatal("invalid selection reached a console", calls, err)
+		}
+	}
+	for range 2 {
+		if err := desktop.RetryRevocations(t.Context(), append(slices.Clone(batch), batch[0])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	slices.Sort(calls)
+	if !slices.Equal(calls, []string{"grant-first", "grant-second", "grant-third"}) || len(displayed()) != 1 {
+		t.Fatal("retry did not isolate the displayed grants", calls)
 	}
 }

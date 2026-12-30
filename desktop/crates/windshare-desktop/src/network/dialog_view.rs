@@ -2,8 +2,8 @@ use super::{
     SetupDialog, SetupDialogEvent, SetupPage,
     dialog_host::DialogFeedback,
     relay_preferences::{
-        RelayActions, community_toggle, relay_actions_drawer, relay_actions_toggle,
-        relay_mode_option,
+        RelayActions, community_toggle, relay_actions_drawer, relay_actions_toggle, relay_label,
+        relay_mode_option, relay_notice,
     },
     setup_feedback::{setup_progress_panel, setup_return_panel},
 };
@@ -157,7 +157,6 @@ impl SetupDialog {
     ) -> Div {
         let locale = language(cx);
         let prefs = self.prefs(cx);
-        let enabled = prefs.relays.iter().any(|relay| relay.enabled);
         let mut list = column().gap(px(12.)).child(
             row()
                 .justify_between()
@@ -174,19 +173,20 @@ impl SetupDialog {
                         })),
                 ),
         );
-        if prefs.relays.is_empty() && (switch_share.is_some() || prefs.mode == RelayMode::Automatic)
+        if prefs.relays.is_empty()
+            && (switch_share.is_some()
+                || (prefs.repairs.is_empty() && prefs.mode == RelayMode::Automatic))
         {
             list = list.child(theme.caption(locale.text(Text::NoCustomRelays)));
         }
-        if switch_share.is_none() && !enabled && prefs.mode == RelayMode::Selected {
+        if switch_share.is_none()
+            && let Some(notice) = relay_notice(prefs)
+        {
             list = list.child(
                 theme
-                    .caption(locale.text(Text::NoEnabledRelays))
+                    .caption(locale.text(notice))
                     .text_color(Tone::Peach.text(theme)),
             );
-        }
-        if switch_share.is_none() && prefs.at_capacity {
-            list = list.child(theme.caption(locale.text(Text::RelaySlotsFull)));
         }
         list = list.children(prefs.relays.iter().enumerate().map(|(index, relay)| {
             self.saved_relay_row(theme, relay, index, switch_share, busy, cx)
@@ -194,6 +194,9 @@ impl SetupDialog {
         if switch_share.is_some() {
             return list;
         }
+        list = list.children(prefs.repairs.iter().enumerate().map(|(index, repair)| {
+            super::mount_repair::repair_row(theme, repair, index, busy, Self::apply_preference, cx)
+        }));
         column()
             .gap(px(20.))
             .child(
@@ -353,7 +356,7 @@ impl SetupDialog {
                     })
                     .child(
                         theme
-                            .label(relay.url.clone(), 14.)
+                            .label(relay_label(&relay.url), 14.)
                             .flex_1()
                             .min_w_0()
                             .line_clamp(2),

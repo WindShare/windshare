@@ -9,7 +9,7 @@ use super::{
 use crate::{localization::Text, model::SharingSetupTarget};
 use windshare_host::{
     BlockingReason, Completion, CreationBlock, Failure, Model, Operation, OperationState, Outcome,
-    RecoveryAction, RelayOperation, SavedRelay, Setup, SetupContext, SetupRequest,
+    RecoveryAction, RelayOperation, RelayRemoval, SavedRelay, Setup, SetupContext, SetupRequest,
     SetupRequestKind, SetupSettlement, Share, ShareAuthorization, ShareState, StopReason,
 };
 
@@ -21,7 +21,7 @@ fn global_context(id: &str) -> SetupContext {
         relay_url: "https://dead.invalid".into(),
         relay_operation: Some(RelayOperation::AddProfile),
         relay_saved: false,
-        relay_removed: false,
+        removal: None,
     }
 }
 
@@ -215,7 +215,7 @@ fn relay_removed_toast_fires_once_per_finished_removal_regardless_of_scope() {
     let mut global_removed_ctx = global_context("setup:10");
     global_removed_ctx.relay_url.clear();
     global_removed_ctx.relay_operation = None;
-    global_removed_ctx.relay_removed = true;
+    global_removed_ctx.removal = Some(RelayRemoval::Profile);
     let global_removed = Model {
         setup: Setup::Finished {
             revocation_pending: false,
@@ -236,7 +236,7 @@ fn relay_removed_toast_fires_once_per_finished_removal_regardless_of_scope() {
     share_removed_ctx.operation_id = "share:1".into();
     share_removed_ctx.relay_url.clear();
     share_removed_ctx.relay_operation = None;
-    share_removed_ctx.relay_removed = true;
+    share_removed_ctx.removal = Some(RelayRemoval::Selection);
     let share_removed = Model {
         setup: Setup::Finished {
             revocation_pending: false,
@@ -246,7 +246,7 @@ fn relay_removed_toast_fires_once_per_finished_removal_regardless_of_scope() {
     };
     assert!(matches!(
         relay_removed_toast(&global_removed, &share_removed),
-        Some(Text::RelayRemoved)
+        Some(Text::RelaySelectionRemoved)
     ));
     assert!(relay_removed_toast(&share_removed, &share_removed).is_none());
 
@@ -262,8 +262,7 @@ fn relay_removed_toast_fires_once_per_finished_removal_regardless_of_scope() {
     };
     assert!(relay_removed_toast(&share_removed, &saved).is_none());
 
-    let mut failed_ctx = global_context("setup:13");
-    failed_ctx.relay_removed = false;
+    let failed_ctx = global_context("setup:13");
     let failed = Model {
         setup: Setup::Failed {
             revocation_pending: false,

@@ -8,6 +8,7 @@ import (
 	"os"
 
 	"github.com/windshare/windshare/core/serviceauthority"
+	"github.com/windshare/windshare/engine/internal/relaymount"
 	"github.com/windshare/windshare/engine/internal/statefile"
 	"github.com/windshare/windshare/engine/relayconfig"
 )
@@ -40,11 +41,25 @@ func (snapshot Snapshot) HasPendingInstallation(address string) bool {
 	return snapshot.installationFor(address) != nil
 }
 
-// installationFor matches the relay mount, including equivalent HTTPS and WSS
-// spellings. Only the matching attempt may commit or retire it.
+// Setup may discover a resumable claim by its explicit mount. A destructive
+// action must not inherit that fallback when an older claim disappears.
 func (snapshot Snapshot) installationFor(address string) *installationRecord {
+	if len(snapshot.installations) == 0 {
+		return nil
+	}
+	if target := relaymount.Explicit(address); target != address {
+		if unresolved := snapshot.recordedInstallation(address); unresolved != nil {
+			return unresolved
+		}
+		address = target
+	}
+	return snapshot.recordedInstallation(address)
+}
+
+func (snapshot Snapshot) recordedInstallation(address string) *installationRecord {
+	key := receiptKey(address)
 	for _, pending := range snapshot.installations {
-		if sameRelay(pending.RelayURL, address) {
+		if receiptKey(pending.RelayURL) == key {
 			return pending
 		}
 	}
@@ -152,11 +167,7 @@ func (snapshot *Snapshot) loadRecord(tx *statefile.Transaction, name string) err
 		case disk.Installation != nil && disk.Revocation == nil:
 			pending := disk.Installation
 			if name == recordName(pending.OperationID) && pending.validate() == nil {
-				if snapshot.installationFor(pending.RelayURL) != nil {
-					return errors.New("multiple interrupted installations for the same relay")
-				}
-				snapshot.trackInstallation(pending)
-				return nil
+				return snapshot.restoreInstallation(pending)
 			}
 		case disk.Revocation != nil && disk.Installation == nil:
 			work := disk.Revocation
@@ -168,6 +179,20 @@ func (snapshot *Snapshot) loadRecord(tx *statefile.Transaction, name string) err
 	}
 	snapshot.invalidRecords = append(snapshot.invalidRecords, name)
 	slog.Warn("relay_installation_record_invalid", "record", name)
+	return nil
+}
+
+func (snapshot *Snapshot) restoreInstallation(pending *installationRecord) error {
+	if snapshot.recordedInstallation(pending.RelayURL) != nil {
+		return errors.New("multiple interrupted installations for the same relay")
+	}
+	if pending.unverifiedMount() {
+		slog.Debug("relay_installation_recovery_limited", "operation_id", pending.OperationID,
+			"generation", pending.Generation, "reason", UnverifiedMount)
+	} else {
+		pending.RelayRevision.Profile = snapshot.RestoreRelayRevision(pending.RelayURL, pending.RelayRevision.Profile)
+	}
+	snapshot.trackInstallation(pending)
 	return nil
 }
 

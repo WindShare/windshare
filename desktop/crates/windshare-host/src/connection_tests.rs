@@ -42,17 +42,30 @@ fn relay_recovery_is_private_and_independent_of_foreground_setup() {
             command: Command::RelayRecovery { reply },
         },
     );
-    let (reply, retry) = async_channel::bounded(1);
-    pending.insert(
-        3,
-        Request {
-            id: "3".into(),
-            command: Command::RetryRelayRevocations {
-                relay_url: "https://relay.example".into(),
-                reply,
-            },
-        },
+    receive(&shared, &mut pending, r#"{"version":1,"id":"2","relay_recovery":{
+        "relays":[{"relay_url":"https://relay.example","installation":{"attempt":"a","options":"replace"},"revocations":["revoke-one","revoke-two"]}],
+        "damaged_records":["setup/bad.json"]
+    }}"#).unwrap();
+    let view = recovery.try_recv().unwrap();
+    assert!(
+        matches!(&view.relays[0].installation, Some(crate::InstallationOffer::Replace { attempt }) if attempt == "a")
     );
+    assert_eq!(view.damaged_records, ["setup/bad.json"]);
+    let (reply, retry) = async_channel::bounded(1);
+    let request = Request {
+        id: "3".into(),
+        command: Command::RetryRelayRevocations {
+            revocations: view.relays[0].revocations.clone(),
+            reply,
+        },
+    };
+    let wire = serde_json::to_value(&request).unwrap();
+    assert_eq!(
+        wire["revocations"],
+        serde_json::json!(["revoke-one", "revoke-two"])
+    );
+    assert!(wire.get("relay_url").is_none());
+    pending.insert(3, request);
     receive(
         &shared,
         &mut pending,
@@ -60,16 +73,6 @@ fn relay_recovery_is_private_and_independent_of_foreground_setup() {
     )
     .unwrap();
     assert!(retry.is_closed() && retry.is_empty());
-    receive(&shared, &mut pending, r#"{"version":1,"id":"2","relay_recovery":{
-        "relays":[{"relay_url":"https://relay.example","installation":{"attempt":"a","options":"replace"},"revocation_pending":true}],
-        "damaged_records":["setup/bad.json"]
-    }}"#).unwrap();
-    let view = recovery.try_recv().unwrap();
-    assert!(
-        matches!(&view.relays[0].installation, Some(crate::InstallationOffer::Replace { attempt }) if attempt == "a")
-    );
-    assert!(view.relays[0].revocation_pending);
-    assert_eq!(view.damaged_records, ["setup/bad.json"]);
     assert!(pending.contains_key(&1));
     assert!(Arc::ptr_eq(&original, &shared.model.lock().unwrap()));
 }

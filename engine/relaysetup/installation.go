@@ -9,9 +9,14 @@ import (
 )
 
 func installationResult(saved relayconfig.Config, address, credentialID string) Result {
-	result := Result{RelayURL: address, CredentialID: credentialID, FrontURL: saved.FrontURL, ActiveRelays: saved.ActiveRelays, ConfiguredOnly: saved.ConfiguredOnly}
-	for _, relay := range saved.Preferences("").Relays {
+	inventory := saved.Inventory()
+	result := Result{
+		RelayURL: address, CredentialID: credentialID, FrontURL: saved.FrontURL,
+		ActiveRelays: inventory.EnabledURLs(), ReservedSlots: inventory.ReservedSlots, ConfiguredOnly: saved.ConfiguredOnly,
+	}
+	for _, relay := range inventory.Relays {
 		if sameRelay(relay.URL, address) {
+			result.RelayURL = relay.URL
 			result.Enabled, result.ConsoleURL, result.OfferedFrontend = relay.Enabled, relay.ConsoleURL, relay.OfferedFrontend
 			break
 		}
@@ -19,17 +24,16 @@ func installationResult(saved relayconfig.Config, address, credentialID string) 
 	return result
 }
 
-func (run *Service) install(ctx context.Context, observed Snapshot, candidate relayprofile.Candidate, apply func(relayconfig.Config, relayprofile.Candidate) (relayconfig.Config, error)) (Result, error) {
-	pending := observed.installationFor(candidate.PublicURL)
-	expected := observed.relayRevision(candidate.PublicURL)
+func (run *Service) install(ctx context.Context, plan setupPlan, candidate relayprofile.Candidate, apply func(relayconfig.Config, relayprofile.Candidate) (relayconfig.Config, error)) (Result, error) {
+	pending, expected := plan.prior, plan.revision
 	saved, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
-		if revision := current.relayRevision(candidate.PublicURL); revision != expected {
+		if revision := current.relayRevision(plan.mount); revision != expected {
 			if pending != nil && pending.owns(current.installations[pending.OperationID]) {
 				return pending.options(revision).replacementError(ErrSettingsChanged)
 			}
 			return ErrSettingsChanged
 		}
-		if err := current.prepareReplacement(pending, candidate); err != nil {
+		if err := current.prepareReplacement(plan, candidate.AccessKey); err != nil {
 			return err
 		}
 		next, err := apply(current.Config, candidate)
@@ -56,25 +60,30 @@ func (run *Service) install(ctx context.Context, observed Snapshot, candidate re
 	// Even if publication left a busy sidecar, the application can use the
 	// profile. A retry must reopen the receipt and pass the write transaction
 	// in revoke before it is allowed to contact the console.
-	result.Revocations = saved.revocationStatus(candidate.PublicURL)
+	for _, work := range saved.revocationsFor(result.RelayURL) {
+		result.RevocationRefs = append(result.RevocationRefs, work.reference())
+	}
+	if len(result.RevocationRefs) != 0 {
+		result.Revocations = RevocationDue
+	}
 	return result, nil
 }
 
 // Retirement and the new identity must be staged in the same snapshot.
 // A key queued for revocation cannot also become the replacement.
-func (current *Snapshot) prepareReplacement(pending *installationRecord, candidate relayprofile.Candidate) error {
-	if pending != nil {
+func (current *Snapshot) prepareReplacement(plan setupPlan, key string) error {
+	if pending := plan.prior; pending != nil {
 		if err := current.retire(pending); err != nil {
 			return err
 		}
-		if candidate.AccessKey == pending.Credential.AccessKey {
+		if key == pending.Credential.AccessKey {
 			return errKeyAwaitingRevocation
 		}
-	} else if current.HasPendingInstallation(candidate.PublicURL) {
+	} else if current.recordedInstallation(plan.mount) != nil {
 		return ErrSetupSuperseded
 	}
 	for _, work := range current.revocations {
-		if sameRelay(work.RelayURL, candidate.PublicURL) && work.matchesKey(candidate.AccessKey) {
+		if work.matchesKey(key) && work.couldBelongTo(plan.mount) {
 			return errKeyAwaitingRevocation
 		}
 	}
@@ -110,8 +119,9 @@ func (run *Service) resume(ctx context.Context, pending *installationRecord, req
 		return Result{}, err
 	}
 	run.dependencies.Log.Info("relay_installation_resumed", "operation_id", next.OperationID, "generation", next.Generation)
-	cleanup := run.releaseSlots(ctx, saved, request, next.ConsoleURL)
+	cleanup := run.releaseSlots(ctx, saved, request, next.claimAuthority)
 	result, err := run.confirm(ctx, &next, cleanup, progress)
-	result.Revocations = cleanup.finish()
+	status, refs := cleanup.finish()
+	result.recordCleanup(next.RelayURL, status, refs)
 	return result, err
 }

@@ -32,7 +32,7 @@ type SetupResult struct {
 	FrontendSaved      bool
 	RelayURL           string
 	RelaySaved         bool
-	RelayRemoved       bool
+	Removal            relayconfig.RelayRemoval
 }
 
 func (result SetupResult) affectsAdmission(explicitRelays []string) bool {
@@ -132,7 +132,7 @@ type SetupView struct {
 	RelayOperation          relaysetup.Operation         `json:"relay_operation,omitempty"`
 	FrontendSaved           bool                         `json:"frontend_saved"`
 	RelaySaved              bool                         `json:"relay_saved"`
-	RelayRemoved            bool                         `json:"relay_removed"`
+	Removal                 relayconfig.RelayRemoval     `json:"removal,omitempty"`
 	InterruptedInstallation relaysetup.InstallationOffer `json:"interrupted_installation,omitzero"`
 	RevocationPending       bool                         `json:"revocation_pending,omitempty"`
 	SuggestAccessKey        bool                         `json:"suggest_access_key,omitempty"`
@@ -299,7 +299,7 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 		})
 	}
 	result, err := a.deps.setup(ctx, input, a.reportSetupProgress)
-	preferences, preferencesErr := a.deps.load()
+	preferences, preferencesErr := a.loadPreferences()
 	a.mu.Lock()
 	// Serialize the final intent check with cancelSetupRequest. The engine
 	// may have returned before Cancel arrived, even during the load above.
@@ -318,7 +318,7 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 		a.mu.Lock()
 	}
 	if preferencesErr == nil {
-		a.preferences = preferences.Preferences(a.deps.defaultFrontend)
+		a.preferences = *preferences
 	}
 	// Fast responses can already be reflected in the first settled snapshot.
 	select {
@@ -335,7 +335,7 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 
 func (a *Application) publishSetupResultLocked(input SetupInput, result SetupResult, err, cause error) {
 	discard := input.Action == relaysetup.AbandonInstallation
-	a.setup.FrontendSaved, a.setup.RelaySaved, a.setup.RelayRemoved = a.setup.FrontendSaved || result.FrontendSaved, result.RelaySaved, result.RelayRemoved
+	a.setup.FrontendSaved, a.setup.RelaySaved, a.setup.Removal = a.setup.FrontendSaved || result.FrontendSaved, result.RelaySaved, result.Removal
 	a.setup.RelayURL = result.RelayURL
 	a.setup.RevocationPending = result.Revocations != relaysetup.RevocationClear
 	// A late cancellation cannot roll back a committed local change.
@@ -361,11 +361,6 @@ func (a *Application) publishSetupResultLocked(input SetupInput, result SetupRes
 		a.setup.State = "finished"
 	}
 	a.logSetupResult("host.setup_completed")
-	if committed && result.Revocations == relaysetup.RevocationDue && !a.closing {
-		// The local profile is usable now. A one-shot retry belongs to the
-		// application lifetime and must never occupy the next setup slot.
-		a.work.Go(func() { a.finishRelayRevocations(input.ID, result.RelayURL) })
-	}
 	// Once setup succeeds, each share's current phase determines whether it
 	// still needs the settings. A late cancellation may concern only one share.
 	if err == nil && !a.closing {
@@ -386,11 +381,6 @@ func cancellationConfirmed(discard bool, err error) bool {
 		!errors.Is(err, relaysetup.ErrSetupSuperseded) &&
 		!errors.Is(err, relaysetup.ErrRevocationPending) &&
 		!errors.Is(err, relaysetup.ErrCancellationUnconfirmed)
-}
-
-func (a *Application) finishRelayRevocations(id, address string) {
-	err := a.deps.retryRelayRevocations(a.lifetime, address)
-	a.settleRelayRevocations(id, err == nil)
 }
 
 func (a *Application) settleRelayRevocations(id string, cleared bool) {

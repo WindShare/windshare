@@ -47,10 +47,16 @@ func (setup nativeSetup) savePreference(ctx context.Context, change func(*relayc
 func (setup nativeSetup) run(ctx context.Context, input SetupInput, progress func(relaysetup.Progress)) (SetupResult, error) {
 	var result SetupResult
 	if input.Preference != nil {
-		err := setup.savePreference(ctx, input.Preference.Apply)
-		result.FrontendSaved = err == nil && input.Preference.Action == "frontend"
-		result.RelayRemoved = err == nil && input.Preference.Action == "remove"
-		return result, err
+		var change relayconfig.PreferenceResult
+		err := setup.savePreference(ctx, func(config *relayconfig.Config) error {
+			var err error
+			change, err = input.Preference.ApplyWithResult(config)
+			return err
+		})
+		if err != nil {
+			return SetupResult{}, err
+		}
+		return SetupResult{FrontendSaved: change.FrontendSaved, Removal: change.Removal}, nil
 	}
 	if input.FrontURL != "" {
 		if err := setup.savePreference(ctx, func(config *relayconfig.Config) error {

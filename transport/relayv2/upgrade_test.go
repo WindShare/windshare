@@ -1,6 +1,7 @@
 package relayv2
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -56,6 +57,22 @@ func TestOwnerReserveIsScopedToOneDirectUpgrade(t *testing.T) {
 				t.Fatalf("incorrect reserve retry or mutated defaults: requests=%d err=%v", len(seen), err)
 			}
 		})
+	}
+}
+
+func TestInterruptedUpgradeKeepsRoutingQueryOutOfFailures(t *testing.T) {
+	const query = "?ticket=private-route"
+	for _, cause := range []error{context.DeadlineExceeded, context.Canceled} {
+		client := &http.Client{Transport: relayUpgradeRoundTripper(func(req *http.Request) (*http.Response, error) {
+			if req.URL.RawQuery != query[1:] {
+				t.Fatal("routing query missing from handshake")
+			}
+			return nil, cause
+		})}
+		_, err := (DialOptions{HTTPClient: client}).dial(t.Context(), "wss://relay.example/v2/ws"+query, "https://relay.example"+query)
+		if !errors.Is(err, cause) || strings.Contains(err.Error(), "private-route") {
+			t.Errorf("interrupted handshake lost its cause or exposed the route: %v", err)
+		}
 	}
 }
 

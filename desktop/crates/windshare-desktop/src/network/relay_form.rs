@@ -129,14 +129,22 @@ impl SetupDialog {
             }
         });
         let offer = self.offer(cx);
+        let address = column()
+            .gap(px(7.))
+            .child(theme.caption(locale.text(Text::RelayAddress)))
+            .child(self.relay.clone());
+        if let Some(offer @ InstallationOffer::UnverifiedMount { .. }) = offer {
+            return column().gap(px(16.)).child(address).child(
+                row()
+                    .gap(px(8.))
+                    .flex_wrap()
+                    .child(Self::recovery_actions(offer, blocked, cx))
+                    .child(Self::back_button(busy, close_on_back, cx)),
+            );
+        }
         column()
             .gap(px(16.))
-            .child(
-                column()
-                    .gap(px(7.))
-                    .child(theme.caption(locale.text(Text::RelayAddress)))
-                    .child(self.relay.clone()),
-            )
+            .child(address)
             .child(
                 column()
                     .gap(px(7.))

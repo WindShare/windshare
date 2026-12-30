@@ -26,7 +26,10 @@ func (s Selection) DiagnosticRecord() diagnostics.Record {
 		plannedNetwork[candidate.URL] = candidate
 	}
 	for _, candidate := range s.Decision.Candidates {
-		fields := diagnostics.Fields{"endpoint": diagnostics.Text(candidate.URL), "alias": diagnostics.Text(candidate.Alias), "source": diagnostics.Text(candidate.Source), "configured": diagnostics.Bool(candidate.Configured)}
+		fields := networkendpoint.RelayDiagnosticFields(candidate.URL)
+		fields["alias"] = diagnostics.Text(candidate.Alias)
+		fields["source"] = diagnostics.Text(candidate.Source)
+		fields["configured"] = diagnostics.Bool(candidate.Configured)
 		if !candidate.Configured {
 			if planned, ok := plannedNetwork[candidate.URL]; ok {
 				applyPlannedCandidateFields(fields, planned)
@@ -37,7 +40,9 @@ func (s Selection) DiagnosticRecord() diagnostics.Record {
 		candidates = append(candidates, diagnostics.Object(fields))
 	}
 	for _, filter := range s.Decision.Filters {
-		filters = append(filters, diagnostics.Object(diagnostics.Fields{"endpoint": diagnostics.Text(filter.Endpoint), "reason": diagnostics.Text(filter.Reason)}))
+		fields := networkendpoint.RelayDiagnosticFields(filter.Endpoint)
+		fields["reason"] = diagnostics.Text(filter.Reason)
+		filters = append(filters, diagnostics.Object(fields))
 	}
 	standby := make([]diagnostics.Value, 0, len(s.Plan.Standby))
 	for _, candidate := range s.Plan.Standby {
@@ -45,16 +50,15 @@ func (s Selection) DiagnosticRecord() diagnostics.Record {
 	}
 	return diagnostics.New("share_network_plan", diagnostics.Fields{"generation": diagnostics.Uint(s.Decision.DirectoryGeneration), "serial": diagnostics.Uint(s.Decision.DirectorySerial),
 		"share_sequence":     diagnostics.Uint(s.Plan.Decision.ShareSequence),
+		"network_slots":      diagnostics.Int(int64(s.Plan.NetworkSlots())),
 		"network_generation": diagnostics.Text(s.Decision.NetworkGeneration), "configured_only": diagnostics.Bool(s.Decision.ConfiguredOnly),
 		"cooldown_fallback": diagnostics.Bool(s.Decision.CooldownFallback), "initial_candidates": diagnostics.Array(candidates...), "standby_relays": diagnostics.Array(standby...), "filters": diagnostics.Array(filters...), "frontend": diagnostics.Text(s.Frontend),
 		"alternate_frontend": diagnostics.Text(s.AlternateFrontend), "frontend_reason": diagnostics.Text(s.Decision.FrontendReason)})
 }
 
 func standbyCandidateFields(candidate relayplan.Candidate) diagnostics.Fields {
-	fields := diagnostics.Fields{
-		"endpoint": diagnostics.Text(candidate.URL),
-		"source":   diagnostics.Text(string(candidate.Source)),
-	}
+	fields := networkendpoint.RelayDiagnosticFields(candidate.URL)
+	fields["source"] = diagnostics.Text(string(candidate.Source))
 	if candidate.Alias != "" {
 		fields["alias"] = diagnostics.Text(candidate.Alias)
 	}
@@ -85,25 +89,21 @@ func applyPlannedCandidateFields(fields diagnostics.Fields, planned relayplan.Ca
 }
 
 func AdmissionRecord(value relayset.Admission) diagnostics.Record {
-	return diagnostics.New("network_relay_admission", diagnostics.Fields{"endpoint": diagnostics.Text(value.Endpoint), "primary": diagnostics.Text(value.Primary),
-		"state": diagnostics.Text(value.State), "reason": diagnostics.Text(value.Reason), "admissions": diagnostics.Int(int64(value.Count))})
+	fields := networkendpoint.RelayDiagnosticFields(value.Endpoint)
+	fields["primary"] = diagnostics.Text(networkendpoint.DisplayRelayAddress(value.Primary))
+	fields["state"] = diagnostics.Text(value.State)
+	fields["reason"] = diagnostics.Text(value.Reason)
+	fields["admissions"] = diagnostics.Int(int64(value.Count))
+	return diagnostics.New("network_relay_admission", fields)
 }
 
 func FallbackRecord(value relayset.Fallback) diagnostics.Record {
 	return diagnostics.New("network_relay_fallback", diagnostics.Fields{
 		"reason":        diagnostics.Text(string(value.Reason)),
 		"next_tier":     diagnostics.Text(string(value.Tier)),
-		"active_relays": textArray(value.Active),
-		"next_relays":   textArray(value.Next),
+		"active_relays": networkendpoint.RelayDiagnosticList(value.Active),
+		"next_relays":   networkendpoint.RelayDiagnosticList(value.Next),
 	})
-}
-
-func textArray(values []string) diagnostics.Value {
-	items := make([]diagnostics.Value, 0, len(values))
-	for _, value := range values {
-		items = append(items, diagnostics.Text(value))
-	}
-	return diagnostics.Array(items...)
 }
 
 func (r *Runtime) emitDirectoryInitFailure(network string, err error) {
@@ -229,10 +229,16 @@ type admissionDiagnostic interface {
 }
 
 func attemptFields(url string, attempt relayset.Attempt, now time.Time) diagnostics.Fields {
-	fields := diagnostics.Fields{"endpoint": diagnostics.Text(url), "attempt": diagnostics.Uint(uint64(attempt.Number)), "state": diagnostics.Text(attempt.State.DiagnosticName()),
-		"registration_generation": diagnostics.Uint(attempt.Generation), "timeout": diagnostics.Bool(errors.Is(attempt.Failure, context.DeadlineExceeded)),
-		"stage": diagnostics.Text(attempt.Stage), "duration_ms": diagnostics.Millis(attempt.Duration), "resume": diagnostics.Bool(attempt.Resume),
-		"terminal": diagnostics.Bool(attempt.Terminal), "backoff_ms": diagnostics.Millis(attempt.NextDelay)}
+	fields := networkendpoint.RelayDiagnosticFields(url)
+	fields["attempt"] = diagnostics.Uint(uint64(attempt.Number))
+	fields["state"] = diagnostics.Text(attempt.State.DiagnosticName())
+	fields["registration_generation"] = diagnostics.Uint(attempt.Generation)
+	fields["timeout"] = diagnostics.Bool(errors.Is(attempt.Failure, context.DeadlineExceeded))
+	fields["stage"] = diagnostics.Text(attempt.Stage)
+	fields["duration_ms"] = diagnostics.Millis(attempt.Duration)
+	fields["resume"] = diagnostics.Bool(attempt.Resume)
+	fields["terminal"] = diagnostics.Bool(attempt.Terminal)
+	fields["backoff_ms"] = diagnostics.Millis(attempt.NextDelay)
 	if attempt.State == relayset.AttemptAuthorization {
 		fields["authorization_state"] = diagnostics.Text(attempt.Authorization.Name())
 		if issue, ok := errors.AsType[admissionDiagnostic](attempt.Failure); ok {

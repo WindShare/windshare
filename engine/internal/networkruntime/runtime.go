@@ -170,7 +170,7 @@ func (r *Runtime) Plan(ctx context.Context, intent relayprofile.Intent, frontend
 	}
 	// Bootstrap can rebuild the same share several times. Allocate its
 	// sequence once, independently of the clock and readiness checks.
-	input := relayplan.Input{Configured: urls, Policy: relayplan.Policy{ConfiguredOnly: only}}
+	input := relayplan.Input{Configured: urls, ReservedSlots: intent.ReservedSlots(), Policy: relayplan.Policy{ConfiguredOnly: only}}
 	if !only {
 		input.ShareSequence = r.shareSequence.Add(1)
 	}

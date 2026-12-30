@@ -36,10 +36,10 @@ func TestNewRelaysUseOnlyAvailableAutomaticSlots(t *testing.T) {
 	if err := c.SetMode(Selected); err != nil {
 		t.Fatal(err)
 	}
-	active := slices.Clone(c.ActiveRelays)
+	active := slices.Clone(c.SelectionOrder)
 	c, err := c.ReplaceIdentity(relayprofile.Candidate{PublicURL: "https://paired.example"})
-	if err != nil || !slices.Equal(active, c.ActiveRelays) {
-		t.Fatal(c.ActiveRelays, err)
+	if err != nil || !slices.Equal(active, c.SelectionOrder) {
+		t.Fatal(c.SelectionOrder, err)
 	}
 }
 
@@ -49,21 +49,21 @@ func TestSelectedModeEnablesNewRelaysWithoutReenablingDisabledOnes(t *testing.T)
 		t.Fatal(err)
 	}
 	c, err := c.ReplaceIdentity(relayprofile.Candidate{PublicURL: "https://first.example"})
-	if err != nil || !slices.Equal(c.ActiveRelays, []string{"https://first.example"}) {
-		t.Fatalf("first selected relay = %v, err=%v", c.ActiveRelays, err)
+	if err != nil || !slices.Equal(c.SelectionOrder, []string{"https://first.example"}) {
+		t.Fatalf("first selected relay = %v, err=%v", c.SelectionOrder, err)
 	}
 	if err := c.SetEnabled("https://first.example", false); err != nil {
 		t.Fatal(err)
 	}
 	// Re-merging a deliberately disabled profile must keep it disabled.
 	c, err = c.ReplaceIdentity(relayprofile.Candidate{PublicURL: "https://first.example", ConsoleURL: "https://console.example"})
-	if err != nil || len(c.ActiveRelays) != 0 {
-		t.Fatalf("re-merged disabled relay = %v, err=%v", c.ActiveRelays, err)
+	if err != nil || len(c.SelectionOrder) != 0 {
+		t.Fatalf("re-merged disabled relay = %v, err=%v", c.SelectionOrder, err)
 	}
 	// Adding a distinct new relay enables it while preserving the disabled first profile.
 	c, err = c.ReplaceIdentity(relayprofile.Candidate{PublicURL: "https://second.example"})
-	if err != nil || !slices.Equal(c.ActiveRelays, []string{"https://second.example"}) {
-		t.Fatalf("second selected relay = %v, err=%v", c.ActiveRelays, err)
+	if err != nil || !slices.Equal(c.SelectionOrder, []string{"https://second.example"}) {
+		t.Fatalf("second selected relay = %v, err=%v", c.SelectionOrder, err)
 	}
 }
 
@@ -75,7 +75,7 @@ func TestManualCredentialKeepsDiscoveryAndRediscoveryCanWithdrawIt(t *testing.T)
 		t.Fatal(err)
 	}
 	updated := manual.Profiles[0]
-	if updated.AccessKey != "new" || updated.Role != relayprofile.Service || updated.ConsoleURL != p.ConsoleURL || updated.OfferedFrontend != p.OfferedFrontend || len(manual.ActiveRelays) != 0 || manual.FrontURL != c.FrontURL {
+	if updated.AccessKey != "new" || updated.Role != relayprofile.Service || updated.ConsoleURL != p.ConsoleURL || updated.OfferedFrontend != p.OfferedFrontend || len(manual.SelectionOrder) != 0 || manual.FrontURL != c.FrontURL {
 		t.Fatalf("manual installation changed saved choices or role: %+v", updated)
 	}
 	rediscovered, err := manual.RefreshMetadata(relayprofile.Candidate{PublicURL: p.PublicURL})
@@ -90,7 +90,7 @@ func TestRemoveRelayCleansActiveSelection(t *testing.T) {
 			{PublicURL: "https://one.example", AccessKey: "one-key"},
 			{PublicURL: "https://two.example", AccessKey: "two-key"},
 		},
-		ActiveRelays: []string{"https://one.example", "https://two.example"},
+		SelectionOrder: []string{"https://one.example", "https://two.example"},
 	}
 	if err := (PreferenceEdit{Action: "remove", Value: "wss://ONE.EXAMPLE:443/"}).Apply(&c); err != nil {
 		t.Fatal(err)
@@ -101,8 +101,8 @@ func TestRemoveRelayCleansActiveSelection(t *testing.T) {
 	if len(c.Profiles) != 1 || c.Profiles[0].PublicURL != "https://two.example" {
 		t.Fatalf("profiles = %+v", c.Profiles)
 	}
-	if !slices.Equal(c.ActiveRelays, []string{"https://two.example"}) {
-		t.Fatalf("active relays = %v", c.ActiveRelays)
+	if !slices.Equal(c.SelectionOrder, []string{"https://two.example"}) {
+		t.Fatalf("active relays = %v", c.SelectionOrder)
 	}
 	if err := c.RemoveRelay("https://one.example"); err == nil {
 		t.Fatal("removing an unsaved relay succeeded")
@@ -174,7 +174,7 @@ func TestRelayPreferenceEditsReportUnparsableAddressesAsInvalidURLs(t *testing.T
 			if !IsUsageError(err) {
 				t.Fatalf("%s %q: err=%v is not a usage error", action, tc.address, err)
 			}
-			if len(c.Profiles) != 1 || !slices.Equal(c.ActiveRelays, []string{saved}) {
+			if len(c.Profiles) != 1 || !slices.Equal(c.SelectionOrder, []string{saved}) {
 				t.Fatalf("%s %q changed the config: %+v", action, tc.address, c)
 			}
 		}

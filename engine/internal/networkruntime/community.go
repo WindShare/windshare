@@ -194,7 +194,7 @@ func (r *Runtime) communitySettings(ctx context.Context) (relayconfig.Config, bo
 	if err != nil {
 		if errors.Is(err, relayconfig.ErrCorruptEligibility) {
 			r.recordCommunityStateError("corrupt_eligibility", err)
-			if len(c.OwnedNative()) == 0 {
+			if !c.HasNativeOwner() {
 				// Without owned native relays eligibility cannot be paused; do not
 				// fail closed on an irrelevant corrupt sidecar file.
 				r.recordEligibilityPaused(false, false, false)

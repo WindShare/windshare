@@ -27,25 +27,26 @@ type DiscardPrompt struct {
 }
 
 type Request struct {
-	IdleHours          uint8                   `json:"idle_hours,omitempty"`
-	ConflictPage       *filereview.PageRequest `json:"conflict_page,omitempty"`
-	RestartCheckpoint  string                  `json:"restart_checkpoint,omitempty"`
-	Discard            *DiscardIntent          `json:"discard,omitempty"`
-	SuperShare         *SuperShareInput        `json:"supershare,omitempty"`
-	ID                 string                  `json:"id"`
-	Command            string                  `json:"command"`
-	SourceOperationID  string                  `json:"source_operation_id,omitempty"`
-	OperationID        string                  `json:"operation_id,omitempty"`
-	TaskID             string                  `json:"task_id,omitempty"`
-	Relays             []string                `json:"relays,omitempty"`
-	RelayURL           string                  `json:"relay_url,omitempty"`
-	Paths              []string                `json:"paths,omitempty"`
-	Setup              *SetupInput             `json:"setup,omitempty"`
-	SetupID            string                  `json:"setup_id,omitempty"`
-	Account            *AccountInput           `json:"account,omitempty"`
-	AccountViewVisible *bool                   `json:"account_view_visible,omitempty"`
-	SenderTrace        *bool                   `json:"sender_trace,omitempty"`
-	Receive            *ReceiveInput           `json:"receive,omitempty"`
+	IdleHours          uint8                      `json:"idle_hours,omitempty"`
+	ConflictPage       *filereview.PageRequest    `json:"conflict_page,omitempty"`
+	RestartCheckpoint  string                     `json:"restart_checkpoint,omitempty"`
+	Discard            *DiscardIntent             `json:"discard,omitempty"`
+	SuperShare         *SuperShareInput           `json:"supershare,omitempty"`
+	ID                 string                     `json:"id"`
+	Command            string                     `json:"command"`
+	SourceOperationID  string                     `json:"source_operation_id,omitempty"`
+	OperationID        string                     `json:"operation_id,omitempty"`
+	TaskID             string                     `json:"task_id,omitempty"`
+	Relays             []string                   `json:"relays,omitempty"`
+	RelayURL           string                     `json:"relay_url,omitempty"`
+	Revocations        []relaysetup.RevocationRef `json:"revocations,omitempty"`
+	Paths              []string                   `json:"paths,omitempty"`
+	Setup              *SetupInput                `json:"setup,omitempty"`
+	SetupID            string                     `json:"setup_id,omitempty"`
+	Account            *AccountInput              `json:"account,omitempty"`
+	AccountViewVisible *bool                      `json:"account_view_visible,omitempty"`
+	SenderTrace        *bool                      `json:"sender_trace,omitempty"`
+	Receive            *ReceiveInput              `json:"receive,omitempty"`
 }
 
 type ReceiveInput struct {

@@ -66,8 +66,8 @@ func TestRelayCommandsInstallThroughEngineWithoutAdministratorAuthority(t *testi
 			}))
 			store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
 			initial := relayconfig.Config{FrontURL: "https://chosen.example",
-				Profiles:     []relayprofile.Candidate{{PublicURL: "https://public.example"}},
-				ActiveRelays: []string{"https://public.example"}}
+				Profiles:       []relayprofile.Candidate{{PublicURL: "https://public.example"}},
+				SelectionOrder: []string{"https://public.example"}}
 			if err := store.Replace(initial); err != nil {
 				t.Fatal(err)
 			}
@@ -91,9 +91,9 @@ func TestRelayCommandsInstallThroughEngineWithoutAdministratorAuthority(t *testi
 				saved.Profiles[1].AccessKey != "cli-access-key-canary" || saved.FrontURL != initial.FrontURL {
 				t.Fatal("setup did not persist a complete profile", err)
 			}
-			expectedSelection := append(slices.Clone(initial.ActiveRelays), relayURL)
-			if !slices.Equal(saved.ActiveRelays, expectedSelection) {
-				t.Fatalf("selection = %v, expected %v", saved.ActiveRelays, expectedSelection)
+			expectedSelection := append(slices.Clone(initial.SelectionOrder), relayURL)
+			if !slices.Equal(saved.SelectionOrder, expectedSelection) {
+				t.Fatalf("selection = %v, expected %v", saved.SelectionOrder, expectedSelection)
 			}
 			if stdout.Len() != 0 || strings.Contains(stderr.String(), "cli-access-key-canary") {
 				t.Fatal("command exposed credentials or wrote to the capability stream")
@@ -164,8 +164,8 @@ func TestRelayArgumentErrorsCompleteBeforeOperation(t *testing.T) {
 	}{
 		{[]string{"add"}, "exactly one relay URL is required"},
 		{[]string{"onboard", ""}, "exactly one relay URL is required"},
-		{[]string{"cancel"}, "exactly one relay URL is required"},
-		{[]string{"cancel", "https://relay.example", "extra"}, "exactly one relay URL is required"},
+		{[]string{"cancel"}, "exactly one relay URL or reference is required"},
+		{[]string{"cancel", "https://relay.example", "extra"}, "exactly one relay URL or reference is required"},
 		{[]string{"add", "--name"}, "--name requires a value"},
 		{[]string{"add", "--no-browser=maybe"}, `--no-browser requires a boolean value (true or false)`},
 		{[]string{"onboard", "--unknown-flag"}, `unknown option "--unknown-flag"`},
@@ -270,8 +270,8 @@ func TestRelayPreferenceEditsRejectNonURLAddressesAsInvalidRelayURL(t *testing.T
 			t.Run(action+" "+address, func(t *testing.T) {
 				store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
 				initial := relayconfig.Config{
-					Profiles:     []relayprofile.Candidate{{PublicURL: saved}},
-					ActiveRelays: []string{saved},
+					Profiles:       []relayprofile.Candidate{{PublicURL: saved}},
+					SelectionOrder: []string{saved},
 				}
 				if err := store.Replace(initial); err != nil {
 					t.Fatal(err)
@@ -287,7 +287,7 @@ func TestRelayPreferenceEditsRejectNonURLAddressesAsInvalidRelayURL(t *testing.T
 					t.Fatalf("exit=%d stdout=%q stderr=%q, want ExitUsage and prefix %q", code, stdout.String(), stderr.String(), want)
 				}
 				after, err := store.Load()
-				if err != nil || len(after.Profiles) != 1 || !slices.Equal(after.ActiveRelays, []string{saved}) {
+				if err != nil || len(after.Profiles) != 1 || !slices.Equal(after.SelectionOrder, []string{saved}) {
 					t.Fatalf("saved config changed: %+v err=%v", after, err)
 				}
 			})
@@ -302,7 +302,7 @@ func TestRelayRemoveDeletesSavedProfileAndRejectsUnknownRelay(t *testing.T) {
 			{PublicURL: "https://one.example", AccessKey: "secret-one"},
 			{PublicURL: "https://two.example"},
 		},
-		ActiveRelays: []string{"https://one.example", "https://two.example"},
+		SelectionOrder: []string{"https://one.example", "https://two.example"},
 	}
 	if err := store.Replace(initial); err != nil {
 		t.Fatal(err)
@@ -319,7 +319,7 @@ func TestRelayRemoveDeletesSavedProfileAndRejectsUnknownRelay(t *testing.T) {
 		t.Fatalf("unexpected output: stdout=%q stderr=%q", stdout.String(), stderr.String())
 	}
 	saved, err := store.Load()
-	if err != nil || len(saved.Profiles) != 1 || saved.Profiles[0].PublicURL != "https://two.example" || !slices.Equal(saved.ActiveRelays, []string{"https://two.example"}) {
+	if err != nil || len(saved.Profiles) != 1 || saved.Profiles[0].PublicURL != "https://two.example" || !slices.Equal(saved.SelectionOrder, []string{"https://two.example"}) {
 		t.Fatalf("saved config = %+v err=%v", saved, err)
 	}
 	stderr.Reset()
@@ -623,7 +623,7 @@ func TestRelayPreferencesWarnWhenSelectedModeHasNoEnabledRelay(t *testing.T) {
 	store := app.engineConfig.RelaySetup.Store
 	if _, err := store.Update(t.Context(), func(snapshot *relaysetup.Snapshot) error {
 		snapshot.Config.Profiles = []relayprofile.Candidate{{PublicURL: relayURL}}
-		snapshot.Config.ActiveRelays = []string{relayURL}
+		snapshot.Config.SelectionOrder = []string{relayURL}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -688,7 +688,7 @@ func TestRelayPreferencesWarnWhenSelectedModeHasNoEnabledRelay(t *testing.T) {
 	// Multiple disabled saved relays use <url> because all saved addresses are listed above.
 	if _, err := store.Update(t.Context(), func(snapshot *relaysetup.Snapshot) error {
 		snapshot.Config.Profiles = []relayprofile.Candidate{{PublicURL: relayURL}, {PublicURL: secondRelayURL}}
-		snapshot.Config.ActiveRelays = nil
+		snapshot.Config.SelectionOrder = nil
 		snapshot.Config.ConfiguredOnly = true
 		return nil
 	}); err != nil {
@@ -891,8 +891,16 @@ func TestRelayCancelFailureNamesCancelOnce(t *testing.T) {
 			diagnostic := test.wantErr
 			output := stderr.String()
 			if stdout.Len() != 0 || strings.Count(output, "relay cancel: ") != 1 ||
-				!strings.Contains(output, diagnostic) || !strings.Contains(output, "wind relay cleanup "+relayURL) {
+				!strings.Contains(output, diagnostic) {
 				t.Fatalf("stdout=%q stderr=%q, want one failure with %q and a retry command", stdout.String(), output, diagnostic)
+			}
+			retry := printedRelayTarget(t, output, "cleanup")
+			client, calls := interruptFirstRelayInstallation(t, relayURL)
+			cancelApp.engineConfig.RelaySetup.Network = relayTestNetwork(client)
+			for range 2 {
+				if code := cancelApp.Run(t.Context(), []string{"relay", "cleanup", retry}); code != ExitOK || calls.cancellations.Load() != 1 {
+					t.Fatalf("printed retry did not settle its receipt exactly once: exit=%d output=%s", code, stderr.String())
+				}
 			}
 		})
 	}

@@ -26,8 +26,8 @@ func (engine *Engine) RelayRecovery() (relaysetup.Recovery, error) {
 	return engine.relaySetup.Recovery()
 }
 
-func (engine *Engine) RetryRelayRevocations(ctx context.Context, address string) error {
-	return engine.relaySetup.RetryRevocations(ctx, address)
+func (engine *Engine) RetryRelayRevocations(ctx context.Context, refs []relaysetup.RevocationRef) error {
+	return engine.relaySetup.RetryRevocations(ctx, refs)
 }
 
 // NotifyRelaySettingsChanged delivers any newly pending community eligibility

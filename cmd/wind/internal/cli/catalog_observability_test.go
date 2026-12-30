@@ -86,6 +86,8 @@ func TestPrepareShareSenderEmitsSourceMilestonesWithoutSlogOrTempCatalog(t *test
 }
 
 func TestShareTraceCapturesEngineDirectoryAndFrontendDiagnostics(t *testing.T) {
+	const routeToken = "private-route-canary"
+	const relay = "https://relay.example/team%2Fone?ticket=" + routeToken
 	var slogOutput bytes.Buffer
 	previousLogger := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&slogOutput, &slog.HandlerOptions{Level: slog.LevelDebug})))
@@ -119,7 +121,10 @@ func TestShareTraceCapturesEngineDirectoryAndFrontendDiagnostics(t *testing.T) {
 				LinkHost:  frontend.URL,
 			},
 			Share: engine.ShareDependencies{
-				Relays: func(context.Context, []relayprofile.Registration) (engine.ShareRelays, error) {
+				Relays: func(_ context.Context, routes []relayprofile.Registration) (engine.ShareRelays, error) {
+					if len(routes) != 1 || routes[0].PublicURL != relay {
+						t.Error("trace redaction changed the registration target")
+					}
 					// Receiving the HEAD request does not guarantee the engine
 					// consumed its response before command shutdown cancels probes.
 					select {
@@ -133,11 +138,14 @@ func TestShareTraceCapturesEngineDirectoryAndFrontendDiagnostics(t *testing.T) {
 		},
 	}
 	t.Cleanup(app.closeTerminalOutput)
-	_ = app.Run(t.Context(), []string{"share", sharedPath, "--relay", "https://relay.example", "--trace", tracePath})
+	_ = app.Run(t.Context(), []string{"share", sharedPath, "--relay", relay, "--trace", tracePath})
 
 	data, err := os.ReadFile(tracePath)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if bytes.Contains(data, []byte(routeToken)) {
+		t.Fatal("relay routing query escaped into the CLI trace")
 	}
 	var sawDirInit, sawFrontend, sawPlan bool
 	for line := range strings.SplitSeq(strings.TrimSpace(string(data)), "\n") {

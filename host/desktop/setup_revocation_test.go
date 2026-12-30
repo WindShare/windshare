@@ -94,7 +94,7 @@ func TestAbandonmentReleasesSetupBeforeRevocation(t *testing.T) {
 			// invite a retry while it already owns the request.
 			reopened := relaysetup.New(relaysetup.Dependencies{Store: relaysetup.FileStore{Settings: store}})
 			saved, err := reopened.Recovery()
-			if err != nil || len(saved.Relays) != 1 || saved.Relays[0].Installation != nil || !saved.Relays[0].RevocationPending {
+			if err != nil || len(saved.Relays) != 1 || saved.Relays[0].Installation != nil || len(saved.Relays[0].Revocations) != 1 {
 				t.Fatal("missing durable retirement", saved, err)
 			}
 			if view, err := app.deps.relayRecovery(); err != nil || len(view.Relays) != 0 {
@@ -106,7 +106,7 @@ func TestAbandonmentReleasesSetupBeforeRevocation(t *testing.T) {
 				if err := app.close().Err; err != nil {
 					t.Fatal(err)
 				}
-				if err := reopened.RetryRevocations(t.Context(), relay.URL); err != nil || cancellations.Load() != 1 {
+				if err := reopened.RetryRevocations(t.Context(), saved.Relays[0].Revocations); err != nil || cancellations.Load() != 1 {
 					t.Fatal("shutdown lost the pending receipt or leaked its lease", err)
 				}
 				return
@@ -119,10 +119,10 @@ func TestAbandonmentReleasesSetupBeforeRevocation(t *testing.T) {
 			}
 			if phase == "recovery" {
 				view, err := app.deps.relayRecovery()
-				if err != nil || len(view.Relays) != 1 || view.Relays[0].RelayURL != relay.URL || !view.Relays[0].RevocationPending {
+				if err != nil || len(view.Relays) != 1 || view.Relays[0].RelayURL != relay.URL || len(view.Relays[0].Revocations) != 1 {
 					t.Fatal("failed revocation not retryable on original relay", view, err)
 				}
-				if err := app.deps.retryRelayRevocations(t.Context(), relay.URL); err != nil {
+				if err := app.deps.retryRelayRevocations(t.Context(), view.Relays[0].Revocations); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -219,17 +219,19 @@ func TestDesktopRevocationOutlivesReplacement(t *testing.T) {
 			// Reopen the on-disk state as a new process would. A successful
 			// retry must retire only the receipt, preserving the replacement.
 			reopened := relaysetup.New(relaysetup.Dependencies{Store: relaysetup.FileStore{Settings: store}})
-			check := func(wantPending bool) {
+			check := func(wantPending bool) []relaysetup.RevocationRef {
 				t.Helper()
 				view, err := reopened.Recovery()
-				if err != nil || len(view.Relays) != 1 || view.Relays[0].RevocationPending != wantPending ||
+				if err != nil || len(view.Relays) != 1 || (len(view.Relays[0].Revocations) != 0) != wantPending ||
 					view.Relays[0].Installation == nil || *view.Relays[0].Installation != replacement.InterruptedInstallation {
 					t.Fatalf("recovery changed the replacement or lost the receipt: %v", err)
 				}
+				return view.Relays[0].Revocations
 			}
-			check(pending)
-			if err := reopened.RetryRevocations(t.Context(), relay.URL); err != nil {
-				t.Fatal(err)
+			if refs := check(pending); len(refs) != 0 {
+				if err := reopened.RetryRevocations(t.Context(), refs); err != nil {
+					t.Fatal(err)
+				}
 			}
 			check(false)
 			want := int32(1)

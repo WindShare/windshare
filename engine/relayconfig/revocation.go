@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 
+	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/engine/internal/statefile"
 )
 
@@ -31,16 +32,38 @@ func (store FileStore) WithRevocation(ctx context.Context, digest string, action
 	return statefile.WithLease(ctx, path, revocationLease(digest), action)
 }
 
-func checkRevocations(tx *statefile.Transaction, config Config) error {
-	for _, profile := range config.Profiles {
-		if profile.AccessKey == "" {
-			continue
+// Pending keys remain saved. Cleanup must not revoke one while the user
+// is deciding whether to restore its original mount.
+func (config Config) PendingCredential(address, digest string) bool {
+	if len(config.Profiles) == 0 || digest == "" {
+		return false
+	}
+	ep, err := networkendpoint.NormalizeRelay(address)
+	if err != nil {
+		return false
+	}
+	for _, p := range config.Profiles {
+		target, err := parseMount(p.PublicURL)
+		if err == nil && target.paused() && target.matches(ep.DialURL) && CredentialDigest(p.AccessKey) == digest {
+			return true
 		}
-		err := tx.CheckLease(revocationLease(CredentialDigest(profile.AccessKey)))
+	}
+	return false
+}
+
+func checkRevocations(tx *statefile.Transaction, config Config) error {
+	check := func(key string) error {
+		if key == "" {
+			return nil
+		}
+		err := tx.CheckLease(revocationLease(CredentialDigest(key)))
 		if errors.Is(err, statefile.ErrLeased) {
 			return ErrCredentialRevoking
 		}
-		if err != nil {
+		return err
+	}
+	for _, profile := range config.Profiles {
+		if err := check(profile.AccessKey); err != nil {
 			return err
 		}
 	}

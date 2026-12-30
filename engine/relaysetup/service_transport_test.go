@@ -168,7 +168,7 @@ func TestSetupTransportCancellationStartsFreshOnRetry(t *testing.T) {
 					t.Fatal("new attempt must request a fresh enrollment")
 				}
 				if store.saved.onlyInstallation() != nil || len(store.saved.Profiles) != len(initial.Profiles)+1 ||
-					store.saved.FrontURL != initial.FrontURL || !slices.Equal(store.saved.ActiveRelays, append(slices.Clone(initial.ActiveRelays), relayURL)) {
+					store.saved.FrontURL != initial.FrontURL || !slices.Equal(store.saved.SelectionOrder, append(slices.Clone(initial.SelectionOrder), relayURL)) {
 					t.Fatal("new installation did not commit the private relay selection")
 				}
 			})

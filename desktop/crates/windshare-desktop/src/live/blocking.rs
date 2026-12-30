@@ -213,6 +213,7 @@ impl Desktop {
         let message = match blocking.reason {
             BlockingReason::SettingsUnavailable => Text::SettingsNeedRepair,
             BlockingReason::ConfigurationRequired => Text::RelayRequired,
+            BlockingReason::RelayReviewRequired => Text::RelayReviewRequired,
             BlockingReason::FrontendRequired => Text::FrontendRequired,
             BlockingReason::Unprovisioned => Text::NetworkNotProvisioned,
             BlockingReason::InvalidNetworkConfiguration => Text::NetworkBuildInvalid,
@@ -271,12 +272,11 @@ impl Desktop {
             );
         }
         if allow_configure {
-            let (configure_label, configure_icon) =
-                if blocking.reason == BlockingReason::FrontendRequired {
-                    (Text::SetReceiverSite, Icon::Link)
-                } else {
-                    (Text::ChooseRelays, Icon::Settings)
-                };
+            let (configure_label, configure_icon) = match blocking.reason {
+                BlockingReason::FrontendRequired => (Text::SetReceiverSite, Icon::Link),
+                BlockingReason::RelayReviewRequired => (Text::ReviewRelays, Icon::Settings),
+                _ => (Text::ChooseRelays, Icon::Settings),
+            };
             actions = actions.child(Self::button(
                 "configure-relay",
                 locale.text(configure_label),

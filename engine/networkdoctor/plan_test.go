@@ -170,7 +170,7 @@ func TestDirectoryErrorsKeepIndependentRelayEvidence(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
 	defer server.Close()
 	d := Doctor{source: state{}, Network: func() (*networkconfig.Config, error) { return n, nil }, Settings: func() (relayconfig.Config, error) {
-		return relayconfig.Config{Profiles: []relayprofile.Candidate{{PublicURL: server.URL}}, ActiveRelays: []string{server.URL}}, nil
+		return relayconfig.Config{Profiles: []relayprofile.Candidate{{PublicURL: server.URL}}, SelectionOrder: []string{server.URL}}, nil
 	}}
 	cache := &networkdirectory.MemoryCache{}
 	_, err := cache.Update(t.Context(), func(networkdirectory.Record) (networkdirectory.Record, error) {
@@ -231,7 +231,7 @@ func TestRelayEvidenceIdentifiesSavedMountWithoutExposingURL(t *testing.T) {
 	defer server.Close()
 	a, b := server.URL+"/private/v2/ws?ticket=hidden", server.URL+"/second"
 	d := Doctor{source: state{}, Settings: func() (relayconfig.Config, error) {
-		return relayconfig.Config{ConfiguredOnly: true, Profiles: []relayprofile.Candidate{{PublicURL: b}, {PublicURL: "https://disabled.example"}, {PublicURL: a}}, ActiveRelays: []string{a, b}}, nil
+		return relayconfig.Config{ConfiguredOnly: true, Profiles: []relayprofile.Candidate{{PublicURL: b}, {PublicURL: "https://disabled.example"}, {PublicURL: a}}, SelectionOrder: []string{a, b}}, nil
 	}}
 	r := d.Run(t.Context(), true)
 	relays := slices.DeleteFunc(slices.Clone(r.Checks), func(c Check) bool { return c.Kind != Relay })

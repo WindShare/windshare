@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/networkendpoint"
 )
 
 type Operation string
@@ -86,7 +87,9 @@ type Result struct {
 	activationAttempt                string
 	RelayURL, CredentialID, FrontURL string
 	ActiveRelays                     []string
+	ReservedSlots                    int
 	Revocations                      RevocationStatus
+	RevocationRefs                   []RevocationRef
 	Enabled, ConfiguredOnly          bool
 	ConsoleURL, OfferedFrontend      string
 }
@@ -175,11 +178,8 @@ func wait(ctx context.Context, duration time.Duration) error {
 func (service *Service) Run(ctx context.Context, request Request, progress func(Progress)) (Result, error) {
 	result, err := service.Commit(ctx, request, progress)
 	if err == nil && result.Revocations == RevocationDue {
-		saved, loadErr := service.records(request.URL)
-		result.Revocations = RevocationClear
-		if loadErr != nil || service.retryRevocations(ctx, saved, request) != nil {
-			result.Revocations = RevocationDeferred
-		}
+		result.RevocationRefs, _ = service.retryRevocations(ctx, result.RevocationRefs, request)
+		result.Revocations = revocationOutcome(result.RevocationRefs)
 	}
 	return result, err
 }
@@ -203,9 +203,21 @@ func (service *Service) Commit(ctx context.Context, request Request, progress fu
 		return Result{}, errors.New("relay configuration storage is unavailable")
 	}
 	result, resultErr = service.execute(ctx, request, progress)
+	if resultErr == nil && result.Revocations == RevocationDue && request.StartRevocations != nil {
+		// A later pairing can retire a different key before the host starts
+		// this worker. Only the receipts at commit belong to this setup.
+		refs := result.RevocationRefs
+		result.Revocations, result.RevocationRefs = RevocationRunning, nil
+		policy := Request{TrustedConsoleOrigin: request.TrustedConsoleOrigin}
+		request.StartRevocations(func(lifetime context.Context) RevocationStatus {
+			deferred, _ := service.retryRevocations(lifetime, refs, policy)
+			return revocationOutcome(deferred)
+		})
+	}
 	if resultErr != nil {
 		logFailure(service.dependencies.Log, "relay_setup_failed", resultErr,
-			"operation", request.Operation, "relay_url", request.URL, "suggest_access_key", SuggestAccessKey(resultErr), "reason", resultErr)
+			"operation", request.Operation, "relay_url", networkendpoint.DisplayRelayAddress(request.URL),
+			"suggest_access_key", SuggestAccessKey(resultErr), "reason", resultErr)
 	}
 	return result, resultErr
 }

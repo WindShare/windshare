@@ -159,7 +159,7 @@ warmed:
 			Profiles: []relayprofile.Candidate{
 				{PublicURL: "https://owned.example", Role: relayprofile.Owner, AccessKey: "k", Node: relayprofile.NodeIdentity{Platform: "native", NodeKey: disabledKey}},
 			},
-			ActiveRelays: []string{"https://owned.example"},
+			SelectionOrder: []string{"https://owned.example"},
 		}
 		data, err := relayconfig.Encode(cfg)
 		if err != nil {
@@ -649,7 +649,7 @@ func TestCommunityEligibilityChangedEmitsAcrossEnrollmentAndRemoval(t *testing.T
 			Profiles: []relayprofile.Candidate{
 				{PublicURL: "https://owned.example", Role: relayprofile.Owner, AccessKey: "k", Node: relayprofile.NodeIdentity{Platform: "native", NodeKey: ownerKey}},
 			},
-			ActiveRelays: []string{"https://owned.example"},
+			SelectionOrder: []string{"https://owned.example"},
 		}
 		data, err := relayconfig.Encode(cfg)
 		if err != nil {
@@ -757,7 +757,7 @@ func TestCorruptEligibilityEmitsTraceAndSelfHeals(t *testing.T) {
 		Profiles: []relayprofile.Candidate{
 			{PublicURL: "https://owned.example", Role: relayprofile.Owner, AccessKey: "k", Node: relayprofile.NodeIdentity{Platform: "native", NodeKey: ownerKey}},
 		},
-		ActiveRelays: []string{"https://owned.example"},
+		SelectionOrder: []string{"https://owned.example"},
 	}
 	if err := store.Replace(ownedCfg); err != nil {
 		t.Fatalf("Save with corrupt eligibility failed: %v", err)

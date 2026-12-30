@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -108,8 +109,9 @@ func TestRelayRecoveryRepliesDoNotBlockControlOrPublishSetup(t *testing.T) {
 	const relay = "https://relay.example"
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	a.deps.retryRelayRevocations = func(ctx context.Context, url string) error {
-		if url != relay {
+	refs := []relaysetup.RevocationRef{"revoke-first", "revoke-second"}
+	a.deps.retryRelayRevocations = func(ctx context.Context, received []relaysetup.RevocationRef) error {
+		if !slices.Equal(received, refs) {
 			t.Error("retry lost its target")
 		}
 		close(entered)
@@ -122,7 +124,7 @@ func TestRelayRecoveryRepliesDoNotBlockControlOrPublishSetup(t *testing.T) {
 	}
 	a.deps.relayRecovery = func() (relaysetup.Recovery, error) {
 		return relaysetup.Recovery{Relays: []relaysetup.RelayRecovery{{
-			RelayURL: relay, RevocationPending: true,
+			RelayURL: relay, Revocations: refs,
 			Installation: &relaysetup.InstallationOffer{Options: relaysetup.CanResume, Attempt: "claim"},
 		}}}, nil
 	}
@@ -152,7 +154,7 @@ func TestRelayRecoveryRepliesDoNotBlockControlOrPublishSetup(t *testing.T) {
 	if initial.Snapshot == nil || initial.RelayRecovery != nil {
 		t.Fatal("startup published recovery")
 	}
-	if err := wsjson.Write(ctx, conn, Request{ID: "1", Command: "retry_relay_revocations", RelayURL: relay}); err != nil {
+	if err := wsjson.Write(ctx, conn, Request{ID: "1", Command: "retry_relay_revocations", Revocations: refs}); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -168,7 +170,7 @@ func TestRelayRecoveryRepliesDoNotBlockControlOrPublishSetup(t *testing.T) {
 		t.Fatal("recovery failed to return independently")
 	}
 	item := reply.RelayRecovery.Relays[0]
-	if item.Installation == nil || item.Installation.Options != relaysetup.CanResume || !item.RevocationPending {
+	if item.Installation == nil || item.Installation.Options != relaysetup.CanResume || !slices.Equal(item.Revocations, refs) {
 		t.Fatal("pending installation and revocation must coexist")
 	}
 	close(release)

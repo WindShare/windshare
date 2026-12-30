@@ -1,9 +1,11 @@
 package relaysetup
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,6 +19,46 @@ func queueRevocation(t *testing.T, store FileStore, pending *installationRecord)
 		return s.retire(pending)
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRevocationWaitsForPendingMountDecision(t *testing.T) {
+	p := pendingCredential(time.Now()).onlyInstallation()
+	p.RelayURL = "https://private.example/%C3%A9/x"
+	store := setupFile(t, p)
+	queueRevocation(t, store, p)
+	c, err := relayconfig.Decode(strings.NewReader(`{"profiles":[{"url":"https://private.example/é%2Fx","access_key":"claimed-key"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Settings.Replace(c); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	work, ok := saved.revocations[p.OperationID]
+	if !ok {
+		t.Fatal("revocation receipt lost")
+	}
+	service := New(Dependencies{Store: store})
+	calls := 0
+	notify := func(_ context.Context, w revocation) error {
+		calls++
+		if w.RelayURL != p.RelayURL {
+			t.Fatal("revocation changed target")
+		}
+		return nil
+	}
+	if err := service.revoke(t.Context(), work, notify); !errors.Is(err, ErrRevocationPending) || calls != 0 {
+		t.Fatal("revoked an unresolved credential", err)
+	}
+	if _, err := store.Update(t.Context(), func(s *Snapshot) error { return s.RemoveRelay(s.MountRepairs()[0].Reference) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.revoke(t.Context(), work, notify); err != nil || calls != 1 {
+		t.Fatal("revocation did not resume after removal", err)
 	}
 }
 
@@ -77,6 +119,42 @@ func TestRevocationOnlyBlocksConflictingImportsDuringRequest(t *testing.T) {
 	}
 	if err := service.Cleanup(t.Context(), p.RelayURL); err != nil {
 		t.Fatal("imported credential was revoked", err)
+	}
+}
+
+func TestPostCommitCleanupCannotAdoptLaterRevocations(t *testing.T) {
+	first := pendingCredential(time.Now()).onlyInstallation()
+	store := setupFile(t, first)
+	queueRevocation(t, store, first)
+	var worker RevocationWork
+	calls := 0
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/.well-known/windshare" {
+			return nil, errors.New("offline")
+		}
+		var body map[string]string
+		if r.URL.Path != "/api/enrollments/cancel" || json.NewDecoder(r.Body).Decode(&body) != nil || body["enrollment_id"] != first.EnrollmentID {
+			t.Fatal("post-commit cleanup reached another grant")
+		}
+		calls++
+		return response(http.StatusOK, struct{}{})
+	})})
+	result, err := service.Commit(t.Context(), Request{
+		URL: first.RelayURL, Operation: AddProfile, AccessKey: "manual-key",
+		StartRevocations: func(work RevocationWork) { worker = work },
+	}, nil)
+	if err != nil || result.Revocations != RevocationRunning || worker == nil || calls != 0 {
+		t.Fatal("save did not hand off cleanup", err)
+	}
+	later := *first
+	later.OperationID, later.EnrollmentID, later.Credential.AccessKey = "later", "second-device", "second-key"
+	queueRevocation(t, store, &later)
+	if worker(t.Context()) != RevocationClear || calls != 1 {
+		t.Fatal("failed to settle the original grant")
+	}
+	after, err := store.Load()
+	if err != nil || len(after.revocations) != 1 || after.revocations[later.OperationID].EnrollmentID != later.EnrollmentID {
+		t.Fatal("post-commit cleanup consumed another grant", err)
 	}
 }
 

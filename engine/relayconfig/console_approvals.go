@@ -61,16 +61,16 @@ func (a ConsoleApprovals) Retain(config Config) ConsoleApprovals {
 		if p.AccessKey == "" || p.ConsoleURL == "" {
 			continue
 		}
-		endpoint, err := networkendpoint.NormalizeRelay(p.PublicURL)
-		if err != nil || a.byMount[endpoint.DialURL] == "" {
+		m, err := parseMount(p.PublicURL)
+		if err != nil || m.paused() || a.byMount[m.current.dial] == "" {
 			continue
 		}
 		u, err := url.Parse(p.ConsoleURL)
 		if err != nil {
 			continue
 		}
-		if origin, err := urlhost.Origin(u); err == nil && origin == a.byMount[endpoint.DialURL] {
-			next[endpoint.DialURL] = origin
+		if origin, err := urlhost.Origin(u); err == nil && origin == a.byMount[m.current.dial] {
+			next[m.current.dial] = origin
 		}
 	}
 	return ConsoleApprovals{byMount: next}

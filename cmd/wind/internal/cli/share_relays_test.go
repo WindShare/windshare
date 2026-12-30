@@ -21,8 +21,8 @@ import (
 
 func TestShareLoadsSavedConfigurationAndOverridesChoicesIndependently(t *testing.T) {
 	saved := relayconfig.Config{
-		FrontURL:     "https://front.example/app",
-		ActiveRelays: []string{"https://one.example", "https://two.example"},
+		FrontURL:       "https://front.example/app",
+		SelectionOrder: []string{"https://one.example", "https://two.example"},
 		Profiles: []relayprofile.Candidate{
 			{PublicURL: "https://one.example", AccessKey: "one-private-token"},
 			{PublicURL: "https://two.example", AccessKey: "two-private-token"},

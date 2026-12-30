@@ -67,8 +67,9 @@ func (d Doctor) plan(ctx context.Context) probePlan {
 	// ShareIntent additionally requires at least one selected relay to publish a
 	// link. An empty selection is itself a useful result here.
 	now := time.Now()
+	inventory := settings.Inventory()
 	plan, err := relayplan.Build(relayplan.Input{
-		Directory: directory, Configured: settings.ActiveRelays, Now: now,
+		Directory: directory, Configured: inventory.EnabledURLs(), ReservedSlots: inventory.ReservedSlots, Now: now,
 		SelectionSeed: strconv.FormatInt(now.UnixNano(), 10),
 		Policy:        relayplan.Policy{ConfiguredOnly: settings.ConfiguredOnly, GlobalPairCoversMainland: globalPair},
 	})
@@ -76,8 +77,8 @@ func (d Doctor) plan(ctx context.Context) probePlan {
 		p.checks = append(p.checks, inspectionError(Relay, SettingsInvalid))
 		return p
 	}
-	for _, c := range plan.Configured {
-		p.relays = append(p.relays, relayTarget{address: c.URL, source: SavedRelay, profileNumber: settings.ProfileNumber(c.URL)})
+	for _, c := range inventory.Enabled {
+		p.relays = append(p.relays, relayTarget{address: c.URL, source: SavedRelay, profileNumber: c.ProfileNumber})
 	}
 	for _, c := range plan.Network {
 		p.relays = append(p.relays, relayTarget{address: c.URL, source: OfficialRelay})

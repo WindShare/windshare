@@ -7,13 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"sync"
 
+	"github.com/windshare/windshare/connectivity/relayplan"
+	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/transport/relayv2"
 )
 
-const MaximumEndpoints = 8
+const MaximumEndpoints = relayplan.MaximumEndpoints
 
 var ErrConfig = errors.New("invalid sender relay set configuration")
 
@@ -25,8 +26,7 @@ type RegistrationFailure struct {
 }
 
 func (failure *RegistrationFailure) Error() string {
-	address, _, _ := strings.Cut(failure.URL, "?")
-	return fmt.Sprintf("register %s: %v", address, failure.Cause)
+	return fmt.Sprintf("register %s: %v", networkendpoint.DisplayRelayAddress(failure.URL), failure.Cause)
 }
 
 func (failure *RegistrationFailure) Unwrap() error { return failure.Cause }

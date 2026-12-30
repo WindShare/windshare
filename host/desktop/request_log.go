@@ -25,6 +25,7 @@ type requestResultLog struct {
 	PathCount         int    `json:"path_count,omitempty"`
 	NodeOverrideCount int    `json:"node_override_count,omitempty"`
 	RelayOrigin       string `json:"relay_origin,omitempty"`
+	RevocationCount   int    `json:"revocation_count,omitempty"`
 	FrontendOrigin    string `json:"frontend_origin,omitempty"`
 	Accepted          bool   `json:"accepted"`
 	ErrorCode         string `json:"error_code,omitempty"`
@@ -46,7 +47,9 @@ func (a *Application) logRequestResult(request Request, rejection *Failure) {
 		if request.Account != nil && accountHandlerFor(account.Operation(request.Account.Action)) != nil {
 			fields.Action = request.Account.Action
 		}
-	case "switch_relay", "retry_relay_revocations":
+	case "retry_relay_revocations":
+		fields.RevocationCount = len(request.Revocations)
+	case "switch_relay":
 		fields.RelayOrigin = endpointOrigin(request.RelayURL)
 	case "configure":
 		if request.Setup != nil {
@@ -442,7 +445,7 @@ func (a *Application) logSetupResult(event string) {
 		"relay_origin": endpointOrigin(setup.RelayURL), "state": setup.State,
 		"last_step":      a.setupDiagnostics.lastStep,
 		"frontend_saved": setup.FrontendSaved, "relay_saved": setup.RelaySaved,
-		"relay_removed":      setup.RelayRemoved,
+		"removal":            setup.Removal,
 		"revocation_pending": setup.RevocationPending,
 		"relay_operation":    setup.RelayOperation,
 	}

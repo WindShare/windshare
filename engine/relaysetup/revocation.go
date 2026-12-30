@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/windshare/windshare/core/networkendpoint"
+	"github.com/windshare/windshare/engine/internal/relaymount"
 	"github.com/windshare/windshare/engine/internal/statefile"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
@@ -24,9 +26,16 @@ func (work revocation) matchesKey(key string) bool {
 	return key != "" && work.KeyDigest == relayconfig.CredentialDigest(key)
 }
 
+// Ownership checks are conservative in both directions. A key adopted by
+// either possible mount must not be revoked or offered as a replacement.
+func (work revocation) couldBelongTo(address string) bool {
+	targets := relaymount.Inspect(work.RelayURL)
+	return sameRelay(address, targets.Current) || targets.Ambiguous() && sameRelay(address, targets.Previous)
+}
+
 func (work revocation) inUse(saved Snapshot) bool {
-	for _, profile := range saved.Profiles {
-		if sameRelay(profile.PublicURL, work.RelayURL) && work.matchesKey(profile.AccessKey) {
+	for _, profile := range saved.AvailableProfiles() {
+		if work.matchesKey(profile.AccessKey) && work.couldBelongTo(profile.PublicURL) {
 			return true
 		}
 	}
@@ -40,11 +49,23 @@ func (work revocation) valid() bool {
 		(relayprofile.Candidate{PublicURL: work.RelayURL}).Validate() == nil
 }
 
-func (snapshot Snapshot) revocationStatus(address string) RevocationStatus {
+func (snapshot Snapshot) revocationsFor(address string) []revocation {
+	if len(snapshot.revocations) == 0 {
+		return nil
+	}
+	key := receiptKey(address)
+	var matches []revocation
 	for _, work := range snapshot.revocations {
-		if sameRelay(work.RelayURL, address) {
-			return RevocationDue
+		if receiptKey(work.RelayURL) == key {
+			matches = append(matches, work)
 		}
+	}
+	return matches
+}
+
+func (snapshot Snapshot) revocationStatus(address string) RevocationStatus {
+	if len(snapshot.revocationsFor(address)) > 0 {
+		return RevocationDue
 	}
 	return RevocationClear
 }
@@ -92,7 +113,7 @@ func (run *Service) notifyCancellation(ctx context.Context, work revocation) err
 	if err != nil {
 		logFailure(run.dependencies.Log, "relay_cancel_failed", err,
 			"operation_id", work.OperationID, "enrollment_id", work.EnrollmentID,
-			"relay_url", work.RelayURL, "reason", err)
+			"relay_url", networkendpoint.DisplayRelayAddress(work.RelayURL), "reason", err)
 		return err
 	}
 	return nil
@@ -139,6 +160,11 @@ func (run *Service) revoke(ctx context.Context, work revocation, notify cancella
 			if current.revocations[work.OperationID] != work {
 				return nil
 			}
+			targets := relaymount.Inspect(work.RelayURL)
+			if current.PendingCredential(targets.Current, work.KeyDigest) ||
+				targets.Ambiguous() && current.PendingCredential(targets.Previous, work.KeyDigest) {
+				return relayconfig.ErrCredentialRevoking
+			}
 			if work.inUse(*current) {
 				delete(current.revocations, work.OperationID)
 				run.dependencies.Log.Info("relay_revocation_skipped", "operation_id", work.OperationID, "reason", "credential_in_use")
@@ -176,18 +202,15 @@ type pairingCleanup struct {
 	start     func(RevocationWork)
 	status    RevocationStatus
 	available <-chan bool
-	join      func() RevocationStatus
+	join      func() []RevocationRef
 }
 
 // An installed credential can still occupy the last device slot after the
 // client lost its acknowledgement. Only the issuing console can release it.
-func (run *Service) releaseSlots(ctx context.Context, saved Snapshot, request Request, console string) *pairingCleanup {
+func (run *Service) releaseSlots(ctx context.Context, saved Snapshot, request Request, pairing claimAuthority) *pairingCleanup {
 	var current, previous []revocation
-	for _, work := range saved.revocations {
-		if !sameRelay(request.URL, work.RelayURL) {
-			continue
-		}
-		if sameRelay(console, work.ConsoleURL) {
+	for _, work := range saved.revocationsFor(pairing.RelayURL) {
+		if sameRelay(pairing.ConsoleURL, work.ConsoleURL) {
 			current = append(current, work)
 		} else {
 			previous = append(previous, work)
@@ -199,13 +222,13 @@ func (run *Service) releaseSlots(ctx context.Context, saved Snapshot, request Re
 	}
 
 	available := make(chan bool, 1)
-	batch := func(parent context.Context, notify cancellationSender) RevocationStatus {
+	batch := func(parent context.Context, notify cancellationSender) []RevocationRef {
 		cleanup, cancel := context.WithTimeout(parent, cleanupTimeout)
 		defer cancel()
-		status := RevocationClear
+		var deferred []RevocationRef
 		retry := func(work revocation) bool {
 			if cleanup.Err() != nil || run.retryReceipt(cleanup, request, work, notify) != nil {
-				status = RevocationDeferred
+				deferred = append(deferred, work.reference())
 				return false
 			}
 			return true
@@ -223,11 +246,11 @@ func (run *Service) releaseSlots(ctx context.Context, saved Snapshot, request Re
 		for _, work := range previous {
 			retry(work)
 		}
-		return status
+		return deferred
 	}
 	if release.start != nil {
 		release.start(func(lifetime context.Context) RevocationStatus {
-			return batch(lifetime, run.notifyCancellation)
+			return revocationOutcome(batch(lifetime, run.notifyCancellation))
 		})
 		release.available, release.status = available, RevocationRunning
 		return release
@@ -238,7 +261,7 @@ func (run *Service) releaseSlots(ctx context.Context, saved Snapshot, request Re
 	// confirmed response and receipt removal count as a successful revocation.
 	foreground, cancel := context.WithCancel(ctx)
 	reserved := make(chan struct{})
-	done := make(chan RevocationStatus, 1)
+	done := make(chan []RevocationRef, 1)
 	go func() {
 		defer cancel()
 		var started bool
@@ -250,10 +273,10 @@ func (run *Service) releaseSlots(ctx context.Context, saved Snapshot, request Re
 			return run.notifyCancellation(ctx, work)
 		})
 	}()
-	join := func() RevocationStatus {
+	join := func() []RevocationRef {
 		select {
-		case status := <-done:
-			return status
+		case refs := <-done:
+			return refs
 		case <-reserved:
 			cancel()
 			return <-done
@@ -280,9 +303,17 @@ func (release *pairingCleanup) retryActivation(ctx context.Context, err error) b
 	}
 }
 
-func (release *pairingCleanup) finish() RevocationStatus {
-	if release.join == nil {
-		return release.status
+func revocationOutcome(deferred []RevocationRef) RevocationStatus {
+	if len(deferred) != 0 {
+		return RevocationDeferred
 	}
-	return release.join()
+	return RevocationClear
+}
+
+func (release *pairingCleanup) finish() (RevocationStatus, []RevocationRef) {
+	if release.join == nil {
+		return release.status, nil
+	}
+	deferred := release.join()
+	return revocationOutcome(deferred), deferred
 }

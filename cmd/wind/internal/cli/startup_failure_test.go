@@ -89,7 +89,7 @@ func TestShareWithoutConfiguredCandidatesIsUsageFailure(t *testing.T) {
 		},
 		{
 			name:           "invalid active relay is not misclassified as missing saved relays",
-			saved:          relayconfig.Config{ConfiguredOnly: true, ActiveRelays: []string{"https://a.example?share_id=1"}},
+			saved:          relayconfig.Config{ConfiguredOnly: true, SelectionOrder: []string{"https://a.example?share_id=1"}},
 			mustContain:    []string{"invalid relay URL", "share_id"},
 			mustNotContain: []string{"config import", "no relay is saved", "wind relay add"},
 		},
