@@ -15,6 +15,16 @@ const (
 // The proxy can renew its certificate or restore credentials while a share is
 // live. Keep admitted routes recoverable without holding up a new share or join.
 func proxyRecovery(err error, generation uint64) proxyDisposition {
+	problem := proxyProblem(err)
+	if generation == 0 && problem.waitingForRepair() {
+		return stopProxyRoute
+	}
+	return problem
+}
+
+// A rejected first dial ends this attempt. Whether it also rules out
+// failover depends on the proxy problem, independently of admission history.
+func proxyProblem(err error) proxyDisposition {
 	failure := proxyroute.OnlyFailure(err)
 	if failure == nil {
 		return normalRecovery
@@ -22,13 +32,11 @@ func proxyRecovery(err error, generation uint64) proxyDisposition {
 	if !failure.RequiresAction() {
 		return retryProxyConnection
 	}
-	if generation > 0 {
-		switch failure.Problem {
-		case proxyroute.Authentication:
-			return awaitProxyAuthentication
-		case proxyroute.Certificate:
-			return awaitProxyCertificate
-		}
+	switch failure.Problem {
+	case proxyroute.Authentication:
+		return awaitProxyAuthentication
+	case proxyroute.Certificate:
+		return awaitProxyCertificate
 	}
 	return stopProxyRoute
 }
@@ -56,14 +64,21 @@ func (recovery *ReceiverRecovery) ReconnectCause() error {
 	var cause error
 	var shared proxyDisposition
 	for _, route := range recovery.routes {
-		if route.disabled != nil || route.stop != nil {
+		if route.stop != nil {
 			continue
 		}
-		wait := proxyRecovery(route.backoff.cause, route.generation)
+		problem := route.backoff.cause
+		if route.refusal != nil {
+			if !route.standby() {
+				continue
+			}
+			problem = route.refusal
+		}
+		wait := proxyProblem(problem)
 		if !wait.waitingForRepair() || cause != nil && wait != shared {
 			return nil
 		}
-		shared, cause = wait, route.backoff.cause
+		shared, cause = wait, problem
 	}
 	return cause
 }

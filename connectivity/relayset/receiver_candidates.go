@@ -212,16 +212,19 @@ func (receiver *Receiver) updateCandidates(before receiverCandidates) (receiverC
 	if err != nil {
 		return receiverCandidates{}, err
 	}
+	var added []string
+	for _, endpoint := range after.endpoints {
+		if !slices.Contains(before.endpoints, endpoint) {
+			added = append(added, endpoint)
+		}
+	}
+	recovery := receiver.config.recovery
+	recovery.mu.Lock()
+	defer recovery.mu.Unlock()
 	receiver.mu.Lock()
 	defer receiver.mu.Unlock()
 	receiver.candidates = after
-	// Bind each route once, including results from an already issued read.
-	for _, endpoint := range after.endpoints {
-		if slices.Contains(before.endpoints, endpoint) {
-			continue
-		}
-		receiver.startRoute(endpoint)
-	}
+	receiver.startCandidatesLocked(added)
 	return after, nil
 }
 

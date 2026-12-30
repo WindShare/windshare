@@ -157,7 +157,7 @@ func newReceiver(ctx context.Context, config ReceiverConfig, candidates receiver
 	eligible, waveID, err := config.recovery.startWave(candidates)
 	receiver := &Receiver{
 		config: config, shareID: share, waveID: waveID, candidates: candidates, window: window,
-		joining: receiverJoin{discovering: discovering, routes: make(map[string]error, len(eligible))},
+		joining: receiverJoin{discovering: discovering, routes: make(map[string]joinRoute, len(eligible))},
 	}
 	if err != nil && (!discovering || isShareWideJoinTerminal(err)) {
 		receiver.traceSelection(false)
@@ -169,11 +169,11 @@ func newReceiver(ctx context.Context, config ReceiverConfig, candidates receiver
 	receiver.ctx, receiver.cancel = context.WithCancel(ctx)
 	receiver.initialCtx, receiver.cancelInitial = context.WithCancelCause(receiver.ctx)
 	receiver.ready = make(chan struct{})
+	config.recovery.mu.Lock()
 	receiver.mu.Lock()
-	for _, endpoint := range eligible {
-		receiver.startRoute(endpoint)
-	}
+	receiver.startCandidatesLocked(eligible)
 	receiver.mu.Unlock()
+	config.recovery.mu.Unlock()
 	if candidates.discoveryPending() {
 		if len(eligible) == 0 && !candidates.refreshDue() {
 			receiver.traceSelection(false)
@@ -317,7 +317,7 @@ func (receiver *Receiver) waitRouteRetry(url string, cause error, started time.T
 			return false
 		}
 	}
-	if runtime == nil && !recovery.canRetry(url) {
+	if runtime == nil && !receiver.prepareJoinRetry(url) {
 		return false
 	}
 	delay := recovery.scheduleEndpointRetry(url, recovery.retryPace(started, failures), runtime)

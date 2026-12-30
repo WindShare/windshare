@@ -44,6 +44,14 @@ func (recovery *ReceiverRecovery) traceStopLocked(endpoint, transition string, r
 	sink.Emit(diagnostics.New(relayEligibilityEvent, fields))
 }
 
+func (recovery *ReceiverRecovery) traceProxyFailoverLocked(endpoint string, round uint64) {
+	if sink := recovery.options.Diagnostics; sink.Enabled() {
+		fields := recovery.eligibilityFieldsLocked(endpoint, "proxy_failover")
+		fields["round"] = diagnostics.Uint(round)
+		sink.Emit(diagnostics.New(relayEligibilityEvent, fields))
+	}
+}
+
 func (recovery *ReceiverRecovery) traceCooldownLocked(endpoint string, delay time.Duration, cause error) {
 	sink := recovery.options.Diagnostics
 	if !sink.Enabled() {
@@ -94,7 +102,7 @@ func (receiver *Receiver) traceSelection(confirmed bool) {
 		return
 	}
 	candidates := receiver.candidateSnapshot()
-	var current, cached, cooling, rechecked, disabled uint64
+	var current, cached, cooling, rechecked, disabled, standby uint64
 	recovery.mu.Lock()
 	round := receiver.waveID
 	now := recovery.options.Clock.Now()
@@ -107,7 +115,9 @@ func (receiver *Receiver) traceSelection(confirmed bool) {
 			rechecked++
 		}
 		switch {
-		case route.disabled != nil:
+		case route.standby():
+			standby++
+		case route.refusal != nil:
 			disabled++
 		case route.stop != nil && route.stop.waveID == receiver.waveID:
 			current++
@@ -132,6 +142,7 @@ func (receiver *Receiver) traceSelection(confirmed bool) {
 		"rechecked":      diagnostics.Uint(rechecked),
 		"cooling":        diagnostics.Uint(cooling),
 		"disabled":       diagnostics.Uint(disabled),
+		"standby":        diagnostics.Uint(standby),
 		"confirmed_stop": diagnostics.Bool(confirmed),
 	}
 	if join, ok := errors.AsType[*ReceiverJoinFailure](failure); ok && join != nil {

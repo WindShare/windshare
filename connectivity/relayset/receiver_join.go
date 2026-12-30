@@ -76,10 +76,24 @@ func (failure *ReceiverJoinFailure) RetryCause() error {
 	return errors.Join(causes...)
 }
 
-// A route is absent until admitted, nil while dialing or waiting, and
-// otherwise holds only its most recent failure, even during long outages.
+type joinRoutePhase uint8
+
+const (
+	joinFirstDial joinRoutePhase = iota
+	joinStandby
+	joinRetrying
+	joinFinished
+)
+
+type joinRoute struct {
+	phase joinRoutePhase
+	err   error
+}
+
+// A route can enter standby only when it joins this race. A fresh refusal
+// ends its worker for the whole join, including subsequent retry waves.
 type receiverJoin struct {
-	routes       map[string]error
+	routes       map[string]joinRoute
 	discovering  bool
 	discoveryErr error
 }
@@ -90,13 +104,14 @@ func (join *receiverJoin) failureLocked(candidates receiverCandidates, recovery 
 	}
 	failure := &ReceiverJoinFailure{}
 	for _, endpoint := range candidates.endpoints {
-		err, admitted := join.routes[endpoint]
-		if !admitted {
+		route, admitted := join.routes[endpoint]
+		if !admitted || route.phase == joinStandby {
 			continue
 		}
-		if err == nil {
+		if route.phase != joinFinished {
 			return nil
 		}
+		err := route.err
 		failure.causes = append(failure.causes, err)
 		if receiverEndpointRetryable(err, recovery.routeLocked(endpoint).generation) {
 			failure.retryable = append(failure.retryable, retryableRoute{endpoint: endpoint, cause: err})
@@ -141,8 +156,9 @@ func (receiver *Receiver) finishInitial(url string, err error) {
 		receiver.joining.discovering = false
 		receiver.joining.discoveryErr = err
 	} else {
-		receiver.joining.routes[url] = err
+		receiver.joining.routes[url] = joinRoute{phase: joinFinished, err: err}
 	}
+	receiver.startStandbyLocked()
 	failure := receiver.joining.failureLocked(receiver.candidates, recovery)
 	if failure == nil {
 		return
@@ -167,19 +183,70 @@ func (receiver *Receiver) finishInitial(url string, err error) {
 	receiver.cancelInitial(nil)
 }
 
+// Hold recovery.mu then receiver.mu so late directory results take the
+// same path as original candidates, even if a sibling is publishing.
+func (receiver *Receiver) startCandidatesLocked(endpoints []string) {
+	for _, endpoint := range endpoints {
+		if _, started := receiver.joining.routes[endpoint]; started {
+			continue
+		}
+		if receiver.config.recovery.routeLocked(endpoint).standby() {
+			if receiver.runtime == nil {
+				receiver.joining.routes[endpoint] = joinRoute{phase: joinStandby}
+			}
+			continue
+		}
+		receiver.startRoute(endpoint)
+	}
+	receiver.startStandbyLocked()
+}
+
+// Ordinary reconnects must not probe a blocked proxy. Once every preferred
+// route has failed or hit a cooldown, none of their retry delays bind a backup.
+func (receiver *Receiver) startStandbyLocked() {
+	recovery := receiver.config.recovery
+	if receiver.runtime != nil || recovery.terminal != nil || receiver.initialCtx.Err() != nil {
+		return
+	}
+	for _, endpoint := range receiver.candidates.endpoints {
+		if route, ok := receiver.joining.routes[endpoint]; ok && route.phase == joinFirstDial {
+			return
+		}
+	}
+	for _, endpoint := range receiver.candidates.endpoints {
+		if receiver.joining.routes[endpoint].phase != joinStandby {
+			continue
+		}
+		// A pending dial cannot corroborate a sibling's repair advice.
+		recovery.routeLocked(endpoint).refusal = nil
+		recovery.traceProxyFailoverLocked(endpoint, receiver.waveID)
+		receiver.startRoute(endpoint)
+	}
+}
+
 func (receiver *Receiver) startRoute(endpoint string) {
 	if receiver.runtime == nil {
-		receiver.joining.routes[endpoint] = nil
+		receiver.joining.routes[endpoint] = joinRoute{phase: joinFirstDial}
 	}
 	receiver.workers.Go(func() { receiver.run(endpoint) })
 }
 
 // A retired lane may have reported a stop while this dial was in flight.
 // Suppress the retry without promoting the hint to a fresh confirmation.
-func (recovery *ReceiverRecovery) canRetry(endpoint string) bool {
+func (receiver *Receiver) prepareJoinRetry(endpoint string) bool {
+	recovery := receiver.config.recovery
 	recovery.mu.Lock()
 	defer recovery.mu.Unlock()
-	return recovery.terminal == nil && recovery.rejectionLocked(endpoint, recovery.options.Clock.Now()) == nil
+	if recovery.terminal != nil || recovery.rejectionLocked(endpoint, recovery.options.Clock.Now()) != nil {
+		return false
+	}
+	receiver.mu.Lock()
+	defer receiver.mu.Unlock()
+	if route, ok := receiver.joining.routes[endpoint]; ok && route.phase == joinFirstDial {
+		receiver.joining.routes[endpoint] = joinRoute{phase: joinRetrying}
+		receiver.startStandbyLocked()
+	}
+	return true
 }
 
 // Reopening the race makes previous stop receipts hints. An old reply must
@@ -203,7 +270,7 @@ func (receiver *Receiver) resumeJoin() bool {
 	// again once the suppression interval ends.
 	now := recovery.options.Clock.Now()
 	for _, endpoint := range receiver.candidates.endpoints {
-		if err, admitted := receiver.joining.routes[endpoint]; admitted && err == nil {
+		if route, admitted := receiver.joining.routes[endpoint]; admitted && route.phase != joinFinished {
 			continue
 		}
 		route := recovery.routes[endpoint]

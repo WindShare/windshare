@@ -68,6 +68,7 @@ type ReceiverRecoveryObservation struct {
 	Phase                ReceiverRecoveryPhase
 	Delay                time.Duration
 	ProtocolSessionID    [16]byte
+	Reconnecting         bool
 	ConnectionGeneration uint64
 	Recovered            bool
 	Err                  error
@@ -88,9 +89,15 @@ type endpointRecovery struct {
 	attempts    uint32
 	generation  uint64
 	failed      bool
-	disabled    error
+	refusal     error
 	stop        *receiverStopReport
 	backoff     endpointBackoff
+}
+
+// Only a proxy repair can make an otherwise refused endpoint useful again
+// within this receive operation. Keep the cause until failover starts.
+func (route *endpointRecovery) standby() bool {
+	return route.refusal != nil && proxyProblem(route.refusal).waitingForRepair()
 }
 
 type endpointBackoff struct {
@@ -307,7 +314,7 @@ func (recovery *ReceiverRecovery) allRelaysFailedDescriptorAuth(candidates []str
 	}
 	for _, endpoint := range candidates {
 		route := recovery.routes[endpoint]
-		if route == nil || !errors.Is(route.disabled, liveshare.ErrDescriptorAuthentication) {
+		if route == nil || !errors.Is(route.refusal, liveshare.ErrDescriptorAuthentication) {
 			return false
 		}
 	}
@@ -361,7 +368,7 @@ func (recovery *ReceiverRecovery) recordDialFailure(endpoint string, err error, 
 		if rejection, ok := errors.AsType[*relayv2.RelayError](err); ok && rejection != nil && rejection.Code == v2.ErrorStopped {
 			recovery.cacheStopLocked(endpoint, err, waveID)
 		} else {
-			route.disabled = err
+			route.refusal = err
 		}
 		return
 	}
@@ -458,12 +465,15 @@ func (recovery *ReceiverRecovery) observe(endpoint string, attempt uint32, phase
 		route.failed = false
 	}
 	generation := route.generation
+	// An unused standby can settle the cause of a share-wide reconnect
+	// even before it has a connection generation of its own.
+	reconnecting := runtime == nil && recovery.connectedWave != 0
 	recovery.mu.Unlock()
 	if recovery.options.Observe == nil {
 		return
 	}
 	observation := ReceiverRecoveryObservation{Endpoint: endpoint, Attempt: attempt, Phase: phase, Delay: delay,
-		ConnectionGeneration: generation, Recovered: recovered, Err: err}
+		Reconnecting: reconnecting, ConnectionGeneration: generation, Recovered: recovered, Err: err}
 	if runtime != nil {
 		observation.ProtocolSessionID = [16]byte(runtime.ProtocolSessionID())
 	}

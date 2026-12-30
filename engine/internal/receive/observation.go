@@ -191,7 +191,7 @@ func (o getObservation) receiverRecovery(v relayset.ReceiverRecoveryObservation)
 	o.emit(RecoveryObserved{Value: v})
 	// During replacement there is no live protocol session. Refresh the
 	// queryable wait reason independently of the bounded observation queue.
-	if o.observationState != nil && v.ProtocolSessionID == ([16]byte{}) && v.ConnectionGeneration > 0 {
+	if o.observationState != nil && v.Reconnecting {
 		switch v.Phase {
 		case relayset.ReceiverRecoveryWaiting, relayset.ReceiverRecoveryRetrying, relayset.ReceiverRecoveryTerminal:
 			o.control.NotifyStateChanged()
