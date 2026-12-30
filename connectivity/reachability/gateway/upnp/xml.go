@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"unicode/utf8"
 
 	r "github.com/windshare/windshare/connectivity/reachability"
 	"golang.org/x/text/encoding/charmap"
@@ -13,6 +14,7 @@ import (
 
 const (
 	utf8BOM     = "\uFEFF"
+	xmlSpace    = " \t\r\n"
 	maxXMLBytes = 64 * 1024
 	maxXMLDepth = 16
 )
@@ -49,26 +51,21 @@ type xmlDecoder struct {
 	source *xml.Decoder
 }
 
-func (body xmlBody) decoder() xmlDecoder {
-	source := xml.NewDecoder(bytes.NewReader(body.content))
-	if !body.hasUTF8BOM {
-		source.CharsetReader = xmlCharsetReader
+func (body xmlBody) decoder() (xmlDecoder, error) {
+	content, err := body.utf8Content()
+	if err != nil {
+		return xmlDecoder{}, err
 	}
-	return xmlDecoder{source: source}
+	// The declaration has already been consumed. Leaving CharsetReader nil
+	// keeps later processing instructions from stacking conversion readers.
+	return xmlDecoder{source: xml.NewDecoder(bytes.NewReader(content))}, nil
 }
 
 func (d xmlDecoder) Token() (xml.Token, error) {
-	// encoding/xml can stack conversion readers for later XML declarations.
-	// Only the first token may select a charset. UTF-8 declarations bypass
-	// CharsetReader entirely, so check their position explicitly too.
-	first := d.source.InputOffset() == 0
 	token, err := d.source.Token()
-	if first {
-		d.source.CharsetReader = nil
-	}
 	switch v := token.(type) {
 	case xml.ProcInst:
-		if strings.EqualFold(v.Target, "xml") && (!first || v.Target != "xml") {
+		if strings.EqualFold(v.Target, "xml") {
 			return nil, r.ErrInvalidResponse
 		}
 	case xml.Directive:
@@ -77,29 +74,106 @@ func (d xmlDecoder) Token() (xml.Token, error) {
 	return token, err
 }
 
-func xmlCharsetReader(charset string, input io.Reader) (io.Reader, error) {
-	switch strings.ToLower(charset) {
-	case "us-ascii", "ascii", "ansi_x3.4-1968":
-		return asciiReader{r: input}, nil
-	case "iso-8859-1", "iso_8859-1", "iso8859-1", "iso88591", "latin1", "latin-1", "l1", "ibm819", "cp819":
-		return charmap.ISO8859_1.NewDecoder().Reader(input), nil
-	case "windows-1252", "cp1252", "x-cp1252":
-		return charmap.Windows1252.NewDecoder().Reader(input), nil
-	default:
-		return nil, fmt.Errorf("%w: unsupported XML charset %q", r.ErrInvalidResponse, charset)
+func (body xmlBody) utf8Content() ([]byte, error) {
+	payload, charset, err := splitXMLDeclaration(body.content)
+	if err != nil {
+		return nil, err
 	}
+	if len(charset) == 0 || bytes.EqualFold(charset, []byte("UTF-8")) {
+		return payload, nil
+	}
+	if body.hasUTF8BOM {
+		return nil, fmt.Errorf("%w: XML encoding conflicts with UTF-8 BOM", r.ErrInvalidResponse)
+	}
+
+	var table *charmap.Charmap
+	switch strings.ToLower(string(charset)) {
+	case "us-ascii", "ascii", "ansi_x3.4-1968":
+		// An ASCII declaration covers leading comments as well as the payload.
+		if !isASCII(body.content) {
+			return nil, fmt.Errorf("%w: non-ASCII byte in US-ASCII XML", r.ErrInvalidResponse)
+		}
+		return payload, nil
+	case "iso-8859-1", "iso_8859-1", "iso8859-1", "iso88591", "latin1", "latin-1", "l1", "ibm819", "cp819":
+		table = charmap.ISO8859_1
+	case "windows-1252", "cp1252", "x-cp1252":
+		table = charmap.Windows1252
+	default:
+		return nil, fmt.Errorf("%w: unsupported XML encoding", r.ErrInvalidResponse)
+	}
+	// Most SOAP replies contain only ASCII even on legacy firmware.
+	if isASCII(payload) {
+		return payload, nil
+	}
+	decoded, err := table.NewDecoder().Bytes(payload)
+	if err != nil {
+		return nil, r.ErrInvalidResponse
+	}
+	return decoded, nil
 }
 
-type asciiReader struct {
-	r io.Reader
-}
-
-func (a asciiReader) Read(p []byte) (int, error) {
-	n, err := a.r.Read(p)
-	for _, b := range p[:n] {
-		if b >= 0x80 {
-			return 0, fmt.Errorf("%w: non-ASCII byte in US-ASCII XML", r.ErrInvalidResponse)
+func isASCII(data []byte) bool {
+	for _, b := range data {
+		if b >= utf8.RuneSelf {
+			return false
 		}
 	}
-	return n, err
+	return true
+}
+
+var errXMLDeclaration = fmt.Errorf("%w: malformed XML declaration", r.ErrInvalidResponse)
+
+// Some IGDs prepend whitespace or comments. Only that padding may precede
+// the declaration, so text inside an extension cannot select an encoding.
+func splitXMLDeclaration(data []byte) (payload, encoding []byte, err error) {
+	start := bytes.TrimLeft(data, xmlSpace)
+	for {
+		comment, ok := bytes.CutPrefix(start, []byte("<!--"))
+		if !ok {
+			break
+		}
+		_, tail, ok := bytes.Cut(comment, []byte("--"))
+		if !ok || len(tail) == 0 || tail[0] != '>' {
+			return nil, nil, fmt.Errorf("%w: malformed XML comment", r.ErrInvalidResponse)
+		}
+		start = bytes.TrimLeft(tail[1:], xmlSpace)
+	}
+	attrs, ok := bytes.CutPrefix(start, []byte("<?xml"))
+	if !ok || len(attrs) == 0 || strings.IndexByte(xmlSpace, attrs[0]) < 0 {
+		return data, nil, nil
+	}
+	attrs, payload, ok = bytes.Cut(attrs, []byte("?>"))
+	if !ok || !isASCII(attrs) {
+		return nil, nil, errXMLDeclaration
+	}
+	version, rest := cutXMLAttribute(attrs, "version")
+	encoding, rest = cutXMLAttribute(rest, "encoding")
+	standalone, rest := cutXMLAttribute(rest, "standalone")
+	// Preserve encoding-only declarations from older gateways.
+	if (len(version) == 0 && len(encoding) == 0) || (len(version) != 0 && string(version) != "1.0") {
+		return nil, nil, errXMLDeclaration
+	}
+	if (len(standalone) != 0 && string(standalone) != "yes" && string(standalone) != "no") || len(bytes.Trim(rest, xmlSpace)) != 0 {
+		return nil, nil, errXMLDeclaration
+	}
+	return payload, encoding, nil
+}
+
+// encoding/xml looks for a literal encoding= and misses XML's optional
+// whitespace around '='. Leave unmatched input intact so the caller can
+// reject duplicate, out-of-order, or malformed pseudo-attributes.
+func cutXMLAttribute(s []byte, name string) (value, rest []byte) {
+	key, tail, ok := bytes.Cut(s, []byte("="))
+	if !ok || len(key) == 0 || strings.IndexByte(xmlSpace, key[0]) < 0 || string(bytes.Trim(key, xmlSpace)) != name {
+		return nil, s
+	}
+	tail = bytes.TrimLeft(tail, xmlSpace)
+	if len(tail) < 2 || (tail[0] != '"' && tail[0] != '\'') {
+		return nil, s
+	}
+	value, rest, ok = bytes.Cut(tail[1:], tail[:1])
+	if !ok || len(value) == 0 {
+		return nil, s
+	}
+	return value, rest
 }

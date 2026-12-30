@@ -36,7 +36,10 @@ type descriptionParser struct {
 }
 
 func decodeDescription(body xmlBody) (deviceDescription, error) {
-	decoder := body.decoder()
+	decoder, err := body.decoder()
+	if err != nil {
+		return deviceDescription{}, err
+	}
 	var parser descriptionParser
 	var path [maxXMLDepth + 1]string
 	var depth int

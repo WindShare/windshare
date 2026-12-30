@@ -3,6 +3,7 @@ package upnp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -52,6 +53,18 @@ func TestUPnPDescriptionXMLCharsets(t *testing.T) {
 	}
 }
 
+func TestUPnPControlURLUsesDeclaredEncodingEvenForValidUTF8Bytes(t *testing.T) {
+	// C2 A3 is one UTF-8 character but two Latin-1 characters. Either path
+	// parses as a URL, so successful discovery alone would miss the wrong one.
+	const prolog = " \n<!-- router --><?xml version='1.0' encoding = 'ISO-8859-1'?>"
+	body := prolog + "<root>" + serviceXML(WANIPv1, "/ctl/\xc2\xa3") + "</root>"
+	doc, err := testUPnPRoute().resolveDescription(strings.NewReader(body), testDescriptionLocation)
+	want := "http://192.168.1.1:1900/ctl/" + url.PathEscape("Â£")
+	if err != nil || len(doc.services) != 1 || doc.services[0].URL != want {
+		t.Fatalf("services = %+v, err = %v, want %s", doc.services, err, want)
+	}
+}
+
 func TestUPnPRejectsInvalidXMLDeclarations(t *testing.T) {
 	route := testUPnPRoute()
 	latin := xmlDeclaration("ISO-8859-1")
@@ -64,20 +77,36 @@ func TestUPnPRejectsInvalidXMLDeclarations(t *testing.T) {
 		{"reserved processing instruction", "<?XML version=\"1.0\"?>", "", ""},
 		{"switch from UTF-8", utf + latin, "", ""},
 		{"switch to UTF-8", latin + utf, "", ""},
-		{"after comment", "<!-- gateway -->" + latin, "", ""},
-		{"after whitespace", " " + utf, "", ""},
+		{"duplicate across padding", utf + "\n<!-- gateway -->" + latin, "", ""},
+		{"after processing instruction", "<?router mode='igd'?>" + utf, "", ""},
+		{"after character data", "junk" + latin, "", ""},
+		{"malformed comment", "<!--router--x-->" + utf, "", ""},
+		{"unterminated comment", "<!--router" + utf, "", ""},
+		{"unterminated declaration", "<?xml version='1.0' encoding='UTF-8'", "", ""},
+		{"empty declaration", "<?xml ?>", "", ""},
+		{"unclosed quote", "<?xml version='1.0' encoding='latin1?>", "", ""},
+		{"duplicate encoding", "<?xml version='1.0' encoding='UTF-8' encoding='latin1'?>", "", ""},
+		{"missing encoding value", "<?xml version='1.0' encoding = ''?>", "", ""},
+		{"unquoted encoding", "<?xml version='1.0' encoding = latin1?>", "", ""},
+		{"missing separator", "<?xml version='1.0'encoding='latin1'?>", "", ""},
+		{"unsupported version", "<?xml version = '1.1'?>", "", ""},
+		{"invalid standalone", "<?xml version='1.0' standalone='true'?>", "", ""},
 		{"inside root", "", latin, ""},
 		{"inside UTF-8 document", utf, latin, ""},
 		{"after root", "", "", utf},
 		{"unencoded declaration in body", "", "<?xml version=\"1.0\"?>", ""},
 		{"conflicting BOM", utf8BOM + latin, "", ""},
+		{"conflicting padded BOM", utf8BOM + " <!--gateway--><?xml version='1.0' encoding = 'latin1'?>", "", ""},
 		{"duplicate BOM", utf8BOM + utf8BOM, "", ""},
 		{"non-ASCII byte", xmlDeclaration("US-ASCII"), "<Vendor>Caf\xe9</Vendor>", ""},
 		// These bytes are valid UTF-8, so only the ASCII policy can reject them.
 		{"UTF-8 under ASCII", xmlDeclaration("US-ASCII"), "<Vendor>Café</Vendor>", ""},
+		{"spaced ASCII", "<?xml version='1.0' encoding = 'US-ASCII'?>", "<Vendor>Café</Vendor>", ""},
+		{"non-ASCII prefix", "<!--Café-->" + xmlDeclaration("ascii"), "", ""},
 		{"UTF-16", xmlDeclaration("UTF-16"), "", ""},
 		{"Shift_JIS", xmlDeclaration("Shift_JIS"), "", ""},
 		{"unknown", xmlDeclaration("bogus-charset"), "", ""},
+		{"spaced unknown", "<?xml version='1.0' encoding = 'unknown'?>", "", ""},
 		{"directive", latin + "<!DOCTYPE root>", "", ""},
 		{"oversized", latin + strings.Repeat(" ", maxXMLBytes), "", ""},
 	} {
@@ -116,6 +145,11 @@ func TestUPnPSOAPResponseXMLCharsets(t *testing.T) {
 		name, prefix, raw, want string
 	}{
 		{"Latin-1", xmlDeclaration("ISO-8859-1"), "Caf\xe9", "Café"},
+		{"encoding only", "<?xml encoding = 'latin1'?>", "Caf\xe9", "Café"},
+		{"padded legacy declaration", "\r\n<!-- gateway -->\t<!-- v1 -->\n<?xml version = '1.0' encoding \t=\n'latin1' standalone = \"yes\"?>", "Caf\xe9", "Café"},
+		{"UTF-8 with leading space", " \r\n" + xmlDeclaration("UTF-8"), "Café", "Café"},
+		{"comment before declaration", "<!-- <?xml version='1.0' encoding='latin1'?> --><?xml version='1.0'?>", "Café", "Café"},
+		{"comment without declaration", "<!-- <?xml version='1.0' encoding='latin1'?> -->", "Café", "Café"},
 		{"Windows-1252", xmlDeclaration("windows-1252"), "\x93Pro\x94 \x80", "“Pro” €"},
 		{"UTF-8 BOM", utf8BOM + xmlDeclaration("UTF-8"), "Café", "Café"},
 		{"BOM without declaration", utf8BOM, "Café", "Café"},
@@ -140,13 +174,31 @@ func TestUPnPSOAPResponseXMLCharsets(t *testing.T) {
 	})
 }
 
-func TestUPnPCreateEndToEndWithISO88591IGD(t *testing.T) {
+func TestUPnPCreateWithXMLDeclarations(t *testing.T) {
+	latin := xmlDeclaration("ISO-8859-1")
+	utf := xmlDeclaration("UTF-8")
+	for _, tc := range []struct {
+		name, description, label, reply, readback string
+	}{
+		{"Latin-1 IGD", latin, "Caf\xe9", latin, latin},
+		{"padded description", "\n<!-- router -->\r\n<?xml version='1.0' encoding = 'latin1'?>", "Caf\xe9", utf, utf},
+		{"padded probe", utf, "Café", " \n" + utf, utf},
+		{"padded readback", utf, "Café", utf, "\r\n" + utf},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			desc := tc.description + "<root><device><friendlyName>Routeur " + tc.label + "</friendlyName>" +
+				serviceXML(WANIPv1, "/ctl/IPConn") + "</device></root>"
+			verifyXMLMapping(t, desc, tc.reply, tc.readback)
+		})
+	}
+}
+
+func verifyXMLMapping(t *testing.T, desc, prolog, readback string) {
+	t.Helper()
 	route := testUPnPRoute()
-	prolog := xmlDeclaration("ISO-8859-1")
-	desc := prolog + "<root><device><friendlyName>Routeur Caf\xe9</friendlyName>" +
-		serviceXML(WANIPv1, "/ctl/IPConn") + "</device></root>"
 
 	var marker string
+	var rolledBack bool
 	auto := Auto{
 		Gateway: route.gateway,
 		Egress:  route.egress,
@@ -160,29 +212,33 @@ func TestUPnPCreateEndToEndWithISO88591IGD(t *testing.T) {
 		},
 		HTTP: func(req *http.Request) (*http.Response, error) {
 			if req.URL.String() != "http://192.168.1.1:1900/ctl/IPConn" {
-				t.Fatalf("unexpected control URL %s", req.URL)
+				return nil, fmt.Errorf("unexpected control URL %s", req.URL)
 			}
-			action, args := readSOAPRequest(t, req)
-			var reply *http.Response
+			action, args, err := parseSOAPRequest(req)
+			if err != nil {
+				return nil, err
+			}
 			switch action {
 			case "GetExternalIPAddress":
-				reply = successfulMapping(req)
+				return withXMLProlog(prolog, successfulMapping(req)), nil
 			case "AddPortMapping":
 				marker = args["NewPortMappingDescription"]
-				reply = soapSuccess(action, "")
+				return withXMLProlog(prolog, soapSuccess(action, "")), nil
 			case "GetSpecificPortMappingEntry":
 				if marker == "" {
-					t.Fatal("readback without an issued mapping marker")
+					return nil, errors.New("readback without an issued mapping marker")
 				}
-				reply = describedMapping("120", marker)
+				return withXMLProlog(readback, describedMapping("120", marker)), nil
+			case "DeletePortMapping":
+				rolledBack = true
+				return soapSuccess(action, ""), nil
 			default:
-				t.Fatalf("unexpected SOAPAction %q", action)
+				return nil, fmt.Errorf("unexpected SOAPAction %q", action)
 			}
-			return withXMLProlog(prolog, reply), nil
 		},
 	}
 	result := auto.Create(t.Context(), request())
-	if result.Status != r.LeaseGranted || result.Err != nil || result.Lease.External.Addr().String() != "8.8.8.8" {
-		t.Fatalf("Create status=%v external=%v err=%v", result.Status, result.Lease.External, result.Err)
+	if rolledBack || result.Status != r.LeaseGranted || result.Err != nil || result.Lease.External.Addr().String() != "8.8.8.8" {
+		t.Fatalf("Create status=%v external=%v rolledBack=%t err=%v", result.Status, result.Lease.External, rolledBack, result.Err)
 	}
 }

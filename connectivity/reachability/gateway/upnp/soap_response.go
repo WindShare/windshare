@@ -116,7 +116,10 @@ type soapMessage struct {
 }
 
 func parseSOAPResponse(body xmlBody, action string) (soapMessage, error) {
-	decoder := body.decoder()
+	decoder, err := body.decoder()
+	if err != nil {
+		return soapMessage{}, err
+	}
 	m := soapMessage{fields: make(map[string]string), action: action}
 	var path []xml.Name
 	for {
