@@ -238,6 +238,10 @@ select_cli_archive() {
 OS="$(detect_os)"
 ARCH="$(detect_arch "$OS")"
 
+if [ -t 2 ]; then
+  printf 'Looking up wind for %s/%s...\n' "$OS" "$ARCH" >&2
+fi
+
 if [ -z "$VERSION" ]; then
   if [ -n "$DOWNLOAD_BASE" ] && [ -z "$LATEST_URL" ]; then
     if mirrored="$(resolve_latest_from_mirror "$DOWNLOAD_BASE")"; then
