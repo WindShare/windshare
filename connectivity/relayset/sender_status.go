@@ -8,6 +8,7 @@ import (
 
 type routeRegistration struct {
 	state    RegistrationState
+	retryAt  time.Time
 	terminal bool
 	// A fresh pending notification ends a wait, but cannot erase a
 	// registration failure already observed for this share.

@@ -63,7 +63,7 @@ func TestCandidateValidationDoesNotSelectDynamicAuthorization(t *testing.T) {
 
 type attemptControlFunc func(context.Context) (AttemptPermit, error)
 
-func (control attemptControlFunc) Begin(ctx context.Context, _ func()) (AttemptPermit, error) {
+func (control attemptControlFunc) Begin(ctx context.Context, _ func(time.Time)) (AttemptPermit, error) {
 	return control(ctx)
 }
 func (attemptControlFunc) Unavailable() {}
@@ -204,7 +204,7 @@ func TestAuthorizationCompletionWakesOriginalPublicationOutsideHandshake(t *test
 			t.Fatal(err)
 		}
 		statuses := make(chan RegistrationState, 4)
-		lifecycle.ObserveRegistration(func(state RegistrationState) { statuses <- state })
+		lifecycle.ObserveRegistration(func(update RegistrationUpdate) { statuses <- update.State })
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		done := make(chan error, 1)
 		go func() { done <- lifecycle.WaitReady(ctx) }()

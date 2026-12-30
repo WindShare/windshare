@@ -12,8 +12,8 @@ import (
 // AttemptControl limits individual handshakes, leaving retry clocks and resume
 // authority with the endpoint. Waiting for capacity must not consume a dial timeout.
 type AttemptControl interface {
-	// onDeferred reports a server deadline, never contention for a dial slot.
-	Begin(ctx context.Context, onDeferred func()) (AttemptPermit, error)
+	// Report each new server deadline, never contention for a dial slot.
+	Begin(ctx context.Context, onDeferred func(time.Time)) (AttemptPermit, error)
 	Unavailable()
 }
 
@@ -188,16 +188,18 @@ type configuredControl struct {
 
 func (configuredControl) Unavailable() {}
 
-func (c configuredControl) Begin(ctx context.Context, onDeferred func()) (AttemptPermit, error) {
+func (c configuredControl) Begin(ctx context.Context, onDeferred func(time.Time)) (AttemptPermit, error) {
 	a := c.owner
+	var reported time.Time
 	for ctx.Err() == nil {
-		delay := a.deadline(c.candidate).Sub(a.clock.Now())
+		until := a.deadline(c.candidate)
+		delay := until.Sub(a.clock.Now())
 		if delay <= 0 {
 			return nil, nil
 		}
-		if onDeferred != nil {
-			onDeferred()
-			onDeferred = nil
+		if onDeferred != nil && until.After(reported) {
+			reported = until
+			onDeferred(until)
 			continue
 		}
 		if err := a.clock.Wait(ctx, delay, nil); err != nil {
@@ -239,8 +241,9 @@ func (a *NetworkAdmissions) setStandby(url string, standby bool) bool {
 	return true
 }
 
-func (c admissionControl) Begin(ctx context.Context, onDeferred func()) (AttemptPermit, error) {
+func (c admissionControl) Begin(ctx context.Context, onDeferred func(time.Time)) (AttemptPermit, error) {
 	a := c.owner
+	var reported time.Time
 	a.mu.Lock()
 	for {
 		// Discovery can extend the state slice while this attempt sleeps.
@@ -265,13 +268,13 @@ func (c admissionControl) Begin(ctx context.Context, onDeferred func()) (Attempt
 			a.mu.Unlock()
 			return &admissionPermit{control: c}, nil
 		}
-		if onDeferred != nil && server.After(now) {
+		if onDeferred != nil && server.After(now) && server.After(reported) {
 			// Promotion may cancel this route or change the admission set. Recheck
 			// both the deadline and capacity after calling out without the lock.
 			a.record(c.index, AdmissionDeferred, AdmissionReasonRetryAfter)
 			a.mu.Unlock()
-			onDeferred()
-			onDeferred = nil
+			reported = server
+			onDeferred(server)
 			a.mu.Lock()
 			continue
 		}

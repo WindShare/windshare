@@ -105,9 +105,13 @@ func (f *startupFallback) addStandbys(candidates []relayplan.Candidate) bool {
 		}
 		waves = append(waves, wave)
 	}
-	// A verified referral never queues behind a server deadline.
+	// A verified referral gets its first attempt before displaced retries.
 	i := len(f.standbyWaves)
-	for i > 0 && !f.routes[f.standbyWaves[i-1][0]].ServerRetryAt.IsZero() {
+	for i > 0 {
+		url := f.standbyWaves[i-1][0]
+		if _, paused := f.suspended[url]; !paused && f.routes[url].ServerRetryAt.IsZero() {
+			break
+		}
 		i--
 	}
 	f.standbyWaves = slices.Insert(f.standbyWaves, i, waves...)
@@ -250,69 +254,83 @@ func canRaceFallback(failed, pending, next relayplan.Candidate) bool {
 	}
 }
 
-// Yielding lets a standby compete, but does not make its retry earlier.
-// Compare both sides before canceling any lifecycle or spending a dial slot.
+type startupPriority uint8
+
+const (
+	keepInFlight startupPriority = iota
+	tryStandby
+	awaitRetry
+	awaitSource
+	discardTerminal
+)
+
+type startupChoice struct {
+	url      string
+	priority startupPriority
+	retry    relayplan.RetryPriority
+	active   bool
+}
+
+// A fresh dialable standby gets its first attempt before any retry. Between
+// waits, compare the actual schedules, even when only one has a server limit.
+func compareStartupChoices(a, b startupChoice) int {
+	if a.priority != b.priority {
+		return int(a.priority) - int(b.priority)
+	}
+	return a.retry.Compare(b.retry)
+}
+
+func (s *Sender) startupChoiceLocked(f *startupFallback, url string) startupChoice {
+	c := f.routes[url]
+	c.ServerRetryAt = s.startupDeadline(c)
+	reg, active := s.routes[url]
+	suspended, paused := f.suspended[url]
+	if paused {
+		reg = suspended
+	}
+	choice := startupChoice{url: url, active: active}
+	switch {
+	case reg.terminal:
+		choice.priority = discardTerminal
+	case active && !reg.canYield():
+		choice.priority = keepInFlight
+	case !active && !paused && c.ServerRetryAt.IsZero():
+		choice.priority = tryStandby
+	case reg.state == RegistrationWaitingSource:
+		choice.priority = awaitSource
+	default:
+		choice.priority = awaitRetry
+		choice.retry = relayplan.RetryPriority{Source: c.Source, At: reg.retryAt}
+		if c.ServerRetryAt.After(choice.retry.At) {
+			choice.retry.At = c.ServerRetryAt
+		}
+	}
+	return choice
+}
+
 func (s *Sender) selectWaveLocked(f *startupFallback, wave []string) (added, retired []string) {
-	drop := len(f.active) + len(wave) - f.limit
-	if drop <= 0 {
+	if len(f.active)+len(wave) <= f.limit {
 		return slices.Clone(wave), nil
 	}
-	order := slices.Concat(wave, f.active)
-	order = slices.DeleteFunc(order, func(url string) bool {
-		if len(retired) < drop && s.routes[url].terminal {
-			retired = append(retired, url)
-			return true
-		}
-		return false
-	})
-	if len(order) == f.limit {
-		return order[:len(wave)], retired
+	order := make([]startupChoice, 0, len(wave)+len(f.active))
+	// Stable ties must keep the incumbent or the displaced wait would
+	// immediately win its slot back.
+	for _, url := range f.active {
+		order = append(order, s.startupChoiceLocked(f, url))
 	}
-	s.rankServerRetriesLocked(f, order)
-	for i, url := range order {
-		_, active := s.routes[url]
+	for _, url := range wave {
+		order = append(order, s.startupChoiceLocked(f, url))
+	}
+	slices.SortStableFunc(order, compareStartupChoices)
+	for i, choice := range order {
 		switch {
-		case i < f.limit && !active:
-			added = append(added, url)
-		case i >= f.limit && active:
-			retired = append(retired, url)
+		case i < f.limit && !choice.active:
+			added = append(added, choice.url)
+		case i >= f.limit && choice.active:
+			retired = append(retired, choice.url)
 		}
 	}
 	return added, retired
-}
-
-// Only server waits have comparable deadlines. Preserve the original slots
-// for fresh attempts, local retries and source waits: a missing deadline on a
-// blocked route must not give it priority over an independent standby.
-func (s *Sender) rankServerRetriesLocked(f *startupFallback, order []string) {
-	var positions []int
-	var waiting []relayplan.Candidate
-	for i, url := range order {
-		c := f.routes[url]
-		c.ServerRetryAt = s.startupDeadline(c)
-		if !c.ServerRetryAt.IsZero() {
-			positions = append(positions, i)
-			waiting = append(waiting, c)
-		}
-	}
-	slices.SortStableFunc(waiting, func(a, b relayplan.Candidate) int {
-		if cmp := relayplan.CompareServerRetry(a, b); cmp != 0 {
-			return cmp
-		}
-		// Exchanging equivalent waits would immediately reselect the loser.
-		_, left := s.routes[a.URL]
-		_, right := s.routes[b.URL]
-		if left == right {
-			return 0
-		}
-		if left {
-			return -1
-		}
-		return 1
-	})
-	for i, c := range waiting {
-		order[positions[i]] = c.URL
-	}
 }
 
 func (s *Sender) startupDeadline(c relayplan.Candidate) time.Time {
@@ -348,14 +366,8 @@ func (s *Sender) startWaveLocked(f *startupFallback, added, retired []string) {
 // lifecycle for the same identity just because a faster route took its slot.
 func (s *Sender) yieldRouteLocked(f *startupFallback, url string) {
 	reg := s.routes[url]
-	c := f.routes[url]
-	waiting := reg.state == RegistrationRetryAfter || reg.state == RegistrationDeferred
-	if !waiting || reg.terminal || s.admissions == nil {
-		s.retireRouteLocked(url)
-		return
-	}
-	c.ServerRetryAt = s.startupDeadline(c)
-	if c.ServerRetryAt.IsZero() || !s.admissions.setStandby(url, true) {
+	waiting := reg.state.reportsFailedAttempt() || reg.state == RegistrationDeferred
+	if !waiting || reg.terminal || s.admissions == nil || !s.admissions.setStandby(url, true) {
 		s.retireRouteLocked(url)
 		return
 	}
@@ -364,6 +376,8 @@ func (s *Sender) yieldRouteLocked(f *startupFallback, url string) {
 	}
 	f.suspended[url] = reg
 	delete(s.routes, url)
+	c := f.routes[url]
+	c.ServerRetryAt = s.startupDeadline(c)
 	f.routes[url] = c
 	f.standbyWaves = append(f.standbyWaves, []string{url})
 }
@@ -394,7 +408,10 @@ func (s *Sender) zoneSubstituteLocked(f *startupFallback, failed string) string 
 
 func (f *startupFallback) takeStandby(match func(relayplan.Candidate) bool) string {
 	for i, wave := range f.standbyWaves {
-		j := slices.IndexFunc(wave, func(url string) bool { return match(f.routes[url]) })
+		j := slices.IndexFunc(wave, func(url string) bool {
+			_, paused := f.suspended[url]
+			return !paused && match(f.routes[url])
+		})
 		if j < 0 {
 			continue
 		}

@@ -149,7 +149,7 @@ func (lifecycle *SenderLifecycle) waitForSource(ctx context.Context, source Sour
 	}
 	if lifecycle.generation == 0 {
 		lifecycle.reportRegistration(RegistrationWaitingSource)
-	} else if err := lifecycle.markRetrying(proxy); err != nil {
+	} else if err := lifecycle.markRetrying(proxy, time.Time{}); err != nil {
 		return err
 	}
 	if source.Failure != nil {

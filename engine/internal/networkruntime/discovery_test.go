@@ -23,7 +23,9 @@ import (
 
 type startupEndpoint struct{ state relayset.RegistrationState }
 
-func (e startupEndpoint) ObserveRegistration(f func(relayset.RegistrationState)) { f(e.state) }
+func (e startupEndpoint) ObserveRegistration(f func(relayset.RegistrationUpdate)) {
+	f(relayset.RegistrationUpdate{State: e.state})
+}
 func (e startupEndpoint) WaitReady(ctx context.Context) error {
 	if e.state == relayset.RegistrationAvailable {
 		return nil

@@ -167,7 +167,10 @@ func (p *Plan) addCooledCommunityFallback(cooled []Candidate, limit int, order s
 	order.rankCooledCommunity(softLiteral)
 	order.rankCooledCommunity(deferred)
 	if len(p.Network) > 0 {
-		p.Network = retryWave(p.Network, slices.Concat(softNamed, softLiteral, deferred), limit)
+		directory := p.Network
+		p.Network = retryWave(directory, slices.Concat(softNamed, softLiteral, deferred), limit)
+		// An immediately usable peer may displace the only directory retry.
+		p.Standby = append(p.Standby, p.missingRetry(directory, deferred)...)
 		return nil
 	}
 	// Keep server-requested backoffs behind immediately dialable soft-cooled
@@ -184,7 +187,7 @@ func retryWave(directory, peers []Candidate, limit int) []Candidate {
 	wave := make([]Candidate, 0, width)
 	for range width {
 		// Preserve each source's ranking, including directory diversity on near ties.
-		if len(directory) == 0 || len(peers) > 0 && CompareServerRetry(peers[0], directory[0]) < 0 {
+		if len(directory) == 0 || len(peers) > 0 && compareServerRetry(peers[0], directory[0]) < 0 {
 			wave = append(wave, peers[0])
 			peers = peers[1:]
 		} else {

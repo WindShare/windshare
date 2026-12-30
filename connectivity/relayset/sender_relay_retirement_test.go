@@ -212,9 +212,9 @@ func TestSenderRelayInstallCanceledDuringRegistrationCallbackRetiresConnection(t
 		return func() { retiredReaders.Add(1) }
 	}
 	var observed []RegistrationState
-	lifecycle.ObserveRegistration(func(state RegistrationState) {
-		observed = append(observed, state)
-		if state == RegistrationAvailable {
+	lifecycle.ObserveRegistration(func(update RegistrationUpdate) {
+		observed = append(observed, update.State)
+		if update.State == RegistrationAvailable {
 			cancel()
 		}
 	})
@@ -226,7 +226,7 @@ func TestSenderRelayInstallCanceledDuringRegistrationCallbackRetiresConnection(t
 		t.Fatalf("canceled install did not retire diagnostics: %+v calls=%d readers=%d", got, completionCalls.Load(), retiredReaders.Load())
 	}
 	lifecycle.mu.Lock()
-	installed, generation, reg := lifecycle.connection.valid(), lifecycle.generation, lifecycle.registration
+	installed, generation, reg := lifecycle.connection.valid(), lifecycle.generation, lifecycle.registration.State
 	lifecycle.mu.Unlock()
 	if installed || generation != 0 || reg != RegistrationPending {
 		t.Fatalf("canceled install left state: installed=%v generation=%d registration=%v", installed, generation, reg)
@@ -286,9 +286,9 @@ func TestSenderRelayStopAfterFailedAttemptPreservesPendingRegistration(t *testin
 	}
 	var mu sync.Mutex
 	var observed []RegistrationState
-	lifecycle.ObserveRegistration(func(state RegistrationState) {
+	lifecycle.ObserveRegistration(func(update RegistrationUpdate) {
 		mu.Lock()
-		observed = append(observed, state)
+		observed = append(observed, update.State)
 		mu.Unlock()
 	})
 
@@ -296,7 +296,7 @@ func TestSenderRelayStopAfterFailedAttemptPreservesPendingRegistration(t *testin
 		t.Fatalf("WaitReady = %v, want ErrStopped", err)
 	}
 	lifecycle.mu.Lock()
-	stopping, reg := lifecycle.stopping, lifecycle.registration
+	stopping, reg := lifecycle.stopping, lifecycle.registration.State
 	for _, state := range []RegistrationState{
 		RegistrationRetrying,
 		RegistrationNeedsUserAuthorization,
@@ -304,7 +304,7 @@ func TestSenderRelayStopAfterFailedAttemptPreservesPendingRegistration(t *testin
 	} {
 		lifecycle.setRegistrationLocked(state)
 	}
-	regAfterInvariantCheck := lifecycle.registration
+	regAfterInvariantCheck := lifecycle.registration.State
 	lifecycle.mu.Unlock()
 	if !stopping || reg != RegistrationPending || regAfterInvariantCheck != RegistrationPending {
 		t.Fatalf("stopped lifecycle state: stopping=%v registration=%v afterCheck=%v", stopping, reg, regAfterInvariantCheck)

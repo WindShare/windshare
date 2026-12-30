@@ -136,7 +136,7 @@ type deferredRelayEndpoint struct {
 	ready    chan struct{}
 	observed chan struct{}
 	mu       sync.Mutex
-	observer func(relayset.RegistrationState)
+	observer func(relayset.RegistrationUpdate)
 }
 
 func (e *deferredRelayEndpoint) WaitReady(ctx context.Context) error {
@@ -148,11 +148,11 @@ func (e *deferredRelayEndpoint) WaitReady(ctx context.Context) error {
 	}
 }
 
-func (e *deferredRelayEndpoint) ObserveRegistration(observe func(relayset.RegistrationState)) {
+func (e *deferredRelayEndpoint) ObserveRegistration(observe func(relayset.RegistrationUpdate)) {
 	e.mu.Lock()
 	e.observer = observe
 	e.mu.Unlock()
-	observe(relayset.RegistrationPending)
+	observe(relayset.RegistrationUpdate{State: relayset.RegistrationPending})
 	close(e.observed)
 }
 
@@ -161,7 +161,7 @@ func (e *deferredRelayEndpoint) admit() {
 	observer := e.observer
 	e.mu.Unlock()
 	if observer != nil {
-		observer(relayset.RegistrationAvailable)
+		observer(relayset.RegistrationUpdate{State: relayset.RegistrationAvailable})
 	}
 	close(e.ready)
 }

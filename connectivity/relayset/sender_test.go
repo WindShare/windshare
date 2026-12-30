@@ -22,8 +22,8 @@ func newEndpoint() *endpoint {
 	return &endpoint{inbound: make(chan *relayv2.Channel, 1), failed: make(chan struct{})}
 }
 func (e *endpoint) WaitReady(context.Context) error { return nil }
-func (e *endpoint) ObserveRegistration(observer func(RegistrationState)) {
-	observer(RegistrationAvailable)
+func (e *endpoint) ObserveRegistration(observer func(RegistrationUpdate)) {
+	observer(RegistrationUpdate{State: RegistrationAvailable})
 }
 func (e *endpoint) Wake() {}
 func (e *endpoint) Accept(ctx context.Context) (*relayv2.Channel, error) {

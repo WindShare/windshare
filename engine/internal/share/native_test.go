@@ -34,8 +34,8 @@ type readyEndpoint struct {
 	completed atomic.Bool
 }
 
-func (*readyEndpoint) ObserveRegistration(observe func(relayset.RegistrationState)) {
-	observe(relayset.RegistrationAvailable)
+func (*readyEndpoint) ObserveRegistration(observe func(relayset.RegistrationUpdate)) {
+	observe(relayset.RegistrationUpdate{State: relayset.RegistrationAvailable})
 }
 func (e *readyEndpoint) CompleteObservations() relayv2.LifecycleObservationCompletion {
 	e.completed.Store(true)

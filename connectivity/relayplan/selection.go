@@ -87,11 +87,15 @@ func (o selectionOrder) less(a, b Candidate) bool {
 	return o.tieBreak(a, b)
 }
 
-// CompareServerRetry orders automatic candidates at planning and at startup.
-// A zero deadline is immediately dialable. Preserve wave order for those
-// routes and prefer the directory only when two server deadlines tie.
-func CompareServerRetry(a, b Candidate) int {
-	if cmp := a.ServerRetryAt.Compare(b.ServerRetryAt); cmp != 0 || a.ServerRetryAt.IsZero() {
+// RetryPriority orders eligible routes without turning a local backoff into
+// a server restriction. Preserve wave order for immediately dialable routes.
+type RetryPriority struct {
+	At     time.Time
+	Source Source
+}
+
+func (a RetryPriority) Compare(b RetryPriority) int {
+	if cmp := a.At.Compare(b.At); cmp != 0 || a.At.IsZero() {
 		return cmp
 	}
 	if a.Source == Official && b.Source == Community {
@@ -103,10 +107,14 @@ func CompareServerRetry(a, b Candidate) int {
 	return 0
 }
 
+func compareServerRetry(a, b Candidate) int {
+	return RetryPriority{a.ServerRetryAt, a.Source}.Compare(RetryPriority{b.ServerRetryAt, b.Source})
+}
+
 // A diversity reservation may break a tie within one retry priority. It must
 // never displace a dialable fallback in favor of a server that asked us to wait.
 func (o selectionOrder) retryPriority(a, b Candidate) int {
-	if cmp := CompareServerRetry(a, b); cmp != 0 {
+	if cmp := compareServerRetry(a, b); cmp != 0 {
 		return cmp
 	}
 	l := o.facts[a.Identity].CooldownReason == CooldownNodeRejected
@@ -118,6 +126,28 @@ func (o selectionOrder) retryPriority(a, b Candidate) int {
 		return -1
 	}
 	return a.CooldownUntil.Compare(b.CooldownUntil)
+}
+
+// Fallback can fill every slot with soft-cooled routes, or select a more
+// diverse backup on a near tie. Keep the first missed server deadline in
+// the same reserve as any other wait, without expanding the active wave.
+func (p Plan) missingRetry(groups ...[]Candidate) []Candidate {
+	var earliest Candidate
+	for _, ranked := range groups {
+		i := slices.IndexFunc(ranked, func(c Candidate) bool { return !c.ServerRetryAt.IsZero() })
+		if i >= 0 && (earliest.ServerRetryAt.IsZero() || compareServerRetry(ranked[i], earliest) < 0) {
+			earliest = ranked[i]
+		}
+	}
+	if earliest.ServerRetryAt.IsZero() {
+		return nil
+	}
+	for _, active := range p.Network {
+		if !active.ServerRetryAt.IsZero() && compareServerRetry(active, earliest) <= 0 {
+			return nil
+		}
+	}
+	return []Candidate{earliest}
 }
 
 // A ready first wave can still receive a longer Retry-After. Keep one bounded
@@ -156,10 +186,12 @@ func (p *Plan) reserveRetries(directory, peers []Candidate, limit int, order sel
 		waiting = append(waiting, c)
 		return true
 	})
-	// Existing dialable tiers (including IP fallback) have first claim. A
-	// previously planned retry wave can be reordered but must not shrink.
-	slots := max(limit, previous) - len(p.Standby)
-	slices.SortStableFunc(waiting, CompareServerRetry)
+	// A full dialable reserve still needs the earliest deadline in case every
+	// first attempt gets a longer refusal. Keeping its identity costs no probe
+	// or link slot, and must never evict an immediately usable standby.
+	const earliestRetry = 1
+	slots := max(earliestRetry, max(limit, previous)-len(p.Standby))
+	slices.SortStableFunc(waiting, compareServerRetry)
 	order.rankCooledCommunity(verified)
 	p.Standby = append(p.Standby, retryWave(waiting, verified, slots)...)
 }
@@ -215,8 +247,7 @@ func (o selectionOrder) selectNetwork(plan *Plan, available int, ready, cooled [
 	if plan.Decision.CooldownFallback {
 		n := min(len(cooled), available-len(plan.Network))
 		plan.Network = append(plan.Network, cooled[:n]...)
-		// Remaining fallback nodes exceed the link limit. None were filtered for cooldown.
-		return nil
+		return plan.missingRetry(cooled[n:])
 	}
 	return cooled
 }

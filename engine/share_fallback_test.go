@@ -187,8 +187,8 @@ func TestShareEmitsCanaryFallbackDiagnosticWithoutSlog(t *testing.T) {
 type readyShareRelayEndpoint struct{}
 
 func (*readyShareRelayEndpoint) WaitReady(context.Context) error { return nil }
-func (*readyShareRelayEndpoint) ObserveRegistration(observe func(relayset.RegistrationState)) {
-	observe(relayset.RegistrationAvailable)
+func (*readyShareRelayEndpoint) ObserveRegistration(observe func(relayset.RegistrationUpdate)) {
+	observe(relayset.RegistrationUpdate{State: relayset.RegistrationAvailable})
 }
 func (*readyShareRelayEndpoint) Wake() {}
 func (*readyShareRelayEndpoint) Accept(ctx context.Context) (*relayv2.Channel, error) {

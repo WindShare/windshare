@@ -143,12 +143,12 @@ type racedRegistrationEndpoint struct {
 	waitDone    chan struct{}
 }
 
-func (e *racedRegistrationEndpoint) ObserveRegistration(observer func(RegistrationState)) {
-	e.SenderLifecycle.ObserveRegistration(func(state RegistrationState) {
-		if state == RegistrationAvailable && e.onAvailable != nil {
+func (e *racedRegistrationEndpoint) ObserveRegistration(observer func(RegistrationUpdate)) {
+	e.SenderLifecycle.ObserveRegistration(func(update RegistrationUpdate) {
+		if update.State == RegistrationAvailable && e.onAvailable != nil {
 			e.onAvailable()
 		}
-		observer(state)
+		observer(update)
 	})
 }
 
@@ -278,7 +278,7 @@ func TestCanaryRetirementClosesActiveConnectionRacingRegistrationCallback(t *tes
 		t.Fatalf("retired active connection accept calls = %d, want 0", got)
 	}
 	lifecycleA3.mu.Lock()
-	installed, generation, reg := lifecycleA3.connection.valid(), lifecycleA3.generation, lifecycleA3.registration
+	installed, generation, reg := lifecycleA3.connection.valid(), lifecycleA3.generation, lifecycleA3.registration.State
 	lifecycleA3.mu.Unlock()
 	if installed || generation != 0 || reg != RegistrationPending {
 		t.Fatalf("retired lifecycle retained state: installed=%v generation=%d registration=%v", installed, generation, reg)

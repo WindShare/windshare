@@ -33,7 +33,7 @@ func (failure *RegistrationFailure) Unwrap() error { return failure.Cause }
 
 type SenderEndpoint interface {
 	WaitReady(context.Context) error
-	ObserveRegistration(func(RegistrationState))
+	ObserveRegistration(func(RegistrationUpdate))
 	Wake()
 	Accept(context.Context) (*relayv2.Channel, error)
 	StopRecovery()
@@ -127,8 +127,8 @@ func (s *Sender) run(ctx context.Context, url string, dial SenderFactory) {
 		err = ErrConfig
 	}
 	if err == nil {
-		endpoint.ObserveRegistration(func(state RegistrationState) {
-			s.setRegistration(url, routeRegistration{state: state})
+		endpoint.ObserveRegistration(func(update RegistrationUpdate) {
+			s.setRegistration(url, routeRegistration{state: update.State, retryAt: update.RetryAt})
 		})
 		err = endpoint.WaitReady(ctx)
 	}
@@ -154,7 +154,7 @@ func (s *Sender) prepareEndpoint(ctx context.Context, url string, dial SenderFac
 		if !deferred || endpoint != nil || s.admissions == nil {
 			return endpoint, err
 		}
-		s.setRegistration(url, routeRegistration{state: registrationProbeDeferred})
+		s.setRegistration(url, routeRegistration{state: registrationProbeDeferred, retryAt: wait.Until})
 		clock := s.admissions.clock
 		if err := clock.Wait(ctx, max(0, wait.Until.Sub(clock.Now())), nil); err != nil {
 			return nil, err

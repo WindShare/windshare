@@ -824,7 +824,7 @@ type trackingRetiredEndpoint struct {
 	waitCalls    int
 }
 
-func (e *trackingRetiredEndpoint) ObserveRegistration(observer func(RegistrationState)) {
+func (e *trackingRetiredEndpoint) ObserveRegistration(observer func(RegistrationUpdate)) {
 	e.mu.Lock()
 	e.observeCalls++
 	e.mu.Unlock()

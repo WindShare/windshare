@@ -179,7 +179,7 @@ func TestSenderRecoversAfterProxyOutage(t *testing.T) {
 			lifecycle := newSenderRelayTestLifecycle(t, initial, dialer, clock)
 			lifecycle.config.Jitter = func(d time.Duration) time.Duration { return d }
 			var states []RegistrationState
-			lifecycle.ObserveRegistration(func(state RegistrationState) { states = append(states, state) })
+			lifecycle.ObserveRegistration(func(update RegistrationUpdate) { states = append(states, update.State) })
 			ch, err := lifecycle.Accept(t.Context())
 			if err != nil || ch != accepted || calls != 2 || !slices.Equal(clock.Waits(), []time.Duration{tc.delay}) ||
 				!slices.Contains(states, tc.wait) || states[len(states)-1] != RegistrationAvailable {

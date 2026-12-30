@@ -11,7 +11,7 @@ type waitingRegistration struct {
 	ready    chan struct{}
 	observed chan struct{}
 	mu       sync.Mutex
-	observer func(RegistrationState)
+	observer func(RegistrationUpdate)
 }
 
 func (e *waitingRegistration) WaitReady(ctx context.Context) error {
@@ -22,17 +22,17 @@ func (e *waitingRegistration) WaitReady(ctx context.Context) error {
 		return ctx.Err()
 	}
 }
-func (e *waitingRegistration) ObserveRegistration(observer func(RegistrationState)) {
+func (e *waitingRegistration) ObserveRegistration(observer func(RegistrationUpdate)) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.observer = observer
-	observer(RegistrationPending)
+	observer(RegistrationUpdate{State: RegistrationPending})
 	close(e.observed)
 }
 func (e *waitingRegistration) publish(state RegistrationState) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.observer(state)
+	e.observer(RegistrationUpdate{State: state})
 }
 
 func TestSenderStartupWaitsForConfirmationAndAggregatesCurrentAvailability(t *testing.T) {

@@ -118,6 +118,13 @@ type Attempt struct {
 
 type RegistrationState uint8
 
+// RetryAt is the lifecycle's next scheduled attempt. A local wake can advance
+// it, but admission must still enforce the server's latest Retry-After.
+type RegistrationUpdate struct {
+	State   RegistrationState
+	RetryAt time.Time
+}
+
 const (
 	RegistrationPending RegistrationState = iota
 	RegistrationNeedsUserAuthorization
@@ -158,8 +165,8 @@ type SenderLifecycle struct {
 	terminalErr         error
 	generation          uint64
 	wake                chan struct{}
-	registration        RegistrationState
-	observeRegistration func(RegistrationState)
+	registration        RegistrationUpdate
+	observeRegistration func(RegistrationUpdate)
 	mayHaveRegistered   bool
 	startupAnonymous    bool
 }
@@ -215,7 +222,7 @@ func NewSenderLifecycle(config SenderLifecycleConfig) (*SenderLifecycle, error) 
 	lifecycle.connection = lifecycle.trackObservationConnection(connection)
 	if connection.valid() {
 		lifecycle.generation = 1
-		lifecycle.registration = RegistrationAvailable
+		lifecycle.registration.State = RegistrationAvailable
 	}
 	return lifecycle, nil
 }
@@ -269,7 +276,7 @@ func (lifecycle *SenderLifecycle) WaitReady(ctx context.Context) error {
 
 // ObserveRegistration provides the current route state even when diagnostic
 // observations are disabled or dropped. The callback must not reenter SenderLifecycle.
-func (lifecycle *SenderLifecycle) ObserveRegistration(observer func(RegistrationState)) {
+func (lifecycle *SenderLifecycle) ObserveRegistration(observer func(RegistrationUpdate)) {
 	lifecycle.mu.Lock()
 	defer lifecycle.mu.Unlock()
 	lifecycle.observeRegistration = observer
@@ -279,23 +286,31 @@ func (lifecycle *SenderLifecycle) ObserveRegistration(observer func(Registration
 }
 
 func (lifecycle *SenderLifecycle) setRegistrationLocked(state RegistrationState) {
+	lifecycle.updateRegistrationLocked(RegistrationUpdate{State: state})
+}
+
+func (lifecycle *SenderLifecycle) updateRegistrationLocked(update RegistrationUpdate) {
 	// Once stopped, recovery must never move registration out of Pending again.
-	if (lifecycle.stopping && state != RegistrationPending) || lifecycle.registration == state {
+	if (lifecycle.stopping && update.State != RegistrationPending) || lifecycle.registration == update {
 		return
 	}
-	lifecycle.registration = state
+	lifecycle.registration = update
 	if lifecycle.observeRegistration != nil {
-		lifecycle.observeRegistration(state)
+		lifecycle.observeRegistration(update)
 	}
 }
 
 func (lifecycle *SenderLifecycle) reportRegistration(state RegistrationState) {
+	lifecycle.reportUpdate(RegistrationUpdate{State: state})
+}
+
+func (lifecycle *SenderLifecycle) reportUpdate(update RegistrationUpdate) {
 	lifecycle.mu.Lock()
 	defer lifecycle.mu.Unlock()
 	if lifecycle.stopping {
 		return
 	}
-	lifecycle.setRegistrationLocked(state)
+	lifecycle.updateRegistrationLocked(update)
 }
 
 // Wake coalesces network/resume notifications into the single recovery owner.
