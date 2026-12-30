@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/netip"
@@ -38,7 +39,7 @@ func readSOAPRequestBody(reader io.Reader) (string, map[string]string, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	decoder := xml.NewDecoder(bytes.NewReader(data))
+	decoder := xml.NewDecoder(bytes.NewReader(data.content))
 	var path []xml.Name
 	var envelope, body bool
 	var action string
@@ -92,16 +93,24 @@ func readSOAPRequestBody(reader io.Reader) (string, map[string]string, error) {
 
 func readSOAPRequest(t *testing.T, req *http.Request) (string, map[string]string) {
 	t.Helper()
+	action, fields, err := parseSOAPRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return action, fields
+}
+
+func parseSOAPRequest(req *http.Request) (string, map[string]string, error) {
 	_, action, _ := strings.Cut(req.Header.Get("SOAPAction"), "#")
 	action = strings.TrimSuffix(action, "\"")
 	bodyAction, fields, err := readSOAPRequestBody(req.Body)
 	if err != nil {
-		t.Fatal(err)
+		return "", nil, err
 	}
 	if bodyAction != action {
-		t.Fatalf("SOAPAction %q does not match request body action %q", action, bodyAction)
+		return "", nil, fmt.Errorf("SOAPAction %q does not match request body action %q", action, bodyAction)
 	}
-	return action, fields
+	return action, fields, nil
 }
 
 func TestUPnPAlternatePortLifecycle(t *testing.T) {
