@@ -54,8 +54,10 @@ func (s *Sender) statusLocked() SenderStatus {
 	availability.ProxyAuthRequired = proxyAuth > 0 && proxyAuth+availability.Terminal == availability.Total
 	// A pending alternative can still publish without user action. Once a route
 	// admitted the share, its outages belong to recovery rather than startup.
+	// A passive watch for late proofs must not delay a login prompt.
+	looking := s.cancelDiscovery != nil && s.startup != nil && (s.startup.discover != nil || s.startup.standbys != nil)
 	return SenderStatus{Availability: availability, AuthorizationRequired: !availability.EverReady &&
-		s.cancelDiscovery == nil && blocked > 0 && blocked+availability.Terminal == availability.Total}
+		!looking && blocked > 0 && blocked+availability.Terminal == availability.Total}
 }
 
 func (s *Sender) setRegistration(url string, registration routeRegistration) {

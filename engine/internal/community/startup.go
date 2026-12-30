@@ -2,6 +2,7 @@ package community
 
 import (
 	"context"
+	"iter"
 	"slices"
 	"sync/atomic"
 
@@ -14,7 +15,7 @@ import (
 // every consumer observes the same verified identity.
 type Startup struct {
 	Lookup   func(context.Context) (relayplan.Candidate, relayprofile.Registration)
-	Standbys func(relayplan.Candidate) []Relay
+	Standbys func(context.Context) iter.Seq[[]relayplan.Candidate]
 	resolved atomic.Pointer[[]Relay]
 }
 
@@ -34,23 +35,15 @@ func (r Relay) valid() bool {
 
 func (s *Startup) Resolve(ctx context.Context) (relayplan.Candidate, bool) {
 	c, reg := s.Lookup(ctx)
-	first := []Relay{{c, reg}}
-	if ctx.Err() != nil || !first[0].valid() {
-		return relayplan.Candidate{}, false
-	}
-	return c, s.resolved.CompareAndSwap(nil, &first)
+	return c, len(s.Bind(ctx, []Relay{{c, reg}})) != 0
 }
 
 // Registration, health and publication can read bindings concurrently. Extend
 // the immutable snapshot before any standby is handed to the sender.
-func (s *Startup) ResolveStandbys(ctx context.Context) []relayplan.Candidate {
-	first := s.resolved.Load()
-	if first == nil || len(*first) != 1 || s.Standbys == nil || ctx.Err() != nil {
-		return nil
-	}
-	bindings := slices.Clone(*first)
+func (s *Startup) Bind(ctx context.Context, peers []Relay) []relayplan.Candidate {
+	bindings := slices.Clone(s.bindings())
 	var candidates []relayplan.Candidate
-	for _, relay := range s.Standbys(bindings[0].Candidate) {
+	for _, relay := range peers {
 		if !relay.valid() || slices.ContainsFunc(bindings, func(r Relay) bool {
 			return r.Candidate.Identity == relay.Candidate.Identity || r.Candidate.URL == relay.Candidate.URL
 		}) {
@@ -59,9 +52,10 @@ func (s *Startup) ResolveStandbys(ctx context.Context) []relayplan.Candidate {
 		bindings = append(bindings, relay)
 		candidates = append(candidates, relay.Candidate)
 	}
-	if ctx.Err() != nil || !s.resolved.CompareAndSwap(first, &bindings) {
+	if ctx.Err() != nil || len(candidates) == 0 {
 		return nil
 	}
+	s.resolved.Store(&bindings)
 	return candidates
 }
 

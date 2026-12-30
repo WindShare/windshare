@@ -58,13 +58,17 @@ func communityRelayServer(t *testing.T, now time.Time, keySeed byte) (*httptest.
 func coldCommunityRelay(t *testing.T, r *Runtime) (string, json.RawMessage) {
 	t.Helper()
 	srv, gossip := communityRelayServer(t, r.now(), 92)
+	r.community = community.New("", localCommunityClient(srv), r.now, diagnostics.Sink{})
+	return communityTestOrigin(srv), gossip
+}
+
+func localCommunityClient(srv *httptest.Server) *publicdial.CommunityClient {
 	local := netip.MustParseAddr("127.0.0.1")
-	r.community = community.New("", publicdial.Policy{
+	return publicdial.Policy{
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig,
-	}.CommunityClient(), r.now, diagnostics.Sink{})
-	return communityTestOrigin(srv), gossip
+	}.CommunityClient()
 }
 
 func TestColdCommunityCanPublishAlongsideUnreachableOfficialDirectory(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"iter"
 	"net/http"
 	"slices"
 	"sync"
@@ -182,20 +183,21 @@ func TestColdDiscoveryUsesActualPublishedRouteForIdlePolicy(t *testing.T) {
 					<-ctx.Done()
 				}
 				return relayplan.Candidate{URL: peer, Identity: peer, Source: relayplan.Community, Verified: true}, relayprofile.Registration{PublicURL: peer, Community: route}
-			}, Standbys: func(first relayplan.Candidate) []community.Relay {
-				if winner != standby || first.URL != peer {
+			}}
+			discovery.Standbys = func(ctx context.Context) iter.Seq[[]relayplan.Candidate] {
+				if winner != standby || discovery.Resolved(peer) == nil {
 					t.Error("consulted standbys without a failed first registration")
 				}
-				return []community.Relay{{
+				return slices.Values([][]relayplan.Candidate{discovery.Bind(ctx, []community.Relay{{
 					Candidate:    relayplan.Candidate{URL: standby, Identity: standby, Source: relayplan.Community, Verified: true},
 					Registration: relayprofile.Registration{PublicURL: standby, Community: route},
-				}}
-			}}
+				}})})
+			}
 			d := nativeDependencies(t)
 			d.PollNetwork = func(ctx context.Context, _ func()) { <-ctx.Done() }
 			plan := relayplan.Plan{Configured: []relayplan.Candidate{{URL: own, Source: relayplan.Configured}}}
 			d.Relays = PlannedRelays(plan, &relayset.SenderStartup{
-				DiscoverCommunity: discovery.Resolve, CommunityStandbys: discovery.ResolveStandbys,
+				DiscoverCommunity: discovery.Resolve, CommunityStandbys: discovery.Standbys,
 			})
 			d.Relay = func(cfg relayset.SenderLifecycleConfig) (Relay, error) {
 				<-started

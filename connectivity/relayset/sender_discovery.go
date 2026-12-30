@@ -23,52 +23,87 @@ func (f *startupFallback) reserveDiscoverySlot() string {
 }
 
 func (s *Sender) startDiscoveryLocked(f *startupFallback, deferred string) {
-	s.lookupCommunityLocked(func(ctx context.Context) []relayplan.Candidate {
+	ctx := s.beginDiscoveryLocked()
+	s.workers.Go(func() {
 		c, ok := f.discover(ctx)
-		if !ok {
-			return nil
+		s.mu.Lock()
+		var notify func()
+		if s.canDiscoverLocked(ctx) {
+			notify = s.applyDiscoveryLocked(f, deferred, c, ok)
 		}
-		return []relayplan.Candidate{c}
-	}, func(peers []relayplan.Candidate) func() {
-		next := deferred
-		if len(peers) != 0 && s.acceptReferralLocked(f, peers[0]) {
-			next = peers[0].URL
-			if f.standbys != nil {
-				f.standbysFor = next
-			}
-			if deferred != "" {
-				f.standbyWaves = append(f.standbyWaves, []string{deferred})
-			}
+		s.finishDiscoveryLocked()
+		s.mu.Unlock()
+		if notify != nil {
+			notify()
 		}
-		if next == "" {
-			return nil
-		}
-		var replace string
-		if len(f.active) >= f.limit {
-			replace = s.failedOfficialToRetireLocked(f)
-			if replace == "" {
-				f.addStandbys([]relayplan.Candidate{f.routes[next]})
-				return s.communityDuringAuthorizationLocked(f)
-			}
-		}
-		return s.startAlternativeLocked(f, replace, next, FallbackReasonDiscovery)
 	})
 }
 
-func (s *Sender) lookupStandbysLocked(f *startupFallback, url string) {
-	s.lookupCommunityLocked(f.standbys, func(peers []relayplan.Candidate) func() {
-		var verified []relayplan.Candidate
-		for _, c := range peers {
-			if s.acceptReferralLocked(f, c) {
-				verified = append(verified, c)
-				if len(verified) == f.limit {
-					break
-				}
+func (s *Sender) applyDiscoveryLocked(f *startupFallback, deferred string, c relayplan.Candidate, ok bool) func() {
+	f.discover = nil
+	next := deferred
+	if ok && s.acceptReferralLocked(f, c) {
+		next = c.URL
+		if deferred != "" {
+			f.standbyWaves = append(f.standbyWaves, []string{deferred})
+		}
+	} else {
+		f.standbys = nil
+	}
+	if next == "" {
+		return nil
+	}
+	var replace string
+	if len(f.active) >= f.limit {
+		replace = s.failedOfficialToRetireLocked(f)
+		if replace == "" {
+			f.addStandbys([]relayplan.Candidate{f.routes[next]})
+			return s.communityDuringAuthorizationLocked(f)
+		}
+	}
+	return s.startAlternativeLocked(f, replace, next, FallbackReasonDiscovery)
+}
+
+func (s *Sender) lookupStandbysLocked(f *startupFallback) {
+	ctx := s.beginDiscoveryLocked()
+	standbys := f.standbys
+	s.workers.Go(func() {
+		for peers := range standbys(ctx) {
+			s.mu.Lock()
+			if !s.canDiscoverLocked(ctx) {
+				s.mu.Unlock()
+				break
+			}
+			f.standbys = nil
+			notify := s.applyStandbysLocked(f, peers)
+			s.notifyObserverLocked()
+			s.mu.Unlock()
+			if notify != nil {
+				notify()
 			}
 		}
-		f.addStandbys(verified)
-		return s.advanceStartupLocked(url, s.routes[url], false)
+		s.mu.Lock()
+		f.standbys = nil
+		s.finishDiscoveryLocked()
+		s.mu.Unlock()
 	})
+}
+
+func (s *Sender) applyStandbysLocked(f *startupFallback, peers []relayplan.Candidate) func() {
+	var verified []relayplan.Candidate
+	for _, c := range peers {
+		if s.acceptReferralLocked(f, c) {
+			verified = append(verified, c)
+			if len(verified) == f.limit {
+				break
+			}
+		}
+	}
+	f.addStandbys(verified)
+	if notify, advanced := s.advanceWaveLocked("", false); advanced {
+		return notify
+	}
+	return s.communityDuringAuthorizationLocked(f)
 }
 
 func (s *Sender) acceptReferralLocked(f *startupFallback, c relayplan.Candidate) bool {
@@ -83,25 +118,21 @@ func (s *Sender) acceptReferralLocked(f *startupFallback, c relayplan.Candidate)
 
 // Lookups keep startup alive if every known endpoint fails immediately.
 // Neither pool access nor admission binding may hold the sender lock.
-func (s *Sender) lookupCommunityLocked(lookup func(context.Context) []relayplan.Candidate, apply func([]relayplan.Candidate) func()) {
+func (s *Sender) beginDiscoveryLocked() context.Context {
 	ctx, cancel := context.WithCancel(s.ctx)
 	s.cancelDiscovery = cancel
 	s.pendingRegistrations++
-	s.workers.Go(func() {
-		defer cancel()
-		peers := lookup(ctx)
-		s.mu.Lock()
-		s.cancelDiscovery = nil
-		var notify func()
-		if ctx.Err() == nil && !s.stopping && !s.frozen && s.firstReady == "" && !s.everReady {
-			notify = apply(peers)
-		}
-		s.releaseIdleStartupLocked()
-		s.finishPendingLocked()
-		s.notifyObserverLocked()
-		s.mu.Unlock()
-		if notify != nil {
-			notify()
-		}
-	})
+	return ctx
+}
+
+func (s *Sender) canDiscoverLocked(ctx context.Context) bool {
+	return ctx.Err() == nil && !s.stopping && !s.frozen && s.firstReady == "" && !s.everReady
+}
+
+func (s *Sender) finishDiscoveryLocked() {
+	s.cancelDiscovery()
+	s.cancelDiscovery = nil
+	s.releaseIdleStartupLocked()
+	s.finishPendingLocked()
+	s.notifyObserverLocked()
 }

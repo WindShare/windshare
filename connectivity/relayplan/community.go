@@ -91,6 +91,18 @@ func (p Plan) UncooledCommunityCandidates() []Candidate {
 	})
 }
 
+// CommunityStandbySlots bounds the entire reserve, not each notification.
+// Cached standbys already have their own registration lifecycle.
+func (p Plan) CommunityStandbySlots() int {
+	slots := min(TargetNetworkRegistrations, MaximumEndpoints-len(p.Configured))
+	for _, c := range p.Standby {
+		if c.Source == Community && !c.cooling() {
+			slots--
+		}
+	}
+	return max(0, slots)
+}
+
 func (c Candidate) cooling() bool {
 	return !c.CooldownUntil.IsZero() || !c.ServerRetryAt.IsZero()
 }

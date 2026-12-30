@@ -19,6 +19,60 @@ func (p *Pool) RelayVerified() <-chan struct{} {
 	return p.relayVerified
 }
 
+// RelayChecks belongs to a single startup. The pool owns the underlying I/O,
+// so leaving the race cannot cancel a check shared with another sender.
+type RelayChecks map[string]*verification
+
+func (p *Pool) PendingRelays(scope Scope) RelayChecks {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var pending RelayChecks
+	for key, job := range p.inflight {
+		if key.scope != scope || !key.relay || p.peers[key.identity].d.NodeKey != key.nodeKey {
+			continue
+		}
+		if pending == nil {
+			pending = make(RelayChecks)
+		}
+		pending[key.identity] = job
+	}
+	return pending
+}
+
+// NextVerified joins only these jobs. Subscribe before inspecting done so
+// another success cannot slip between the snapshot and a slow sibling. Failure
+// doesn't signal RelayVerified, but the last job always closes its own channel.
+func (p *Pool) NextVerified(ctx context.Context, pending RelayChecks) []string {
+	for len(pending) != 0 && ctx.Err() == nil {
+		verified := p.RelayVerified()
+		var remaining <-chan struct{}
+		var ready []string
+		for identity, job := range pending {
+			select {
+			case <-job.done:
+				delete(pending, identity)
+				if job.cached {
+					ready = append(ready, identity)
+				}
+			default:
+				remaining = job.done
+			}
+		}
+		// Return all completions together so map iteration cannot choose the
+		// winner when a single registration slot remains.
+		if len(ready) > 0 || remaining == nil {
+			return ready
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-verified:
+		case <-remaining:
+		}
+	}
+	return nil
+}
+
 // UnknownSeeds are discovery origins. The planner deduplicates
 // official and configured identities before a target can start any I/O.
 func (p *Pool) UnknownSeeds(origins []string) []string {

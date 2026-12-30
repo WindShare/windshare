@@ -3,6 +3,7 @@ package relayset
 import (
 	"context"
 	"errors"
+	"iter"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -91,11 +92,16 @@ func TestPublicationCancelsStandbyLookupWithoutWaiting(t *testing.T) {
 			DiscoverCommunity: func(context.Context) (relayplan.Candidate, bool) {
 				return relayplan.Candidate{URL: "peer", Source: relayplan.Community, Verified: true}, true
 			},
-			CommunityStandbys: func(ctx context.Context) []relayplan.Candidate {
-				close(looking)
-				<-ctx.Done()
-				close(canceled)
-				return []relayplan.Candidate{{URL: "late", Source: relayplan.Community, Verified: true}}
+			CommunityStandbys: func(ctx context.Context) iter.Seq[[]relayplan.Candidate] {
+				return func(yield func([]relayplan.Candidate) bool) {
+					if !yield(nil) {
+						return
+					}
+					close(looking)
+					<-ctx.Done()
+					close(canceled)
+					yield([]relayplan.Candidate{{URL: "late", Source: relayplan.Community, Verified: true}})
+				}
 			},
 		}
 		set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
@@ -127,6 +133,78 @@ func TestPublicationCancelsStandbyLookupWithoutWaiting(t *testing.T) {
 			t.Fatalf("frozen=%+v current=%+v", frozen, set.Registrations())
 		}
 	})
+}
+
+func TestLateStandbyDoesNotHideLoginOrReplaceAResumedRoute(t *testing.T) {
+	for _, resume := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			official, cached := pendingStartupRegistration(), pendingStartupRegistration()
+			plan := relayplan.Plan{Network: []relayplan.Candidate{
+				{URL: "official", Source: relayplan.Official},
+				{URL: "cached", Source: relayplan.Community, Verified: true},
+			}}
+			release := make(chan struct{})
+			startup := &SenderStartup{CommunityStandbys: func(ctx context.Context) iter.Seq[[]relayplan.Candidate] {
+				return func(yield func([]relayplan.Candidate) bool) {
+					if !yield(nil) {
+						return
+					}
+					select {
+					case <-ctx.Done():
+					case <-release:
+						yield([]relayplan.Candidate{{URL: "late", Source: relayplan.Community, Verified: true}})
+					}
+				}
+			}}
+			set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
+				switch url {
+				case "official":
+					return official, nil
+				case "cached":
+					return rejectingRegistration{cached}, nil
+				default:
+					return newEndpoint(), nil
+				}
+			}, startup)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cleanupSet(t, set)
+			<-official.observed
+			<-cached.observed
+			if resume {
+				cached.publish(RegistrationDeferred)
+				synctest.Wait()
+				cached.publish(RegistrationPending)
+				close(release)
+				synctest.Wait()
+				if slices.Contains(set.Registrations().Candidates, "late") {
+					t.Fatal("late proof displaced a live handshake")
+				}
+				official.publish(RegistrationNeedsUserAuthorization)
+				cached.publish(RegistrationRetrying)
+			} else {
+				official.publish(RegistrationNeedsUserAuthorization)
+				cached.publish(RegistrationRetrying)
+				synctest.Wait()
+				// A retry can still succeed without user action. The CLI cancels
+				// startup on a login prompt, so only a final rejection qualifies.
+				if set.Status().AuthorizationRequired {
+					t.Fatal("retryable registration prompted for login")
+				}
+				close(cached.ready)
+				synctest.Wait()
+				if !set.Status().AuthorizationRequired {
+					t.Fatal("pending proof hid the login prompt")
+				}
+				close(release)
+			}
+			synctest.Wait()
+			if set.ReadyRelayURL() != "late" || set.Status().AuthorizationRequired {
+				t.Fatalf("resume=%v winner=%s status=%+v", resume, set.ReadyRelayURL(), set.Status())
+			}
+		})
+	}
 }
 
 func TestFullOfficialWaveYieldsToVerifiedDiscoveryBeforeRequestingLogin(t *testing.T) {

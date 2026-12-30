@@ -2,6 +2,7 @@ package relayset
 
 import (
 	"context"
+	"iter"
 	"slices"
 
 	"github.com/windshare/windshare/connectivity/relayplan"
@@ -34,8 +35,7 @@ type startupFallback struct {
 	dial         SenderFactory
 	observe      func(Fallback)
 	discover     func(context.Context) (relayplan.Candidate, bool)
-	standbysFor  string
-	standbys     func(context.Context) []relayplan.Candidate
+	standbys     func(context.Context) iter.Seq[[]relayplan.Candidate]
 
 	// A verified peer borrowing a login-blocked slot gets a first attempt
 	// before prompting. Its backoff must not hide the user's way forward.
@@ -44,9 +44,9 @@ type startupFallback struct {
 
 type SenderStartup struct {
 	DiscoverCommunity func(context.Context) (relayplan.Candidate, bool)
-	// CommunityStandbys reads only existing proofs. It is called at most once,
-	// when the first discovered registration cannot publish.
-	CommunityStandbys func(context.Context) []relayplan.Candidate
+	// The first batch is an immediate snapshot, even if empty. Later batches
+	// are limited to verification work already in flight at startup.
+	CommunityStandbys func(context.Context) iter.Seq[[]relayplan.Candidate]
 	ObserveFallback   func(Fallback)
 }
 
@@ -63,7 +63,7 @@ func NewPlannedSender(ctx context.Context, plan relayplan.Plan, dial SenderFacto
 		active = append(active, c.URL)
 	}
 	urls = append(urls, active...)
-	if len(plan.Standby) == 0 && startup.DiscoverCommunity == nil {
+	if len(plan.Standby) == 0 && startup.DiscoverCommunity == nil && startup.CommunityStandbys == nil {
 		return NewSender(ctx, urls, dial)
 	}
 	limit := min(relayplan.MaximumNetworkCandidates, MaximumEndpoints-len(plan.Configured))
@@ -118,10 +118,8 @@ func (s *Sender) advanceStartupLocked(url string, registration routeRegistration
 	}
 	defer s.releaseIdleStartupLocked()
 	if registration.canYield() {
-		if f.standbysFor == url {
-			f.standbysFor = ""
-			s.lookupStandbysLocked(f, url)
-			return nil
+		if f.standbys != nil && s.cancelDiscovery == nil && f.routes[url].Source == relayplan.Community {
+			s.lookupStandbysLocked(f)
 		}
 		if notify, advanced := s.advanceWaveLocked(url, allowZoneSubstitute); advanced {
 			return notify
@@ -139,7 +137,7 @@ func (s *Sender) releaseIdleStartupLocked() {
 }
 
 func (f *startupFallback) hasPendingWork() bool {
-	return len(f.standbyWaves) > 0 || f.authorizationProbe != "" || f.standbysFor != ""
+	return len(f.standbyWaves) > 0 || f.authorizationProbe != "" || f.standbys != nil
 }
 
 func (s *Sender) advanceWaveLocked(url string, allowZoneSubstitute bool) (func(), bool) {
