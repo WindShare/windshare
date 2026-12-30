@@ -146,3 +146,119 @@ async fn resolve_to_addrs_falls_back_from_ipv6_to_ipv4_and_reports_connected_ip(
 
     server.abort();
 }
+
+#[test]
+fn relay_origin_and_seed_origin_unmap_ipv4_mapped_ipv6_literals() {
+    for (raw, expected) in [
+        ("https://[::ffff:1.1.1.1]", "https://1.1.1.1"),
+        ("https://[::ffff:1.1.1.1]/", "https://1.1.1.1"),
+        ("https://[::ffff:1.1.1.1]:8443/", "https://1.1.1.1:8443"),
+        ("https://[::ffff:0101:0101]", "https://1.1.1.1"),
+    ] {
+        let relay = relay_origin(raw).unwrap_or_else(|e| panic!("relay_origin({raw}): {e}"));
+        assert_eq!(
+            relay.host(),
+            Some(url::Host::Ipv4(Ipv4Addr::new(1, 1, 1, 1)))
+        );
+        assert_eq!(canonical_origin(&relay), expected);
+
+        let seed = seed_origin(raw).unwrap_or_else(|e| panic!("seed_origin({raw}): {e}"));
+        assert_eq!(
+            seed.host(),
+            Some(url::Host::Ipv4(Ipv4Addr::new(1, 1, 1, 1)))
+        );
+        assert_eq!(canonical_origin(&seed), expected);
+    }
+
+    let mounted = relay_origin("https://[::ffff:0101:0101]/mount").unwrap();
+    assert_eq!(canonical_origin(&mounted), "https://1.1.1.1");
+    assert!(seed_origin("https://[::ffff:0101:0101]/mount").is_err());
+
+    for raw in [
+        "https://[::ffff:127.0.0.1]",
+        "https://[::ffff:10.0.0.1]",
+        "https://[::ffff:198.51.100.1]",
+    ] {
+        assert!(relay_origin(raw).is_err(), "relay_origin({raw})");
+        assert!(seed_origin(raw).is_err(), "seed_origin({raw})");
+    }
+}
+
+#[test]
+fn relay_origin_and_seed_origin_reject_noncanonical_authorities_and_dot_segments() {
+    for raw in [
+        // Public IPv4 numeric aliases and trailing dot.
+        "https://1.1",
+        "https://1.1:8443",
+        "https://01.1.1.1",
+        "https://0x01010101",
+        "https://16843009",
+        "https://1.1.1.1.",
+        "https://1\u{3002}1",
+        // Empty or present userinfo and trailing empty port delimiter.
+        "https://@relay.example",
+        "https://:@relay.example",
+        "https://user@relay.example",
+        "https://relay.example:",
+        "https://1.1.1.1:",
+        "https://[2606:4700:4700::1111]:",
+        // Backslashes, control bytes, whitespace, and BOM.
+        "https://relay.example\\",
+        "https://relay.example\\mount",
+        " https://relay.example",
+        "https://relay.example ",
+        "https://relay.\texample",
+        "https://relay.\nexample",
+        "\u{feff}https://relay.example",
+        // Percent-encoded ASCII hosts and IPv6 zone IDs.
+        "https://%72elay.example",
+        "https://1.1.1.%31",
+        "https://[2606:4700:4700::1111%25eth0]",
+        // Dot-segment and malformed percent-escape paths before URL normalization.
+        "https://relay.example/mount/..",
+        "https://relay.example/a/../b",
+        "https://relay.example/./a",
+        "https://relay.example/.",
+        "https://relay.example/%2e%2e",
+        "https://relay.example/%zz",
+        "https://relay.example/%ff",
+    ] {
+        assert!(
+            relay_origin(raw).is_err(),
+            "relay_origin({raw:?}) should fail"
+        );
+        assert!(
+            seed_origin(raw).is_err(),
+            "seed_origin({raw:?}) should fail"
+        );
+    }
+
+    // Valid uppercase scheme, IDN, escaped UTF-8 host, IDNA dotted-quad, and leading-zero port.
+    for (raw, expected) in [
+        ("HTTPS://relay.example", "https://relay.example"),
+        (
+            "https://b\u{fc}cher.example",
+            "https://xn--bcher-kva.example",
+        ),
+        ("https://%c3%bc.example", "https://xn--tda.example"),
+        ("https://1\u{3002}1\u{3002}1\u{3002}1", "https://1.1.1.1"),
+        ("https://relay.example:0443/", "https://relay.example"),
+        ("https://relay.example:08443/", "https://relay.example:8443"),
+    ] {
+        assert_eq!(
+            canonical_origin_str(raw).unwrap(),
+            expected,
+            "relay_origin({raw:?})"
+        );
+        assert_eq!(
+            canonical_origin(&seed_origin(raw).unwrap()),
+            expected,
+            "seed_origin({raw:?})"
+        );
+    }
+    assert_eq!(
+        canonical_origin(&relay_origin("https://relay.example/mount/v1").unwrap()),
+        "https://relay.example"
+    );
+    assert!(seed_origin("https://relay.example/mount/v1").is_err());
+}

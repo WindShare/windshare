@@ -1,8 +1,9 @@
 use anyhow::{Context, Result, ensure};
 use reqwest::{Client, Response, redirect::Policy};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 use url::Url;
+use windshare_relay_access::endpoint::validate_mount_path;
 
 pub(super) const TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_CANDIDATES_PER_FAMILY: usize = 4;
@@ -50,7 +51,54 @@ pub(super) fn public(ip: IpAddr) -> bool {
 /// Validates a public HTTPS relay base URL, permitting valid subpath mounts
 /// because `/.well-known/windshare` and `/discovery/v1/peers` live at origin root.
 pub(super) fn relay_origin(raw: &str) -> Result<Url> {
-    let url = Url::parse(raw)?;
+    parse_origin(raw, true)
+}
+
+/// Validates a configured discovery seed URL, rejecting non-root paths while
+/// still tolerating a trailing slash copied from a browser address bar.
+pub(super) fn seed_origin(raw: &str) -> Result<Url> {
+    parse_origin(raw, false)
+}
+
+fn parse_origin(raw: &str, allow_subpath: bool) -> Result<Url> {
+    ensure!(
+        !raw.contains(['?', '#', '\\'])
+            && !raw.bytes().any(|byte| byte.is_ascii_control())
+            && !raw.chars().any(|c| c.is_whitespace() || c == '\u{feff}'),
+        "expected HTTPS node address"
+    );
+    let (scheme, after_scheme) = raw
+        .split_once("://")
+        .context("expected HTTPS node address")?;
+    ensure!(
+        scheme.eq_ignore_ascii_case("https"),
+        "expected HTTPS node address"
+    );
+    let (authority, raw_path) = after_scheme
+        .find('/')
+        .map_or((after_scheme, ""), |index| after_scheme.split_at(index));
+    // Like Go's net/url and network-authority, allow escaped UTF-8 host bytes
+    // while rejecting escaped ASCII before URL parsing loses the original spelling.
+    let escaped_ascii = authority
+        .as_bytes()
+        .windows(2)
+        .any(|pair| matches!(pair, [b'%', b'0'..=b'7']));
+    ensure!(
+        !authority.is_empty()
+            && !authority.ends_with(':')
+            && !authority.contains('@')
+            && !escaped_ascii,
+        "expected HTTPS node address"
+    );
+    if allow_subpath {
+        validate_mount_path(raw_path)?;
+    } else {
+        ensure!(
+            matches!(raw_path, "" | "/"),
+            "expected HTTPS origin without path"
+        );
+    }
+    let mut url = Url::parse(raw)?;
     ensure!(
         url.scheme() == "https"
             && url.username().is_empty()
@@ -68,21 +116,35 @@ pub(super) fn relay_origin(raw: &str) -> Result<Url> {
                 "expected public DNS name"
             );
         }
-        url::Host::Ipv4(ip) => ensure!(public(ip.into()), "non-public node address"),
-        url::Host::Ipv6(ip) => ensure!(public(ip.into()), "non-public node address"),
+        url::Host::Ipv4(ip) => {
+            let raw_host = authority.split(':').next().context("missing node host")?;
+            validate_canonical_ipv4(raw_host, ip)?;
+            ensure!(public(ip.into()), "non-public node address");
+        }
+        url::Host::Ipv6(ip) => {
+            ensure!(public(ip.into()), "non-public node address");
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                url.set_ip_host(v4.into())
+                    .map_err(|()| anyhow::anyhow!("noncanonical node address"))?;
+            }
+        }
     }
     Ok(url)
 }
 
-/// Validates a configured discovery seed URL, rejecting non-root paths while
-/// still tolerating a trailing slash copied from a browser address bar.
-pub(super) fn seed_origin(raw: &str) -> Result<Url> {
-    let url = relay_origin(raw)?;
+fn validate_canonical_ipv4(raw_host: &str, ip: Ipv4Addr) -> Result<()> {
+    // Appending a non-numeric label lets URL parsing apply IDNA without
+    // expanding shorthand, octal, hex, or integer IPv4 aliases.
+    let probe = Url::parse(&format!("https://{raw_host}.invalid"))?;
+    let Some(url::Host::Domain(domain)) = probe.host() else {
+        anyhow::bail!("noncanonical IPv4 node address");
+    };
+    let canonical = domain.strip_suffix(".invalid").unwrap_or(domain);
     ensure!(
-        matches!(url.path(), "" | "/"),
-        "expected HTTPS origin without path"
+        canonical.parse::<Ipv4Addr>() == Ok(ip),
+        "noncanonical IPv4 node address"
     );
-    Ok(url)
+    Ok(())
 }
 
 /// Canonicalizes a validated node URL into its `scheme://host[:port]` origin
