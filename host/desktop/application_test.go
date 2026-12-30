@@ -104,7 +104,7 @@ func (f *fakeShare) finish() {
 }
 
 func configured() relayconfig.Config {
-	return relayconfig.Config{FrontURL: "https://front.example", SelectionOrder: []string{"https://relay.example"},
+	return relayconfig.Config{FrontURL: "https://front.example", ActiveRelays: []string{"https://relay.example"},
 		Profiles: []relayprofile.Candidate{{PublicURL: "https://relay.example"}}}
 }
 func fixture(t *testing.T) (*Application, *fakeShare, *atomic.Int32) {

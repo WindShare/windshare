@@ -34,12 +34,6 @@ func TestPlanReservesDiversityWithinSharedLimit(t *testing.T) {
 	if err != nil || len(plan.Network) != 1 || len(plan.Configured) != 7 {
 		t.Fatalf("shared limit: %+v %v", plan, err)
 	}
-	input.ReservedSlots = 1
-	plan, err = Build(input)
-	if err != nil || len(plan.NetworkCandidates()) != 0 || len(plan.Configured) != 7 {
-		t.Fatal("a paused relay must not free a slot for the built-in network", err)
-	}
-	input.ReservedSlots = 0
 	input.Policy.ConfiguredOnly = true
 	plan, err = Build(input)
 	if err != nil || len(plan.Network) != 0 {

@@ -9,7 +9,7 @@ use gpui::{Context, Div, Focusable, Task, Window, prelude::*, px};
 use std::collections::BTreeMap;
 use windshare_host::{
     InstallationDecision, InstallationOffer, PendingRelay, RelayAccess, RelayOperation,
-    RelayPreferences, RelayRecovery, RevocationRef,
+    RelayPreferences, RelayRecovery,
 };
 use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, row};
 
@@ -17,14 +17,14 @@ use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, row};
 pub(super) struct RecoveryState {
     view: Option<Result<RelayRecovery, ()>>,
     read: Option<Task<()>>,
-    retries: BTreeMap<RevocationRef, Retry>,
+    retries: BTreeMap<String, Retry>,
     pub(super) expanded: Option<String>,
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(PartialEq, Eq)]
 enum Retry {
-    Failed,
     Sending,
+    Failed,
 }
 
 impl RecoveryState {
@@ -35,12 +35,6 @@ impl RecoveryState {
     pub(super) fn installation(&self, url: &str) -> Option<&InstallationOffer> {
         let (_, relay) = self.find(url)?;
         relay.installation.as_ref()
-    }
-
-    fn retry_status(&self, refs: &[RevocationRef]) -> Option<&Retry> {
-        // Keep the row busy while any of its receipts is in flight. After a
-        // partial success only the remaining receipts retain failure feedback.
-        refs.iter().filter_map(|key| self.retries.get(key)).max()
     }
 
     fn find(&self, url: &str) -> Option<(usize, &PendingRelay)> {
@@ -75,12 +69,12 @@ impl Desktop {
             let _ = view.update(cx, |this, cx| {
                 let state = &mut this.network_ui.recovery;
                 if let Ok(current) = &result {
-                    state.retries.retain(|key, retry| {
+                    state.retries.retain(|url, retry| {
                         *retry == Retry::Sending
                             || current
                                 .relays
                                 .iter()
-                                .any(|item| item.revocations.contains(key))
+                                .any(|item| item.relay_url == *url && item.revocation_pending)
                     });
                 }
                 state.view = Some(result);
@@ -89,28 +83,19 @@ impl Desktop {
         }));
     }
 
-    fn retry_relay_revocations(
-        &mut self,
-        url: &str,
-        refs: &[RevocationRef],
-        cx: &mut Context<Self>,
-    ) {
+    fn retry_relay_revocations(&mut self, url: String, cx: &mut Context<Self>) {
         let Runtime::Native(session) = &self.runtime else {
             return;
         };
         let state = &mut self.network_ui.recovery;
-        if refs.is_empty()
-            || state.retry_status(refs) == Some(&Retry::Sending)
-            || state
-                .find(url)
-                .is_none_or(|(_, item)| item.revocations != refs)
+        if state.retries.get(&url) == Some(&Retry::Sending)
+            || !state
+                .find(&url)
+                .is_some_and(|(_, item)| item.revocation_pending)
         {
             return;
         }
-        let refs = refs.to_vec();
-        for key in &refs {
-            state.retries.insert(key.clone(), Retry::Sending);
-        }
+        state.retries.insert(url.clone(), Retry::Sending);
         // The row now owns feedback for this retry. A prior setup's warning
         // must not remain visible once its receipt has been cleared.
         if let Some(context) = session.model(cx).setup.context()
@@ -122,15 +107,13 @@ impl Desktop {
         let controller = session.controller(cx).clone();
         cx.notify();
         cx.spawn(async move |view, cx| {
-            let ok = controller.retry_relay_revocations(refs.clone()).await;
+            let ok = controller.retry_relay_revocations(url.clone()).await;
             let _ = view.update(cx, |this, cx| {
                 let retries = &mut this.network_ui.recovery.retries;
-                for key in refs {
-                    if ok {
-                        retries.remove(&key);
-                    } else {
-                        retries.insert(key, Retry::Failed);
-                    }
+                if ok {
+                    retries.remove(&url);
+                } else {
+                    retries.insert(url, Retry::Failed);
                 }
                 this.refresh_relay_recovery(cx);
                 cx.notify();
@@ -268,7 +251,7 @@ impl Desktop {
         if !saved {
             panel = panel.child(
                 theme
-                    .label(super::relay_preferences::relay_label(&item.relay_url), 15.)
+                    .label(item.relay_url.clone(), 15.)
                     .min_w_0()
                     .line_clamp(2),
             );
@@ -283,10 +266,9 @@ impl Desktop {
                 cx,
             ));
         }
-        if !item.revocations.is_empty() {
+        if item.revocation_pending {
             let url = item.relay_url.clone();
-            let refs = item.revocations.clone();
-            let retry = self.network_ui.recovery.retry_status(&refs);
+            let retry = self.network_ui.recovery.retries.get(&url);
             let sending = retry == Some(&Retry::Sending);
             let notice = if retry == Some(&Retry::Failed) {
                 Text::RelayRevocationFailed
@@ -315,7 +297,7 @@ impl Desktop {
                             .style(ButtonStyle::Secondary)
                             .disabled(sending || self.runtime.selection_disabled(cx))
                             .on_press(cx.listener(move |this, (), _, cx| {
-                                this.retry_relay_revocations(&url, &refs, cx);
+                                this.retry_relay_revocations(url.clone(), cx);
                             })),
                     ),
             );
@@ -344,7 +326,6 @@ impl Desktop {
             InstallationOffer::Resume { .. } => Text::PendingRelaySave,
             InstallationOffer::Replace { .. } => Text::RelayProfileChanged,
             InstallationOffer::Abandon { .. } => Text::RelayImportReplaced,
-            InstallationOffer::UnverifiedMount { .. } => Text::RelayPairingUnverified,
         };
         let action =
             |id: &'static str, label, style, decision: fn(String) -> InstallationDecision| {
@@ -383,14 +364,6 @@ impl Desktop {
                 );
             }
             InstallationOffer::Abandon { .. } => {}
-            InstallationOffer::UnverifiedMount { .. } => {
-                return controls.child(action(
-                    "abandon-install",
-                    Text::AbandonInstallation,
-                    ButtonStyle::Secondary,
-                    |attempt| InstallationDecision::Abandon { attempt },
-                ));
-            }
         }
         if !saved {
             let target = url.to_owned();

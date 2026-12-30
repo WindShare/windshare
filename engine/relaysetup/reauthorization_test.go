@@ -21,9 +21,9 @@ func TestReauthorizationCommitsCredentialAndDetectsConcurrentCredentialImport(t 
 				now := time.Unix(100, 0)
 				settings := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
 				config := relayconfig.Config{
-					FrontURL:       address,
-					Profiles:       []relayprofile.Candidate{{PublicURL: address, AccessKey: priorKey}},
-					SelectionOrder: []string{address},
+					FrontURL:     address,
+					Profiles:     []relayprofile.Candidate{{PublicURL: address, AccessKey: priorKey}},
+					ActiveRelays: []string{address},
 				}
 				if err := settings.Replace(config); err != nil {
 					t.Fatal(err)
@@ -61,7 +61,7 @@ func TestReauthorizationCommitsCredentialAndDetectsConcurrentCredentialImport(t 
 					t.Fatal(err)
 				}
 				if confirmations != 1 || len(current.Profiles) != 1 || current.FrontURL != address ||
-					!slices.Equal(current.SelectionOrder, config.SelectionOrder) {
+					!slices.Equal(current.ActiveRelays, config.ActiveRelays) {
 					t.Fatal("reauthorization changed relay selection or skipped confirmation")
 				}
 				if scenario == "concurrent-credential-import" {

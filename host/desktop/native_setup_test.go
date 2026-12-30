@@ -23,7 +23,7 @@ func TestNativeSetupEnablesNewRelaysWhilePreservingSavedChoices(t *testing.T) {
 				FrontURL: "https://saved-front.example",
 			}
 			if enabled {
-				initial.SelectionOrder = []string{"https://saved.example"}
+				initial.ActiveRelays = []string{"https://saved.example"}
 			}
 			if err := store.Replace(initial); err != nil {
 				t.Fatal(err)
@@ -47,9 +47,9 @@ func TestNativeSetupEnablesNewRelaysWhilePreservingSavedChoices(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			expectedActive := append(slices.Clone(initial.SelectionOrder), server.URL)
-			if !slices.Equal(saved.SelectionOrder, expectedActive) || saved.FrontURL != initial.FrontURL {
-				t.Fatalf("selection = %v (want %v), front = %q", saved.SelectionOrder, expectedActive, saved.FrontURL)
+			expectedActive := append(slices.Clone(initial.ActiveRelays), server.URL)
+			if !slices.Equal(saved.ActiveRelays, expectedActive) || saved.FrontURL != initial.FrontURL {
+				t.Fatalf("selection = %v (want %v), front = %q", saved.ActiveRelays, expectedActive, saved.FrontURL)
 			}
 			if len(saved.Profiles) != 2 || saved.Profiles[1].PublicURL != server.URL {
 				t.Fatal("setup did not retain the newly configured relay")
@@ -68,7 +68,7 @@ func TestNativeSetupEnablesNewRelaysWhilePreservingSavedChoices(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !slices.Equal(remerged.SelectionOrder, initial.SelectionOrder) || remerged.FrontURL != initial.FrontURL {
+			if !slices.Equal(remerged.ActiveRelays, initial.ActiveRelays) || remerged.FrontURL != initial.FrontURL {
 				t.Fatalf("rediscovery re-enabled disabled relay or changed frontend: %+v", remerged)
 			}
 		})

@@ -6,7 +6,6 @@ import (
 	"io"
 	"time"
 
-	"github.com/windshare/windshare/engine/internal/relaymount"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
 )
@@ -39,8 +38,6 @@ func IsUsageError(err error) bool {
 		errors.Is(err, ErrDiscoveryQuery) ||
 		errors.Is(err, errUnknownOperation) ||
 		errors.Is(err, errInvalidDecision) ||
-		errors.Is(err, errAmbiguousTarget) ||
-		errors.Is(err, errInvalidRevocationRef) ||
 		errors.Is(err, errKeyAwaitingRevocation) ||
 		errors.Is(err, errInvalidConsoleGrant) ||
 		errors.Is(err, errGuestRequiresKeylessAdd) ||
@@ -72,26 +69,25 @@ func (run *Service) execute(ctx context.Context, request Request, progress func(
 	if err != nil {
 		return Result{}, err
 	}
-	plan, err := request.plan(saved)
+	pending, err := request.target(saved)
 	if err != nil {
 		return Result{}, err
 	}
-	pending := plan.prior
 	if request.Installation.Action == AbandonInstallation {
 		local, cancel := context.WithTimeout(ctx, cleanupTimeout)
 		defer cancel()
 		cleanup := &pairingCleanup{start: request.StartRevocations}
-		if saved.revocationStatus(pending.RelayURL) != RevocationClear {
+		if saved.revocationStatus(request.URL) != RevocationClear {
 			cleanup.status = RevocationDeferred
 		}
 		err := run.abandon(local, pending, cleanup)
-		return Result{RelayURL: request.URL, Revocations: cleanup.status}, err
+		return Result{RelayURL: request.URL, Revocations: cleanup.finish()}, err
 	}
 	if request.AccessKey != "" {
-		return run.install(ctx, plan, run.manualProfile(ctx, saved, request), relayconfig.Config.ReplaceIdentity)
+		return run.install(ctx, saved, run.manualProfile(ctx, saved, request), relayconfig.Config.ReplaceIdentity)
 	}
 	if request.Anonymous {
-		return run.installGuest(ctx, plan)
+		return run.installGuest(ctx, saved, request.URL)
 	}
 	if pending != nil {
 		if err := request.checkSavedConsole(pending.claimAuthority); err != nil {
@@ -101,31 +97,31 @@ func (run *Service) execute(ctx context.Context, request Request, progress func(
 			return run.resume(ctx, pending, request, progress)
 		}
 	}
-	discovery, err := run.discover(ctx, plan.mount)
+	discovery, err := run.discover(ctx, request.URL)
 	if err != nil {
 		return Result{}, err
 	}
 	if discovery.needsEnrollment(request) || request.Installation.Action == RestartInstallation {
-		return run.startEnrollment(ctx, saved, request, plan, discovery, progress)
+		return run.startEnrollment(ctx, saved, request, discovery, progress)
 	}
-	return run.install(ctx, plan, discovery.profile(), relayconfig.Config.RefreshMetadata)
+	return run.install(ctx, saved, discovery.profile(), relayconfig.Config.RefreshMetadata)
 }
 
 func (d discovery) profile() relayprofile.Candidate {
 	return relayprofile.Candidate{PublicURL: d.RelayURL, Node: d.Node, ConsoleURL: d.ConsoleURL, ManagedTurn: d.ManagedTurn, OfferedFrontend: d.OfferedFrontend}
 }
 
-func (run *Service) installGuest(ctx context.Context, plan setupPlan) (Result, error) {
+func (run *Service) installGuest(ctx context.Context, observed Snapshot, address string) (Result, error) {
 	// Public access can change while the browser is open. Refresh the relay's
 	// capabilities without adopting newer local settings as user consent.
-	discovery, err := run.discover(ctx, plan.mount)
+	discovery, err := run.discover(ctx, address)
 	if err != nil {
 		return Result{}, err
 	}
 	if discovery.Access != "open" {
 		return Result{}, errors.New("relay does not permit guest access")
 	}
-	return run.install(ctx, plan, discovery.profile(), relayconfig.Config.ReplaceIdentity)
+	return run.install(ctx, observed, discovery.profile(), relayconfig.Config.ReplaceIdentity)
 }
 
 // A native owner's address-only setup must not silently become a guest
@@ -156,7 +152,7 @@ func (run *Service) manualProfile(ctx context.Context, saved Snapshot, request R
 	return profile
 }
 
-func (run *Service) startEnrollment(ctx context.Context, saved Snapshot, request Request, plan setupPlan, discovery discovery, progress func(Progress)) (Result, error) {
+func (run *Service) startEnrollment(ctx context.Context, saved Snapshot, request Request, discovery discovery, progress func(Progress)) (Result, error) {
 	if discovery.consoleErr != nil {
 		return Result{}, discovery.consoleErr
 	}
@@ -179,16 +175,11 @@ func (run *Service) startEnrollment(ctx context.Context, saved Snapshot, request
 	}
 	pending := &browserPairing{
 		OperationID: encode(operation), ClaimSecret: encode(secret),
-		RelayURL: relaymount.Explicit(discovery.RelayURL), ConsoleURL: discovery.ConsoleURL, RelayConstraint: discovery.relayConstraint,
-		RelayRevision: plan.revision, Node: discovery.Node, PublicRelay: discovery.PublicRelay,
+		RelayURL: discovery.RelayURL, ConsoleURL: discovery.ConsoleURL, RelayConstraint: discovery.relayConstraint,
+		RelayRevision: saved.relayRevision(discovery.RelayURL), Node: discovery.Node, PublicRelay: discovery.PublicRelay,
 		ManagedTurn: discovery.ManagedTurn, OfferedFrontend: discovery.OfferedFrontend,
 		GuestAvailable:   discovery.Access == "open" && request.Operation == AddProfile,
 		AccountLoginPage: discovery.AccountLoginPage, DeviceName: request.DeviceName,
-	}
-	// A retry for a retired historical grant must not pick up a fresh
-	// installation that happens to accept the same pasted address.
-	if request.URL != plan.mount && saved.revocationStatus(request.URL) == RevocationClear {
-		pending.InputURL = request.URL
 	}
 
 	// Check capacity before asking the user to approve a new destination.
@@ -200,7 +191,7 @@ func (run *Service) startEnrollment(ctx context.Context, saved Snapshot, request
 	if err := run.authorizeConsole(ctx, saved, pending, request); err != nil {
 		return Result{}, err
 	}
-	current, err := run.prepareEnrollment(ctx, saved, plan.prior, pending)
+	current, err := run.prepareEnrollment(ctx, saved, request, pending)
 	if err != nil {
 		return Result{}, err
 	}
@@ -213,40 +204,39 @@ func (run *Service) startEnrollment(ctx context.Context, saved Snapshot, request
 
 	// A retired key can occupy the last device slot. Give revocation the
 	// browser approval window, without making it a prerequisite for pairing.
-	cleanup := run.releaseSlots(ctx, current, request, pending.claimAuthority)
+	cleanup := run.releaseSlots(ctx, current, request, pending.ConsoleURL)
 	result, err := run.enroll(ctx, pending, cleanup, progress)
-	status, refs := cleanup.finish()
+	status := cleanup.finish()
 	if errors.Is(err, errGuestSelected) {
-		// A restart has already retired the prior claim. Switching to guest
-		// keeps the same settings precondition without retiring it again.
-		plan.prior = nil
-		result, err = run.installGuest(ctx, plan)
+		result, err = run.installGuest(ctx, current, pending.RelayURL)
 		run.dependencies.Log.Info("relay_guest_switch", "operation_id", pending.OperationID,
 			"enrollment_id", pending.Enrollment.ID, "settings_changed", errors.Is(err, ErrSettingsChanged), "error", err)
 	}
-	result.recordCleanup(pending.RelayURL, status, refs)
+	if status != RevocationClear {
+		result.Revocations = status
+	}
 	return result, err
 }
 
-func (run *Service) prepareEnrollment(ctx context.Context, saved Snapshot, prior *installationRecord, pending *browserPairing) (Snapshot, error) {
-	if prior == nil && saved.revocationStatus(pending.RelayURL) == RevocationClear {
+func (run *Service) prepareEnrollment(ctx context.Context, saved Snapshot, request Request, pending *browserPairing) (Snapshot, error) {
+	if request.Installation.Action != RestartInstallation && saved.revocationStatus(request.URL) == RevocationClear {
 		return run.dependencies.Store.Load()
 	}
 	// An import during discovery may have adopted a retired key. Discard
 	// obsolete receipts locally even when the import supersedes this pairing.
 	return run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
-		for _, work := range current.revocationsFor(pending.RelayURL) {
-			if work.inUse(*current) {
-				delete(current.revocations, work.OperationID)
+		for id, work := range current.revocations {
+			if sameRelay(work.RelayURL, request.URL) && work.inUse(*current) {
+				delete(current.revocations, id)
 			}
 		}
-		if prior == nil {
+		if request.Installation.Action != RestartInstallation {
 			return nil
 		}
 		// Keep the installation until the replacement destination is accepted.
 		if current.relayRevision(pending.RelayURL) != pending.RelayRevision {
 			return ErrSettingsChanged
 		}
-		return current.retire(prior)
+		return current.retire(saved.installationFor(request.URL))
 	})
 }

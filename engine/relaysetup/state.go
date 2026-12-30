@@ -32,9 +32,6 @@ type claimAuthority struct {
 	RelayURL              string            `json:"relay_url"`
 	ConsoleURL            string            `json:"console_url"`
 	ClaimSecret           string            `json:"claim_secret"`
-	// Only a spelling actually entered for this claim may also name it for
-	// cancellation. It is never a destination for installation or revocation.
-	InputURL string `json:"input_url,omitempty"`
 }
 
 // PairingRevision binds approval to one saved profile. A full import replaces
@@ -75,18 +72,11 @@ type browserPairing struct {
 }
 
 func (authority claimAuthority) validAuthority() bool {
-	if authority.InputURL != "" && !authority.validInputURL() {
-		return false
-	}
 	secret, err := base64.RawURLEncoding.DecodeString(authority.ClaimSecret)
 	_, destinationErr := authority.consoleDestination()
 	return err == nil && len(secret) == claimSecretBytes && destinationErr == nil &&
-		validOperationID(authority.OperationID)
-}
-
-func validOperationID(id string) bool {
-	return id != "" && len(id) <= maximumOperationIDBytes &&
-		!strings.ContainsFunc(id, func(c rune) bool {
+		authority.OperationID != "" && len(authority.OperationID) <= maximumOperationIDBytes &&
+		!strings.ContainsFunc(authority.OperationID, func(c rune) bool {
 			return (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' && c != '_'
 		})
 }

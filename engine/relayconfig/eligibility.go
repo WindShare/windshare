@@ -17,35 +17,15 @@ import (
 // sidecar corruption from primary settings or filesystem I/O failures.
 var ErrCorruptEligibility = errors.New("corrupt community eligibility state")
 
-func nativeOwner(role relayprofile.CredentialRole, node relayprofile.NodeIdentity) bool {
-	return role == relayprofile.Owner && node.Platform == "native" && node.NodeKey != "" && node.Authority == ""
-}
-
 func (c Config) OwnedNative() []relayprofile.Candidate {
 	var owned []relayprofile.Candidate
 	for _, p := range c.Profiles {
-		if nativeOwner(p.Role, p.Node) {
-			if target, err := parseMount(p.PublicURL); err == nil && !target.paused() {
-				owned = append(owned, p)
-			}
+		if p.Role == relayprofile.Owner && p.Node.Platform == "native" && p.Node.NodeKey != "" && p.Node.Authority == "" {
+			owned = append(owned, p)
 		}
 	}
 	return owned
 }
-
-// Pausing a mount must neither trigger owner probes nor forget an earlier
-// refusal. Community eligibility depends on ownership, not dialability.
-func (c Config) ownerKeys() []string {
-	var keys []string
-	for _, p := range c.Profiles {
-		if nativeOwner(p.Role, p.Node) {
-			keys = append(keys, p.Node.NodeKey)
-		}
-	}
-	return keys
-}
-
-func (c Config) HasNativeOwner() bool { return len(c.ownerKeys()) > 0 }
 
 type Eligibility struct {
 	Disabled map[string]bool `json:"disabled,omitempty"`
@@ -77,8 +57,9 @@ func ReadEligibility(tx *statefile.Transaction) (Eligibility, error) {
 // reachable observation in any other state releases the refusal and its notice.
 func EvaluateEligibility(current Eligibility, c Config, observed map[string]serviceauthority.PublicRelay) Eligibility {
 	disabled := map[string]bool{}
-	owned := c.ownerKeys()
-	for _, k := range owned {
+	owned := c.OwnedNative()
+	for _, p := range owned {
+		k := p.Node.NodeKey
 		if s := observed[k]; s == serviceauthority.RelayDisabled || s == serviceauthority.RelayUnknown && current.Disabled[k] {
 			disabled[k] = true
 		}
@@ -88,8 +69,8 @@ func EvaluateEligibility(current Eligibility, c Config, observed map[string]serv
 		Paused:   len(owned) > 0,
 		Notified: current.Notified,
 	}
-	for _, key := range owned {
-		if !disabled[key] {
+	for _, p := range owned {
+		if !disabled[p.Node.NodeKey] {
 			next.Paused = false
 		}
 	}

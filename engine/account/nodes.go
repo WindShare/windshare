@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/core/diagnostics"
-	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/serviceauthority"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 )
@@ -329,9 +328,10 @@ func (cache *nodePolicyCache) refreshNode(ctx context.Context, address string, p
 	// so steady-state descriptor renewals do not spuriously wake observers.
 	if changed {
 		if cache.diagnostics.Enabled() {
-			fields := networkendpoint.RelayDiagnosticFields(address)
-			fields["permits_anonymous"] = diagnostics.Bool(permits)
-			cache.diagnostics.Emit(diagnostics.New("account_node_policy_changed", fields).At(cache.now()))
+			cache.diagnostics.Emit(diagnostics.New("account_node_policy_changed", diagnostics.Fields{
+				"endpoint":          diagnostics.Text(address),
+				"permits_anonymous": diagnostics.Bool(permits),
+			}).At(cache.now()))
 		}
 		if cache.onChange != nil {
 			cache.onChange()

@@ -90,9 +90,7 @@ func (runner Runner) runImport(ctx context.Context, args []string) command.ExitC
 	if request.frontURL != "" {
 		config.FrontURL = request.frontURL
 	}
-	inventory := config.Inventory()
-	candidateCount := len(inventory.Relays)
-	log.Info("validated", "candidate_count", candidateCount, "front_url", config.FrontURL, "frontend_override", request.frontURL != "")
+	log.Info("validated", "candidate_count", len(config.Profiles), "front_url", config.FrontURL, "frontend_override", request.frontURL != "")
 	if ctx.Err() != nil {
 		log.Info("failed", "stage", "save", "reason", "cancelled")
 		runner.writeLine("config import: cancelled; saved configuration was not changed")
@@ -108,7 +106,7 @@ func (runner Runner) runImport(ctx context.Context, args []string) command.ExitC
 		case errors.Is(err, relayconfig.ErrCommitPending):
 			// Re-importing creates a new approval revision. Scripts must not retry
 			// a configuration that is already active.
-			log.Warn("committed", "recovery_pending", true, "candidate_count", candidateCount)
+			log.Warn("committed", "recovery_pending", true, "candidate_count", len(config.Profiles))
 			runner.writeLine("%s", relayconfig.FormatSaveError(err))
 			return command.ExitOK
 		case errors.Is(err, relayconfig.ErrCommitUnknown):
@@ -119,11 +117,8 @@ func (runner Runner) runImport(ctx context.Context, args []string) command.ExitC
 			return runner.reportSaveError(log, err)
 		}
 	}
-	log.Info("committed", "candidate_count", candidateCount, "frontend_configured", config.FrontURL != "")
-	runner.writeLine("Saved sharing configuration with %d relay candidate(s).", candidateCount)
-	if inventory.NeedsReview {
-		runner.writeLine("Some relay addresses need confirmation and were paused. Review them with %s relay list.", command.Name)
-	}
+	log.Info("committed", "candidate_count", len(config.Profiles), "frontend_configured", config.FrontURL != "")
+	runner.writeLine("Saved sharing configuration with %d relay candidate(s).", len(config.Profiles))
 	if config.FrontURL == "" {
 		runner.writeLine("Sharing uses the built-in receiver website.")
 	} else {

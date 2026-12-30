@@ -1,7 +1,6 @@
 mod dialog;
 mod dialog_host;
 mod dialog_view;
-mod mount_repair;
 mod recovery;
 mod relay_form;
 mod relay_preferences;
@@ -14,8 +13,7 @@ pub use settings::setting_row;
 
 use crate::localization::Text;
 use windshare_host::{
-    Model, RelayOperation, RelayPreferences, RelayRemoval, Setup, SetupContext, SetupRequest,
-    SetupSettlement,
+    Model, RelayOperation, RelayPreferences, Setup, SetupContext, SetupRequest, SetupSettlement,
 };
 
 use windshare_ui::Tone;
@@ -90,8 +88,6 @@ fn setup_finished_feedback(model: &Model) -> Option<Text> {
                 Text::RelaySaved
             } else if enabled {
                 Text::RelayConnected
-            } else if model.preferences.at_capacity {
-                Text::RelaySavedAtCapacity
             } else {
                 Text::RelaySavedInactive
             },
@@ -125,15 +121,14 @@ pub fn relay_removed_toast(previous: &Model, current: &Model) -> Option<Text> {
     let Setup::Finished { context, .. } = &current.setup else {
         return None;
     };
-    let message = match context.removal? {
-        RelayRemoval::Profile => Text::RelayRemoved,
-        RelayRemoval::Selection => Text::RelaySelectionRemoved,
-    };
+    if !context.relay_removed {
+        return None;
+    }
     let already_shown = matches!(
         &previous.setup,
-        Setup::Finished { context: prev, .. } if prev.id == context.id && prev.removal == context.removal
+        Setup::Finished { context: prev, .. } if prev.id == context.id && prev.relay_removed
     );
-    (!already_shown).then_some(message)
+    (!already_shown).then_some(Text::RelayRemoved)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -7,7 +7,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/windshare/windshare/engine/internal/relaymount"
 	"github.com/windshare/windshare/engine/relayconfig"
 )
 
@@ -53,10 +52,9 @@ func (choice InstallationDecision) ValidateInstallation(hasKey, guest bool) erro
 type InstallationOptions string
 
 const (
-	CanResume       InstallationOptions = "resume"
-	CanReplace      InstallationOptions = "replace"
-	CanOnlyAbandon  InstallationOptions = "abandon"
-	UnverifiedMount InstallationOptions = "unverified_mount"
+	CanResume      InstallationOptions = "resume"
+	CanReplace     InstallationOptions = "replace"
+	CanOnlyAbandon InstallationOptions = "abandon"
 )
 
 type InstallationOffer struct {
@@ -64,26 +62,15 @@ type InstallationOffer struct {
 	Options InstallationOptions `json:"options"`
 }
 
-func (pending *installationRecord) disposition(observed PairingRevision) InstallationOptions {
-	switch {
-	case pending.unverifiedMount():
-		return UnverifiedMount
-	case pending.RelayRevision.ImportID != observed.ImportID:
-		return CanOnlyAbandon
-	case pending.RelayRevision != observed:
-		return CanReplace
-	default:
-		return CanResume
-	}
-}
-
 func (pending *installationRecord) options(observed PairingRevision) InstallationOffer {
-	options := pending.disposition(observed)
-	if options == UnverifiedMount {
-		// Discard belongs to this claim, independent of edits at either possible target.
-		observed = pending.RelayRevision
+	offer := InstallationOffer{Attempt: pending.attemptAt(observed), Options: CanResume}
+	switch {
+	case pending.RelayRevision.ImportID != observed.ImportID:
+		offer.Options = CanOnlyAbandon
+	case pending.RelayRevision != observed:
+		offer.Options = CanReplace
 	}
-	return InstallationOffer{Attempt: pending.attemptAt(observed), Options: options}
+	return offer
 }
 
 type InterruptedInstallation struct {
@@ -98,8 +85,6 @@ func (e *InterruptedInstallation) Error() string {
 			return "relay settings changed. This installation can no longer be resumed"
 		case CanOnlyAbandon:
 			return "imported settings invalidated this pairing"
-		case UnverifiedMount:
-			return "the original relay address cannot be verified. Discard this pairing and authorize the relay again"
 		}
 	}
 	return e.err.Error()
@@ -131,11 +116,6 @@ const revisionSeparator = ":"
 
 func (pending *installationRecord) attemptID() string {
 	return pending.OperationID + "." + strconv.FormatUint(pending.Generation, 10)
-}
-
-func (pending *installationRecord) isAttempt(attempt string) bool {
-	id, _, ok := strings.Cut(attempt, revisionSeparator)
-	return pending != nil && ok && id == pending.attemptID()
 }
 
 func (pending *installationRecord) attempt() string {
@@ -173,65 +153,41 @@ func (offer InstallationOffer) checkResume(choice InstallationDecision) error {
 	return nil
 }
 
-func (pending *installationRecord) checkAbandon(attempt string, offer InstallationOffer) error {
-	// The original recovery prompt can release its claim even after removal.
-	if attempt != pending.attempt() && attempt != offer.Attempt {
-		return ErrSettingsChanged
-	}
-	return nil
-}
-
-// Discovery may advertise an equivalent spelling that also names an unrelated
-// historical receipt. Only the original request can select a prior claim.
-type setupPlan struct {
-	mount    string
-	revision PairingRevision
-	prior    *installationRecord
-}
-
-func (request Request) plan(saved Snapshot) (setupPlan, error) {
-	plan := setupPlan{
-		mount:    relaymount.Explicit(request.URL),
-		revision: saved.relayRevision(request.URL),
-		prior:    saved.installationFor(request.URL),
-	}
-	pending := plan.prior
+func (request Request) target(saved Snapshot) (*installationRecord, error) {
+	pending := saved.installationFor(request.URL)
 	choice := request.Installation
 	if choice.Action != "" {
-		if !pending.isAttempt(choice.Attempt) {
-			return setupPlan{}, ErrSetupSuperseded
+		id, _, ok := strings.Cut(choice.Attempt, revisionSeparator)
+		if pending == nil || !ok || id != pending.attemptID() {
+			return nil, ErrSetupSuperseded
 		}
 	} else if pending == nil {
-		return plan, nil
+		return nil, nil
 	}
 
-	offer := pending.options(plan.revision)
-	if offer.Options == UnverifiedMount && choice.Action != AbandonInstallation {
-		return setupPlan{}, offer.interrupted(ErrSettingsChanged)
-	}
+	offer := pending.options(saved.relayRevision(request.URL))
 	if choice.Action == "" && (request.AccessKey != "" || request.Anonymous) {
 		if offer.Options == CanOnlyAbandon {
-			// A full import invalidated this claim. Retire it only if the
-			// independently supplied credential or guest profile commits.
-			return plan, nil
+			return nil, nil
 		}
-		return setupPlan{}, offer.interrupted(ErrInstallationPending)
+		return nil, offer.interrupted(ErrInstallationPending)
 	}
 	switch choice.Action {
 	case ReplaceInstallation:
 		// A manual key is a new decision about the displayed profile, including
 		// its absence after removal. Never rebase the claimed key itself.
 		if offer.Options == CanOnlyAbandon || choice.Attempt != offer.Attempt {
-			return setupPlan{}, offer.replacementError(ErrSettingsChanged)
+			return nil, offer.replacementError(ErrSettingsChanged)
 		}
 	case AbandonInstallation:
-		if err := pending.checkAbandon(choice.Attempt, offer); err != nil {
-			return setupPlan{}, err
+		// The original recovery prompt can release its claim even after removal.
+		if choice.Attempt != pending.attempt() && choice.Attempt != offer.Attempt {
+			return nil, ErrSettingsChanged
 		}
 	default:
 		if err := offer.checkResume(choice); err != nil {
-			return setupPlan{}, err
+			return nil, err
 		}
 	}
-	return plan, nil
+	return pending, nil
 }

@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/core/diagnostics"
-	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/serviceauthority"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
@@ -382,11 +381,12 @@ func (lifecycle *SenderLifecycle) recordDialDelivery(
 
 func (lifecycle *SenderLifecycle) traceAttribution(name string, attempt *Attempt, anonymous bool, attribution serviceauthority.ShareAttribution) {
 	if sink := lifecycle.config.Diagnostics; sink.Enabled() {
-		fields := networkendpoint.RelayDiagnosticFields(lifecycle.config.Candidate.PublicURL)
-		fields["attempt"] = diagnostics.Uint(uint64(attempt.Number))
-		fields["anonymous"] = diagnostics.Bool(anonymous)
-		fields["attribution"] = diagnostics.Text(attribution.Name())
-		sink.Emit(diagnostics.New(name, fields).Correlate(diagnostics.Fields{"share_instance_id": diagnostics.Identity(attempt.ShareInstance[:])}))
+		sink.Emit(diagnostics.New(name, diagnostics.Fields{
+			"endpoint":    diagnostics.Text(lifecycle.config.Candidate.PublicURL),
+			"attempt":     diagnostics.Uint(uint64(attempt.Number)),
+			"anonymous":   diagnostics.Bool(anonymous),
+			"attribution": diagnostics.Text(attribution.Name()),
+		}).Correlate(diagnostics.Fields{"share_instance_id": diagnostics.Identity(attempt.ShareInstance[:])}))
 	}
 }
 

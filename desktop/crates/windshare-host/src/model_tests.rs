@@ -34,14 +34,14 @@ fn share_wire_contract_enforces_state_specific_payloads() {
     }))
     .unwrap();
     assert!(
-        matches!(setup, Setup::Finished { context, .. } if context.operation_id.is_empty() && context.removal.is_none())
+        matches!(setup, Setup::Finished { context, .. } if context.operation_id.is_empty() && !context.relay_removed)
     );
     let removed_setup: Setup = serde_json::from_value(serde_json::json!({
-        "state": "finished", "id": "setup:2", "operation_id": "share:1", "removal": "selection"
+        "state": "finished", "id": "setup:2", "operation_id": "share:1", "relay_removed": true
     }))
     .unwrap();
     assert!(
-        matches!(removed_setup, Setup::Finished { context, .. } if context.operation_id == "share:1" && context.removal == Some(crate::RelayRemoval::Selection))
+        matches!(removed_setup, Setup::Finished { context, .. } if context.operation_id == "share:1" && context.relay_removed)
     );
 
     let with_backup: Share = serde_json::from_value(serde_json::json!({

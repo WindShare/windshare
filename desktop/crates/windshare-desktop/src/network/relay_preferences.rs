@@ -11,34 +11,7 @@ use gpui::{
 use windshare_host::{PreferenceEdit, RelayMode, RelayPreferences, SavedRelay};
 use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, icon, row};
 
-pub(super) const CONFIRM_RELAY_ACTION: usize = 1;
-
-// Keep the full routing query for actions, including one-off relay switches.
-pub(super) fn relay_label(address: &str) -> String {
-    address
-        .split_once('?')
-        .map_or_else(|| address.to_owned(), |(base, _)| format!("{base}?…"))
-}
-
-pub(super) fn needs_relay(prefs: &RelayPreferences) -> bool {
-    (prefs.mode == RelayMode::Selected || prefs.at_capacity)
-        && !prefs.relays.iter().any(|relay| relay.enabled)
-}
-
-pub(super) fn relay_notice(prefs: &RelayPreferences) -> Option<Text> {
-    if needs_relay(prefs) {
-        return Some(if prefs.at_capacity {
-            Text::RelaySlotsPaused
-        } else if prefs.repairs.iter().any(|repair| repair.selected)
-            || (prefs.relays.is_empty() && !prefs.repairs.is_empty())
-        {
-            Text::RelayReviewRequired
-        } else {
-            Text::NoEnabledRelays
-        });
-    }
-    prefs.at_capacity.then_some(Text::RelaySlotsFull)
-}
+const CONFIRM_RELAY_ACTION: usize = 1;
 
 pub(super) fn prompt_reauthorize_relay(
     relay_url: &str,
@@ -47,8 +20,7 @@ pub(super) fn prompt_reauthorize_relay(
 ) -> impl std::future::Future<Output = bool> + 'static {
     let locale = language(cx);
     let detail = format!(
-        "{}\n\n{}",
-        relay_label(relay_url),
+        "{relay_url}\n\n{}",
         locale.text(Text::ReauthorizeDeviceDetail)
     );
     let answer = window.prompt(
@@ -70,11 +42,7 @@ pub(super) fn prompt_remove_relay(
     cx: &mut gpui::App,
 ) -> impl std::future::Future<Output = bool> + 'static {
     let locale = language(cx);
-    let detail = format!(
-        "{}\n\n{}",
-        relay_label(relay_url),
-        locale.text(Text::RemoveRelayDetail)
-    );
+    let detail = format!("{relay_url}\n\n{}", locale.text(Text::RemoveRelayDetail));
     let answer = window.prompt(
         PromptLevel::Warning,
         locale.text(Text::RemoveRelayTitle),
@@ -341,7 +309,6 @@ impl Desktop {
         let prefs = &mut preview.preferences;
         let mut toast = None;
         match edit {
-            PreferenceEdit::ConfirmPrevious(_) => return,
             PreferenceEdit::CommunityNodes(enabled) => prefs.community_nodes = enabled,
             PreferenceEdit::Mode(mode) => prefs.mode = mode,
             PreferenceEdit::Enable(url) => {

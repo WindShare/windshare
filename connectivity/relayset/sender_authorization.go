@@ -34,8 +34,6 @@ const (
 
 type StaticKey string
 
-func (key StaticKey) Valid() bool { return validBearer(string(key)) }
-
 func (key StaticKey) ReserveRegistrationAuthorization() Authorization {
 	return Authorization{State: AuthorizationReady, Bearer: string(key)}
 }

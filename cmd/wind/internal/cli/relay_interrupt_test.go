@@ -45,16 +45,6 @@ func interruptFirstRelayInstallation(t *testing.T, relayURL string) (*http.Clien
 	return server.Client(), calls
 }
 
-func printedRelayTarget(t *testing.T, output, action string) string {
-	t.Helper()
-	_, rest, found := strings.Cut(output, "wind relay "+action+" ")
-	args := strings.Fields(rest)
-	if !found || len(args) == 0 || strings.Contains(args[0], "://") {
-		t.Fatalf("missing a copyable %s reference in %q", action, output)
-	}
-	return args[0]
-}
-
 func TestRelayRecoveryAfterRemoval(t *testing.T) {
 	const url = "https://relay.example"
 	client, calls := interruptFirstRelayInstallation(t, url)
@@ -71,15 +61,14 @@ func TestRelayRecoveryAfterRemoval(t *testing.T) {
 	run(ExitOK, "add", url, "--access-key", "initial-key")
 	run(ExitFailure, "onboard", url, "--no-browser")
 	resume := "wind relay add " + url
-	var cancel string
+	cancel := "wind relay cancel " + url
 	if out := run(ExitFailure, "add", url, "--anonymous"); !strings.Contains(out, resume) {
 		t.Fatalf("unchanged profile lost the resume command: %s", out)
 	}
 	run(ExitOK, "remove", url)
 	for _, args := range [][]string{{"add", url, "--access-key", "other-key"}, {"add", url}, {"onboard", url, "--no-browser"}} {
 		out := run(ExitFailure, args...)
-		cancel = printedRelayTarget(t, out, "cancel")
-		if strings.Contains(out, resume) || strings.Contains(out, "Repeat the command") {
+		if strings.Contains(out, resume) || strings.Contains(out, "Repeat the command") || !strings.Contains(out, cancel) {
 			t.Errorf("incorrect recovery commands after removal: %s", out)
 		}
 	}
@@ -87,49 +76,6 @@ func TestRelayRecoveryAfterRemoval(t *testing.T) {
 	if err != nil || saved.ProfileNumber(url) != 0 || !saved.HasPendingInstallation(url) ||
 		calls.approvals.Load() != 1 || calls.confirmations.Load() != 1 || calls.cancellations.Load() != 0 {
 		t.Fatalf("recovery changed the profile or consumed the pending installation: %v", err)
-	}
-	run(ExitOK, "cancel", cancel)
-	if calls.cancellations.Load() != 1 {
-		t.Fatal("printed cancel did not release the displayed approval")
-	}
-}
-
-func TestRelayCommandsDistinguishCurrentPairingFromPrintedRetries(t *testing.T) {
-	const url = "https://relay.example"
-	client, calls := interruptFirstRelayInstallation(t, url)
-	app, _, stderr := newRelayTestApp(t, client)
-	app.engineConfig.RelaySetup.Wait = func(context.Context, time.Duration) error { return context.Canceled }
-	run := func(expected int, args ...string) string {
-		t.Helper()
-		stderr.Reset()
-		if code := app.Run(t.Context(), append([]string{"relay"}, args...)); code != expected {
-			t.Fatalf("relay %s exit=%d output=%s", args[0], code, stderr)
-		}
-		return stderr.String()
-	}
-	first := printedRelayTarget(t, run(ExitFailure, "onboard", url, "--no-browser"), "cancel")
-	app.engineConfig.RelaySetup.Network = failingRelayNetwork(context.DeadlineExceeded)
-	retry := printedRelayTarget(t, run(ExitFailure, "cancel", url), "cleanup")
-	saved := run(ExitOK, "add", url, "--access-key", "manual-key")
-	if printedRelayTarget(t, saved, "cleanup") != retry {
-		t.Fatal("saving the relay changed the scope of the retry")
-	}
-	app.engineConfig.RelaySetup.Network = relayTestNetwork(client)
-	run(ExitOK, "cleanup", retry)
-	if calls.cancellations.Load() != 1 {
-		t.Fatal("the pending grant was not revoked")
-	}
-
-	client, calls = interruptFirstRelayInstallation(t, url)
-	app.engineConfig.RelaySetup.Network = relayTestNetwork(client)
-	second := printedRelayTarget(t, run(ExitFailure, "onboard", url, "--no-browser"), "cancel")
-	run(ExitFailure, "cancel", first)
-	if first == second || calls.cancellations.Load() != 0 {
-		t.Fatal("stale pairing reference reached the new grant")
-	}
-	run(ExitOK, "cancel", url)
-	if calls.cancellations.Load() != 1 {
-		t.Fatal("address did not select the current pairing")
 	}
 }
 

@@ -156,7 +156,7 @@ func TestIndependentInstallationsResumeAgainstLatestSettings(t *testing.T) {
 	}
 	final, err := store.Load()
 	if err != nil || len(final.installations) != 0 || len(final.Profiles) != 3 || final.Profiles[1].AccessKey != "key-b" || final.Profiles[2].AccessKey != first.Credential.AccessKey ||
-		final.FrontURL != frontend || slices.Contains(final.SelectionOrder, second) {
+		final.FrontURL != frontend || slices.Contains(final.ActiveRelays, second) {
 		t.Fatal("resume displaced another configuration change", err)
 	}
 }

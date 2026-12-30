@@ -65,7 +65,7 @@ type dependencies struct {
 	close                 func(context.Context) error
 	load                  func() (relayconfig.Config, error)
 	relayRecovery         func() (relaysetup.Recovery, error)
-	retryRelayRevocations func(context.Context, []relaysetup.RevocationRef) error
+	retryRelayRevocations func(context.Context, string) error
 	setup                 func(context.Context, SetupInput, func(relaysetup.Progress)) (SetupResult, error)
 	log                   func(string, any)
 	addDropped            func(uint64)
@@ -183,27 +183,16 @@ func newApplication(sessionID string, deps dependencies) *Application {
 	return a
 }
 
-// Keep both disk I/O and validation of proposed repairs outside mu so
-// unrelated transfers can continue publishing snapshots.
-func (a *Application) loadPreferences() (*relayconfig.Preferences, error) {
-	settings, err := a.deps.load()
-	if err != nil {
-		return nil, err
-	}
-	preferences := settings.Preferences(a.deps.defaultFrontend)
-	return &preferences, nil
-}
-
 func (a *Application) executePreferences(request Request) Message {
-	preferences, err := a.loadPreferences()
+	settings, err := a.deps.load()
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	reply := Message{Version: ProtocolVersion, ID: request.ID}
 	if err != nil {
 		reply.Error = failure("settings_unavailable", err)
 		return reply
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.preferences = *preferences
+	a.preferences = settings.Preferences(a.deps.defaultFrontend)
 	snapshot := a.snapshotLocked()
 	reply.Snapshot = &snapshot
 	return reply
@@ -241,7 +230,15 @@ func (a *Application) execute(request Request) Message {
 	var loadedPreferences *relayconfig.Preferences
 	var loadErr error
 	if request.Command == "switch_relay" {
-		loadedPreferences, loadErr = a.loadPreferences()
+		// Load saved relays outside mu so validation uses current disk state
+		// without blocking committed snapshot reads on filesystem I/O.
+		settings, err := a.deps.load()
+		if err != nil {
+			loadErr = err
+		} else {
+			preferences := settings.Preferences(a.deps.defaultFrontend)
+			loadedPreferences = &preferences
+		}
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()

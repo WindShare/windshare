@@ -18,21 +18,14 @@ const (
 // Intent separates a user's complete explicit set from configured candidates
 // supplemented by the application network. The zero value requests planning.
 type Intent struct {
-	communityOff  bool
-	reservedSlots int
-	mode          IntentMode
-	candidates    []Candidate
+	communityOff bool
+	mode         IntentMode
+	candidates   []Candidate
 }
 
 func Plan(candidates []Candidate) Intent {
-	return PlanWithReservations(candidates, 0)
+	return Intent{mode: Planned, candidates: slices.Clone(candidates)}
 }
-
-// Suspending an enabled relay does not grant its slot to the built-in network.
-func PlanWithReservations(candidates []Candidate, reserved int) Intent {
-	return Intent{mode: Planned, candidates: slices.Clone(candidates), reservedSlots: reserved}
-}
-func (i Intent) ReservedSlots() int { return i.reservedSlots }
 func OnlyConfigured(candidates []Candidate) Intent {
 	return Intent{mode: ConfiguredOnly, candidates: slices.Clone(candidates)}
 }

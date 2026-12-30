@@ -31,8 +31,8 @@ func TestImportDuringApprovalCannotBeOverwrittenByCheckpointsOrInstallation(t *t
 			}
 			now := time.Unix(100, 0)
 			imported := relayconfig.Config{FrontURL: "https://new-front.example",
-				Profiles:       []relayprofile.Candidate{{PublicURL: "https://only-private.example"}},
-				SelectionOrder: []string{"https://only-private.example"}}
+				Profiles:     []relayprofile.Candidate{{PublicURL: "https://only-private.example"}},
+				ActiveRelays: []string{"https://only-private.example"}}
 			confirmations := 0
 			service := New(Dependencies{Store: store, Now: func() time.Time { return now },
 				Network: fakeNetwork(func(req *http.Request) (*http.Response, error) {

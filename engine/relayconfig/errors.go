@@ -106,8 +106,6 @@ const (
 	ReasonRelayURLFormat          FailureReason = "relay_url_format"
 	ReasonRelayReservedQuery      FailureReason = "relay_reserved_query"
 	ReasonDuplicateRelayIdentity  FailureReason = "duplicate_relay_identity"
-	ReasonAmbiguousRelayMount     FailureReason = "ambiguous_relay_mount"
-	ReasonActiveRelaySelection    FailureReason = "active_relay_selection"
 	ReasonTooManyActiveRelays     FailureReason = "too_many_active_relays"
 	ReasonFrontendWhitespace      FailureReason = "frontend_whitespace"
 	ReasonFrontendEmptyPort       FailureReason = "frontend_empty_port"

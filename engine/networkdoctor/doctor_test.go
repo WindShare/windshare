@@ -113,7 +113,7 @@ func TestSelectedRelayUpgradeDoesNotRegisterOrLeakQuery(t *testing.T) {
 	defer server.Close()
 	address := server.URL + "?ticket=private-query"
 	d := Doctor{source: state{}, Settings: func() (relayconfig.Config, error) {
-		return relayconfig.Config{ConfiguredOnly: true, Profiles: []relayprofile.Candidate{{PublicURL: address}}, SelectionOrder: []string{address}}, nil
+		return relayconfig.Config{ConfiguredOnly: true, Profiles: []relayprofile.Candidate{{PublicURL: address}}, ActiveRelays: []string{address}}, nil
 	}}
 	report := d.Run(t.Context(), true)
 	if report.HasErrors() || calls.Load() != 1 || checkFor(t, report, Relay).Status != Passed {

@@ -251,7 +251,7 @@ func TestSetupSnapshotPropagatesRelayRemoved(t *testing.T) {
 		if input.Preference == nil || input.Preference.Action != "remove" {
 			t.Errorf("unexpected setup input: %+v", input)
 		}
-		return SetupResult{Removal: relayconfig.RemovedProfile}, nil
+		return SetupResult{RelayRemoved: true}, nil
 	}
 	reply := a.execute(Request{
 		Command: "configure",
@@ -265,7 +265,7 @@ func TestSetupSnapshotPropagatesRelayRemoved(t *testing.T) {
 	}
 	a.work.Wait()
 	view := a.snapshot().Setup
-	if view.State != "finished" || view.ID != "setup:remove" || view.Removal != relayconfig.RemovedProfile || view.RelaySaved || view.FrontendSaved {
+	if view.State != "finished" || view.ID != "setup:remove" || !view.RelayRemoved || view.RelaySaved || view.FrontendSaved {
 		t.Fatalf("unexpected setup view: %+v", view)
 	}
 }

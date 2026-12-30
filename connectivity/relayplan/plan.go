@@ -187,9 +187,8 @@ type Policy struct {
 }
 
 type Input struct {
-	Configured    []string
-	ReservedSlots int
-	Community     []Candidate
+	Configured []string
+	Community  []Candidate
 	// Discovery origins can advertise other relays without providing one.
 	CommunitySeeds []string
 	Directory      nodedirectory.Payload
@@ -222,17 +221,6 @@ type Plan struct {
 	DiscoverySeeds []string
 	Policy         Policy
 	Decision       Decision
-	reservedSlots  int
-}
-
-// NetworkSlots bounds simultaneous official and community routes. Paused
-// selections keep their slots even though they have no dialable candidate.
-// Standbys can reuse a slot when they replace a route.
-func (p Plan) NetworkSlots() int {
-	if p.Policy.ConfiguredOnly {
-		return 0
-	}
-	return min(MaximumNetworkCandidates, max(0, MaximumEndpoints-len(p.Configured)-p.reservedSlots))
 }
 
 // DirectoryCandidates returns every directory-sourced candidate in startup wave
@@ -244,13 +232,11 @@ func (p Plan) DirectoryCandidates() []Candidate {
 func (p Plan) NetworkCandidates() []Candidate { return slices.Concat(p.Network, p.Standby) }
 
 func Build(input Input) (Plan, error) {
-	if input.ReservedSlots < 0 || input.ReservedSlots > MaximumEndpoints-len(input.Configured) {
+	plan := Plan{Policy: input.Policy, Decision: Decision{DirectoryGeneration: input.Directory.Generation,
+		DirectorySerial: input.Directory.Serial, NetworkGeneration: input.NetworkGeneration, ShareSequence: input.ShareSequence, ConfiguredOnly: input.Policy.ConfiguredOnly}}
+	if len(input.Configured) > MaximumEndpoints {
 		return Plan{}, ErrConfiguration
 	}
-	plan := Plan{Policy: input.Policy, reservedSlots: input.ReservedSlots, Decision: Decision{
-		DirectoryGeneration: input.Directory.Generation, DirectorySerial: input.Directory.Serial,
-		NetworkGeneration: input.NetworkGeneration, ShareSequence: input.ShareSequence, ConfiguredOnly: input.Policy.ConfiguredOnly,
-	}}
 	seen := map[string]bool{}
 	for _, raw := range input.Configured {
 		endpoint, err := networkendpoint.NormalizeRelay(raw)
@@ -263,8 +249,8 @@ func Build(input Input) (Plan, error) {
 		seen[endpoint.IdentityURL] = true
 		plan.Configured = append(plan.Configured, Candidate{URL: raw, Identity: endpoint.IdentityURL, Source: Configured})
 	}
-	available := plan.NetworkSlots()
-	if available == 0 {
+	available := min(MaximumNetworkCandidates, MaximumEndpoints-len(plan.Configured))
+	if input.Policy.ConfiguredOnly || available == 0 {
 		return finish(plan), nil
 	}
 	order := newSelectionOrder(input)

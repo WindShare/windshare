@@ -21,7 +21,6 @@ type CreationBlockingReason string
 const (
 	blockingSettingsUnavailable   CreationBlockingReason = "settings_unavailable"
 	blockingConfigurationRequired CreationBlockingReason = "configuration_required"
-	blockingRelayReviewRequired   CreationBlockingReason = "relay_review_required"
 	blockingFrontendRequired      CreationBlockingReason = "frontend_required"
 )
 

@@ -104,7 +104,6 @@ impl Runtime {
                 community_notice: 0,
                 frontend: PREVIEW_DEFAULT_FRONTEND.into(),
                 custom_frontend: false,
-                repairs: Vec::new(),
                 relays: vec![
                     SavedRelay {
                         url: "https://relay-hk.example.com".into(),

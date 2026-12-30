@@ -24,7 +24,7 @@ pub enum Command {
         reply: async_channel::Sender<crate::RelayRecovery>,
     },
     RetryRelayRevocations {
-        revocations: Vec<crate::RevocationRef>,
+        relay_url: String,
         #[serde(skip_serializing)]
         reply: async_channel::Sender<()>,
     },

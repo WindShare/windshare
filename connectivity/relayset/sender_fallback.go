@@ -47,10 +47,6 @@ type SenderStartup struct {
 }
 
 func NewPlannedSender(ctx context.Context, plan relayplan.Plan, dial SenderFactory, startup *SenderStartup) (*Sender, error) {
-	limit := plan.NetworkSlots()
-	if len(plan.Network) > limit {
-		return nil, ErrConfig
-	}
 	if startup == nil {
 		startup = &SenderStartup{}
 	}
@@ -66,7 +62,8 @@ func NewPlannedSender(ctx context.Context, plan relayplan.Plan, dial SenderFacto
 	if len(plan.Standby) == 0 && startup.DiscoverCommunity == nil {
 		return NewSender(ctx, urls, dial)
 	}
-	if limit == 0 || len(active) == 0 && len(plan.Standby) != 0 {
+	limit := min(relayplan.MaximumNetworkCandidates, MaximumEndpoints-len(plan.Configured))
+	if limit == 0 || len(active) == 0 && len(plan.Standby) != 0 || len(active) > limit {
 		return nil, ErrConfig
 	}
 	fallback := &startupFallback{

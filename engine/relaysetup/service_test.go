@@ -52,7 +52,7 @@ func (s *Snapshot) seedInstallation(pending *installationRecord) {
 func clone(config Snapshot) Snapshot {
 	config.revocations = maps.Clone(config.revocations)
 	config.Profiles = slices.Clone(config.Profiles)
-	config.SelectionOrder = slices.Clone(config.SelectionOrder)
+	config.ActiveRelays = slices.Clone(config.ActiveRelays)
 	config.installations = maps.Clone(config.installations)
 	config.observedPublicRelays = nil
 	for id, entry := range config.installations {
@@ -124,7 +124,7 @@ func response(status int, value any) (*http.Response, error) {
 }
 func prior() Snapshot {
 	return Snapshot{FrontURL: "https://chosen.example", Profiles: []relayprofile.Candidate{{PublicURL: "https://public.example"}},
-		SelectionOrder: []string{"https://public.example"}}
+		ActiveRelays: []string{"https://public.example"}}
 }
 func TestOrdinaryAdditionPreservesSelectionAndFrontend(t *testing.T) {
 	store := &memoryStore{saved: prior()}
@@ -139,7 +139,7 @@ func TestOrdinaryAdditionPreservesSelectionAndFrontend(t *testing.T) {
 		!slices.Equal(result.ActiveRelays, []string{"https://public.example", "https://open.example"}) || !result.Enabled {
 		t.Fatalf("unexpected installation: %+v %v", result, err)
 	}
-	store.saved.SelectionOrder = nil
+	store.saved.ActiveRelays = nil
 	result, err = service.Run(t.Context(), Request{URL: "https://open.example", Operation: AddProfile}, nil)
 	if err != nil || len(result.ActiveRelays) != 0 {
 		t.Fatalf("ordinary addition replaced an explicit empty selection: %+v %v", result, err)
@@ -219,7 +219,7 @@ func TestPrivateEnrollmentResumesClaimedInstallationWithoutChangingSelectionsEar
 		case "/api/enrollments/installed":
 			confirmations++
 			if store.saved.onlyInstallation().Credential.AccessKey != "client-only-key" || len(store.saved.Profiles) != 1 ||
-				!slices.Equal(store.saved.SelectionOrder, []string{"https://public.example"}) {
+				!slices.Equal(store.saved.ActiveRelays, []string{"https://public.example"}) {
 				t.Fatal("incomplete setup changed the active selection")
 			}
 			return response(200, map[string]bool{"ok": true})
@@ -269,7 +269,7 @@ func TestPrivateEnrollmentResumesClaimedInstallationWithoutChangingSelectionsEar
 		t.Fatalf("recovery repeated enrollment: %+v %v", result, err)
 	}
 	if len(store.saved.Profiles) != 2 || !store.saved.Profiles[1].ManagedTurn || store.saved.onlyInstallation() != nil || store.saved.FrontURL != "https://chosen.example" ||
-		!slices.Equal(store.saved.SelectionOrder, []string{"https://public.example", "https://private.example"}) {
+		!slices.Equal(store.saved.ActiveRelays, []string{"https://public.example", "https://private.example"}) {
 		t.Fatal("private selection did not commit atomically")
 	}
 }

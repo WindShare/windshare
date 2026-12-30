@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct RelayRecovery {
@@ -11,14 +11,8 @@ pub struct RelayRecovery {
 pub struct PendingRelay {
     pub relay_url: String,
     pub installation: Option<InstallationOffer>,
-    #[serde(default)]
-    pub revocations: Vec<RevocationRef>,
+    pub revocation_pending: bool,
 }
-
-/// Opaque to the desktop. Only the engine can resolve the original grant.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(transparent)]
-pub struct RevocationRef(String);
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(tag = "options", rename_all = "snake_case")]
@@ -26,16 +20,14 @@ pub enum InstallationOffer {
     Resume { attempt: String },
     Replace { attempt: String },
     Abandon { attempt: String },
-    UnverifiedMount { attempt: String },
 }
 
 impl InstallationOffer {
     pub fn attempt(&self) -> &str {
         match self {
-            Self::Resume { attempt }
-            | Self::Replace { attempt }
-            | Self::Abandon { attempt }
-            | Self::UnverifiedMount { attempt } => attempt,
+            Self::Resume { attempt } | Self::Replace { attempt } | Self::Abandon { attempt } => {
+                attempt
+            }
         }
     }
 }
@@ -49,10 +41,10 @@ impl crate::Controller {
         response.recv().await.ok()
     }
 
-    pub async fn retry_relay_revocations(&self, revocations: Vec<RevocationRef>) -> bool {
+    pub async fn retry_relay_revocations(&self, relay_url: String) -> bool {
         let (reply, response) = async_channel::bounded(1);
         if self
-            .enqueue_command(crate::request::Command::RetryRelayRevocations { revocations, reply })
+            .enqueue_command(crate::request::Command::RetryRelayRevocations { relay_url, reply })
             .is_err()
         {
             return false;
@@ -169,14 +161,8 @@ pub struct SetupContext {
     pub relay_operation: Option<RelayOperation>,
     #[serde(default)]
     pub relay_saved: bool,
-    pub removal: Option<RelayRemoval>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum RelayRemoval {
-    Profile,
-    Selection,
+    #[serde(default)]
+    pub relay_removed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
@@ -282,8 +268,6 @@ pub struct RelayPreferences {
     #[serde(default)]
     pub custom_frontend: bool,
     pub relays: Vec<SavedRelay>,
-    #[serde(default)]
-    pub repairs: Vec<MountRepair>,
     pub at_capacity: bool,
 }
 
@@ -296,7 +280,6 @@ impl Default for RelayPreferences {
             frontend: String::new(),
             custom_frontend: false,
             relays: Vec::new(),
-            repairs: Vec::new(),
             at_capacity: false,
         }
     }
@@ -304,32 +287,6 @@ impl Default for RelayPreferences {
 
 const fn enabled_by_default() -> bool {
     true
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum MountRepairKind {
-    Address,
-    Credential,
-    Selection,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(tag = "confirmation", rename_all = "snake_case")]
-pub enum MountConfirmation {
-    Available { previous: String },
-    IdentityConflict,
-    Unavailable,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub struct MountRepair {
-    pub reference: String,
-    pub address: String,
-    #[serde(flatten)]
-    pub confirmation: MountConfirmation,
-    pub selected: bool,
-    pub kind: MountRepairKind,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -357,8 +314,6 @@ pub enum PreferenceEdit {
     Enable(String),
     Disable(String),
     Remove(String),
-    #[serde(rename = "confirm-previous")]
-    ConfirmPrevious(String),
     Frontend(String),
 }
 
@@ -379,7 +334,6 @@ impl PreferenceEdit {
             Self::Enable(_) => "enable",
             Self::Disable(_) => "disable",
             Self::Remove(_) => "remove",
-            Self::ConfirmPrevious(_) => "confirm-previous",
             Self::Frontend(_) => "frontend",
         }
     }

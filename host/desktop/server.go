@@ -404,7 +404,7 @@ func readRequests(ctx context.Context, conn *websocket.Conn, requests chan<- Req
 func (a *Application) relayRecoveryReply(ctx context.Context, request Request) Message {
 	reply := Message{Version: ProtocolVersion, ID: request.ID}
 	if request.Command == "retry_relay_revocations" {
-		if err := a.deps.retryRelayRevocations(ctx, request.Revocations); err != nil {
+		if err := a.deps.retryRelayRevocations(ctx, request.RelayURL); err != nil {
 			reply.Error = setupFailure(err)
 		}
 	} else {

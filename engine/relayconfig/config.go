@@ -2,6 +2,7 @@
 package relayconfig
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 
 	"github.com/windshare/windshare/connectivity/publicdial"
+	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/engine/internal/configjson"
 	"github.com/windshare/windshare/engine/internal/statefile"
 	"github.com/windshare/windshare/engine/relayprofile"
@@ -35,10 +37,8 @@ type Config struct {
 	BootstrapNodes []string
 	TURNServices   []TURNService
 	FrontURL       string
-	// Both sequences retain all saved entries in their own order, including
-	// paused addresses. Only the resolved view can supply registration keys.
 	Profiles       []relayprofile.Candidate
-	SelectionOrder []string
+	ActiveRelays   []string
 	CommunityNodes *bool
 	ConfiguredOnly bool
 }
@@ -52,7 +52,7 @@ type document struct {
 	TURNServices   []TURNService `json:"turn_services,omitempty"`
 	FrontURL       string        `json:"front_url,omitempty"`
 	Profiles       []savedRelay  `json:"profiles"`
-	SelectionOrder []string      `json:"active_relays,omitempty"`
+	ActiveRelays   []string      `json:"active_relays,omitempty"`
 	CommunityNodes *bool         `json:"community_nodes,omitempty"`
 	ConfiguredOnly bool          `json:"configured_relays_only,omitempty"`
 }
@@ -118,14 +118,13 @@ func loadedConfig(path string, origin PathOrigin, missingAllowed bool, data []by
 }
 
 func decodeSaved(path string, origin PathOrigin, data []byte) (Config, error) {
-	config, err := decodeDocument(data)
+	config, err := Decode(bytes.NewReader(data))
 	if err != nil {
 		return Config{}, wrapConfigError(path, origin, OpLoad, err)
 	}
 	return config, nil
 }
 
-// Decode applies the same rules to imported and directly edited settings.
 func Decode(reader io.Reader) (Config, error) {
 	data, err := io.ReadAll(io.LimitReader(reader, maxConfigBytes+1))
 	if err != nil {
@@ -134,10 +133,6 @@ func Decode(reader io.Reader) (Config, error) {
 		// unreadable source rather than asking the user to fix valid content.
 		return Config{}, fmt.Errorf("read configuration: %w", err)
 	}
-	return decodeDocument(data)
-}
-
-func decodeDocument(data []byte) (Config, error) {
 	if len(data) > maxConfigBytes {
 		return Config{}, configDiagnosticError{detail: maxConfigSizeDetail, reasonArg: strconv.Itoa(maxConfigKiB)}
 	}
@@ -148,27 +143,14 @@ func decodeDocument(data []byte) (Config, error) {
 		}
 		return Config{}, ErrConfig
 	}
-	return configFromDocument(disk)
-}
-
-func configFromDocument(disk document) (Config, error) {
-	result := Config{BootstrapNodes: disk.BootstrapNodes, TURNServices: disk.TURNServices, FrontURL: disk.FrontURL, CommunityNodes: disk.CommunityNodes, ConfiguredOnly: disk.ConfiguredOnly}
-	if disk.Profiles == nil || len(disk.Profiles) > MaximumProfiles {
-		return Config{}, ErrConfig
+	result := Config{BootstrapNodes: disk.BootstrapNodes, TURNServices: disk.TURNServices, FrontURL: disk.FrontURL, ActiveRelays: disk.ActiveRelays, CommunityNodes: disk.CommunityNodes, ConfiguredOnly: disk.ConfiguredOnly}
+	if disk.Profiles != nil {
+		result.Profiles = make([]relayprofile.Candidate, 0, len(disk.Profiles))
 	}
-	result.Profiles = make([]relayprofile.Candidate, len(disk.Profiles))
-	for i, p := range disk.Profiles {
-		result.Profiles[i] = p.candidate()
+	for _, profile := range disk.Profiles {
+		result.Profiles = append(result.Profiles, relayprofile.Candidate{Role: profile.Role, Node: profile.Node, ManagedTurn: profile.ManagedTurn, PublicURL: profile.URL, AccessKey: profile.AccessKey, ConsoleURL: profile.ConsoleURL, OfferedFrontend: profile.OfferedFrontend})
 	}
-	result.SelectionOrder = disk.SelectionOrder
-	view, err := result.mounts()
-	if err != nil {
-		return Config{}, err
-	}
-	if err := view.resolveGuests(&result); err != nil {
-		return Config{}, err
-	}
-	if _, err := result.encodeFields(); err != nil {
+	if err := result.Validate(); err != nil {
 		return Config{}, err
 	}
 	return result, nil
@@ -211,16 +193,39 @@ func (config Config) validateFields() error {
 			return configDiagnosticError{detail: err.Error(), cause: err}
 		}
 	}
-	if config.Profiles == nil {
+	if config.Profiles == nil || len(config.Profiles) > MaximumProfiles {
 		return ErrConfig
 	}
+	if len(config.ActiveRelays) > relayset.MaximumEndpoints {
+		return tooManyActiveRelaysError()
+	}
+	saved := map[string]bool{}
 	for index, profile := range config.Profiles {
+		endpoint, err := validateRelayAddress(profile.PublicURL)
+		if err != nil {
+			return invalidRelayFieldError(fmt.Sprintf("profiles[%d].url", index), err)
+		}
 		if err := validateRelayMetadata(index, profile); err != nil {
 			return err
 		}
-		if !profile.ValidCredential() {
+		saved[endpoint.DialURL] = true
+	}
+	if _, err := relayprofile.PublicURLs(config.Profiles); err != nil {
+		if errors.Is(err, ErrDuplicateRelayIdentity) {
+			return duplicateRelayIdentityError()
+		}
+		return ErrConfig
+	}
+	seen := map[string]bool{}
+	for index, address := range config.ActiveRelays {
+		endpoint, err := validateRelayAddress(address)
+		if err != nil {
+			return invalidRelayFieldError(fmt.Sprintf("active_relays[%d]", index), err)
+		}
+		if !saved[endpoint.DialURL] || seen[endpoint.DialURL] {
 			return ErrConfig
 		}
+		seen[endpoint.DialURL] = true
 	}
 	return nil
 }

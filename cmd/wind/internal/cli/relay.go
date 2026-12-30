@@ -18,7 +18,6 @@ import (
 	"github.com/windshare/windshare/cmd/wind/internal/commandinput"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
-	"github.com/windshare/windshare/engine/relayprofile"
 	"github.com/windshare/windshare/engine/relaysetup"
 )
 
@@ -27,8 +26,8 @@ import (
 const (
 	relayAddSynopsis        = command.Name + " relay add <url> [--access-key <key> | --anonymous] [--name <device>] [--no-browser] [--trust-console <origin>]"
 	relayOnboardSynopsis    = command.Name + " relay onboard <url> [--name <device>] [--no-browser] [--trust-console <origin>]"
-	relayPreferenceSynopsis = command.Name + " relay list | mode <automatic|selected> | enable|disable|remove <url|ref> | confirm-previous <ref> | community <on|off> | frontend <url|default>"
-	relayCancelSynopsis     = command.Name + " relay cancel <url|ref> | cleanup <url|ref>"
+	relayPreferenceSynopsis = command.Name + " relay list | mode <automatic|selected> | enable|disable|remove <url> | community <on|off> | frontend <url|default>"
+	relayCancelSynopsis     = command.Name + " relay cancel <url> | cleanup <url>"
 )
 
 const relayUsage = "Usage:\n" +
@@ -67,22 +66,22 @@ func (app *App) relayCommand() command.Node {
 			},
 		})
 	}
-	cleanupAction := func(name string, action func(*relaysetup.Service, context.Context, string) error, scope, success string) command.Node {
+	cleanupAction := func(name string, action func(*relaysetup.Service, context.Context, string) error, success string) command.Node {
 		label := "relay " + name
-		synopsis := label + " <url|ref>\n" + scope
+		synopsis := label + " <url>"
 		return command.Leaf(command.LeafSpec{
 			Name: name,
 			Help: func() { command.WriteFlagHelp(app.stderrLines(), command.NewFlagSet(label), synopsis) },
 			Run: func(ctx context.Context, args []string) command.ExitCode {
-				target, outcome := app.parseRelayTarget(command.NewFlagSet(label), synopsis, "relay URL or reference", args)
+				address, outcome := app.parseRelayURL(command.NewFlagSet(label), synopsis, args)
 				if outcome != requestParseReady {
 					return command.ExitCode(outcome.exitCode())
 				}
 				// Cleanup needs only the local settings and the owning console.
-				if err := action(relaysetup.New(app.engineConfig.RelaySetup), ctx, target); err != nil {
+				if err := action(relaysetup.New(app.engineConfig.RelaySetup), ctx, address); err != nil {
 					app.writeCompleteLine("%s: %v", label, err)
 					if errors.Is(err, relaysetup.ErrRevocationPending) {
-						app.writeCleanupHint(target, err)
+						app.writeCleanupHint(address)
 					}
 					return command.ExitCode(relayCancelExitCode(err))
 				}
@@ -104,13 +103,10 @@ func (app *App) relayCommand() command.Node {
 			preferenceAction("enable"),
 			preferenceAction("disable"),
 			preferenceAction("remove"),
-			preferenceAction("confirm-previous"),
 			preferenceAction("frontend"),
 			preferenceAction("community"),
-			cleanupAction("cancel", (*relaysetup.Service).Cancel,
-				"A URL cancels the current pairing. Use the printed pair-… reference to cancel only that attempt.", "Pending relay setup cancelled."),
-			cleanupAction("cleanup", (*relaysetup.Service).Cleanup,
-				"A URL retries all pending revocations for that relay. Use revoke-… to retry one grant.", "Relay credential cleanup complete."),
+			cleanupAction("cancel", (*relaysetup.Service).Cancel, "Pending relay setup cancelled."),
+			cleanupAction("cleanup", (*relaysetup.Service).Cleanup, "Relay credential cleanup complete."),
 		},
 	})
 }
@@ -150,7 +146,7 @@ func (app *App) writeRelaySetupHelp(operation string) {
 
 func (app *App) parseRelaySetupRequest(operation string, args []string) (relaySetupCommand, requestParseOutcome) {
 	flags, cmd := newRelaySetupFlagSet(operation)
-	address, outcome := app.parseRelayTarget(flags, relaySetupHelpSynopsis(operation), "relay URL", args)
+	address, outcome := app.parseRelayURL(flags, relaySetupHelpSynopsis(operation), args)
 	if outcome != requestParseReady {
 		return relaySetupCommand{}, outcome
 	}
@@ -178,13 +174,13 @@ func (app *App) parseRelaySetupRequest(operation string, args []string) (relaySe
 	return *cmd, requestParseReady
 }
 
-func (app *App) parseRelayTarget(flags *command.FlagSet, synopsis, noun string, args []string) (string, requestParseOutcome) {
+func (app *App) parseRelayURL(flags *command.FlagSet, synopsis string, args []string) (string, requestParseOutcome) {
 	positionals, err := command.ParseInterleaved(flags, args)
 	if outcome := app.projectFlagParse(flags, synopsis, err); outcome != requestParseReady {
 		return "", outcome
 	}
 	if len(positionals) != 1 || positionals[0] == "" {
-		app.writeCompleteLine("%s: exactly one %s is required", flags.Name(), noun)
+		app.writeCompleteLine("%s: exactly one relay URL is required", flags.Name())
 		return "", requestParseUsageFailure
 	}
 	return positionals[0], requestParseReady
@@ -206,7 +202,7 @@ func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) int 
 	if setupErr != nil {
 		code := app.writeRelaySetupFailure(setupErr)
 		if receipt.Revocations != relaysetup.RevocationClear && !errors.Is(setupErr, relaysetup.ErrRevocationPending) {
-			app.writeDeferredCleanupHint(receipt)
+			app.writeCleanupHint(setup.request.URL)
 		}
 		// A concrete input error takes precedence over cancellation: retrying
 		// the unchanged command would fail again.
@@ -296,9 +292,9 @@ func (app *App) writeRelaySetupReceipt(receipt relaysetup.Result) int {
 	if receipt.ConfiguredOnly {
 		mode = relayconfig.Selected
 	}
-	app.writeCompleteLine("Relay saved: %s", savedRelayLabel(receipt.RelayURL, receipt.Enabled))
+	app.writeCompleteLine("Relay saved: %s (%s)", receipt.RelayURL, relayEnabledLabel(receipt.Enabled))
 	if receipt.Revocations != relaysetup.RevocationClear {
-		app.writeDeferredCleanupHint(receipt)
+		app.writeCleanupHint(receipt.RelayURL)
 	}
 	front := receipt.FrontURL
 	if front == "" {
@@ -309,11 +305,9 @@ func (app *App) writeRelaySetupReceipt(receipt relaysetup.Result) int {
 		}
 	}
 	app.writeCompleteLine("Relay mode: %s. Share website: %s", mode, front)
-	if receipt.ReservedSlots == relayprofile.MaximumEndpoints {
-		app.writeCompleteLine("All relay slots are paused. Run %s relay list to review saved addresses before enabling this relay.", command.Name)
-	} else if receipt.ConfiguredOnly && len(receipt.ActiveRelays) == 0 {
+	if receipt.ConfiguredOnly && len(receipt.ActiveRelays) == 0 {
 		app.writeCompleteLine("No saved relay is enabled, so shares cannot start in selected mode. Run %s or %s relay mode automatic.",
-			relayActionCommand("enable", relayURLCommandArg(relayconfig.SavedRelayTarget(receipt.RelayURL), hostShellIsWindows())), command.Name)
+			relayActionCommand("enable", relayURLCommandArg(receipt.RelayURL, hostShellIsWindows())), command.Name)
 	}
 	if receipt.OfferedFrontend != "" && receipt.OfferedFrontend != front {
 		if hint, ok := offeredFrontendHint(receipt.OfferedFrontend, hostShellIsWindows()); ok {
@@ -408,7 +402,7 @@ func (app *App) writeRelaySetupFailure(err error) int {
 // an --only path or a resume item that does not exist: the command named
 // nothing to act on, and retrying it unchanged cannot succeed.
 func relayCancelExitCode(err error) int {
-	if errors.Is(err, relaysetup.ErrNoPendingSetup) || relaysetup.IsUsageError(err) {
+	if errors.Is(err, relaysetup.ErrNoPendingSetup) || relayconfig.IsUsageError(err) {
 		return ExitUsage
 	}
 	return ExitFailure
@@ -429,30 +423,14 @@ func offeredFrontendHint(offered string, windows bool) (string, bool) {
 	return "Use your receiver website: " + relayActionCommand("frontend", target), true
 }
 
-func (app *App) writeDeferredCleanupHint(receipt relaysetup.Result) {
-	if len(receipt.RevocationRefs) == 1 {
-		app.writeRevocationRetry(string(receipt.RevocationRefs[0]))
-		return
-	}
-	app.writeCleanupHint(receipt.RelayURL, nil)
-}
-
-func (app *App) writeCleanupHint(address string, err error) {
-	if pending, ok := errors.AsType[*relaysetup.PendingRevocation](err); ok {
-		app.writeRevocationRetry(pending.RetryTarget)
-		return
-	}
-	app.writeCompleteLine("Remote revocation is unconfirmed. Retry all pending revocations for this relay with %s", relayActionCommand("cleanup", relayURLCommandArg(address, hostShellIsWindows())))
-}
-
-func (app *App) writeRevocationRetry(target string) {
-	app.writeCompleteLine("Remote revocation is unconfirmed. Retry with %s", relayActionCommand("cleanup", relayURLCommandArg(target, hostShellIsWindows())))
+func (app *App) writeCleanupHint(address string) {
+	app.writeCompleteLine("Remote revocation is unconfirmed. Retry with %s", relayActionCommand("cleanup", relayURLCommandArg(address, hostShellIsWindows())))
 }
 
 func (app *App) writeRelaySetupHint(ctx context.Context, address string, err error) {
 	if pending, ok := errors.AsType[*relaysetup.InterruptedInstallation](err); ok {
 		arg := relayURLCommandArg(address, hostShellIsWindows())
-		cancel := relayActionCommand("cancel", relayURLCommandArg(pending.CancelTarget(), hostShellIsWindows()))
+		cancel := relayActionCommand("cancel", arg)
 		switch pending.Options {
 		case relaysetup.CanResume:
 			if errors.Is(err, relaysetup.ErrInstallationPending) {
@@ -462,14 +440,14 @@ func (app *App) writeRelaySetupHint(ctx context.Context, address string, err err
 			}
 		case relaysetup.CanReplace:
 			app.writeCompleteLine("To switch access from the CLI, first abandon this pairing with %s", cancel)
-		case relaysetup.CanOnlyAbandon, relaysetup.UnverifiedMount:
+		case relaysetup.CanOnlyAbandon:
 			app.writeCompleteLine("To discard the old pairing, run %s", cancel)
 		}
 		return
 	}
 	switch {
 	case errors.Is(err, relaysetup.ErrRevocationPending):
-		app.writeCleanupHint(address, err)
+		app.writeCleanupHint(address)
 	case ctx.Err() == nil && relaysetup.SuggestAccessKey(err):
 		app.writeCompleteLine("Retry the command, or use an existing key with relay add --access-key.")
 	}

@@ -56,7 +56,7 @@ func TestSavedCandidatesAndExplicitSelectionKeepAuthorityBoundToAddress(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	saved.SelectionOrder = []string{"https://one.example?route=one", "https://two.example"}
+	saved.ActiveRelays = []string{"https://one.example?route=one", "https://two.example"}
 	selected, err := SelectRelays(saved, nil)
 	if err != nil || !reflect.DeepEqual(selected, saved.Profiles) {
 		t.Fatal("saved selection was not preserved")
@@ -85,7 +85,7 @@ func TestSavedCandidatesAndExplicitSelectionKeepAuthorityBoundToAddress(t *testi
 
 func TestSelectRelaysDistinguishesInvalidAddressesFromMissingConfiguration(t *testing.T) {
 	const canary = "canary-secret-7f3a"
-	valid := Config{SelectionOrder: []string{"https://relay.example"}}
+	valid := Config{ActiveRelays: []string{"https://relay.example"}}
 	for _, test := range []struct {
 		name     string
 		config   Config
@@ -94,8 +94,8 @@ func TestSelectRelaysDistinguishesInvalidAddressesFromMissingConfiguration(t *te
 		{name: "bad override", config: valid, override: []string{"ftp://" + canary + ".example"}},
 		{name: "empty override string", config: valid, override: []string{""}},
 		{name: "bad saved profile", config: Config{
-			Profiles:       []relayprofile.Candidate{{PublicURL: "https://user:" + canary + "@relay.example", AccessKey: canary}},
-			SelectionOrder: []string{"https://relay.example"},
+			Profiles:     []relayprofile.Candidate{{PublicURL: "https://user:" + canary + "@relay.example", AccessKey: canary}},
+			ActiveRelays: []string{"https://relay.example"},
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {

@@ -21,20 +21,14 @@ var (
 	ErrTooManyRelays = fmt.Errorf("select at most %d relays", relayset.MaximumEndpoints)
 )
 
-// NeedsMountReview distinguishes a blocked selection from an unrelated
-// suspended entry, which must not change ordinary missing-relay guidance.
-func NeedsMountReview(err error) bool {
-	failure, ok := DescribeError(err)
-	return ok && failure.Detail().Reason == ReasonAmbiguousRelayMount
-}
-
 func ShareIntent(config Config, override []string) (relayprofile.Intent, error) {
-	candidates, reserved, err := config.shareCandidates(override)
-	if err != nil {
-		return relayprofile.Intent{}, err
-	}
-	if len(candidates) == 0 && reserved > 0 && (config.ConfiguredOnly || reserved == relayprofile.MaximumEndpoints) {
-		return relayprofile.Intent{}, errors.Join(ambiguousMountError("active_relays"), relayprofile.ErrCandidatesRequired)
+	var candidates []relayprofile.Candidate
+	if len(override) > 0 || len(config.ActiveRelays) > 0 {
+		var err error
+		candidates, err = SelectRelays(config, override)
+		if err != nil {
+			return relayprofile.Intent{}, err
+		}
 	}
 	var intent relayprofile.Intent
 	switch {
@@ -43,7 +37,7 @@ func ShareIntent(config Config, override []string) (relayprofile.Intent, error) 
 	case config.ConfiguredOnly:
 		intent = relayprofile.OnlyConfigured(candidates)
 	default:
-		intent = relayprofile.PlanWithReservations(candidates, reserved)
+		intent = relayprofile.Plan(candidates)
 	}
 	if !config.CommunityEnabled() {
 		intent = intent.WithoutCommunity()
@@ -57,93 +51,46 @@ func ShareIntent(config Config, override []string) (relayprofile.Intent, error) 
 // SelectRelays treats a saved list or explicit override as the complete allowed
 // set. No infrastructure is added implicitly, including development listeners.
 func SelectRelays(config Config, override []string) ([]relayprofile.Candidate, error) {
-	candidates, _, err := config.shareCandidates(override)
-	if err == nil && len(candidates) == 0 {
+	saved := config.Profiles
+	if len(override) == 0 {
+		override = config.ActiveRelays
+	}
+	if len(override) == 0 {
 		return nil, errors.Join(ErrConfig, relayprofile.ErrCandidatesRequired)
 	}
-	return candidates, err
-}
-
-func (c Config) shareCandidates(override []string) ([]relayprofile.Candidate, int, error) {
-	// An explicit caller can supply dial addresses without a saved settings
-	// document. In that case there is no saved authority to attach.
-	if len(override) == 0 && c.Profiles == nil {
-		override = c.SelectionOrder
-	}
-	if len(override) == 0 && len(c.SelectionOrder) == 0 {
-		return nil, 0, nil
-	}
-	var candidates []relayprofile.Candidate
-	var reserved int
-	var err error
-	if len(override) > 0 {
-		candidates, err = c.explicitCandidates(override)
-	} else {
-		candidates, reserved, err = c.savedCandidates()
-	}
-	if err != nil {
-		if address, ok := errors.AsType[relayAddressError](err); ok {
-			return nil, 0, address
-		}
-		return nil, 0, err
-	}
-	if _, err := relayprofile.PublicURLs(candidates); err != nil {
-		if errors.Is(err, ErrDuplicateRelayIdentity) {
-			return nil, 0, duplicateRelayIdentityError()
-		}
-		return nil, 0, ErrConfig
-	}
-	if len(candidates) > relayset.MaximumEndpoints {
-		return nil, 0, tooManyActiveRelaysError()
-	}
-	return candidates, reserved, nil
-}
-
-func (c Config) savedCandidates() ([]relayprofile.Candidate, int, error) {
-	v, err := c.mounts()
-	if err != nil {
-		return nil, 0, err
-	}
-	var candidates []relayprofile.Candidate
-	for i, b := range v.bindings[:len(v.selections)] {
-		if !b.ready {
-			continue
-		}
-		p := c.Profiles[b.profile]
-		p.PublicURL = c.SelectionOrder[i]
-		candidates = append(candidates, p)
-	}
-	return candidates, v.reserved, nil
-}
-
-func (c Config) explicitCandidates(override []string) ([]relayprofile.Candidate, error) {
-	t, err := c.profileMounts()
-	if err != nil {
-		return nil, err
-	}
-	candidates := make([]relayprofile.Candidate, 0, len(override))
-	seen := make(map[string]bool, len(override))
-	for _, ref := range override {
-		ep, err := t.resolveTarget(ref)
+	profiles := make(map[string]relayprofile.Candidate, len(saved))
+	for _, candidate := range saved {
+		endpoint, err := validateRelayAddress(candidate.PublicURL)
 		if err != nil {
 			return nil, err
 		}
-		if seen[ep.dial] {
+		profiles[endpoint.DialURL] = candidate
+	}
+	candidates := make([]relayprofile.Candidate, 0, len(override))
+	seen := make(map[string]bool, len(override))
+	for _, address := range override {
+		endpoint, err := validateRelayAddress(address)
+		if err != nil {
+			return nil, err
+		}
+		if seen[endpoint.DialURL] {
 			continue
 		}
-		seen[ep.dial] = true
-		var p relayprofile.Candidate
-		if i := t.readyProfile(ep.dial); i >= 0 {
-			p = c.Profiles[i]
-		} else {
-			for j, m := range t.profiles {
-				if m.paused() && m.matches(ep.dial) && !addressOnly(c.Profiles[j]) {
-					return nil, ambiguousMountError(fmt.Sprintf("profiles[%d].url", j))
-				}
-			}
+		seen[endpoint.DialURL] = true
+		// Identity excludes queries for protocol proofs. Credential matching must
+		// retain those queries so another routing target cannot inherit authority.
+		profile := profiles[endpoint.DialURL]
+		profile.PublicURL = address
+		candidates = append(candidates, profile)
+	}
+	if _, err := relayprofile.PublicURLs(candidates); err != nil {
+		if errors.Is(err, ErrDuplicateRelayIdentity) {
+			return nil, duplicateRelayIdentityError()
 		}
-		p.PublicURL = ep.base
-		candidates = append(candidates, p)
+		return nil, ErrConfig
+	}
+	if len(candidates) > relayset.MaximumEndpoints {
+		return nil, tooManyActiveRelaysError()
 	}
 	return candidates, nil
 }
@@ -168,8 +115,8 @@ func validateRelayAddress(address string) (networkendpoint.Relay, error) {
 	if err != nil {
 		return networkendpoint.Relay{}, relayAddressError{cause: err}
 	}
-	if err := relayset.ValidateRegistrationQuery(endpoint.DialURL); err != nil {
-		return networkendpoint.Relay{}, relayAddressError{cause: err}
+	if err := (relayset.Candidate{PublicURL: address}).Validate(); errors.Is(err, ErrReservedRelayQuery) {
+		return networkendpoint.Relay{}, relayAddressError{cause: ErrReservedRelayQuery}
 	}
 	return endpoint, nil
 }

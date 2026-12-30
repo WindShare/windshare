@@ -47,8 +47,6 @@ pub enum ConfigFailureReason {
     RelayUrlFormat,
     RelayReservedQuery,
     DuplicateRelayIdentity,
-    AmbiguousRelayMount,
-    ActiveRelaySelection,
     TooManyActiveRelays,
     FrontendWhitespace,
     FrontendEmptyPort,

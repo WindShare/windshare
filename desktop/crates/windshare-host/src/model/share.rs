@@ -162,7 +162,6 @@ pub struct CreationBlock {
 pub enum BlockingReason {
     SettingsUnavailable,
     ConfigurationRequired,
-    RelayReviewRequired,
     FrontendRequired,
     Unprovisioned,
     InvalidNetworkConfiguration,

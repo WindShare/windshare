@@ -77,10 +77,6 @@ impl Language {
                         self.text(super::Text::RelayImportReplaced)
                             .clone_into(&mut message);
                     }
-                    Some(InstallationOffer::UnverifiedMount { .. }) => {
-                        self.text(super::Text::RelayPairingUnverified)
-                            .clone_into(&mut message);
-                    }
                     _ => {}
                 }
             }
@@ -573,18 +569,6 @@ impl Language {
             }
             (Self::SimplifiedChinese, ConfigFailureReason::DuplicateRelayIdentity) => {
                 Some("多个已保存的中转地址指向同一个中转。".into())
-            }
-            (Self::English, ConfigFailureReason::AmbiguousRelayMount) => Some(
-                "Confirm the previous address in relay settings or choose another relay.".into(),
-            ),
-            (Self::SimplifiedChinese, ConfigFailureReason::AmbiguousRelayMount) => Some(
-                "请在中转设置中确认原地址，或选择其他中转。".into(),
-            ),
-            (Self::English, ConfigFailureReason::ActiveRelaySelection) => Some(
-                "Use the same URL as the saved relay, including its path and query. Select each relay only once.".into(),
-            ),
-            (Self::SimplifiedChinese, ConfigFailureReason::ActiveRelaySelection) => {
-                Some("请使用与已保存中转一致的地址，包括路径和查询参数。每个中转只能启用一次。".into())
             }
             (Self::English, ConfigFailureReason::TooManyActiveRelays) => {
                 Some("Too many active relays are selected.".into())

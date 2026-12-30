@@ -58,8 +58,7 @@ func TestEnrollmentDoesNotWaitForHistoricalRevocation(t *testing.T) {
 						<-cancelling
 					}
 				})
-				if err != nil || !approved || result.CredentialID != "new-device" || result.Revocations != RevocationDeferred ||
-					len(result.RevocationRefs) != 1 || result.RevocationRefs[0] != RevocationRef(revocationPrefix+old.OperationID) {
+				if err != nil || !approved || result.CredentialID != "new-device" || result.Revocations != RevocationDeferred {
 					t.Fatalf("new pairing: result=%+v approval=%t err=%v", result, approved, err)
 				}
 				if elapsed := time.Since(start); elapsed != 0 {

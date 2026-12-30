@@ -11,7 +11,7 @@ fn setup_context(id: &str) -> SetupContext {
         relay_url: "https://relay.example".into(),
         relay_operation: None,
         relay_saved: false,
-        removal: None,
+        relay_removed: false,
     }
 }
 

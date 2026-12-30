@@ -1,7 +1,6 @@
 package relaysetup
 
 import (
-	"crypto/sha256"
 	"errors"
 	"net/http"
 	"os"
@@ -12,7 +11,6 @@ import (
 
 	"github.com/windshare/windshare/engine/internal/statefile"
 	"github.com/windshare/windshare/engine/relayconfig"
-	"github.com/windshare/windshare/engine/relayprofile"
 )
 
 func TestInstallationRecordIsIndependentAndInvalidRecordsAreIgnored(t *testing.T) {
@@ -57,91 +55,6 @@ func TestInstallationRecordIsIndependentAndInvalidRecordsAreIgnored(t *testing.T
 	}
 	if config, err := settings.Load(); err != nil || config.SettingsRevision() != imported.SettingsRevision() {
 		t.Fatal("workflow corruption blocked sharing settings", err)
-	}
-}
-
-func TestExplicitReceiptsStayBoundToTheOriginalMount(t *testing.T) {
-	const previous = "https://private.example/%C3%A9/x"
-	const wire = "https://private.example/%C3%A9%2Fx"
-	for _, tc := range []struct{ target, other string }{{previous, wire}, {wire, previous}} {
-		pending := pendingCredential(time.Now()).onlyInstallation()
-		pending.RelayURL = tc.target
-		store := setupFile(t, pending)
-		before, err := store.Load()
-		if err != nil || before.installationFor(tc.target) == nil || before.installationFor(tc.other) != nil {
-			t.Fatal("interrupted enrollment changed targets", err)
-		}
-		queueRevocation(t, store, before.onlyInstallation())
-		after, err := store.Load()
-		if err != nil || after.revocationStatus(tc.target) != RevocationDue || after.revocationStatus(tc.other) != RevocationClear {
-			t.Fatal("restarted revocation changed targets", err)
-		}
-	}
-}
-
-func TestNativeReceiptResumesOnlyWithTheOriginalProfile(t *testing.T) {
-	const address = "https://private.example/文件"
-	// The previous native writer hashed just this one profile in a settings
-	// document. Keep the fixture independent of the current encoder.
-	previous := sha256.Sum256([]byte(`{"profiles":[{"url":"https://private.example/文件","access_key":"old"}]}`))
-	for _, key := range []string{"old", "replacement"} {
-		store := FileStore{Settings: relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}}
-		pending := pendingCredential(time.Now()).onlyInstallation()
-		pending.RelayURL = address
-		pending.RelayRevision = PairingRevision{Profile: encode(previous[:])}
-		_, err := store.Update(t.Context(), func(s *Snapshot) error {
-			s.Profiles = []relayprofile.Candidate{{PublicURL: address, AccessKey: key}}
-			s.SelectionOrder = []string{address}
-			s.trackInstallation(pending)
-			return nil
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		confirmations := 0
-		service := New(Dependencies{Store: store, Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
-			if r.URL.Path != "/api/enrollments/installed" || key != "old" {
-				t.Fatal("unexpected request while recovering", r.URL.Path)
-			}
-			confirmations++
-			return response(http.StatusOK, struct{}{})
-		})})
-		result, err := service.Run(t.Context(), Request{URL: address, Operation: AuthorizeDevice}, nil)
-		if key != "old" {
-			if !errors.Is(err, ErrSettingsChanged) || confirmations != 0 {
-				t.Fatal("stale approval could overwrite a replacement key", err)
-			}
-			continue
-		}
-		if err != nil || confirmations != 1 || result.CredentialID != pending.Credential.ID || !result.Enabled {
-			t.Fatal("unchanged profile could not resume the original claim", err)
-		}
-	}
-}
-
-func TestInstalledRelayMatchesReloadedPreferences(t *testing.T) {
-	for _, tc := range []struct{ input, saved string }{
-		{"/文件", "/文件"},
-		{"/a|b^", "/a|b^"},
-		{"/文件%2Fx", "/%E6%96%87%E4%BB%B6%2Fx"},
-	} {
-		const origin = "https://private.example"
-		store := FileStore{Settings: relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}}
-		service := New(Dependencies{Store: store, Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
-			return response(http.StatusOK, discovery{Version: 1, Access: "open", RelayURL: origin + tc.input})
-		})})
-		result, err := service.Run(t.Context(), Request{URL: origin + tc.input, Operation: AddProfile, AccessKey: "key"}, nil)
-		if err != nil || result.RelayURL != origin+tc.saved || !result.Enabled {
-			t.Fatal("unexpected committed mount", result.RelayURL, err)
-		}
-		saved, err := store.Load()
-		if err != nil {
-			t.Fatal(err)
-		}
-		rows := saved.Preferences("").Relays
-		if len(rows) != 1 || rows[0].URL != result.RelayURL || rows[0].Enabled != result.Enabled {
-			t.Fatal("setup and reloaded preferences disagree")
-		}
 	}
 }
 

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net/url"
 
-	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/engine/internal/task"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
@@ -66,7 +65,7 @@ func (run *Service) confirm(ctx context.Context, pending *installationRecord, cl
 			return relayconfig.Config{}, ErrSetupSuperseded
 		}
 		observed = current.relayRevision(pending.RelayURL)
-		if pending.disposition(observed) != CanResume {
+		if observed != pending.RelayRevision {
 			return relayconfig.Config{}, ErrSettingsChanged
 		}
 		return current.ReplaceIdentity(pending.profile(pending.Credential))
@@ -147,7 +146,7 @@ func (run *Service) confirm(ctx context.Context, pending *installationRecord, cl
 	}
 	run.emit(progress, Progress{Stage: "installed", OperationID: pending.OperationID, EnrollmentID: pending.EnrollmentID})
 	run.dependencies.Log.Info("relay_configuration_installed", "operation_id", pending.OperationID,
-		"enrollment_id", pending.EnrollmentID, "credential_id", pending.Credential.ID, "relay_url", networkendpoint.DisplayRelayAddress(pending.RelayURL))
+		"enrollment_id", pending.EnrollmentID, "credential_id", pending.Credential.ID, "relay_url", pending.RelayURL)
 	return installationResult(committed.Config, pending.RelayURL, pending.Credential.ID), nil
 }
 

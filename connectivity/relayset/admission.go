@@ -28,7 +28,7 @@ type AttemptPermit interface {
 const supplementalCommunityRegistrations = 1
 
 // NetworkAdmissions reserves the official pair and one independent community
-// admission within the plan's network slots, or up to the normal
+// admission within the remaining MaximumEndpoints budget, or up to the normal
 // network target pair when the initial wave is community-only. Explicitly
 // configured endpoints own their own registration lifetimes.
 type NetworkAdmissions struct {
@@ -38,7 +38,7 @@ type NetworkAdmissions struct {
 	states          []admissionState
 	changed         chan struct{}
 	primary         int
-	limit           int
+	remaining       int
 	target          int
 	communityTarget int
 	inflight        int
@@ -116,19 +116,19 @@ func NewNetworkAdmissions(plan relayplan.Plan, clock Clock, serverRetryAt func(s
 	if clock == nil {
 		clock = SystemClock{}
 	}
-	limit := plan.NetworkSlots()
-	target := min(relayplan.TargetNetworkRegistrations, limit)
+	remaining := max(0, MaximumEndpoints-len(plan.Configured))
+	target := min(relayplan.TargetNetworkRegistrations, remaining)
 	// Community routes stay a single supplemental registration alongside an
 	// official initial wave, and scale up to the normal target pair when no
 	// official routes are dialable in the initial wave (pure-community or
 	// server-deferred official fallback).
-	communityTarget := min(supplementalCommunityRegistrations, limit)
+	communityTarget := min(supplementalCommunityRegistrations, remaining)
 	if !slices.ContainsFunc(plan.Network, func(c relayplan.Candidate) bool { return c.Source != relayplan.Community }) {
 		communityTarget = target
 	}
 	candidates := plan.NetworkCandidates()
 	a := &NetworkAdmissions{clock: clock, serverRetryAt: serverRetryAt, candidates: candidates, policy: plan.Policy,
-		limit: limit, target: target, communityTarget: communityTarget,
+		remaining: remaining, target: target, communityTarget: communityTarget,
 		states: make([]admissionState, len(candidates)), changed: make(chan struct{}), primary: -1}
 	for i, candidate := range a.candidates {
 		at := candidate.ServerRetryAt
@@ -267,7 +267,7 @@ func (p *admissionPermit) Admit() bool {
 		a.notify()
 		return true
 	}
-	if a.active >= a.target || a.totalActive() >= a.limit {
+	if a.active >= a.target || a.totalActive() >= a.remaining {
 		a.record(index, AdmissionParked, AdmissionReasonTargetReached)
 		return false
 	}
@@ -356,7 +356,7 @@ func (a *NetworkAdmissions) totalActive() int {
 }
 
 func (a *NetworkAdmissions) canAdmit(index int) bool {
-	if a.totalActive() >= a.limit {
+	if a.totalActive() >= a.remaining {
 		return false
 	}
 	if a.candidates[index].Source == relayplan.Community {

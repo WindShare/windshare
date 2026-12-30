@@ -44,8 +44,25 @@ type Relay struct {
 // endpoint bytes signed by registration and stop. Query credentials remain on
 // DialURL but are deliberately excluded from the long-lived relay identity.
 func NormalizeRelay(raw string) (Relay, error) {
-	if err := validateRelaySpelling(raw); err != nil {
-		return Relay{}, err
+	if raw == "" || !utf8.ValidString(raw) {
+		return Relay{}, fmt.Errorf("%w: relay base spelling", ErrInvalid)
+	}
+	// Reject literal whitespace and BOMs anywhere in the address rather than
+	// percent-encoding them into paths or failing with generic parse errors;
+	// callers that need spaces in a mount path must percent-encode them (%20).
+	if strings.ContainsFunc(raw, forbiddenWhitespace) {
+		return Relay{}, ErrWhitespace
+	}
+	if strings.ContainsRune(raw, '\\') {
+		return Relay{}, fmt.Errorf("%w: relay base spelling", ErrInvalid)
+	}
+	for index := range len(raw) {
+		if raw[index] <= 0x1f || raw[index] == 0x7f {
+			return Relay{}, fmt.Errorf("%w: relay base control byte", ErrInvalid)
+		}
+	}
+	if strings.ContainsRune(raw, '#') {
+		return Relay{}, fmt.Errorf("%w: relay fragment", ErrInvalid)
 	}
 	parsed, err := url.Parse(raw)
 	if err != nil || parsed.Host == "" || parsed.Opaque != "" || parsed.User != nil {
@@ -62,7 +79,7 @@ func NormalizeRelay(raw string) (Relay, error) {
 	if err := canonicalizeRelayAuthority(parsed); err != nil {
 		return Relay{}, err
 	}
-	escapedPath := relayPath(*parsed)
+	escapedPath := parsed.EscapedPath()
 	for segment := range strings.SplitSeq(escapedPath, "/") {
 		decoded, decodeErr := url.PathUnescape(segment)
 		if decodeErr != nil || !utf8.ValidString(decoded) || decoded == "." || decoded == ".." {
@@ -87,29 +104,6 @@ func NormalizeRelay(raw string) (Relay, error) {
 	identityASCII := identityURL.String()
 	digest := sha256.Sum256(append([]byte(relayIdentityDomain), identityASCII...))
 	return Relay{DialURL: parsed.String(), IdentityURL: identityASCII, Identity: digest}, nil
-}
-
-// Check spelling before encoding a path. A raw space or backslash in a
-// copied address must never become an accepted route during publication.
-func validateRelaySpelling(raw string) error {
-	if raw == "" || !utf8.ValidString(raw) {
-		return fmt.Errorf("%w: relay base spelling", ErrInvalid)
-	}
-	if strings.ContainsFunc(raw, forbiddenWhitespace) {
-		return ErrWhitespace
-	}
-	if strings.ContainsRune(raw, '\\') {
-		return fmt.Errorf("%w: relay base spelling", ErrInvalid)
-	}
-	for index := range len(raw) {
-		if raw[index] <= 0x1f || raw[index] == 0x7f {
-			return fmt.Errorf("%w: relay base control byte", ErrInvalid)
-		}
-	}
-	if strings.ContainsRune(raw, '#') {
-		return fmt.Errorf("%w: relay fragment", ErrInvalid)
-	}
-	return nil
 }
 
 func forbiddenWhitespace(character rune) bool {

@@ -1,8 +1,8 @@
 use super::{
     MAX_ACTIVE_RELAYS, SetupPage,
     relay_preferences::{
-        RelayActions, community_toggle, needs_relay, relay_actions_drawer, relay_actions_toggle,
-        relay_label, relay_mode_option, relay_notice,
+        RelayActions, community_toggle, relay_actions_drawer, relay_actions_toggle,
+        relay_mode_option,
     },
 };
 use crate::{
@@ -55,7 +55,8 @@ impl Desktop {
             return Some(Tone::Peach);
         }
         let prefs = self.relay_preferences_view(cx);
-        needs_relay(prefs).then_some(Tone::Peach)
+        let enabled = prefs.relays.iter().any(|relay| relay.enabled);
+        (prefs.mode == RelayMode::Selected && !enabled).then_some(Tone::Peach)
     }
 
     pub(super) fn network_settings_busy(&self, cx: &gpui::App) -> bool {
@@ -241,14 +242,8 @@ impl Desktop {
     ) -> Div {
         let locale = language(cx);
         let enabled_count = prefs.relays.iter().filter(|relay| relay.enabled).count();
-        let occupied = enabled_count
-            + prefs
-                .repairs
-                .iter()
-                .filter(|repair| repair.selected)
-                .count();
-        let notice = relay_notice(prefs);
-        let slot_tone = if notice.is_some() {
+        let needs_relay = prefs.mode == RelayMode::Selected && enabled_count == 0;
+        let slot_tone = if needs_relay || prefs.at_capacity {
             Tone::Peach
         } else if enabled_count > 0 {
             Tone::Mint
@@ -271,14 +266,14 @@ impl Desktop {
                             .child(theme.icon_tile(Icon::Sliders, Tone::Blue, CARD_ICON_SIZE))
                             .child(theme.heading(locale.text(Text::CustomRelays), 18.))
                             .child(theme.badge(
-                                locale.relay_slot_usage(occupied, MAX_ACTIVE_RELAYS),
+                                locale.relay_slot_usage(enabled_count, MAX_ACTIVE_RELAYS),
                                 slot_tone,
                             )),
                     )
                     .child(
                         Button::new("add-relay", locale.text(Text::AddRelay))
                             .icon(Icon::Plus)
-                            .style(if matches!(notice, Some(Text::NoEnabledRelays)) {
+                            .style(if needs_relay {
                                 ButtonStyle::Primary
                             } else {
                                 ButtonStyle::Secondary
@@ -295,19 +290,22 @@ impl Desktop {
                             })),
                     ),
             );
-        if let Some(notice) = notice {
+        if needs_relay {
             card = card.child(
                 theme
-                    .caption(locale.text(notice))
+                    .caption(locale.text(Text::NoEnabledRelays))
                     .text_color(Tone::Peach.text(theme)),
             );
+        }
+        if prefs.at_capacity {
+            card = card.child(theme.caption(locale.text(Text::RelaySlotsFull)));
         }
         if let Some(progress) = self.inline_setup_banner(theme, cx) {
             card = card.child(progress);
         }
         card = self.append_relay_recovery(card, theme, prefs, cx);
         if prefs.relays.is_empty() {
-            if prefs.repairs.is_empty() && !self.network_ui.recovery.has_pending() {
+            if !self.network_ui.recovery.has_pending() {
                 card = card.child(
                     row()
                         .px(px(14.))
@@ -335,9 +333,6 @@ impl Desktop {
                 },
             )));
         }
-        card = card.children(prefs.repairs.iter().enumerate().map(|(index, repair)| {
-            super::mount_repair::repair_row(theme, repair, index, busy, Self::apply_preference, cx)
-        }));
         if let Some(feedback) = self.network_inline_feedback(theme, cx) {
             card = card.child(feedback);
         }
@@ -439,7 +434,7 @@ impl Desktop {
         };
         let toggle = theme
             .toggle(("relay-switch", index), relay.enabled, can_toggle)
-            .aria_label(relay_label(&relay.url))
+            .aria_label(relay.url.clone())
             .when(can_toggle, |control| {
                 control.on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
@@ -481,7 +476,7 @@ impl Desktop {
                     }))
                     .child(
                         theme
-                            .label(relay_label(&relay.url), 15.)
+                            .label(relay.url.clone(), 15.)
                             .font_family(FONT)
                             .flex_1()
                             .min_w_0()
