@@ -143,7 +143,7 @@ Canceling `share` before publication exits 0 after successful cleanup and report
 - `--trace <file>` writes one run's NDJSON trace to a new file.
 - `--trace-dir <directory>` generates a trace file in that directory.
 
-Traces record lifecycle, connectivity, catalog, content, and provider diagnostics while redacting links, keys, credentials, and file content.
+Traces record lifecycle, connectivity, catalog, content, and provider diagnostics while redacting links, keys, credentials, relay routing queries, and file content.
 
 ## Code
 
