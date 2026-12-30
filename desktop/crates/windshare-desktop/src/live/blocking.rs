@@ -221,6 +221,9 @@ impl Desktop {
             BlockingReason::TrustStateUnwritable => Text::TrustStateUnwritable,
             BlockingReason::SelectedRelaysUnavailable => Text::SelectedRelaysUnavailable,
             BlockingReason::NoRelayCandidates => Text::NoRelayCandidates,
+            BlockingReason::ProxyAuth => Text::ProxyAuth,
+            BlockingReason::ProxyConfig => Text::ProxyConfig,
+            BlockingReason::ProxyUnavailable => Text::ProxyUnavailable,
             BlockingReason::DirectoryUnavailable => Text::DirectoryUnavailable,
         };
         let config_recovery = share.configuration_recovery();

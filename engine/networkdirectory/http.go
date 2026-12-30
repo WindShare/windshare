@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/core/nodedirectory"
 )
 
@@ -21,7 +22,7 @@ func (directory *Directory) readMirror(ctx context.Context, read mirrorRead) ([]
 }
 
 func fetch(request *http.Request) ([]byte, error) {
-	client := &http.Client{Timeout: MirrorTimeout, CheckRedirect: func(request *http.Request, via []*http.Request) error {
+	client := &http.Client{Transport: proxyroute.DefaultTransport(), Timeout: MirrorTimeout, CheckRedirect: func(request *http.Request, via []*http.Request) error {
 		if len(via) > 3 || request.URL.Scheme != "https" {
 			return fmt.Errorf("invalid directory mirror redirect")
 		}

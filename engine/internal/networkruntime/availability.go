@@ -3,6 +3,7 @@ package networkruntime
 import (
 	"errors"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/engine/networkdirectory"
 )
 
@@ -12,7 +13,40 @@ var (
 	ErrAliasUnresolved = errors.New("relay alias unresolved")
 )
 
-const NoRelayCandidates networkdirectory.BlockingReason = "no_relay_candidates"
+const (
+	NoRelayCandidates networkdirectory.BlockingReason = "no_relay_candidates"
+	ProxyAuth         networkdirectory.BlockingReason = "proxy_auth"
+	ProxyConfig       networkdirectory.BlockingReason = "proxy_config"
+	ProxyUnavailable  networkdirectory.BlockingReason = "proxy_unavailable"
+)
+
+// A missing official source cannot explain why all independent community
+// seeds failed. Preserve distinct directory failures (especially trust errors).
+func proxyBlock(failure *proxyroute.Failure, directoryErr error) *networkdirectory.UnavailableError {
+	blocked, _ := errors.AsType[*networkdirectory.UnavailableError](directoryErr)
+	if directoryErr != nil && blocked == nil {
+		return nil
+	}
+	if blocked != nil && blocked.Reason != networkdirectory.Unprovisioned {
+		attempts, _ := errors.AsType[networkdirectory.MirrorFailures](blocked.Cause)
+		other := proxyroute.SharedFailure(attempts)
+		if blocked.Reason != networkdirectory.SnapshotUnavailable || other == nil || other.Problem != failure.Problem {
+			return nil
+		}
+	}
+	reason := ProxyUnavailable
+	switch failure.Problem {
+	case proxyroute.Authentication:
+		reason = ProxyAuth
+	case proxyroute.Configuration:
+		reason = ProxyConfig
+	}
+	result := unavailable(failure, reason)
+	if blocked != nil {
+		result.RetryAt = blocked.RetryAt
+	}
+	return result
+}
 
 // Unavailability reads the current default-network decision without fetching.
 // Applications can reject a retry during cooldown without claiming admission

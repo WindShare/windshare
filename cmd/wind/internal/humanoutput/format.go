@@ -226,6 +226,12 @@ func failureCause(failure engine.Failure) string {
 		return "The request is invalid."
 	case engine.FailureNetworkUnavailable:
 		return "The WindShare network is unavailable."
+	case engine.FailureProxyAuth:
+		return "The proxy requires authentication. Check your proxy credentials."
+	case engine.FailureProxyConfig:
+		return "Invalid proxy settings. Check HTTPS_PROXY and ALL_PROXY, then restart WindShare."
+	case engine.FailureProxyUnavailable:
+		return "Could not connect through the proxy. Check the proxy service and try again."
 	case engine.FailureCapabilityInvalid:
 		return "The share link or key is invalid."
 	case engine.FailureSelectionMissing:

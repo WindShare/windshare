@@ -1,0 +1,159 @@
+package networkruntime
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/windshare/windshare/connectivity/proxyroute"
+	"github.com/windshare/windshare/connectivity/publicdial"
+	"github.com/windshare/windshare/connectivity/relayset"
+	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/engine/internal/community"
+	"github.com/windshare/windshare/engine/internal/statefile"
+	"github.com/windshare/windshare/engine/networkdirectory"
+	"github.com/windshare/windshare/engine/relayprofile"
+	"github.com/windshare/windshare/transport/relayv2"
+)
+
+// The transport suite covers proxy and synthetic socket detection. Keep the
+// real signed descriptor and Origin exchange here while varying admission.
+type delegatedClient struct{ *publicdial.CommunityClient }
+
+func (c delegatedClient) DoObserved(req *http.Request) (*http.Response, publicdial.Peer, error) {
+	resp, _, err := c.CommunityClient.DoObserved(req)
+	return resp, publicdial.Peer{Route: publicdial.ExplicitProxy}, err
+}
+
+func TestCommunityQuotaPromotesVerifiedBackupOnServerBackoff(t *testing.T) {
+	t.Run("429 with Retry-After", func(t *testing.T) {
+		checkCommunityBackup(t, http.StatusTooManyRequests, time.Minute)
+	})
+	t.Run("503 without Retry-After", func(t *testing.T) {
+		checkCommunityBackup(t, http.StatusServiceUnavailable, 0)
+	})
+}
+
+func checkCommunityBackup(t *testing.T, status int, delay time.Duration) {
+	r := fixtureRuntime(t)
+	r.directory.Close()
+	r.directory = nil
+	now := r.now()
+	var entries []json.RawMessage
+	var ids []string
+	var policy publicdial.Policy
+	for i := range 3 {
+		srv, gossip := communityRelayServer(t, now, byte(i+1))
+		entries = append(entries, gossip)
+		ids = append(ids, "wss://"+strings.TrimPrefix(communityTestOrigin(srv), "https://")+"/v2/ws")
+		policy.TLSClientConfig = srv.Client().Transport.(*http.Transport).TLSClientConfig
+	}
+	local := netip.MustParseAddr("127.0.0.1")
+	policy.Permit = func(a netip.Addr) bool { return a == local }
+	policy.Lookup = func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil }
+	path := filepath.Join(t.TempDir(), "config.json")
+	data, err := json.Marshal(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := statefile.Write(t.Context(), filepath.Join(statefile.StateDirectory(path), "community-peers.json"), data); err != nil {
+		t.Fatal(err)
+	}
+	r.community = community.New(path, delegatedClient{policy.CommunityClient()}, r.now, diagnostics.Sink{})
+	scope := r.scope(r.config.LinkHost)
+	slices.Sort(ids)
+	for i, id := range ids {
+		err := r.community.Verify(t.Context(), scope, id)
+		if (err == nil) != (i < 2) {
+			t.Fatalf("initial admission %s: %v", id, err)
+		}
+	}
+	first, err := r.Plan(t.Context(), relayprofile.Plan(nil), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.ReleaseAuthorization()
+	if len(first.Plan.Network) != 2 {
+		t.Fatal(first.Plan)
+	}
+	record := r.Observer(first, diagnostics.Sink{})
+	var retryAt time.Time
+	if delay > 0 {
+		retryAt = now.Add(delay)
+	}
+	for _, c := range first.Plan.Network {
+		record(c.URL, relayset.Attempt{State: relayset.AttemptStarted})
+		record(c.URL, relayset.Attempt{State: relayset.AttemptFailed, Failure: &relayv2.WebSocketDialError{StatusCode: status}, ServerRetryAt: retryAt})
+	}
+	next, err := r.Plan(t.Context(), relayprofile.Plan(nil), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.ReleaseAuthorization()
+	if got := next.Plan.UncooledCommunityCandidates(); len(got) != 1 || got[0].Identity != ids[2] || !got[0].Verified || got[0].ProbeFailed {
+		t.Fatalf("missing healthy standby: %+v", got)
+	}
+	if err := r.community.Verify(t.Context(), scope, ids[2]); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.ServerRetryAt(ids[0]); !got.Equal(retryAt) {
+		t.Fatalf("server retry deadline %v, want %v", got, retryAt)
+	}
+}
+
+func TestProxyBlockPreservesDirectoryDecision(t *testing.T) {
+	auth := proxyroute.Rejection(http.StatusProxyAuthRequired)
+	retry := time.Now().Add(time.Minute)
+	directory := &networkdirectory.UnavailableError{
+		Reason: networkdirectory.SnapshotUnavailable, RetryAt: retry,
+		Cause: networkdirectory.MirrorFailures{auth, auth},
+	}
+	if got := proxyBlock(auth, directory); got == nil || got.Reason != ProxyAuth || !got.RetryAt.Equal(retry) {
+		t.Fatalf("lost proxy problem or retry deadline: %v", got)
+	}
+	directory.Cause = networkdirectory.MirrorFailures{auth, errors.New("direct mirror failed")}
+	if got := proxyBlock(auth, directory); got != nil {
+		t.Fatalf("mixed mirror failures blamed the proxy: %v", got)
+	}
+	directory.Reason = networkdirectory.TrustStateInvalid
+	if got := proxyBlock(auth, directory); got != nil {
+		t.Fatalf("trust state failure masked: %v", got)
+	}
+}
+
+func TestCommunityOnlyShareReportsProxyFailure(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(http.StatusProxyAuthRequired) }))
+	defer proxy.Close()
+	for _, tc := range []struct {
+		name, address string
+		reason        networkdirectory.BlockingReason
+	}{
+		{"authentication", proxy.URL, ProxyAuth},
+		{"configuration", "http://user:secret@proxy.example:invalid", ProxyConfig},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := fixtureRuntimeWithDirectory(t, fixtureDirectoryEntry(t, "draining"))
+			r.config.BootstrapNodes = []string{"https://a.example", "https://b.example"}
+			routes := publicdial.Routes{Proxy: proxyroute.Selector(func(k string) string {
+				if k == "ALL_PROXY" {
+					return tc.address
+				}
+				return ""
+			})}
+			r.community = community.New("", routes.CommunityClient(), r.now, diagnostics.Sink{})
+			_, err := r.Plan(t.Context(), relayprofile.Plan(nil), "")
+			blocked, ok := errors.AsType[*networkdirectory.UnavailableError](err)
+			if !ok || blocked.Reason != tc.reason || strings.Contains(err.Error(), "secret") || proxyroute.ConnectFailure(err) == nil {
+				t.Fatalf("wrong bootstrap error: %v", err)
+			}
+		})
+	}
+}

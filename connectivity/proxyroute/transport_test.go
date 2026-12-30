@@ -3,6 +3,7 @@ package proxyroute
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -14,6 +15,98 @@ import (
 	"testing/synctest"
 	"time"
 )
+
+func TestEnvironmentTransportChoosesEachNextHopOnce(t *testing.T) {
+	settings := map[string]string{
+		"ALL_PROXY":  "http://fallback.example:3128",
+		"HTTP_PROXY": "http://forward.example:8080",
+		"NO_PROXY":   "excluded.example",
+	}
+	stop := errors.New("observed next hop")
+	dials := make(chan string, 3)
+	tr := newEnvironment(&http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dials <- addr
+		return nil, stop
+	}}, func(k string) string { return settings[k] })
+	defer tr.CloseIdleConnections()
+	clear(settings)
+	for _, tc := range []struct {
+		target, want string
+		proxied      bool
+	}{
+		{"https://relay.example/v2/ws", "fallback.example:3128", true},
+		{"http://relay.example", "forward.example:8080", true},
+		{"https://excluded.example", "excluded.example:443", false},
+	} {
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, tc.target, nil)
+		_, err := tr.RoundTrip(req)
+		if !errors.Is(err, stop) || (ConnectFailure(err) != nil) != tc.proxied {
+			t.Fatalf("%s: %v", tc.target, err)
+		}
+		if len(dials) != 1 || <-dials != tc.want {
+			t.Fatalf("%s: expected only %s", tc.target, tc.want)
+		}
+	}
+}
+
+func TestCONNECTBudget(t *testing.T) {
+	for _, complete := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			const budget = 4 * time.Second
+			closed := make(chan time.Time, 1)
+			var proxy *httptest.Server
+			proxy = httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodConnect {
+					t.Error("expected CONNECT")
+					return
+				}
+				c, _, err := http.NewResponseController(w).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer c.Close()
+				if !complete {
+					_, _ = io.Copy(io.Discard, c)
+					closed <- time.Now()
+					return
+				}
+				_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\n\r\n")
+				target := tls.Server(c, proxy.TLS)
+				if _, err := http.ReadRequest(bufio.NewReader(target)); err != nil {
+					t.Error(err)
+					return
+				}
+				time.Sleep(2 * budget)
+				_, _ = io.WriteString(target, "HTTP/1.1 204 No Content\r\n\r\n")
+			}))
+			tr := NewTransport(proxy.Client().Transport.(*http.Transport).Clone(), budget)
+			defer tr.CloseIdleConnections()
+			ctx := t.Context()
+			if !complete {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, time.Second)
+				defer cancel()
+			}
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://example.com", nil)
+			start := time.Now()
+			resp, err := tr.RoundTrip(Bind(req, &url.URL{Scheme: "http", Host: "proxy.example:8080"}))
+			if complete {
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp.Body.Close()
+				return
+			}
+			if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != time.Second {
+				t.Fatal("caller deadline", err, time.Since(start))
+			}
+			if elapsed := (<-closed).Sub(start); elapsed > budget {
+				t.Fatalf("CONNECT lasted %s", elapsed)
+			}
+		})
+	}
+}
 
 func TestSOCKSHandshakeOutlivingRequestIsBounded(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -127,6 +220,17 @@ func acceptSOCKS(server net.Conn) error {
 	}
 	_, err := server.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 80})
 	return err
+}
+
+func TestProxyDiagnosisRequiresAgreementAcrossAttempts(t *testing.T) {
+	auth := Rejection(http.StatusProxyAuthRequired)
+	for _, other := range []error{nil, errors.New("direct failure"), Rejection(http.StatusServiceUnavailable)} {
+		for _, order := range [][]error{{auth, other, auth}, {other, auth, auth}} {
+			if SharedFailure(order) != nil {
+				t.Errorf("mixed results blamed the proxy: %v", order)
+			}
+		}
+	}
 }
 
 func TestProxyFailureClassification(t *testing.T) {

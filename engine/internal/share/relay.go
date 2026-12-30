@@ -5,6 +5,7 @@ import (
 	"io"
 
 	"github.com/windshare/windshare/connectivity/networkstate"
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/connectivity/relayplan"
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/liveshare"
@@ -86,6 +87,8 @@ func prepareRelay(prepared Prepared, candidate relayprofile.Registration, d Depe
 	}
 	if route := candidate.Community; route != nil {
 		config.HTTPClient, config.Origin = route.Client, route.Origin
+	} else {
+		config.HTTPClient = proxyroute.RelayClient()
 	}
 	relay, err := d.Relay(config)
 	if relay != nil {

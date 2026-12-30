@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"net/url"
 	"strings"
 	"time"
 
@@ -17,16 +16,11 @@ import (
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/serviceauthority"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
-	"golang.org/x/net/publicsuffix"
 )
 
 const (
 	maxPeersPerIP     = 2
 	maxPeersPerPrefix = 4
-	// Limit admitted proxy and tunnel relays together, regardless of how
-	// many unrelated domains a single provider controls.
-	maxDelegatedPeers = maximumPeers / 4
-	maxPeersPerSite   = 2
 )
 
 func (p *Pool) verify(ctx context.Context, scope Scope, entry peer) error {
@@ -83,7 +77,7 @@ func (p *Pool) verify(ctx context.Context, scope Scope, entry peer) error {
 		until:      until,
 	}
 	relay := relayObservation{scope: scope, until: until}
-	if remote.Route == publicdial.Direct {
+	if remote.Route == publicdial.DirectPublic {
 		host.publicIP = remote.PublicIP
 		host.stun = p.stunAddresses(live, remote.PublicIP, base.Hostname())
 	} else {
@@ -172,49 +166,6 @@ func (p *Pool) stunAddresses(live serviceauthority.Descriptor, ip netip.Addr, re
 	return stun
 }
 
-func quotaSite(host string) string {
-	host = strings.TrimSuffix(strings.ToLower(host), ".")
-	if ip, err := netip.ParseAddr(host); err == nil {
-		return ip.Unmap().String()
-	}
-	site, err := publicsuffix.EffectiveTLDPlusOne(host)
-	if err != nil {
-		return host
-	}
-	return site
-}
-
-// Saturation describes the local pool, not an endpoint failure. Stop repeated
-// probes while full, but a freed slot must be usable on the very next share.
-func (p *Pool) clearAvailableQuotaLocked(entry peer, now time.Time) {
-	for scope, b := range entry.failures {
-		if b.kind != probeFailureDelegatedQuota {
-			continue
-		}
-		endpoint, err := url.Parse(entry.d.RelayEndpoint)
-		if err == nil && b.until.After(now) && !p.withinDelegatedQuotaLocked(entry.d.RelayEndpoint, scope.Generation, quotaSite(endpoint.Hostname())) {
-			continue
-		}
-		delete(entry.failures, scope)
-	}
-}
-
-func (p *Pool) withinDelegatedQuotaLocked(endpoint string, generation uint64, site string) bool {
-	now := p.now()
-	total, sameSite := 0, 0
-	for identity, other := range p.peers {
-		admitted := other.relay
-		if identity == endpoint || admitted.delegatedSite == "" || admitted.scope.Generation != generation || !admitted.until.After(now) {
-			continue
-		}
-		total++
-		if site == admitted.delegatedSite {
-			sameSite++
-		}
-	}
-	return total < maxDelegatedPeers && sameSite < maxPeersPerSite
-}
-
 func (p *Pool) withinAddressQuotaLocked(endpoint string, host hostObservation) bool {
 	now := p.now()
 	prefix := publicPrefix(host.publicIP)
@@ -263,8 +214,11 @@ func (p *Pool) remember(d serviceauthority.GossipDescriptor, scope Scope, host h
 		return serviceauthority.ErrExpired
 	}
 	if relay.delegatedSite != "" {
-		if !p.withinDelegatedQuotaLocked(d.RelayEndpoint, relay.scope.Generation, relay.delegatedSite) {
-			return &probeError{kind: probeFailureDelegatedQuota, reason: "delegated_quota", cause: errors.New("verified community proxy or tunnel quota")}
+		relay.priorityAt = p.now()
+		previous := latest.relay
+		if previous.delegatedSite == relay.delegatedSite && previous.scope.Generation == scope.Generation &&
+			(previous.until.After(relay.priorityAt) || previous.priorityAt.After(relay.priorityAt)) {
+			relay.priorityAt = previous.priorityAt
 		}
 	} else if !p.withinAddressQuotaLocked(d.RelayEndpoint, host) {
 		return &probeError{kind: probeFailureRejected, reason: "address_quota", cause: errors.New("verified community address quota")}

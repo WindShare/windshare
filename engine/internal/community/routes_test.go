@@ -37,11 +37,11 @@ func TestDelegatedCommunityRelay(t *testing.T) {
 		route publicdial.Route
 		addr  networkstate.Address
 	}{
-		{name: "proxy", route: publicdial.Proxy},
-		{name: "local_tunnel", route: publicdial.Tunnel, addr: networkstate.Address{
+		{name: "proxy", route: publicdial.ExplicitProxy},
+		{name: "local_tunnel", route: publicdial.BenchmarkDNS, addr: networkstate.Address{
 			InterfaceIndex: 2, Class: networkstate.ClassVPN, IP: netip.MustParseAddr("198.18.0.1"),
 		}},
-		{name: "gateway_fake_ip", route: publicdial.Tunnel, addr: networkstate.Address{
+		{name: "gateway_fake_ip", route: publicdial.BenchmarkDNS, addr: networkstate.Address{
 			InterfaceIndex: 1, Class: networkstate.ClassEthernet,
 			IP: netip.MustParseAddr("192.168.1.100"), OnLinkPrefix: netip.MustParsePrefix("192.168.1.0/24"),
 		}},
@@ -54,7 +54,7 @@ func TestDelegatedCommunityRelay(t *testing.T) {
 			routes := publicdial.Routes{Policy: policy}
 			var sockets atomic.Int32
 			switch tc.route {
-			case publicdial.Proxy:
+			case publicdial.ExplicitProxy:
 				// The policy treats loopback as public in this fixture. A check
 				// of RemoteAddr alone would therefore admit the proxy as STUN.
 				proxy := connectProxy(t, node, &sockets)
@@ -67,7 +67,7 @@ func TestDelegatedCommunityRelay(t *testing.T) {
 				routes.Lookup = func(context.Context, string, string) ([]netip.Addr, error) {
 					return nil, errors.New("proxy target was resolved locally")
 				}
-			case publicdial.Tunnel:
+			case publicdial.BenchmarkDNS:
 				routes.Permit = nil
 				routes.Lookup = func(context.Context, string, string) ([]netip.Addr, error) {
 					return []netip.Addr{netip.MustParseAddr("198.18.0.57")}, nil
@@ -153,31 +153,31 @@ func TestDelegatedQuotaIsIndependentOfPublicAddresses(t *testing.T) {
 	now := time.Now()
 	p := New("", publicdial.Policy{}.CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 	defer p.Close()
-	entry := func(host string) relayObservation {
-		return relayObservation{scope: Scope{Generation: 1}, until: now.Add(time.Minute), delegatedSite: quotaSite(host)}
+	add := func(host string, generation uint64) {
+		p.peers[host] = peer{
+			d:     serviceauthority.GossipDescriptor{ExpiresAt: uint64(now.Add(time.Hour).Unix())},
+			relay: relayObservation{scope: Scope{Generation: generation}, until: now.Add(time.Minute), delegatedSite: quotaSite(host)},
+		}
 	}
 	for i := range maxPeersPerSite {
-		name := fmt.Sprintf("n%d.Example.co.uk.", i)
-		p.peers[name] = peer{relay: entry(name)}
+		add(fmt.Sprintf("n%d.Example.co.uk.", i), 1)
 	}
-	if p.withinDelegatedQuotaLocked("new", 1, quotaSite("next.example.co.uk")) || !p.withinDelegatedQuotaLocked("n0.Example.co.uk.", 1, quotaSite("n0.example.co.uk")) {
-		t.Fatal("site limit or refresh exemption failed")
+	add("next.example.co.uk", 1)
+	if got := delegatedAdmissions(p.peers, 1, now); len(got) != maxPeersPerSite || got["next.example.co.uk"] {
+		t.Fatalf("site limit failed: %v", got)
 	}
-	for i := len(p.peers); i < maxDelegatedPeers; i++ {
-		name := fmt.Sprintf("relay%d.example", i)
-		if !p.withinDelegatedQuotaLocked(name, 1, quotaSite(name)) {
-			t.Fatal("unrelated domain blocked", name)
-		}
-		p.peers[name] = peer{relay: entry(name)}
+	for i := range maxDelegatedPeers {
+		add(fmt.Sprintf("relay%d.example", i), 1)
 	}
-	if p.withinDelegatedQuotaLocked("extra", 1, "extra.example") {
-		t.Fatal("delegated pool overflow")
+	if got := delegatedAdmissions(p.peers, 1, now); len(got) != maxDelegatedPeers {
+		t.Fatalf("delegated pool size: %d", len(got))
 	}
 	direct := hostObservation{generation: 1, until: now.Add(time.Minute), publicIP: netip.MustParseAddr("1.1.1.1")}
 	if !p.withinAddressQuotaLocked("direct", direct) {
 		t.Fatal("delegated peers blocked a public IP")
 	}
-	if !p.withinDelegatedQuotaLocked("extra", 2, "extra.example") {
+	add("extra.example", 2)
+	if !delegatedAdmissions(p.peers, 2, now)["extra.example"] {
 		t.Fatal("stale generation blocked a new route")
 	}
 }
@@ -208,13 +208,12 @@ func TestForbiddenDelegatedRelaysFreeTheirSiteForFallback(t *testing.T) {
 		p.RecordOriginForbidden(other, d.RelayEndpoint)
 	}
 	backup := peers[maxPeersPerSite]
-	blocked := admit(backup)
-	if blocked == nil {
+	if err := admit(backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Verify(t.Context(), scope, backup.RelayEndpoint); err == nil {
 		t.Fatal("unrelated origin freed an admitted relay")
 	}
-	p.mu.Lock()
-	p.recordProbeFailureLocked(backup.RelayEndpoint, scope, backup, blocked, now)
-	p.mu.Unlock()
 	if got := p.Candidates(scope); len(got) != maxPeersPerSite {
 		t.Fatalf("quota did not defer the backup: %+v", got)
 	}
@@ -227,7 +226,7 @@ func TestForbiddenDelegatedRelaysFreeTheirSiteForFallback(t *testing.T) {
 	if got := p.Candidates(scope); len(got) != 1 || got[0].Identity != backup.RelayEndpoint || got[0].ProbeFailed {
 		t.Fatalf("local quota penalized a healthy backup: %+v", got)
 	}
-	if err := admit(backup); err != nil {
+	if err := p.Verify(t.Context(), scope, backup.RelayEndpoint); err != nil {
 		t.Fatalf("healthy fallback blocked after 403: %v", err)
 	}
 	if got := p.Candidates(scope); len(got) != 1 || got[0].Identity != backup.RelayEndpoint || !got[0].Verified {
@@ -262,7 +261,8 @@ func TestCommunityDiagnosticsDistinguishProxyFromTarget(t *testing.T) {
 	if err := p.Verify(t.Context(), scope, id); err == nil {
 		t.Fatal("expected proxy rejection")
 	}
-	p.pullBatch(t.Context(), []string{"https://node.example"}, func() { t.Error("rejected seed succeeded") })
+	pass := discoveryPass{Pool: p, startWarm: func() { t.Error("rejected seed succeeded") }}
+	pass.pullBatch(t.Context(), []string{"https://node.example"})
 	stream.Close()
 	seen := map[string]bool{}
 	for record := range stream.Records() {

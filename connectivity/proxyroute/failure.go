@@ -53,6 +53,20 @@ func Rejection(status int) *Failure {
 	return &Failure{Problem: problem, Status: status}
 }
 
+// SharedFailure identifies a proxy problem only if every independent attempt
+// reported it. A success, a target failure or no attempts is inconclusive.
+func SharedFailure(attempts []error) *Failure {
+	var shared *Failure
+	for _, err := range attempts {
+		failure, ok := errors.AsType[*Failure](err)
+		if !ok || failure == nil || shared != nil && shared.Problem != failure.Problem {
+			return nil
+		}
+		shared = failure
+	}
+	return shared
+}
+
 // ConnectFailure recognizes errors before the destination TLS handshake.
 func ConnectFailure(err error) *Failure {
 	if failure, ok := errors.AsType[*Failure](err); ok {

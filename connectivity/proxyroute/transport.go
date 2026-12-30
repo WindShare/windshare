@@ -2,9 +2,11 @@ package proxyroute
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -43,7 +45,7 @@ type Transport struct {
 // NewTransport takes ownership of base. Unbound requests use its direct dialer.
 func NewTransport(base *http.Transport, timeout time.Duration) *Transport {
 	base.Proxy = func(req *http.Request) (*url.URL, error) { return Selected(req), nil }
-	observeConnect(base)
+	boundConnect(base, timeout)
 	return &Transport{base: base, socks: socksPool{timeout: timeout}}
 }
 
@@ -94,9 +96,37 @@ func (t *Transport) throughProxy(req *http.Request, addr *url.URL) (*http.Respon
 type connectKey struct{}
 type connectState struct {
 	awaiting, connected atomic.Bool
+	// A pooled socket can win while a dial is still in progress. Match
+	// the response to its own dial, even on a transparent HTTP retry.
+	pending sync.Map
 }
 
-func observeConnect(transport *http.Transport) {
+func boundConnect(transport *http.Transport, timeout time.Duration) {
+	dial := transport.DialContext
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+	}
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		state, ok := ctx.Value(connectKey{}).(*connectState)
+		if !ok {
+			return dial(ctx, network, address)
+		}
+		// net/http detaches pending dials from caller cancellation. Its own
+		// CONNECT timeout can exceed the entire discovery budget.
+		deadline := time.Now().Add(timeout)
+		dialCtx, cancel := context.WithDeadline(ctx, deadline)
+		defer cancel()
+		conn, err := dial(dialCtx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		if err := conn.SetDeadline(deadline); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		state.pending.Store(ctx, conn)
+		return conn, nil
+	}
 	// net/http drops the status after this hook. Never forward proxy-provided
 	// error text, which can include secrets or misleading status information.
 	getHeader := transport.GetProxyConnectHeader
@@ -113,6 +143,12 @@ func observeConnect(transport *http.Transport) {
 	transport.OnProxyConnectResponse = func(ctx context.Context, proxy *url.URL, req *http.Request, res *http.Response) error {
 		if state, ok := ctx.Value(connectKey{}).(*connectState); ok {
 			state.awaiting.Store(false)
+			if conn, found := state.pending.LoadAndDelete(ctx); found && res.StatusCode == http.StatusOK {
+				// Target TLS and long-lived WebSockets have their own lifetimes.
+				if err := conn.(net.Conn).SetDeadline(time.Time{}); err != nil {
+					return err
+				}
+			}
 		}
 		status := res.StatusCode
 		var err error

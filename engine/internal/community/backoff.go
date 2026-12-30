@@ -37,7 +37,6 @@ const (
 	probeFailureNone probeFailureKind = iota
 	probeFailureTransient
 	probeFailureRejected
-	probeFailureDelegatedQuota
 	probeFailureRelayUnavailable
 	probeFailureEvict
 )
@@ -48,8 +47,6 @@ func (k probeFailureKind) diagnosticName() string {
 		return "transient"
 	case probeFailureRejected:
 		return "rejected"
-	case probeFailureDelegatedQuota:
-		return "deferred"
 	case probeFailureRelayUnavailable:
 		return "relay_unavailable"
 	case probeFailureEvict:
@@ -85,7 +82,7 @@ type probeBackoff struct {
 }
 
 func (b probeBackoff) blocksVerification(now time.Time) bool {
-	return (b.kind == probeFailureRejected || b.kind == probeFailureDelegatedQuota) && b.until.After(now)
+	return b.kind == probeFailureRejected && b.until.After(now)
 }
 
 func (p peer) relaySuppressed(now time.Time) bool {

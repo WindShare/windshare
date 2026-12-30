@@ -39,6 +39,9 @@ const (
 	FailureDeadline                      FailureCode = "deadline"
 	FailureInvalidInput                  FailureCode = "invalid_input"
 	FailureNetworkUnavailable            FailureCode = "network_unavailable"
+	FailureProxyAuth                     FailureCode = FailureCode(networkruntime.ProxyAuth)
+	FailureProxyConfig                   FailureCode = FailureCode(networkruntime.ProxyConfig)
+	FailureProxyUnavailable              FailureCode = FailureCode(networkruntime.ProxyUnavailable)
 	FailureCapabilityInvalid             FailureCode = "capability_invalid"
 	FailureSelectionMissing              FailureCode = "selection_missing"
 	FailureSelectionCollision            FailureCode = "selection_collision"
@@ -339,6 +342,10 @@ func classifyTransportError(cause error) (Failure, bool) {
 		return f, true
 	}
 	if blocked, ok := errors.AsType[*networkdirectory.UnavailableError](cause); ok && blocked != nil {
+		switch blocked.Reason {
+		case networkruntime.ProxyAuth, networkruntime.ProxyConfig, networkruntime.ProxyUnavailable:
+			return Failure{Code: FailureCode(blocked.Reason)}, true
+		}
 		return Failure{Code: FailureNetworkUnavailable}, true
 	}
 	if _, ok := errors.AsType[*relayv2.WebSocketDialError](cause); ok {

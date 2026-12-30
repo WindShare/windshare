@@ -170,6 +170,9 @@ pub enum BlockingReason {
     TrustStateUnwritable,
     DirectoryUnavailable,
     NoRelayCandidates,
+    ProxyAuth,
+    ProxyConfig,
+    ProxyUnavailable,
     SelectedRelaysUnavailable,
 }
 

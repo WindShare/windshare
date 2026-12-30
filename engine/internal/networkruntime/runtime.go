@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/connectivity/networkstate"
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/connectivity/relayplan"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/nodedirectory"
@@ -41,7 +42,7 @@ type Runtime struct {
 	directoryError    error
 	diagnostics       diagnostics.Sink
 	now               func() time.Time
-	httpTransport     http.RoundTripper // Test seam for owner/frontend probes; nil uses http.DefaultTransport.
+	httpTransport     http.RoundTripper
 	watcher           *networkstate.Watcher
 	ownWatcher        bool
 	health            nodeHealth
@@ -310,8 +311,12 @@ func (r *Runtime) generation() uint64 {
 // while allowing package tests to substitute a transport without widening
 // networkconfig.Config or disabling private LAN access for owned relays.
 func (r *Runtime) noRedirectHTTPClient() http.Client {
+	transport := r.httpTransport
+	if transport == nil {
+		transport = proxyroute.DefaultTransport()
+	}
 	return http.Client{
-		Transport:     r.httpTransport,
+		Transport:     transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 }

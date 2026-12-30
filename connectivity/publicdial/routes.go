@@ -23,9 +23,9 @@ type Routes struct {
 type Route string
 
 const (
-	Direct Route = "direct"
-	Tunnel Route = "tunnel"
-	Proxy  Route = "proxy"
+	DirectPublic  Route = "direct_public"
+	BenchmarkDNS  Route = "benchmark_dns"
+	ExplicitProxy Route = "explicit_proxy"
 )
 
 type Peer struct {
@@ -124,7 +124,7 @@ func (c *CommunityClient) roundTrip(req *http.Request, peer *Peer) (*http.Respon
 	}
 	if proxy != nil {
 		if peer != nil {
-			peer.Route = Proxy
+			peer.Route = ExplicitProxy
 		}
 		return c.proxied.RoundTrip(proxyroute.Bind(req, proxy))
 	}
@@ -141,9 +141,9 @@ func (c *CommunityClient) roundTrip(req *http.Request, peer *Peer) (*http.Respon
 		ip := addr.AddrPort().Addr().Unmap()
 		switch {
 		case c.routes.Permits(ip):
-			*peer = Peer{Route: Direct, PublicIP: ip}
+			*peer = Peer{Route: DirectPublic, PublicIP: ip}
 		case c.routes.Snapshot != nil && networkstate.BenchmarkAddress(ip):
-			peer.Route = Tunnel
+			peer.Route = BenchmarkDNS
 		}
 	}
 	return resp, err

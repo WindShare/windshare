@@ -57,9 +57,10 @@ type hostObservation struct {
 type relayObservation struct {
 	scope Scope
 	until time.Time
-	// Delegated peers offer no independent STUN service. Their quota must
-	// expire with relay admission, even if a signed key binding survives.
+	// Verified standby peers retain their proof while earlier arrivals fill
+	// the local quota. A server retry moves a peer behind available backups.
 	delegatedSite string
+	priorityAt    time.Time
 }
 
 type peer struct {
@@ -187,16 +188,7 @@ func (p *Pool) accept(raw json.RawMessage, source string) bool {
 		return old.d.NodeKey == d.NodeKey
 	}
 	if !ok && len(p.peers) >= maximumPeers {
-		var oldest string
-		now := p.now()
-		for k, entry := range p.peers {
-			// An inactive delegated route cannot offer independent STUN and
-			// should not displace a new candidate under capacity pressure.
-			active := entry.relay.until.After(now) || (entry.host.publicIP.IsValid() && entry.host.until.After(now))
-			if !active && (oldest == "" || entry.d.ExpiresAt < p.peers[oldest].d.ExpiresAt) {
-				oldest = k
-			}
-		}
+		oldest := evictionCandidate(p.peers, p.now())
 		if oldest == "" {
 			return false
 		}
@@ -244,15 +236,25 @@ func (p *Pool) rejectNonCommunity(d serviceauthority.GossipDescriptor, source st
 }
 
 func (p *Pool) records() []peer {
+	return p.admittedRecords(0, p.now())
+}
+
+func (p *Pool) admittedRecords(generation uint64, now time.Time) []peer {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	out := make([]peer, 0, len(p.peers))
-	now := p.now()
+	var admitted map[string]bool
+	if generation != 0 {
+		admitted = delegatedAdmissions(p.peers, generation, now)
+	}
 	for k, v := range p.peers {
-		if int64(v.d.ExpiresAt) <= now.Unix() {
+		switch {
+		case int64(v.d.ExpiresAt) <= now.Unix():
 			delete(p.peers, k)
-		} else {
-			p.clearAvailableQuotaLocked(v, now)
+		case generation != 0 && v.relay.scope.Generation == generation &&
+			v.relay.delegatedSite != "" && v.relay.until.After(now) && !admitted[k]:
+			continue
+		default:
 			v.failures = maps.Clone(v.failures)
 			out = append(out, v)
 		}
@@ -267,7 +269,7 @@ func (p *Pool) Candidates(scope Scope) []relayplan.Candidate {
 	}
 	now := p.now()
 	var result []relayplan.Candidate
-	for _, entry := range p.records() {
+	for _, entry := range p.admittedRecords(scope.Generation, now) {
 		d := entry.d
 		if d.Authority != nil || d.PublicRelay != serviceauthority.RelayAnonymous || !d.Services.Relay {
 			continue

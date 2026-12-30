@@ -138,7 +138,6 @@ func (r *Runtime) Observer(selection Selection, sink diagnostics.Sink) func(stri
 		var change relayplan.CooldownReason
 		now := r.now()
 		if candidate, tracked := lookup(url); tracked {
-			identity := candidate.Identity
 			mu.Lock()
 			if attempt.State == relayset.AttemptStarted {
 				generations[url] = r.generation()
@@ -148,11 +147,7 @@ func (r *Runtime) Observer(selection Selection, sink diagnostics.Sink) func(stri
 			switch attempt.State {
 			case relayset.AttemptSucceeded, relayset.AttemptParked, relayset.AttemptFailed:
 				currentGen := r.generation()
-				r.recordCommunityDialForbidden(candidate, origin, started, currentGen, attempt)
-				if candidate.Source != relayplan.Community && r.shouldRefreshDirectoryOnRefusal(identity, attempt) {
-					r.directory.TriggerRefresh()
-				}
-				entry, change = r.health.RecordAttempt(identity, started, currentGen, now, attempt)
+				entry, change = r.recordRegistration(candidate, origin, started, currentGen, now, attempt)
 			}
 		}
 		if !sink.Enabled() {
@@ -180,6 +175,25 @@ func (r *Runtime) Observer(selection Selection, sink diagnostics.Sink) func(stri
 		}
 		sink.Emit(diagnostics.New("relay_registration_attempt", fields).Correlate(diagnostics.Fields{"share_instance_id": diagnostics.Identity(attempt.ShareInstance[:])}))
 	}
+}
+
+func (r *Runtime) recordRegistration(candidate relayplan.Candidate, origin string, started, generation uint64, now time.Time, attempt relayset.Attempt) (healthEntry, relayplan.CooldownReason) {
+	entry, change := r.health.RecordAttempt(candidate.Identity, started, generation, now, attempt)
+	if candidate.Source != relayplan.Community {
+		if r.shouldRefreshDirectoryOnRefusal(candidate.Identity, attempt) {
+			r.directory.TriggerRefresh()
+		}
+		return entry, change
+	}
+	r.recordCommunityDialForbidden(candidate, origin, started, generation, attempt)
+	if change != relayplan.CooldownNone {
+		until := entry.ServerRetryAt
+		if entry.CooldownUntil.After(until) {
+			until = entry.CooldownUntil
+		}
+		r.community.DeferRegistration(generation, candidate.Identity, until)
+	}
+	return entry, change
 }
 
 func (r *Runtime) recordCommunityDialForbidden(candidate relayplan.Candidate, origin string, started, generation uint64, attempt relayset.Attempt) {

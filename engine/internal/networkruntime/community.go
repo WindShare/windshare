@@ -391,14 +391,14 @@ func (r *Runtime) bootstrap(ctx context.Context, scope community.Scope, settings
 	if plan, err := build(); err != nil || bootstrapReady(plan, allow) {
 		return plan, err
 	}
-	var communityDone <-chan struct{}
+	var communityDone <-chan community.RefreshResult
+	var discovery community.RefreshResult
 	var directoryDone <-chan error
 	if allow {
-		done := make(chan struct{})
+		done := make(chan community.RefreshResult, 1)
 		communityDone = done
 		go func() {
-			defer close(done)
-			r.community.Refresh(ctx, scope, r.seeds(settings))
+			done <- r.community.Refresh(ctx, scope, r.seeds(settings))
 		}()
 	}
 	if r.directory != nil {
@@ -406,7 +406,7 @@ func (r *Runtime) bootstrap(ctx context.Context, scope community.Scope, settings
 		directoryDone = done
 		go func() { done <- r.directory.Refresh(ctx) }()
 	}
-	var last error
+	last := r.directoryError
 	for communityDone != nil || directoryDone != nil {
 		select {
 		case <-ctx.Done():
@@ -415,13 +415,18 @@ func (r *Runtime) bootstrap(ctx context.Context, scope community.Scope, settings
 			changed = r.directory.Changed()
 		case <-verified:
 			verified = r.community.RelayVerified()
-		case <-communityDone:
+		case discovery = <-communityDone:
 			communityDone, verified = nil, nil
 		case last = <-directoryDone:
 			directoryDone = nil
 		}
 		if plan, err := build(); err != nil || bootstrapReady(plan, communityDone != nil) {
 			return plan, err
+		}
+	}
+	if failure := discovery.ProxyFailure; failure != nil && scope.Generation == r.generation() && ctx.Err() == nil {
+		if blocked := proxyBlock(failure, last); blocked != nil {
+			return relayplan.Plan{}, blocked
 		}
 	}
 	if last != nil {

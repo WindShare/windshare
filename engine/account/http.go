@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/core/serviceauthority"
 )
 
@@ -177,7 +178,7 @@ const (
 // Proxy and DNS operations can themselves time out or be refused. Report the
 // most specific failing step without exposing hosts, URLs or proxy credentials.
 func describeConnectionIssue(err error) ConnectionIssue {
-	if op, ok := errors.AsType[*net.OpError](err); ok && op.Op == "proxyconnect" {
+	if proxyroute.ConnectFailure(err) != nil {
 		return ConnectionProxy
 	}
 	if _, ok := errors.AsType[*net.DNSError](err); ok {

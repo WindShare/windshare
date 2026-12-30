@@ -15,6 +15,7 @@ import (
 	"github.com/windshare/windshare/connectivity/hoststun"
 	"github.com/windshare/windshare/connectivity/iceconfig"
 	"github.com/windshare/windshare/connectivity/icepolicy"
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/connectivity/socketauthority"
 	"github.com/windshare/windshare/transport/relayv2"
 )
@@ -192,7 +193,7 @@ func probeRelay(ctx context.Context, target relayTarget) Check {
 	defer cancel()
 	var mu sync.Mutex
 	var stage string
-	err := relayv2.ProbeWebSocket(ctx, target.address, func(event relayv2.DialStage) {
+	err := relayv2.ProbeWebSocket(ctx, target.address, proxyroute.DefaultTransport(), func(event relayv2.DialStage) {
 		if event.Failure != nil {
 			mu.Lock()
 			stage = event.Stage

@@ -9,10 +9,10 @@ import (
 	"net/url"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/windshare/windshare/connectivity/icepolicy"
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/internal/statefile"
 )
@@ -34,8 +34,9 @@ func (s Seeds) clone() Seeds {
 }
 
 type refreshCycle struct {
-	done  chan struct{}
-	scope Scope
+	result RefreshResult
+	done   chan struct{}
+	scope  Scope
 }
 
 // advanceScope records a newer non-empty scope without letting a delayed
@@ -52,54 +53,43 @@ func (c *refreshCycle) advanceScope(next Scope) {
 // Refresh coalesces startup bootstrapping and periodic pool maintenance.
 // Shared I/O runs on the pool lifetime context so caller cancellation only
 // unblocks that caller's wait without poisoning coalesced refreshers or probes.
-func (p *Pool) Refresh(ctx context.Context, scope Scope, seeds Seeds) {
-	if p == nil {
-		return
-	}
+func (p *Pool) Refresh(ctx context.Context, scope Scope, seeds Seeds) RefreshResult {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if ctx.Err() != nil {
-		return
+	if p == nil || ctx.Err() != nil {
+		return RefreshResult{}
 	}
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
-		return
+		return RefreshResult{}
 	}
 	running := p.cycle
 	if running != nil {
 		running.advanceScope(scope)
-		p.mu.Unlock()
-		select {
-		case <-ctx.Done():
-		case <-p.ctx.Done():
-		case <-running.done:
-		}
-		return
-	}
-	running = &refreshCycle{done: make(chan struct{}), scope: scope}
-	p.cycle = running
-	cursor := p.cursor
-	p.cursor += fanout
-	p.workers.Add(1)
-	p.mu.Unlock()
-	clonedSeeds := seeds.clone()
-	go func() {
-		defer p.workers.Done()
-		defer func() {
+	} else {
+		running = &refreshCycle{done: make(chan struct{}), scope: scope}
+		p.cycle = running
+		cursor := p.cursor
+		p.cursor += fanout
+		clonedSeeds := seeds.clone()
+		p.workers.Go(func() {
+			p.runRefresh(running, cursor, clonedSeeds)
 			p.mu.Lock()
 			p.cycle = nil
 			close(running.done)
 			p.mu.Unlock()
-		}()
-		p.runRefresh(running, cursor, clonedSeeds)
-	}()
+		})
+	}
+	p.mu.Unlock()
 	select {
 	case <-ctx.Done():
 	case <-p.ctx.Done():
 	case <-running.done:
+		return running.result
 	}
+	return RefreshResult{}
 }
 
 func (p *Pool) runRefresh(cycle *refreshCycle, cursor int, seeds Seeds) {
@@ -122,7 +112,9 @@ func (p *Pool) runRefresh(cycle *refreshCycle, cursor int, seeds Seeds) {
 	if len(records) > 0 {
 		startWarm()
 	}
-	pulled := p.pull(cursor, cached, seeds, startWarm)
+	pass := discoveryPass{Pool: p, startWarm: startWarm}
+	pulled := pass.pull(cursor, cached, seeds)
+	cycle.result.ProxyFailure = proxyroute.SharedFailure(pass.attempts)
 	records = p.records()
 	if p.path != "" && len(records) > 0 && p.ctx.Err() == nil {
 		raw := make([]json.RawMessage, 0, len(records))
@@ -170,110 +162,6 @@ func (p *Pool) runRefresh(cycle *refreshCycle, cursor int, seeds Seeds) {
 	}
 }
 
-func (p *Pool) pull(cursor int, cached []string, seeds Seeds, startWarm func()) bool {
-	tried := make(map[string]struct{}, fanout+maxSeedAttempts)
-	if len(cached) > 0 && p.ctx.Err() == nil {
-		if p.pullBatch(p.ctx, p.nextTargets(cached, cursor, fanout, tried), startWarm) {
-			return true
-		}
-	}
-	if p.ctx.Err() != nil {
-		return false
-	}
-	return p.pullSeeds(cursor, seeds, tried, startWarm)
-}
-
-// pullSeeds walks bootstrap tiers in strict preference order and advances past
-// unreachable seeds within per-tier, total-attempt, and wall-clock caps so a
-// dead tier or offline network cannot stall recovery indefinitely.
-func (p *Pool) pullSeeds(cursor int, seeds Seeds, tried map[string]struct{}, startWarm func()) bool {
-	tiers := slices.DeleteFunc([][]string{seeds.Configured, seeds.Active, seeds.Fallback}, func(t []string) bool { return len(t) == 0 })
-	if len(tiers) == 0 {
-		return false
-	}
-	budget := p.seedPullBudget
-	if budget <= 0 {
-		budget = defaultSeedPullBudget
-	}
-	seedCtx, cancel := context.WithTimeout(p.ctx, budget)
-	defer cancel()
-	attempts := 0
-	deadline, _ := seedCtx.Deadline()
-	for i, tier := range tiers {
-		// Reserve time and at least one attempt for every remaining tier.
-		// Fast failures leave their unused time available to later origins.
-		remaining := len(tiers) - i
-		tierCtx, endTier := context.WithTimeout(seedCtx, time.Until(deadline)/time.Duration(remaining))
-		available := min(maxTierAttempts, maxSeedAttempts-attempts-(remaining-1))
-		for available > 0 && tierCtx.Err() == nil {
-			limit := min(fanout, available)
-			batch := p.nextTargets(tier, cursor, limit, tried)
-			if len(batch) == 0 {
-				break
-			}
-			attempts += len(batch)
-			available -= len(batch)
-			if p.pullBatch(tierCtx, batch, startWarm) {
-				endTier()
-				return true
-			}
-		}
-		endTier()
-	}
-	return false
-}
-
-func (p *Pool) targetKey(raw string) string {
-	if origin, err := p.client.RelayOrigin(raw); err == nil {
-		return origin.String()
-	}
-	return raw
-}
-
-func (p *Pool) nextTargets(targets []string, start, limit int, tried map[string]struct{}) []string {
-	if len(targets) == 0 || limit <= 0 {
-		return nil
-	}
-	out := make([]string, 0, min(limit, len(targets)))
-	n := len(targets)
-	offset := ((start % n) + n) % n
-	for i := 0; i < n && len(out) < limit; i++ {
-		target := targets[(offset+i)%n]
-		key := p.targetKey(target)
-		if _, seen := tried[key]; seen {
-			continue
-		}
-		tried[key] = struct{}{}
-		out = append(out, target)
-	}
-	return out
-}
-
-func (p *Pool) pullBatch(ctx context.Context, targets []string, startWarm func()) bool {
-	if len(targets) == 0 || ctx.Err() != nil {
-		return false
-	}
-	var ready atomic.Bool
-	pull := func(target string) {
-		if err := p.sample(ctx, target); err == nil {
-			ready.Store(true)
-			startWarm()
-		} else if p.ctx.Err() == nil {
-			p.tracePullFailure(target, err)
-		}
-	}
-	if len(targets) == 1 {
-		pull(targets[0])
-		return ready.Load()
-	}
-	var workers sync.WaitGroup
-	for _, target := range targets {
-		workers.Go(func() { pull(target) })
-	}
-	workers.Wait()
-	return ready.Load()
-}
-
 func warmEligible(entry peer) bool {
 	return entry.d.OffersCommunityService()
 }
@@ -294,7 +182,7 @@ func (p *Pool) verifiedCount(scope Scope) int {
 	}
 	now := p.now()
 	count := 0
-	for _, entry := range p.records() {
+	for _, entry := range p.admittedRecords(scope.Generation, now) {
 		if warmVerified(entry, scope, now) {
 			count++
 		}
@@ -383,11 +271,18 @@ func (p *Pool) Verify(ctx context.Context, scope Scope, identity string) error {
 	if err := p.check(ctx, scope, identity, 0, probeLaneForeground); err != nil {
 		return err
 	}
+	// Recheck the same admission view used by planning. A cold verification
+	// may have raced the last slot or a server's Retry-After.
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	now := p.now()
 	entry := p.peers[identity]
-	if entry.d.Authority != nil || entry.d.PublicRelay != serviceauthority.RelayAnonymous || !entry.d.Services.Relay || entry.relay.scope != scope || !entry.relay.until.After(p.now()) {
+	if entry.d.Authority != nil || entry.d.PublicRelay != serviceauthority.RelayAnonymous || !entry.d.Services.Relay || entry.relay.scope != scope || !entry.relay.until.After(now) || int64(entry.d.ExpiresAt) <= now.Unix() {
 		return errors.New("anonymous relay unavailable")
+	}
+	if entry.relay.delegatedSite != "" && !delegatedAdmissions(p.peers, scope.Generation, now)[identity] {
+		p.trace("community_admission_deferred", identity, "delegated_quota")
+		return errors.New("community relay admission quota reached")
 	}
 	return nil
 }
@@ -431,7 +326,6 @@ func (p *Pool) check(ctx context.Context, scope Scope, identity string, minValid
 		p.mu.Unlock()
 		return errors.New("anonymous relay unavailable")
 	}
-	p.clearAvailableQuotaLocked(entry, now)
 	if b, failed := entry.failureState(scope, now); failed && b.blocksVerification(now) {
 		p.mu.Unlock()
 		return errors.New("community verification backed off")
