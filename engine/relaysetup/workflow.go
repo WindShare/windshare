@@ -70,10 +70,11 @@ func (run *Service) execute(ctx context.Context, request Request, progress func(
 	if err != nil {
 		return Result{}, err
 	}
-	pending, err := request.target(saved)
+	plan, err := request.plan(saved)
 	if err != nil {
 		return Result{}, err
 	}
+	pending := plan.prior
 	if request.Installation.Action == AbandonInstallation {
 		local, cancel := context.WithTimeout(ctx, cleanupTimeout)
 		defer cancel()
@@ -85,10 +86,10 @@ func (run *Service) execute(ctx context.Context, request Request, progress func(
 		return Result{RelayURL: request.URL, Revocations: cleanup.finish()}, err
 	}
 	if request.AccessKey != "" {
-		return run.install(ctx, saved, run.manualProfile(ctx, saved, request), relayconfig.Config.ReplaceIdentity)
+		return run.install(ctx, plan, run.manualProfile(ctx, saved, request), relayconfig.Config.ReplaceIdentity)
 	}
 	if request.Anonymous {
-		return run.installGuest(ctx, saved, request.URL)
+		return run.installGuest(ctx, plan)
 	}
 	if pending != nil {
 		if err := request.checkSavedConsole(pending.claimAuthority); err != nil {
@@ -98,31 +99,31 @@ func (run *Service) execute(ctx context.Context, request Request, progress func(
 			return run.resume(ctx, pending, request, progress)
 		}
 	}
-	discovery, err := run.discover(ctx, request.URL)
+	discovery, err := run.discover(ctx, plan.mount)
 	if err != nil {
 		return Result{}, err
 	}
 	if discovery.needsEnrollment(request) || request.Installation.Action == RestartInstallation {
-		return run.startEnrollment(ctx, saved, request, discovery, progress)
+		return run.startEnrollment(ctx, saved, request, plan, discovery, progress)
 	}
-	return run.install(ctx, saved, discovery.profile(), relayconfig.Config.RefreshMetadata)
+	return run.install(ctx, plan, discovery.profile(), relayconfig.Config.RefreshMetadata)
 }
 
 func (d discovery) profile() relayprofile.Candidate {
 	return relayprofile.Candidate{PublicURL: d.RelayURL, Node: d.Node, ConsoleURL: d.ConsoleURL, ManagedTurn: d.ManagedTurn, OfferedFrontend: d.OfferedFrontend}
 }
 
-func (run *Service) installGuest(ctx context.Context, observed Snapshot, address string) (Result, error) {
+func (run *Service) installGuest(ctx context.Context, plan setupPlan) (Result, error) {
 	// Public access can change while the browser is open. Refresh the relay's
 	// capabilities without adopting newer local settings as user consent.
-	discovery, err := run.discover(ctx, address)
+	discovery, err := run.discover(ctx, plan.mount)
 	if err != nil {
 		return Result{}, err
 	}
 	if discovery.Access != "open" {
 		return Result{}, errors.New("relay does not permit guest access")
 	}
-	return run.install(ctx, observed, discovery.profile(), relayconfig.Config.ReplaceIdentity)
+	return run.install(ctx, plan, discovery.profile(), relayconfig.Config.ReplaceIdentity)
 }
 
 // A native owner's address-only setup must not silently become a guest
@@ -153,7 +154,7 @@ func (run *Service) manualProfile(ctx context.Context, saved Snapshot, request R
 	return profile
 }
 
-func (run *Service) startEnrollment(ctx context.Context, saved Snapshot, request Request, discovery discovery, progress func(Progress)) (Result, error) {
+func (run *Service) startEnrollment(ctx context.Context, saved Snapshot, request Request, plan setupPlan, discovery discovery, progress func(Progress)) (Result, error) {
 	if discovery.consoleErr != nil {
 		return Result{}, discovery.consoleErr
 	}
@@ -177,7 +178,7 @@ func (run *Service) startEnrollment(ctx context.Context, saved Snapshot, request
 	pending := &browserPairing{
 		OperationID: encode(operation), ClaimSecret: encode(secret),
 		RelayURL: relaymount.Explicit(discovery.RelayURL), ConsoleURL: discovery.ConsoleURL, RelayConstraint: discovery.relayConstraint,
-		RelayRevision: saved.relayRevision(discovery.RelayURL), Node: discovery.Node, PublicRelay: discovery.PublicRelay,
+		RelayRevision: plan.revision, Node: discovery.Node, PublicRelay: discovery.PublicRelay,
 		ManagedTurn: discovery.ManagedTurn, OfferedFrontend: discovery.OfferedFrontend,
 		GuestAvailable:   discovery.Access == "open" && request.Operation == AddProfile,
 		AccountLoginPage: discovery.AccountLoginPage, DeviceName: request.DeviceName,
@@ -192,7 +193,7 @@ func (run *Service) startEnrollment(ctx context.Context, saved Snapshot, request
 	if err := run.authorizeConsole(ctx, saved, pending, request); err != nil {
 		return Result{}, err
 	}
-	current, err := run.prepareEnrollment(ctx, saved, request, pending)
+	current, err := run.prepareEnrollment(ctx, saved, plan.prior, pending)
 	if err != nil {
 		return Result{}, err
 	}
@@ -209,7 +210,10 @@ func (run *Service) startEnrollment(ctx context.Context, saved Snapshot, request
 	result, err := run.enroll(ctx, pending, cleanup, progress)
 	status := cleanup.finish()
 	if errors.Is(err, errGuestSelected) {
-		result, err = run.installGuest(ctx, current, pending.RelayURL)
+		// A restart has already retired the prior claim. Switching to guest
+		// keeps the same settings precondition without retiring it again.
+		plan.prior = nil
+		result, err = run.installGuest(ctx, plan)
 		run.dependencies.Log.Info("relay_guest_switch", "operation_id", pending.OperationID,
 			"enrollment_id", pending.Enrollment.ID, "settings_changed", errors.Is(err, ErrSettingsChanged), "error", err)
 	}
@@ -219,8 +223,8 @@ func (run *Service) startEnrollment(ctx context.Context, saved Snapshot, request
 	return result, err
 }
 
-func (run *Service) prepareEnrollment(ctx context.Context, saved Snapshot, request Request, pending *browserPairing) (Snapshot, error) {
-	if request.Installation.Action != RestartInstallation && saved.revocationStatus(pending.RelayURL) == RevocationClear {
+func (run *Service) prepareEnrollment(ctx context.Context, saved Snapshot, prior *installationRecord, pending *browserPairing) (Snapshot, error) {
+	if prior == nil && saved.revocationStatus(pending.RelayURL) == RevocationClear {
 		return run.dependencies.Store.Load()
 	}
 	// An import during discovery may have adopted a retired key. Discard
@@ -231,13 +235,13 @@ func (run *Service) prepareEnrollment(ctx context.Context, saved Snapshot, reque
 				delete(current.revocations, work.OperationID)
 			}
 		}
-		if request.Installation.Action != RestartInstallation {
+		if prior == nil {
 			return nil
 		}
 		// Keep the installation until the replacement destination is accepted.
 		if current.relayRevision(pending.RelayURL) != pending.RelayRevision {
 			return ErrSettingsChanged
 		}
-		return current.retire(saved.installationFor(request.URL))
+		return current.retire(prior)
 	})
 }

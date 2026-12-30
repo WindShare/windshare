@@ -23,17 +23,16 @@ func installationResult(saved relayconfig.Config, address, credentialID string) 
 	return result
 }
 
-func (run *Service) install(ctx context.Context, observed Snapshot, candidate relayprofile.Candidate, apply func(relayconfig.Config, relayprofile.Candidate) (relayconfig.Config, error)) (Result, error) {
-	pending := observed.installationFor(candidate.PublicURL)
-	expected := observed.relayRevision(candidate.PublicURL)
+func (run *Service) install(ctx context.Context, plan setupPlan, candidate relayprofile.Candidate, apply func(relayconfig.Config, relayprofile.Candidate) (relayconfig.Config, error)) (Result, error) {
+	pending, expected := plan.prior, plan.revision
 	saved, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
-		if revision := current.relayRevision(candidate.PublicURL); revision != expected {
+		if revision := current.relayRevision(plan.mount); revision != expected {
 			if pending != nil && pending.owns(current.installations[pending.OperationID]) {
 				return pending.options(revision).replacementError(ErrSettingsChanged)
 			}
 			return ErrSettingsChanged
 		}
-		if err := current.prepareReplacement(pending, candidate); err != nil {
+		if err := current.prepareReplacement(plan, candidate.AccessKey); err != nil {
 			return err
 		}
 		next, err := apply(current.Config, candidate)
@@ -66,19 +65,19 @@ func (run *Service) install(ctx context.Context, observed Snapshot, candidate re
 
 // Retirement and the new identity must be staged in the same snapshot.
 // A key queued for revocation cannot also become the replacement.
-func (current *Snapshot) prepareReplacement(pending *installationRecord, candidate relayprofile.Candidate) error {
-	if pending != nil {
+func (current *Snapshot) prepareReplacement(plan setupPlan, key string) error {
+	if pending := plan.prior; pending != nil {
 		if err := current.retire(pending); err != nil {
 			return err
 		}
-		if candidate.AccessKey == pending.Credential.AccessKey {
+		if key == pending.Credential.AccessKey {
 			return errKeyAwaitingRevocation
 		}
-	} else if current.HasPendingInstallation(candidate.PublicURL) {
+	} else if current.recordedInstallation(plan.mount) != nil {
 		return ErrSetupSuperseded
 	}
 	for _, work := range current.revocations {
-		if work.matchesKey(candidate.AccessKey) && work.couldBelongTo(candidate.PublicURL) {
+		if work.matchesKey(key) && work.couldBelongTo(plan.mount) {
 			return errKeyAwaitingRevocation
 		}
 	}

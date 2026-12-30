@@ -167,7 +167,7 @@ func TestRecoveryOffersFollowRelayEditsAndImports(t *testing.T) {
 	}
 	for _, action := range []InstallationAction{ResumeInstallation, RestartInstallation, ReplaceInstallation, AbandonInstallation} {
 		req := Request{URL: p.RelayURL, Installation: InstallationDecision{Action: action, Attempt: withdrawn.Attempt}}
-		_, err := req.target(state)
+		_, err := req.plan(state)
 		if (err == nil) != (action == AbandonInstallation) {
 			t.Fatalf("wrong import permissions for %s: %v", action, err)
 		}

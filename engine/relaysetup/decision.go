@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/windshare/windshare/engine/internal/relaymount"
 	"github.com/windshare/windshare/engine/relayconfig"
 )
 
@@ -167,44 +168,59 @@ func (offer InstallationOffer) checkResume(choice InstallationDecision) error {
 	return nil
 }
 
-func (request Request) target(saved Snapshot) (*installationRecord, error) {
-	pending := saved.installationFor(request.URL)
+// Discovery may advertise an equivalent spelling that also names an unrelated
+// historical receipt. Only the original request can select a prior claim.
+type setupPlan struct {
+	mount    string
+	revision PairingRevision
+	prior    *installationRecord
+}
+
+func (request Request) plan(saved Snapshot) (setupPlan, error) {
+	plan := setupPlan{
+		mount:    relaymount.Explicit(request.URL),
+		revision: saved.relayRevision(request.URL),
+		prior:    saved.installationFor(request.URL),
+	}
+	pending := plan.prior
 	choice := request.Installation
 	if choice.Action != "" {
 		id, _, ok := strings.Cut(choice.Attempt, revisionSeparator)
 		if pending == nil || !ok || id != pending.attemptID() {
-			return nil, ErrSetupSuperseded
+			return setupPlan{}, ErrSetupSuperseded
 		}
 	} else if pending == nil {
-		return nil, nil
+		return plan, nil
 	}
 
-	offer := pending.options(saved.relayRevision(request.URL))
+	offer := pending.options(plan.revision)
 	if offer.Options == UnverifiedMount && choice.Action != AbandonInstallation {
-		return nil, offer.interrupted(ErrSettingsChanged)
+		return setupPlan{}, offer.interrupted(ErrSettingsChanged)
 	}
 	if choice.Action == "" && (request.AccessKey != "" || request.Anonymous) {
 		if offer.Options == CanOnlyAbandon {
-			return nil, nil
+			// A full import invalidated this claim. Retire it only if the
+			// independently supplied credential or guest profile commits.
+			return plan, nil
 		}
-		return nil, offer.interrupted(ErrInstallationPending)
+		return setupPlan{}, offer.interrupted(ErrInstallationPending)
 	}
 	switch choice.Action {
 	case ReplaceInstallation:
 		// A manual key is a new decision about the displayed profile, including
 		// its absence after removal. Never rebase the claimed key itself.
 		if offer.Options == CanOnlyAbandon || choice.Attempt != offer.Attempt {
-			return nil, offer.replacementError(ErrSettingsChanged)
+			return setupPlan{}, offer.replacementError(ErrSettingsChanged)
 		}
 	case AbandonInstallation:
 		// The original recovery prompt can release its claim even after removal.
 		if choice.Attempt != pending.attempt() && choice.Attempt != offer.Attempt {
-			return nil, ErrSettingsChanged
+			return setupPlan{}, ErrSettingsChanged
 		}
 	default:
 		if err := offer.checkResume(choice); err != nil {
-			return nil, err
+			return setupPlan{}, err
 		}
 	}
-	return pending, nil
+	return plan, nil
 }
