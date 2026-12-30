@@ -30,7 +30,7 @@ func decodeSOAPResponse(response *http.Response, action, service string) (map[st
 	default:
 		return nil, fmt.Errorf("%w: UPnP %s HTTP %d", r.ErrUnavailable, action, status)
 	}
-	data, err := readXMLBody(response.Body, action)
+	body, err := readXMLBody(response.Body, action)
 	if err != nil {
 		return nil, err
 	}
@@ -38,10 +38,10 @@ func decodeSOAPResponse(response *http.Response, action, service string) (map[st
 	// body as best-effort completion. Creation and renewal actions still
 	// require a SOAP response element so an empty HTTP 200 stays unconfirmed
 	// for ownership readback and bounded renewal backoff.
-	if status == http.StatusOK && len(bytes.TrimSpace(data)) == 0 && allowsEmptySOAPSuccess(action) {
+	if status == http.StatusOK && allowsEmptySOAPSuccess(action) && len(bytes.TrimSpace(body.content)) == 0 {
 		return map[string]string{}, nil
 	}
-	message, err := parseSOAPResponse(data, action)
+	message, err := parseSOAPResponse(body, action)
 	if err != nil {
 		return nil, err
 	}
@@ -115,8 +115,8 @@ type soapMessage struct {
 	action         string
 }
 
-func parseSOAPResponse(data []byte, action string) (soapMessage, error) {
-	decoder := newXMLDecoder(data)
+func parseSOAPResponse(body xmlBody, action string) (soapMessage, error) {
+	decoder := body.decoder()
 	m := soapMessage{fields: make(map[string]string), action: action}
 	var path []xml.Name
 	for {
@@ -137,8 +137,6 @@ func parseSOAPResponse(data []byte, action string) (soapMessage, error) {
 			path = path[:len(path)-1]
 		case xml.CharData:
 			m.text(path, string(v))
-		case xml.Directive:
-			return soapMessage{}, r.ErrInvalidResponse
 		}
 	}
 }

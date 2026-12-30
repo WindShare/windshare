@@ -23,26 +23,58 @@ func matchesNamespace(name xml.Name, want string) bool {
 	return name.Space == "" || name.Space == want
 }
 
-func readXMLBody(reader io.Reader, operation string) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(reader, maxXMLBytes+1))
-	if err != nil {
-		return nil, &requestError{operation, err}
-	}
-	if len(data) > maxXMLBytes {
-		return nil, r.ErrInvalidResponse
-	}
-	// encoding/xml exposes the optional encoding signature as root-level
-	// character data. Only a single signature at byte zero is valid.
-	return bytes.TrimPrefix(data, []byte(utf8BOM)), nil
+type xmlBody struct {
+	content    []byte
+	hasUTF8BOM bool
 }
 
-// Many consumer IGDs declare ISO-8859-1, US-ASCII, or Windows-1252 in their
-// XML prolog. Configure CharsetReader so conforming single-byte declarations
-// decode cleanly while unknown encodings still fail closed.
-func newXMLDecoder(data []byte) *xml.Decoder {
-	decoder := xml.NewDecoder(bytes.NewReader(data))
-	decoder.CharsetReader = xmlCharsetReader
-	return decoder
+func readXMLBody(reader io.Reader, operation string) (xmlBody, error) {
+	data, err := io.ReadAll(io.LimitReader(reader, maxXMLBytes+1))
+	if err != nil {
+		return xmlBody{}, &requestError{operation, err}
+	}
+	if len(data) > maxXMLBytes {
+		return xmlBody{}, r.ErrInvalidResponse
+	}
+	// The signature counts towards the wire limit and commits the document
+	// to UTF-8 even though encoding/xml treats it as character data.
+	content, hasBOM := bytes.CutPrefix(data, []byte(utf8BOM))
+	if hasBOM && bytes.HasPrefix(content, []byte(utf8BOM)) {
+		return xmlBody{}, r.ErrInvalidResponse
+	}
+	return xmlBody{content: content, hasUTF8BOM: hasBOM}, nil
+}
+
+type xmlDecoder struct {
+	source *xml.Decoder
+}
+
+func (body xmlBody) decoder() xmlDecoder {
+	source := xml.NewDecoder(bytes.NewReader(body.content))
+	if !body.hasUTF8BOM {
+		source.CharsetReader = xmlCharsetReader
+	}
+	return xmlDecoder{source: source}
+}
+
+func (d xmlDecoder) Token() (xml.Token, error) {
+	// encoding/xml can stack conversion readers for later XML declarations.
+	// Only the first token may select a charset. UTF-8 declarations bypass
+	// CharsetReader entirely, so check their position explicitly too.
+	first := d.source.InputOffset() == 0
+	token, err := d.source.Token()
+	if first {
+		d.source.CharsetReader = nil
+	}
+	switch v := token.(type) {
+	case xml.ProcInst:
+		if strings.EqualFold(v.Target, "xml") && (!first || v.Target != "xml") {
+			return nil, r.ErrInvalidResponse
+		}
+	case xml.Directive:
+		return nil, r.ErrInvalidResponse
+	}
+	return token, err
 }
 
 func xmlCharsetReader(charset string, input io.Reader) (io.Reader, error) {

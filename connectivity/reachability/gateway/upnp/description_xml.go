@@ -35,8 +35,8 @@ type descriptionParser struct {
 	text    strings.Builder
 }
 
-func decodeDescription(body []byte) (deviceDescription, error) {
-	decoder := newXMLDecoder(body)
+func decodeDescription(body xmlBody) (deviceDescription, error) {
+	decoder := body.decoder()
 	var parser descriptionParser
 	var path [maxXMLDepth + 1]string
 	var depth int
@@ -72,8 +72,6 @@ func decodeDescription(body []byte) (deviceDescription, error) {
 		case xml.EndElement:
 			parser.finish(path[depth])
 			depth--
-		case xml.Directive:
-			return deviceDescription{}, r.ErrInvalidResponse
 		}
 	}
 }

@@ -38,7 +38,7 @@ func readSOAPRequestBody(reader io.Reader) (string, map[string]string, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	decoder := xml.NewDecoder(bytes.NewReader(data))
+	decoder := xml.NewDecoder(bytes.NewReader(data.content))
 	var path []xml.Name
 	var envelope, body bool
 	var action string

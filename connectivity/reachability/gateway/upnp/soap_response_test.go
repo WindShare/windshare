@@ -198,6 +198,7 @@ func TestSOAPResponseAcceptsHarmlessGatewayQuirks(t *testing.T) {
 		}{
 			{"DeletePortMapping empty 200", "DeletePortMapping", WANIPv1, http.StatusOK, http.NoBody, nil},
 			{"DeletePortMapping whitespace 200", "DeletePortMapping", WANIPv2, http.StatusOK, strings.NewReader(" \r\n\t "), nil},
+			{"DeletePortMapping BOM and whitespace 200", "DeletePortMapping", WANIPv2, http.StatusOK, strings.NewReader(utf8BOM + " \n"), nil},
 			{"DeletePinhole empty 200", "DeletePinhole", WANIPv6Firewall, http.StatusOK, http.NoBody, nil},
 			{"DeletePortMapping empty 500", "DeletePortMapping", WANIPv1, http.StatusInternalServerError, http.NoBody, r.ErrInvalidResponse},
 			{"DeletePortMapping read error", "DeletePortMapping", WANIPv1, http.StatusOK, iotest.ErrReader(io.ErrUnexpectedEOF), io.ErrUnexpectedEOF},
