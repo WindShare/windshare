@@ -214,8 +214,13 @@ func (t mountTable) binding(i int) (selectionBinding, error) {
 }
 
 func (t mountTable) bind() (selectionBindings, error) {
+	type reservation struct {
+		candidate    int
+		originalDial string
+	}
 	var bindings selectionBindings
-	var selected, held [MaximumProfiles]bool
+	var selected [MaximumProfiles]bool
+	held := make([]reservation, 0, relayprofile.MaximumEndpoints)
 	for i, choice := range t.selections {
 		b, err := t.binding(i)
 		if err != nil {
@@ -232,16 +237,17 @@ func (t mountTable) bind() (selectionBindings, error) {
 		if !choice.paused() {
 			return bindings, activeRelayError(i)
 		}
-		// A new authorization at the shared current address must not
-		// collapse two reservations for distinct original profiles.
-		fallback := t.readyProfile(choice.previous.dial)
-		if fallback < 0 {
-			fallback = t.readyProfile(choice.current.dial)
+		// A shared candidate can outlive several original profiles. Only
+		// aliases of the same original dial at that candidate are duplicates.
+		candidate := t.readyProfile(choice.previous.dial)
+		if candidate < 0 {
+			candidate = t.readyProfile(choice.current.dial)
 		}
-		if fallback < 0 || held[fallback] {
+		key := reservation{candidate: candidate, originalDial: choice.previous.dial}
+		if candidate < 0 || slices.Contains(held, key) {
 			return bindings, activeRelayError(i)
 		}
-		held[fallback] = true
+		held = append(held, key)
 	}
 	return bindings, nil
 }

@@ -147,6 +147,59 @@ func TestCollidingSelectionsFollowTheirOriginalProfiles(t *testing.T) {
 	}
 }
 
+func TestCollidingSelectionsAllowAnyProfileRemovalOrder(t *testing.T) {
+	d := document{
+		Profiles: []savedRelay{
+			{URL: priorSlash}, {URL: priorSlashTail}, {URL: sharedMount, AccessKey: "independent"}, {URL: normalB},
+		},
+		SelectionOrder: []string{encodedSlash, normalB, encodedSlashTail},
+	}
+	for _, order := range [][3]string{
+		{priorSlash, priorSlashTail, sharedMount}, {priorSlashTail, priorSlash, sharedMount},
+		{priorSlash, sharedMount, priorSlashTail}, {priorSlashTail, sharedMount, priorSlash},
+		{sharedMount, priorSlash, priorSlashTail}, {sharedMount, priorSlashTail, priorSlash},
+	} {
+		c := readMixed(t, d)
+		for _, target := range order[:2] {
+			if err := c.RemoveRelay(target); err != nil {
+				t.Fatalf("remove %s in order %v: %v", target, order, err)
+			}
+		}
+		c = readMixed(t, c.document())
+		wantReserved := 1
+		if order[2] == sharedMount {
+			wantReserved = 2
+		}
+		view := c.Inventory()
+		if view.ReservedSlots != wantReserved || !slices.Equal(view.EnabledURLs(), []string{normalB}) {
+			t.Fatalf("remaining target %s: reserved %d, enabled %v", order[2], view.ReservedSlots, view.EnabledURLs())
+		}
+		if err := c.RemoveRelay(order[2]); err != nil || !slices.Equal(c.SelectionOrder, []string{normalB}) {
+			t.Fatalf("removing the last target in order %v left selections %v: %v", order, c.SelectionOrder, err)
+		}
+	}
+}
+
+func TestPausedSelectionsWithSharedOriginalOrCurrentDialRemainIndependent(t *testing.T) {
+	const alternateMount = "https://private.example/%C3%A9%2fx?route=private-query"
+	for _, d := range []document{
+		{Profiles: []savedRelay{{URL: sharedMount}}, SelectionOrder: []string{encodedSlash, encodedSlashTail}},
+		{Profiles: []savedRelay{{URL: newMount}, {URL: alternateMount}}, SelectionOrder: []string{uncertain, legacyAlias}},
+	} {
+		c := readMixed(t, d)
+		repairs := c.MountRepairs()
+		if len(repairs) != 2 || repairs[0].Reference == repairs[1].Reference {
+			t.Fatalf("selections %v lost their independent references", d.SelectionOrder)
+		}
+		if err := c.SetEnabled(repairs[0].Reference, false); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(c.MountRepairs(), repairs[1:]) || c.ReservedSlots() != 1 || !reflect.DeepEqual(c.document().Profiles, d.Profiles) {
+			t.Fatalf("disabling one selection affected the other selection or saved profiles for %v", d.SelectionOrder)
+		}
+	}
+}
+
 func TestMountCollisionDoesNotRelaxDuplicateChecks(t *testing.T) {
 	for _, second := range []string{encodedSlash, "wss://PRIVATE.example:443/é%2F?other"} {
 		d := collidingMounts(normalA)
