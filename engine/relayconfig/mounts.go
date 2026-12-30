@@ -162,7 +162,7 @@ func (v mountView) resolveGuests(c *Config) error {
 		changed = true
 	}
 	if changed {
-		_, err := v.mountTable.resolve()
+		_, err := v.resolve()
 		return err
 	}
 	return nil
@@ -284,9 +284,12 @@ type EnabledRelay struct {
 }
 
 func (r RelayInventory) EnabledURLs() []string {
-	var urls []string
-	for _, relay := range r.Enabled {
-		urls = append(urls, relay.URL)
+	if len(r.Enabled) == 0 {
+		return nil
+	}
+	urls := make([]string, len(r.Enabled))
+	for i, relay := range r.Enabled {
+		urls[i] = relay.URL
 	}
 	return urls
 }

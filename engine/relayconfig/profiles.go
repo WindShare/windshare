@@ -154,6 +154,20 @@ func (c Config) RefreshMetadata(p relayprofile.Candidate) (Config, error) {
 
 func (c Config) CommunityEnabled() bool { return c.CommunityNodes == nil || *c.CommunityNodes }
 
+func (t mountTable) checkNewProfile(dial string) error {
+	// An explicit choice attached to a paused profile must not become
+	// authority for a newly added credential when settings are reloaded.
+	for i, m := range t.selections {
+		if !m.paused() && m.current.dial == dial {
+			return ambiguousMountError(fmt.Sprintf("active_relays[%d]", i))
+		}
+	}
+	if len(t.profiles) >= MaximumProfiles {
+		return ErrProfileLimitReached
+	}
+	return nil
+}
+
 func (c Config) ReplaceIdentity(p relayprofile.Candidate) (Config, error) {
 	v, err := c.mounts()
 	if err != nil {
@@ -172,15 +186,8 @@ func (c Config) ReplaceIdentity(p relayprofile.Candidate) (Config, error) {
 	p.PublicURL = relaymount.Explicit(p.PublicURL)
 	c.Profiles = slices.Clone(c.Profiles)
 	if index < 0 {
-		// An explicit choice attached to a paused profile must not become
-		// authority for a newly added credential when settings are reloaded.
-		for i, m := range v.selections {
-			if !m.paused() && m.current.dial == target.dial {
-				return Config{}, ambiguousMountError(fmt.Sprintf("active_relays[%d]", i))
-			}
-		}
-		if c.ProfileCount() >= MaximumProfiles {
-			return Config{}, ErrProfileLimitReached
+		if err := v.checkNewProfile(target.dial); err != nil {
+			return Config{}, err
 		}
 		c.Profiles = append(c.Profiles, p)
 		// Newly added profiles start enabled whenever a slot is available,

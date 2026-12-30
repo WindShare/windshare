@@ -74,30 +74,18 @@ func (c Config) shareCandidates(override []string) ([]relayprofile.Candidate, in
 		return nil, 0, nil
 	}
 	var candidates []relayprofile.Candidate
-	reserved := 0
+	var reserved int
+	var err error
 	if len(override) > 0 {
-		selected, err := c.explicitCandidates(override)
-		if err != nil {
-			return nil, 0, err
-		}
-		candidates = selected
+		candidates, err = c.explicitCandidates(override)
 	} else {
-		v, err := c.mounts()
-		if err != nil {
-			if address, ok := errors.AsType[relayAddressError](err); ok {
-				return nil, 0, address
-			}
-			return nil, 0, err
+		candidates, reserved, err = c.savedCandidates()
+	}
+	if err != nil {
+		if address, ok := errors.AsType[relayAddressError](err); ok {
+			return nil, 0, address
 		}
-		reserved = v.reserved
-		for i, b := range v.bindings[:len(v.selections)] {
-			if !b.ready {
-				continue
-			}
-			p := c.Profiles[b.profile]
-			p.PublicURL = c.SelectionOrder[i]
-			candidates = append(candidates, p)
-		}
+		return nil, 0, err
 	}
 	if _, err := relayprofile.PublicURLs(candidates); err != nil {
 		if errors.Is(err, ErrDuplicateRelayIdentity) {
@@ -111,12 +99,26 @@ func (c Config) shareCandidates(override []string) ([]relayprofile.Candidate, in
 	return candidates, reserved, nil
 }
 
+func (c Config) savedCandidates() ([]relayprofile.Candidate, int, error) {
+	v, err := c.mounts()
+	if err != nil {
+		return nil, 0, err
+	}
+	var candidates []relayprofile.Candidate
+	for i, b := range v.bindings[:len(v.selections)] {
+		if !b.ready {
+			continue
+		}
+		p := c.Profiles[b.profile]
+		p.PublicURL = c.SelectionOrder[i]
+		candidates = append(candidates, p)
+	}
+	return candidates, v.reserved, nil
+}
+
 func (c Config) explicitCandidates(override []string) ([]relayprofile.Candidate, error) {
 	t, err := c.profileMounts()
 	if err != nil {
-		if address, ok := errors.AsType[relayAddressError](err); ok {
-			return nil, address
-		}
 		return nil, err
 	}
 	candidates := make([]relayprofile.Candidate, 0, len(override))
