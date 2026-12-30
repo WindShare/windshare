@@ -231,21 +231,18 @@ func canonicalV2RelayEndpoints(raw string) (string, string, error) {
 	return u.String(), identity.String(), nil
 }
 
-// spelledV2RelayPath keeps every escape as spelled and escapes only literal
-// bytes outside url.URL's raw-path set; EscapedPath would decode %2F.
-// The allowed byte set must stay identical to Go's net/url validEncoded (in
-// encodePath mode) so the rebuilt RawPath round-trips verbatim through URL.String.
+// Use the literal bytes that need escaping as an independent reference for
+// the signed path. Existing escapes, including hex case, belong to the mount.
 func spelledV2RelayPath(u *url.URL) string {
 	if u.RawPath == "" {
 		return u.EscapedPath()
 	}
 	var escaped strings.Builder
 	for _, character := range []byte(u.RawPath) {
-		if 'a' <= character && character <= 'z' || 'A' <= character && character <= 'Z' ||
-			'0' <= character && character <= '9' || strings.IndexByte("%/-._~!$&'()*+,;=:@[]", character) >= 0 {
-			escaped.WriteByte(character)
-		} else {
+		if character >= utf8.RuneSelf || strings.IndexByte("\"<>`{}|^", character) >= 0 {
 			fmt.Fprintf(&escaped, "%%%02X", character)
+		} else {
+			escaped.WriteByte(character)
 		}
 	}
 	return escaped.String()

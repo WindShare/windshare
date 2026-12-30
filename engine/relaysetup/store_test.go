@@ -58,6 +58,26 @@ func TestInstallationRecordIsIndependentAndInvalidRecordsAreIgnored(t *testing.T
 	}
 }
 
+func TestRecoveredReceiptsStayBoundToTheOriginalMount(t *testing.T) {
+	const raw = "https://private.example/é%2Fx"
+	const previous = "https://private.example/%C3%A9/x"
+	const wire = "https://private.example/%C3%A9%2Fx"
+	for _, tc := range []struct{ stored, target, other string }{{raw, previous, wire}, {wire, wire, previous}} {
+		pending := pendingCredential(time.Now()).onlyInstallation()
+		pending.RelayURL = tc.stored
+		store := setupFile(t, pending)
+		before, err := store.Load()
+		if err != nil || before.installationFor(tc.target) == nil || before.installationFor(tc.other) != nil {
+			t.Fatal("interrupted enrollment changed targets", err)
+		}
+		queueRevocation(t, store, before.onlyInstallation())
+		after, err := store.Load()
+		if err != nil || after.revocationStatus(tc.target) != RevocationDue || after.revocationStatus(tc.other) != RevocationClear {
+			t.Fatal("restarted revocation changed targets", err)
+		}
+	}
+}
+
 func TestSetupStorePreservesEnvOriginOpAndWrapsTransactionFailures(t *testing.T) {
 	root := t.TempDir()
 	corrupt := filepath.Join(root, "corrupt.json")

@@ -150,6 +150,12 @@ func (c Config) ReplaceIdentity(p relayprofile.Candidate) (Config, error) {
 			c.ActiveRelays = append(slices.Clone(c.ActiveRelays), p.PublicURL)
 		}
 	} else {
+		// Keep the selected spelling in sync with the profile it names, even
+		// when discovery returns an equivalent address in another form.
+		if active := c.enabledIndexByDialURL(endpoint.DialURL); active >= 0 {
+			c.ActiveRelays = slices.Clone(c.ActiveRelays)
+			c.ActiveRelays[active] = p.PublicURL
+		}
 		c.Profiles[index] = p
 	}
 	return c, c.Validate()

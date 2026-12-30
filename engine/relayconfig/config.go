@@ -2,7 +2,6 @@
 package relayconfig
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -118,13 +117,15 @@ func loadedConfig(path string, origin PathOrigin, missingAllowed bool, data []by
 }
 
 func decodeSaved(path string, origin PathOrigin, data []byte) (Config, error) {
-	config, err := Decode(bytes.NewReader(data))
+	config, err := decodeDocument(data, localSettings)
 	if err != nil {
 		return Config{}, wrapConfigError(path, origin, OpLoad, err)
 	}
 	return config, nil
 }
 
+// Decode reads a portable import. Unlike local settings, an imported key has
+// no known previous dial target, so require an unambiguous mount spelling.
 func Decode(reader io.Reader) (Config, error) {
 	data, err := io.ReadAll(io.LimitReader(reader, maxConfigBytes+1))
 	if err != nil {
@@ -133,6 +134,10 @@ func Decode(reader io.Reader) (Config, error) {
 		// unreadable source rather than asking the user to fix valid content.
 		return Config{}, fmt.Errorf("read configuration: %w", err)
 	}
+	return decodeDocument(data, portableImport)
+}
+
+func decodeDocument(data []byte, source documentSource) (Config, error) {
 	if len(data) > maxConfigBytes {
 		return Config{}, configDiagnosticError{detail: maxConfigSizeDetail, reasonArg: strconv.Itoa(maxConfigKiB)}
 	}
@@ -147,8 +152,23 @@ func Decode(reader io.Reader) (Config, error) {
 	if disk.Profiles != nil {
 		result.Profiles = make([]relayprofile.Candidate, 0, len(disk.Profiles))
 	}
-	for _, profile := range disk.Profiles {
-		result.Profiles = append(result.Profiles, relayprofile.Candidate{Role: profile.Role, Node: profile.Node, ManagedTurn: profile.ManagedTurn, PublicURL: profile.URL, AccessKey: profile.AccessKey, ConsoleURL: profile.ConsoleURL, OfferedFrontend: profile.OfferedFrontend})
+	for i, profile := range disk.Profiles {
+		address := RestoreRelayBase(profile.URL)
+		if address != profile.URL && source == portableImport {
+			return Config{}, ambiguousImportError(fmt.Sprintf("profiles[%d].url", i))
+		}
+		result.Profiles = append(result.Profiles, relayprofile.Candidate{
+			Role: profile.Role, Node: profile.Node, ManagedTurn: profile.ManagedTurn,
+			PublicURL: address, AccessKey: profile.AccessKey,
+			ConsoleURL: profile.ConsoleURL, OfferedFrontend: profile.OfferedFrontend,
+		})
+	}
+	for i, raw := range result.ActiveRelays {
+		address := RestoreRelayBase(raw)
+		if address != raw && source == portableImport {
+			return Config{}, ambiguousImportError(fmt.Sprintf("active_relays[%d]", i))
+		}
+		result.ActiveRelays[i] = address
 	}
 	if err := result.Validate(); err != nil {
 		return Config{}, err
@@ -200,6 +220,7 @@ func (config Config) validateFields() error {
 		return tooManyActiveRelaysError()
 	}
 	saved := map[string]bool{}
+	identities := map[string]int{}
 	for index, profile := range config.Profiles {
 		endpoint, err := validateRelayAddress(profile.PublicURL)
 		if err != nil {
@@ -208,13 +229,14 @@ func (config Config) validateFields() error {
 		if err := validateRelayMetadata(index, profile); err != nil {
 			return err
 		}
-		saved[endpoint.DialURL] = true
-	}
-	if _, err := relayprofile.PublicURLs(config.Profiles); err != nil {
-		if errors.Is(err, ErrDuplicateRelayIdentity) {
-			return duplicateRelayIdentityError()
+		if err := profile.Validate(); err != nil {
+			return ErrConfig
 		}
-		return ErrConfig
+		if previous, duplicate := identities[endpoint.IdentityURL]; duplicate {
+			return duplicateProfileError(previous, index)
+		}
+		identities[endpoint.IdentityURL] = index
+		saved[endpoint.DialURL] = true
 	}
 	seen := map[string]bool{}
 	for index, address := range config.ActiveRelays {
@@ -223,7 +245,7 @@ func (config Config) validateFields() error {
 			return invalidRelayFieldError(fmt.Sprintf("active_relays[%d]", index), err)
 		}
 		if !saved[endpoint.DialURL] || seen[endpoint.DialURL] {
-			return ErrConfig
+			return activeRelayError(index)
 		}
 		seen[endpoint.DialURL] = true
 	}

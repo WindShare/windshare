@@ -73,6 +73,25 @@ func TestNormalizeRelayPreservesPathEscapesAcrossLiteralBytes(t *testing.T) {
 	}
 }
 
+func TestWebSocketRepairUsesOnlyLiteralSeparators(t *testing.T) {
+	const base = "wss://relay.example/é%2fx"
+	const target = "wss://relay.example/%C3%A9%2fx"
+	address := base + WebSocketPath + "?route=private"
+	hint, ok := WebSocketBaseHint(address)
+	if !ok || hint.URL() != target {
+		t.Fatalf("wrong mount or routing query in repair hint: %q", hint.URL())
+	}
+	httpBase, err := RelayHTTPBase(address)
+	if err != nil || httpBase.String() != "https://relay.example/%C3%A9%2fx?route=private" {
+		t.Fatalf("reverse mapping lost the route: %v, %v", httpBase, err)
+	}
+	for _, raw := range []string{"https://relay.example/é/v2%2Fws", "https://relay.example/é%2Fv2/ws"} {
+		if _, ok := WebSocketBaseHint(raw); ok {
+			t.Errorf("encoded separator in %q triggered a false missing-route verdict", raw)
+		}
+	}
+}
+
 func TestNormalizeRelayPathRoundTripProperties(t *testing.T) {
 	alphabet := []string{
 		"a", "B", "-", ".", "~", "!", "'", "(", ")", "*", "+", ",", ";", "=", ":", "@", "[", "]", "$", "&",
@@ -143,6 +162,13 @@ func FuzzNormalizeRelayPathRoundTrip(f *testing.F) {
 
 func assertRelayPathInvariants(t *testing.T, raw string, rel Relay) {
 	t.Helper()
+
+	wire := EscapeRelayBasePath(raw)
+	if wire != raw {
+		if portable, err := NormalizeRelay(wire); err != nil || portable != rel || EscapeRelayBasePath(wire) != wire {
+			t.Fatalf("portable spelling %q changed the route for %q: %v", wire, raw, err)
+		}
+	}
 
 	parsedDial, err := url.Parse(rel.DialURL)
 	if err != nil || parsedDial.String() != rel.DialURL {

@@ -570,6 +570,12 @@ impl Language {
             (Self::SimplifiedChinese, ConfigFailureReason::DuplicateRelayIdentity) => {
                 Some("多个已保存的中转地址指向同一个中转。".into())
             }
+            (Self::English, ConfigFailureReason::ActiveRelaySelection) => Some(
+                "Use the same URL as the saved relay, including its path and query. Select each relay only once.".into(),
+            ),
+            (Self::SimplifiedChinese, ConfigFailureReason::ActiveRelaySelection) => {
+                Some("请使用与已保存中转一致的地址，包括路径和查询参数。每个中转只能启用一次。".into())
+            }
             (Self::English, ConfigFailureReason::TooManyActiveRelays) => {
                 Some("Too many active relays are selected.".into())
             }

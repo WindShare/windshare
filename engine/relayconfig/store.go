@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"strconv"
+
+	"github.com/windshare/windshare/core/networkendpoint"
 )
 
 const (
@@ -18,10 +20,15 @@ func Replace(config Config) error {
 }
 
 func (config Config) document() document {
-	disk := document{BootstrapNodes: config.BootstrapNodes, TURNServices: config.TURNServices, FrontURL: config.FrontURL, Profiles: make([]savedRelay, 0, len(config.Profiles)), ActiveRelays: config.ActiveRelays, CommunityNodes: config.CommunityNodes, ConfiguredOnly: config.ConfiguredOnly}
+	disk := document{BootstrapNodes: config.BootstrapNodes, TURNServices: config.TURNServices, FrontURL: config.FrontURL, Profiles: make([]savedRelay, 0, len(config.Profiles)), CommunityNodes: config.CommunityNodes, ConfiguredOnly: config.ConfiguredOnly}
+	for _, address := range config.ActiveRelays {
+		disk.ActiveRelays = append(disk.ActiveRelays, networkendpoint.EscapeRelayBasePath(address))
+	}
 	for _, candidate := range config.Profiles {
 		disk.Profiles = append(disk.Profiles, savedRelay{
-			Role: candidate.Role, Node: candidate.Node, ManagedTurn: candidate.ManagedTurn, URL: candidate.PublicURL, AccessKey: candidate.AccessKey, ConsoleURL: candidate.ConsoleURL, OfferedFrontend: candidate.OfferedFrontend,
+			Role: candidate.Role, Node: candidate.Node, ManagedTurn: candidate.ManagedTurn,
+			URL: networkendpoint.EscapeRelayBasePath(candidate.PublicURL), AccessKey: candidate.AccessKey,
+			ConsoleURL: candidate.ConsoleURL, OfferedFrontend: candidate.OfferedFrontend,
 		})
 	}
 	return disk

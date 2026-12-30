@@ -151,6 +151,7 @@ func (snapshot *Snapshot) loadRecord(tx *statefile.Transaction, name string) err
 		switch {
 		case disk.Installation != nil && disk.Revocation == nil:
 			pending := disk.Installation
+			pending.RelayURL = relayconfig.RestoreRelayBase(pending.RelayURL)
 			if name == recordName(pending.OperationID) && pending.validate() == nil {
 				if snapshot.installationFor(pending.RelayURL) != nil {
 					return errors.New("multiple interrupted installations for the same relay")
@@ -160,6 +161,7 @@ func (snapshot *Snapshot) loadRecord(tx *statefile.Transaction, name string) err
 			}
 		case disk.Revocation != nil && disk.Installation == nil:
 			work := disk.Revocation
+			work.RelayURL = relayconfig.RestoreRelayBase(work.RelayURL)
 			if name == recordName(work.OperationID) && work.valid() {
 				snapshot.trackRevocation(*work)
 				return nil

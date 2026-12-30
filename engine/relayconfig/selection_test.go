@@ -167,6 +167,7 @@ func TestDecodeAndReplaceIdentityUnifyRelayValidationDiagnostics(t *testing.T) {
 			document:   `{"profiles":[{"url":"https://a.example?x=1"},{"url":"https://a.example?x=2"}]}`,
 			want:       ErrDuplicateRelayIdentity,
 			wantKind:   FailureInvalidContent,
+			wantField:  "profiles[0].url, profiles[1].url",
 			wantReason: ReasonDuplicateRelayIdentity,
 			wantText:   ErrDuplicateRelayIdentity.Error(),
 		},

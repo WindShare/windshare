@@ -6,6 +6,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
 )
@@ -175,7 +176,7 @@ func (run *Service) startEnrollment(ctx context.Context, saved Snapshot, request
 	}
 	pending := &browserPairing{
 		OperationID: encode(operation), ClaimSecret: encode(secret),
-		RelayURL: discovery.RelayURL, ConsoleURL: discovery.ConsoleURL, RelayConstraint: discovery.relayConstraint,
+		RelayURL: networkendpoint.EscapeRelayBasePath(discovery.RelayURL), ConsoleURL: discovery.ConsoleURL, RelayConstraint: discovery.relayConstraint,
 		RelayRevision: saved.relayRevision(discovery.RelayURL), Node: discovery.Node, PublicRelay: discovery.PublicRelay,
 		ManagedTurn: discovery.ManagedTurn, OfferedFrontend: discovery.OfferedFrontend,
 		GuestAvailable:   discovery.Access == "open" && request.Operation == AddProfile,

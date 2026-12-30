@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/nodedirectory"
 	"github.com/windshare/windshare/core/urlhost"
 )
@@ -81,6 +82,7 @@ func relayHints(page *url.URL, capability Link) (url.Values, error) {
 
 func encodeRelayHint(raw, pageOrigin string) string {
 	// A path or query can select a different service on the same origin.
+	raw = networkendpoint.EscapeRelayBasePath(raw)
 	relay, err := url.Parse(raw)
 	if err != nil || relay.Host == "" || relay.Host == originRelayHint || relay.User != nil ||
 		relay.RawQuery != "" || relay.ForceQuery || strings.ContainsRune(raw, '#') ||
