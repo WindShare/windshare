@@ -2,34 +2,18 @@ package relayset
 
 import (
 	"context"
-	"slices"
 
 	"github.com/windshare/windshare/connectivity/relayplan"
 )
 
-// If the wave is full, a server-requested backoff can yield its slot before
-// dialing. Never cancel and restart the same URL: late callbacks from its
-// first lifecycle could otherwise retire the new one.
-func (f *startupFallback) reserveDiscoverySlot() string {
-	if len(f.active) == f.limit {
-		for _, url := range slices.Backward(f.active) {
-			if !f.routes[url].ServerRetryAt.IsZero() {
-				f.dropActive(url)
-				return url
-			}
-		}
-	}
-	return ""
-}
-
-func (s *Sender) startDiscoveryLocked(f *startupFallback, deferred string) {
+func (s *Sender) startDiscoveryLocked(f *startupFallback) {
 	ctx := s.beginDiscoveryLocked()
 	s.workers.Go(func() {
 		c, ok := f.discover(ctx)
 		s.mu.Lock()
 		var notify func()
 		if s.canDiscoverLocked(ctx) {
-			notify = s.applyDiscoveryLocked(f, deferred, c, ok)
+			notify = s.applyDiscoveryLocked(f, c, ok)
 		}
 		s.finishDiscoveryLocked()
 		s.mu.Unlock()
@@ -39,29 +23,16 @@ func (s *Sender) startDiscoveryLocked(f *startupFallback, deferred string) {
 	})
 }
 
-func (s *Sender) applyDiscoveryLocked(f *startupFallback, deferred string, c relayplan.Candidate, ok bool) func() {
+func (s *Sender) applyDiscoveryLocked(f *startupFallback, c relayplan.Candidate, ok bool) func() {
 	f.discover = nil
-	next := deferred
-	if ok && s.acceptReferralLocked(f, c) {
-		next = c.URL
-		if deferred != "" {
-			f.standbyWaves = append(f.standbyWaves, []string{deferred})
-		}
-	} else {
+	if !ok || !s.acceptReferralLocked(f, c) {
 		f.standbys = nil
-	}
-	if next == "" {
 		return nil
 	}
-	var replace string
-	if len(f.active) >= f.limit {
-		replace = s.failedOfficialToRetireLocked(f)
-		if replace == "" {
-			f.addStandbys([]relayplan.Candidate{f.routes[next]})
-			return s.communityDuringAuthorizationLocked(f)
-		}
+	if len(f.active) < f.limit {
+		return s.startAlternativeLocked(f, "", c.URL, FallbackReasonDiscovery)
 	}
-	return s.startAlternativeLocked(f, replace, next, FallbackReasonDiscovery)
+	return s.offerStandbysLocked(f, []relayplan.Candidate{c})
 }
 
 // A yielding community route releases its reserve immediately. Otherwise
@@ -114,11 +85,17 @@ func (s *Sender) applyStandbysLocked(f *startupFallback, peers []relayplan.Candi
 			}
 		}
 	}
+	return s.offerStandbysLocked(f, verified)
+}
+
+// Once all slots are occupied, a foreground referral competes under the
+// same rules as a verified result from the captured refresh.
+func (s *Sender) offerStandbysLocked(f *startupFallback, verified []relayplan.Candidate) func() {
 	f.addStandbys(verified)
 	if notify, advanced := s.advanceWaveLocked("", false); advanced {
 		return notify
 	}
-	return s.communityDuringAuthorizationLocked(f)
+	return s.communityFallbackLocked(f)
 }
 
 func (s *Sender) acceptReferralLocked(f *startupFallback, c relayplan.Candidate) bool {

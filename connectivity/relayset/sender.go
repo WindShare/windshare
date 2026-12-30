@@ -93,17 +93,13 @@ func newSender(parent context.Context, urls []string, fallback *startupFallback,
 		incoming: make(chan *relayv2.Channel, MaximumEndpoints), cleanupDone: make(chan struct{}),
 		routes: make(map[string]routeRegistration), cancelRoute: make(map[string]context.CancelFunc)}
 	set.mu.Lock()
-	var deferred string
-	if fallback != nil && fallback.discover != nil {
-		deferred = fallback.reserveDiscoverySlot()
-	}
+	// Discovery owns no registration slot. A known deadline can expire
+	// before the first referral arrives, even when the link is full.
 	for _, url := range urls {
-		if url != deferred {
-			set.startLocked(url, dial)
-		}
+		set.startLocked(url, dial)
 	}
 	if fallback != nil && fallback.discover != nil {
-		set.startDiscoveryLocked(fallback, deferred)
+		set.startDiscoveryLocked(fallback)
 	}
 	set.mu.Unlock()
 	return set, nil

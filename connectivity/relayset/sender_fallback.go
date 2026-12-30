@@ -128,7 +128,7 @@ func (s *Sender) advanceStartupLocked(url string, registration routeRegistration
 		return nil
 	}
 	if !advanced {
-		notify = s.communityDuringAuthorizationLocked(f)
+		notify = s.communityFallbackLocked(f)
 	}
 	if f.standbys != nil && s.cancelDiscovery == nil && s.needsCommunityReserveLocked(f, url) {
 		s.lookupStandbysLocked(f)
@@ -410,8 +410,12 @@ func (f *startupFallback) takeStandby(match func(relayplan.Candidate) bool) stri
 
 // Discovery and registration changes can arrive in either order. Resolve the
 // same standby choice before publishing any user-action status to the CLI.
-func (s *Sender) communityDuringAuthorizationLocked(f *startupFallback) func() {
+func (s *Sender) communityFallbackLocked(f *startupFallback) func() {
+	if len(f.standbyWaves) == 0 && f.authorizationProbe == "" {
+		return nil
+	}
 	var waiting, needsUser int
+	var officialPending bool
 	var replace string
 	for _, url := range f.active {
 		route := s.routes[url]
@@ -433,12 +437,29 @@ func (s *Sender) communityDuringAuthorizationLocked(f *startupFallback) func() {
 			continue
 		}
 		if !route.canYield() {
-			return nil
+			officialPending = true
 		}
 	}
-	if waiting == 0 {
+	if !officialPending && waiting > 0 {
+		return s.communityDuringAuthorizationLocked(f, replace, waiting, needsUser)
+	}
+	// A verified supplement can use a yielded official slot while the
+	// other handshake continues. A second peer must wait for its wave.
+	if replace != "" || len(f.active) < f.limit {
 		return nil
 	}
+	replace = s.failedOfficialToRetireLocked(f)
+	if replace == "" {
+		return nil
+	}
+	next := s.takeVerifiedCommunityLocked(f)
+	if next == "" {
+		return nil
+	}
+	return s.startAlternativeLocked(f, replace, next, FallbackReasonDiscovery)
+}
+
+func (s *Sender) communityDuringAuthorizationLocked(f *startupFallback, replace string, waiting, needsUser int) func() {
 	if needsUser == f.limit && needsUser > 1 {
 		// All slots are blocked on the same user action. Preserve the
 		// highest-ranked paths so login can still resume this share.
@@ -462,10 +483,14 @@ func (s *Sender) communityDuringAuthorizationLocked(f *startupFallback) func() {
 	return s.startAlternativeLocked(f, replace, next, FallbackReasonOfficialAuthWait)
 }
 
-func (s *Sender) probeBeforeLoginLocked(f *startupFallback, replace string) func() {
-	next := f.takeStandby(func(c relayplan.Candidate) bool {
+func (s *Sender) takeVerifiedCommunityLocked(f *startupFallback) string {
+	return f.takeStandby(func(c relayplan.Candidate) bool {
 		return c.Source == relayplan.Community && c.Verified && s.startupDeadline(c).IsZero()
 	})
+}
+
+func (s *Sender) probeBeforeLoginLocked(f *startupFallback, replace string) func() {
+	next := s.takeVerifiedCommunityLocked(f)
 	if next != "" {
 		f.authorizationProbe = next
 		return s.startAlternativeLocked(f, replace, next, FallbackReasonOfficialAuthWait)

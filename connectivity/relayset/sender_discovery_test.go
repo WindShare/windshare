@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/connectivity/relayplan"
+	"github.com/windshare/windshare/transport/relayv2"
 )
 
 func TestDiscoveryCannotDelayOfficialFallbackOrChangePublishedLink(t *testing.T) {
@@ -355,59 +356,116 @@ func TestFullOfficialWaveYieldsToVerifiedDiscoveryBeforeRequestingLogin(t *testi
 	}
 }
 
+func fullDiscoveryPlan(network ...relayplan.Candidate) relayplan.Plan {
+	plan := relayplan.Plan{Network: network}
+	for i := range MaximumEndpoints - len(network) {
+		plan.Configured = append(plan.Configured, relayplan.Candidate{URL: string(rune('a' + i)), Source: relayplan.Configured})
+	}
+	return plan
+}
+
 func TestDiscoveryUsesLastSlotWithoutDisplacingConfiguredRoutes(t *testing.T) {
-	for _, deferred := range []bool{false, true} {
-		synctest.Test(t, func(t *testing.T) {
-			official := relayplan.Candidate{URL: "official", Source: relayplan.Official}
-			if deferred {
-				official.ServerRetryAt = time.Now().Add(time.Hour)
-			}
-			plan := relayplan.Plan{Network: []relayplan.Candidate{official}}
-			for i := range MaximumEndpoints - 1 {
-				plan.Configured = append(plan.Configured, relayplan.Candidate{URL: string(rune('a' + i)), Source: relayplan.Configured})
-			}
-			route := pendingStartupRegistration()
-			release := make(chan struct{})
-			set, err := NewPlannedSender(t.Context(), plan, func(ctx context.Context, url string) (SenderEndpoint, error) {
-				switch url {
-				case "community":
-					return newEndpoint(), nil
-				case "official":
-					return route, nil
-				default:
-					return pendingStartupRegistration(), nil
+	for _, order := range []string{"login", "discovery first", "deferral first", "community wait"} {
+		t.Run(order, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				initial := relayplan.Candidate{URL: "initial", Source: relayplan.Official}
+				var network []relayplan.Candidate
+				switch order {
+				case "community wait":
+					initial.Source, initial.Verified = relayplan.Community, true
+					initial.ServerRetryAt = time.Now().Add(time.Hour)
+				case "discovery first", "deferral first":
+					network = append(network, relayplan.Candidate{URL: "pending", Source: relayplan.Official})
+					initial.ServerRetryAt = time.Now().Add(time.Hour)
 				}
-			}, &SenderStartup{DiscoverCommunity: func(context.Context) (relayplan.Candidate, bool) {
-				<-release
-				return relayplan.Candidate{URL: "community", Source: relayplan.Community, Verified: true}, true
-			}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer cleanupSet(t, set)
-			if !deferred {
+				plan := fullDiscoveryPlan(append(network, initial)...)
+				route := pendingStartupRegistration()
+				release := make(chan struct{})
+				set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
+					switch url {
+					case "community":
+						return newEndpoint(), nil
+					case initial.URL:
+						return route, nil
+					default:
+						return pendingStartupRegistration(), nil
+					}
+				}, &SenderStartup{DiscoverCommunity: func(context.Context) (relayplan.Candidate, bool) {
+					<-release
+					return relayplan.Candidate{URL: "community", Source: relayplan.Community, Verified: true}, true
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cleanupSet(t, set)
 				<-route.observed
-			}
-			close(release)
-			synctest.Wait()
-			if !deferred {
-				if set.ReadyRelayURL() != "" {
-					t.Fatal("displaced a pending official handshake")
+				if order == "deferral first" || order == "community wait" {
+					route.publish(RegistrationDeferred)
 				}
-				route.publish(RegistrationNeedsUserAuthorization)
+				close(release)
 				synctest.Wait()
-				if !slices.Contains(set.Registrations().Candidates, "official") {
-					t.Fatal("displaced the only official route that could resume after login")
+				switch order {
+				case "login":
+					if set.ReadyRelayURL() != "" {
+						t.Fatal("displaced a pending official handshake")
+					}
+					route.publish(RegistrationNeedsUserAuthorization)
+					synctest.Wait()
+					if !slices.Contains(set.Registrations().Candidates, initial.URL) {
+						t.Fatal("displaced the only official route that could resume after login")
+					}
+					route.publish(RegistrationRetrying)
+				case "discovery first":
+					route.publish(RegistrationDeferred)
 				}
-				route.publish(RegistrationRetrying)
-			}
-			if err := set.WaitReady(t.Context()); err != nil {
-				t.Fatal(err)
-			}
-			got := set.FreezeRegistrations(nil)
-			if len(got.Candidates) != MaximumEndpoints || slices.Contains(got.Candidates, "official") || set.ReadyRelayURL() != "community" {
-				t.Fatalf("deferred=%v: %+v", deferred, got)
-			}
+				synctest.Wait()
+				got := set.FreezeRegistrations(nil)
+				if len(got.Candidates) != MaximumEndpoints || slices.Contains(got.Candidates, initial.URL) || set.ReadyRelayURL() != "community" {
+					t.Fatalf("ready=%q, registrations=%+v", set.ReadyRelayURL(), got)
+				}
+			})
 		})
 	}
+}
+
+func TestDiscoveryCannotDelayLastSlotRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const retryDelay = time.Second
+		start := time.Now()
+		official := relayplan.Candidate{URL: "https://official.example", Source: relayplan.Official, ServerRetryAt: start.Add(retryDelay)}
+		plan := fullDiscoveryPlan(official)
+		admissions := NewNetworkAdmissions(plan, nil, nil)
+		startup := &SenderStartup{Admissions: admissions, DiscoverCommunity: func(ctx context.Context) (relayplan.Candidate, bool) {
+			<-ctx.Done()
+			return relayplan.Candidate{URL: "late", Source: relayplan.Community, Verified: true}, true
+		}}
+		set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
+			if url != official.URL {
+				return pendingStartupRegistration(), nil
+			}
+			cfg := newSenderRelayTestConfig(t, nil, &senderRelayTestDialer{
+				dial: func(context.Context, relayv2.SenderConfig) (SenderConnection, error) {
+					if time.Since(start) != retryDelay {
+						t.Errorf("unexpected official retry at %v", time.Since(start))
+					}
+					return blockingTestConnection(), nil
+				},
+			}, nil)
+			cfg.Candidate.PublicURL, cfg.Attempts = url, admissions.Control(url)
+			return NewSenderLifecycle(cfg)
+		}, startup)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			set.StopRecovery()
+			set.workers.Wait()
+		}()
+		time.Sleep(retryDelay)
+		synctest.Wait()
+		got := set.FreezeRegistrations(nil)
+		if set.ReadyRelayURL() != official.URL || !slices.Equal(got.Admitted, []string{official.URL}) || slices.Contains(got.Candidates, "late") {
+			t.Fatalf("ready=%q, registrations=%+v", set.ReadyRelayURL(), got)
+		}
+	})
 }
