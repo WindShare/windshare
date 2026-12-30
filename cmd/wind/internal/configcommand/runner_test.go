@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -62,33 +63,50 @@ func TestImportFromFileAndStdin(t *testing.T) {
 
 func TestImportReportsOnlySkippedSelections(t *testing.T) {
 	const profiles = `[{"url":"https://private.example/é%2Fx?route=secret-canary"},
-		{"url":"https://other.example/%C3%A9%2Fy"},
+		{"url":"https://other.example/%C3%A9%2Fy","access_key":"secret-canary"},
 		{"url":"https://healthy.example/文件"}]`
 	const ambiguousProfile = `"https://private.example/%C3%A9%2Fx?route=secret-canary"`
 	const ambiguousSelection = `"https://other.example/é%2Fy"`
-	const healthy = `"https://healthy.example/文件"`
+	const healthyURL = "https://healthy.example/文件"
+	const healthy = `"` + healthyURL + `"`
 	for _, tc := range []struct {
 		name, active string
 		selected     bool
+		wantActive   []string
 		wantSkipped  []int
 		wantBlocked  bool
 	}{
-		{"partial", ambiguousProfile + "," + healthy + "," + ambiguousSelection, true, []int{0, 2}, false},
-		{"selected empty", ambiguousSelection, true, []int{0}, true},
-		{"automatic empty", ambiguousProfile, false, []int{0}, false},
-		{"intentionally disabled", healthy, true, nil, false},
-		{"intentionally empty", "", true, nil, false},
+		{"partial", ambiguousProfile + "," + healthy + "," + ambiguousSelection, true, []string{healthyURL}, []int{0, 2}, false},
+		{"selected empty", ambiguousSelection, true, nil, []int{0}, true},
+		{"automatic empty", ambiguousProfile, false, nil, []int{0}, false},
+		{"intentionally disabled", healthy, true, []string{healthyURL}, nil, false},
+		{"intentionally empty", "", true, nil, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			input := fmt.Sprintf(`{"profiles":%s,"active_relays":[%s],"configured_relays_only":%t}`, profiles, tc.active, tc.selected)
 			var output bytes.Buffer
+			var saved relayconfig.Config
 			runner := Runner{
 				Input: strings.NewReader(input), Output: bufferLines{&output},
 				TraceHandler: slog.NewJSONHandler(&output, nil),
-				Save:         func(relayconfig.Config) error { return nil },
+				Save: func(config relayconfig.Config) error {
+					saved = config
+					return nil
+				},
 			}
 			if code := runner.Run(t.Context(), []string{"import", "-", "-v"}); code != command.ExitOK {
 				t.Fatal("import failed", code)
+			}
+			if saved.ConfiguredOnly != tc.selected || !slices.Equal(saved.ActiveRelays, tc.wantActive) {
+				t.Fatal("import changed the relay mode or saved the wrong selection")
+			}
+			// An ambiguous selection cannot invalidate an explicitly authorized profile.
+			// Like a deliberately disabled relay, it remains usable for one share.
+			const explicit = "https://other.example/%C3%A9%2Fy"
+			intent, err := relayconfig.ShareIntent(saved, []string{explicit})
+			want := []relayprofile.Candidate{{PublicURL: explicit, AccessKey: "secret-canary"}}
+			if err != nil || intent.Mode() != relayprofile.Explicit || !slices.Equal(intent.Candidates(), want) {
+				t.Fatal("disabled explicit profile lost its one-share authorization", err)
 			}
 			got := output.String()
 			assertPrivateOutput(t, got)

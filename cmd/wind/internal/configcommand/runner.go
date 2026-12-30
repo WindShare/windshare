@@ -143,12 +143,12 @@ func (runner Runner) reportSkippedSelections(decoded relayconfig.DecodeResult) {
 		fields[i] = fmt.Sprintf("active_relays[%d]", index)
 	}
 	if len(fields) == 1 {
-		runner.writeLine("Warning: 1 relay was not enabled because its path is ambiguous (%s).", fields[0])
+		runner.writeLine("Warning: Skipped 1 relay selection from the input (%s) due to an ambiguous path.", fields[0])
 	} else {
-		runner.writeLine("Warning: %d relays were not enabled because their paths are ambiguous (%s).", len(fields), strings.Join(fields, ", "))
+		runner.writeLine("Warning: Skipped %d relay selections from the input (%s) due to ambiguous paths.", len(fields), strings.Join(fields, ", "))
 	}
 	if decoded.Config.ConfiguredOnly && len(decoded.Config.ActiveRelays) == 0 {
-		runner.writeLine("No relay is enabled, so shares cannot start in selected mode.")
+		runner.writeLine("No relay is enabled, so shares cannot start with the saved defaults.")
 	}
 	runner.writeLine("Run %s relay list to review your settings.", command.Name)
 }

@@ -75,7 +75,8 @@ func TestConfigImportFeedsOrdinaryShareWithoutStartingAnEngine(t *testing.T) {
 
 func TestConfigImportAuthorizesExplicitPathWithSameKey(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv(relayconfig.ConfigFileEnvironment, filepath.Join(dir, "config.json"))
+	savedPath := filepath.Join(dir, "config.json")
+	t.Setenv(relayconfig.ConfigFileEnvironment, savedPath)
 	const document = `{"profiles":[{"url":%[1]q,"access_key":"same-key"}],"active_relays":[%[1]q],"configured_relays_only":true}`
 	const ambiguous = "https://relay.example/é%2Fx?route=private-route"
 	const explicit = "https://relay.example/%C3%A9%2Fx?route=private-route"
@@ -89,19 +90,39 @@ func TestConfigImportAuthorizesExplicitPathWithSameKey(t *testing.T) {
 		saveShareConfig: relayconfig.Replace, loadShareConfig: relayconfig.Load,
 	}
 	t.Cleanup(app.closeTerminalOutput)
-	if code := app.Run(t.Context(), []string{"config", "import", source}); code != ExitOK || !strings.Contains(stderr.String(), "active_relays[0]") {
+	runImport := func(input string) string {
+		t.Helper()
+		stderr.Reset()
+		if code := app.Run(t.Context(), []string{"config", "import", input}); code != ExitOK {
+			t.Fatal("import failed", code)
+		}
+		output := stderr.String()
+		if strings.Contains(output, "private-route") || strings.Contains(output, "same-key") || stdout.Len() != 0 {
+			t.Fatal("import exposed private data or wrote to the capability stream")
+		}
+		return output
+	}
+	if !strings.Contains(runImport(source), "active_relays[0]") {
 		t.Fatal("ambiguous file import did not report the skipped selection")
 	}
-	if strings.Contains(stderr.String(), "private-route") || strings.Contains(stderr.String(), "same-key") || stdout.Len() != 0 {
-		t.Fatal("import exposed private data or wrote to the capability stream")
+	if strings.Contains(runImport(savedPath), "relay list") {
+		t.Fatal("reimporting the saved profile reported an already removed selection")
 	}
-	stderr.Reset()
-	if code := app.Run(t.Context(), []string{"config", "import", "-"}); code != ExitOK || strings.Contains(stderr.String(), "relay list") {
-		t.Fatal("corrected import rejected or warned about the previous selection")
+	saved, err := relayconfig.Load()
+	if err != nil || !saved.ConfiguredOnly || len(saved.ActiveRelays) != 0 || len(saved.Profiles) != 1 ||
+		saved.Profiles[0].PublicURL != ambiguous || saved.Profiles[0].AccessKey != "same-key" {
+		t.Fatal("ambiguous import must keep the original profile disabled", err)
+	}
+	// An override alone cannot grant the same authority as a complete import.
+	if _, outcome := app.parseShareRequest([]string{"root", "--relay", explicit}); outcome != requestParseUsageFailure {
+		t.Fatal("corrected override reused an ambiguous saved credential")
+	}
+	if strings.Contains(runImport("-"), "relay list") {
+		t.Fatal("corrected import warned about the previous selection")
 	}
 	request, outcome := app.parseShareRequest([]string{"root"})
 	want := []relayprofile.Candidate{{PublicURL: explicit, AccessKey: "same-key"}}
-	if outcome != requestParseReady || !reflect.DeepEqual(request.relayIntent.Candidates(), want) {
+	if outcome != requestParseReady || request.relayIntent.Mode() != relayprofile.ConfiguredOnly || !reflect.DeepEqual(request.relayIntent.Candidates(), want) {
 		t.Fatal("explicit re-import did not authorize the intended relay with the supplied key")
 	}
 }
