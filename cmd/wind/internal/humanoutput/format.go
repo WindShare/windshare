@@ -95,8 +95,8 @@ func statusLine(symbol, text string, style terminalcanvas.Style) terminalcanvas.
 
 const (
 	EmailRegistrationUnavailable = "Email registration is temporarily unavailable."
-	ProxyAuthRequired            = "The proxy requires authentication. Check your proxy credentials."
-	InvalidProxySettings         = "Invalid proxy settings. Check HTTPS_PROXY and ALL_PROXY, then restart WindShare."
+	ProxyAuthRequired            = "The proxy requires authentication. Check your credentials and authentication method."
+	InvalidProxySettings         = "Invalid proxy settings. Check HTTP_PROXY, HTTPS_PROXY, or ALL_PROXY, then rerun the command."
 )
 
 const ConfigureRelaysGuidance = "add a relay with " + command.Name + " relay add <url>, or pass --relay for this share"

@@ -3,15 +3,19 @@ package desktop
 import (
 	"context"
 	"errors"
+	"net/http"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/account"
 	"github.com/windshare/windshare/engine/relayconfig"
+	"github.com/windshare/windshare/engine/relayprofile"
 	"github.com/windshare/windshare/engine/relaysetup"
 )
 
@@ -66,31 +70,66 @@ func TestRepeatAuthorizationRetainsSelectionWithoutResurrectingFailedTask(t *tes
 }
 
 func TestExplicitRelayOutageRetainsFilesAndRetriesTheOriginalSelection(t *testing.T) {
+	one := []string{"https://chosen.example"}
+	both := []string{one[0], "https://backup.example"}
+	offline := errors.New("relay offline")
+	auth := proxyroute.Rejection(http.StatusProxyAuthRequired)
+	config := &proxyroute.Failure{Problem: proxyroute.Configuration}
+	for _, tc := range []struct {
+		name   string
+		relays []string
+		cause  error
+		reason CreationBlockingReason
+	}{
+		{"relay offline", one, offline, "selected_relays_unavailable"},
+		{"proxy authentication", one, auth, "proxy_auth"},
+		{"proxy configuration", one, config, "proxy_config"},
+		{"proxy offline", one, &proxyroute.Failure{Problem: proxyroute.Connection}, "proxy_unavailable"},
+		{"shared authentication failure", both, errors.Join(auth, auth), "proxy_auth"},
+		{"different proxy problems", both, errors.Join(auth, config), "selected_relays_unavailable"},
+		{"independent outage", both, errors.Join(auth, offline), "selected_relays_unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkExplicitRelayRetry(t, tc.relays, tc.cause, tc.reason)
+		})
+	}
+}
+
+func checkExplicitRelayRetry(t *testing.T, relays []string, cause error, reason CreationBlockingReason) {
+	t.Helper()
 	a, task, _ := fixture(t)
 	task.finish()
 	task.state.Startup = engine.ShareStartupFailed
 	task.state.Result.Outcome = engine.OutcomeFailed
 	task.state.Result.FailureClass = engine.FailureNetwork
-	task.state.Result.Err = errors.New("relay offline")
+	task.state.Result.Err = cause
 	create := createRequest()
-	create.Relays = []string{"https://chosen.example"}
+	create.Relays = relays
+	path, err := filepath.Abs(create.Paths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
 	a.execute(create)
 	waiting := awaitShare(t, a, create.OperationID, func(s Share) bool { return s.State == AwaitingNetwork })
-	if waiting.Blocking == nil || waiting.Blocking.Reason != "selected_relays_unavailable" || waiting.TaskID != "" {
-		t.Fatal(waiting)
+	a.work.Wait()
+	if waiting.Blocking == nil || waiting.Blocking.Reason != reason || waiting.Blocking.Recovery != RetryCreation || waiting.TaskID != "" {
+		t.Fatalf("expected %s with retry, got block=%+v task=%q", reason, waiting.Blocking, waiting.TaskID)
 	}
+	var retry relayprofile.Intent
 	a.deps.start = func(_ context.Context, req engine.ShareRequest) (shareTask, error) {
-		if candidates := req.RelayIntent.Candidates(); len(candidates) != 1 || candidates[0].PublicURL != create.Relays[0] {
-			t.Error("retry changed the selected relay")
-		}
+		retry = req.RelayIntent
 		return nil, errors.New("retry observed")
 	}
 	a.execute(Request{Command: "resume", OperationID: create.OperationID})
 	a.work.Wait()
+	retried, err := relayprofile.PublicURLs(retry.Candidates())
+	if err != nil || retry.Mode() != relayprofile.Explicit || !slices.Equal(retried, relays) {
+		t.Fatalf("retry mode=%v relays=%v, want explicit %v, err=%v", retry.Mode(), retried, relays, err)
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if len(a.operations[create.OperationID].paths) != 1 {
-		t.Fatal("retry lost the chosen files")
+	if got := a.operations[create.OperationID].paths; !slices.Equal(got, []string{path}) {
+		t.Fatalf("retained files=%v, want %q", got, path)
 	}
 }
 

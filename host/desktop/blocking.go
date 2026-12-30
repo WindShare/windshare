@@ -19,9 +19,10 @@ const (
 type CreationBlockingReason string
 
 const (
-	blockingSettingsUnavailable   CreationBlockingReason = "settings_unavailable"
-	blockingConfigurationRequired CreationBlockingReason = "configuration_required"
-	blockingFrontendRequired      CreationBlockingReason = "frontend_required"
+	blockingSettingsUnavailable       CreationBlockingReason = "settings_unavailable"
+	blockingConfigurationRequired     CreationBlockingReason = "configuration_required"
+	blockingFrontendRequired          CreationBlockingReason = "frontend_required"
+	blockingSelectedRelaysUnavailable CreationBlockingReason = "selected_relays_unavailable"
 )
 
 type CreationBlock struct {
@@ -62,6 +63,21 @@ func networkBlocked(err error) operationPhase {
 	return awaitingNetwork{block: block, failure: blockFailure}
 }
 
+func selectedRelaysBlocked(err error) awaitingNetwork {
+	failure := engineFailure(string(blockingSelectedRelaysUnavailable), err)
+	reason := blockingSelectedRelaysUnavailable
+	// The engine checks agreement across routes. Looking for a proxy error
+	// inside the cause here would mislabel mixed failures.
+	switch code := engine.FailureCode(failure.EngineCode); code {
+	case engine.FailureProxyAuth, engine.FailureProxyConfig, engine.FailureProxyUnavailable:
+		reason = CreationBlockingReason(code)
+	}
+	return awaitingNetwork{
+		block:   CreationBlock{Reason: reason, Recovery: RetryCreation},
+		failure: failure,
+	}
+}
+
 // A fresh attempt must own a new engine task. Keeping the file and relay
 // selections on the operation lets recovery change the relay without reselecting files.
 func (a *Application) retainFailedSelectionLocked(op *operation, current running, state engine.ShareSnapshot) bool {
@@ -77,11 +93,14 @@ func (a *Application) retainFailedSelectionLocked(op *operation, current running
 		op.cancel(nil)
 		op.cancel = nil
 	}
-	op.phase = awaitingNetwork{
-		block:   CreationBlock{Reason: "selected_relays_unavailable", Recovery: RetryCreation},
-		failure: engineFailure("selected_relays_unavailable", state.Result.Err),
-	}
-	a.deps.log("host.share_waiting_for_selected_relays", map[string]string{"operation_id": op.id, "task_id": string(current.task.ID())})
+	wait := selectedRelaysBlocked(state.Result.Err)
+	op.phase = wait
+	a.deps.log("host.share_waiting_for_selected_relays", map[string]string{
+		"operation_id":    op.id,
+		"task_id":         string(current.task.ID()),
+		"blocking_reason": string(wait.block.Reason),
+		"engine_code":     wait.failure.EngineCode,
+	})
 	return true
 }
 
