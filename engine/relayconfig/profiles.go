@@ -44,6 +44,19 @@ func (p Preferences) HasEnabledRelay() bool {
 	return slices.ContainsFunc(p.Relays, func(relay RelayView) bool { return relay.Enabled })
 }
 
+// ValidateRelaySwitch requires the exact saved choice shown to the user.
+// A one-share override neither uses a default slot nor requires one to be free.
+func (p Preferences) ValidateRelaySwitch(address string) error {
+	index := slices.IndexFunc(p.Relays, func(relay RelayView) bool { return relay.URL == address })
+	if index < 0 {
+		return preferenceError{message: "choose a saved relay"}
+	}
+	if p.Relays[index].NeedsReauthorization() {
+		return ErrRelayReauthorization
+	}
+	return nil
+}
+
 const (
 	Automatic = "automatic"
 	Selected  = "selected"

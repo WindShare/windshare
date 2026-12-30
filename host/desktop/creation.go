@@ -286,11 +286,13 @@ func (a *Application) switchRelay(id, relayURL string, loaded *relayconfig.Prefe
 	if loaded != nil {
 		a.preferences = *loaded
 	}
-	if !slices.ContainsFunc(a.preferences.Relays, func(relay relayconfig.RelayView) bool { return relay.URL == relayURL }) {
+	// Admission will check the saved grant again, but by then a switch has
+	// already cancelled the previous task and pinned the URL for retries.
+	if err := a.preferences.ValidateRelaySwitch(relayURL); err != nil {
 		if loaded != nil {
 			a.snapshotLocked()
 		}
-		return errors.New("choose a saved relay")
+		return err
 	}
 	var previousTaskID string
 	var previousDone <-chan struct{}

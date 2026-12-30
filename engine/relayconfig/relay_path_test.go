@@ -70,6 +70,9 @@ func TestSavedPathCannotTransferAuthority(t *testing.T) {
 	if _, err = ShareIntent(saved, nil); !errors.Is(err, relayprofile.ErrCandidatesRequired) || !errors.Is(err, ErrRelayReauthorization) {
 		t.Fatal("selected mode silently fell back", err)
 	}
+	if err := saved.Preferences("").ValidateRelaySwitch(raw); !errors.Is(err, ErrRelayReauthorization) {
+		t.Fatal("switch accepted an ambiguous grant or lost the recovery reason", err)
+	}
 	for _, address := range []string{raw, explicit} {
 		if _, err = ShareIntent(saved, []string{address}); !errors.Is(err, ErrRelayReauthorization) || strings.Contains(err.Error(), "secret") {
 			t.Fatal("explicit override reused old grant", err)
@@ -96,6 +99,9 @@ func TestSavedPathCannotTransferAuthority(t *testing.T) {
 	fresh, err := saved.ReplaceIdentity(saved.CredentialProfile(raw, "new"))
 	if err != nil || fresh.Profiles[0].PublicURL != explicit || fresh.Profiles[0].ConsoleURL != "" || len(fresh.ActiveRelays) != 0 {
 		t.Fatal("replacement inherited stale metadata or selection", err)
+	}
+	if err := fresh.Preferences("").ValidateRelaySwitch(explicit); err != nil {
+		t.Fatal("fresh authorization did not allow a one-share override", err)
 	}
 	if err = fresh.SetEnabled(raw, true); err != nil {
 		t.Fatal(err)
