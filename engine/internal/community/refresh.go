@@ -502,15 +502,15 @@ func (p *Pool) STUN(generation uint64) []icepolicy.Endpoint {
 	var out []icepolicy.Endpoint
 	for _, r := range p.records() {
 		v := r.host
-		if v.generation != generation || !v.until.After(now) || !p.policy.Permits(v.ip) {
+		if v.generation != generation || !v.until.After(now) || !p.policy.Permits(v.publicIP) {
 			continue
 		}
 		family := "ipv6"
-		if v.ip.Is4() {
+		if v.publicIP.Is4() {
 			family = "ipv4"
 		}
 		for _, raw := range v.stun {
-			out = append(out, icepolicy.Endpoint{ID: "community:" + raw, URL: raw, Trust: "community", FailureDomain: publicPrefix(v.ip).String(), Family: family, Enabled: true})
+			out = append(out, icepolicy.Endpoint{ID: "community:" + raw, URL: raw, Trust: "community", FailureDomain: publicPrefix(v.publicIP).String(), Family: family, Enabled: true})
 		}
 	}
 	return out

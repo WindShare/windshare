@@ -6,20 +6,26 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"net/http/httptrace"
 	"net/netip"
 	"strings"
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/windshare/windshare/connectivity/publicdial"
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/serviceauthority"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
+	"golang.org/x/net/publicsuffix"
 )
 
 const (
 	maxPeersPerIP     = 2
 	maxPeersPerPrefix = 4
+	// Proxy and tunnel peers share a budget so even many unrelated domains
+	// can protect at most one quarter of the cache in a network generation.
+	maxDelegatedPeers = maximumPeers / 4
+	maxPeersPerSite   = 2
 )
 
 func (p *Pool) verify(ctx context.Context, scope Scope, entry peer) error {
@@ -30,17 +36,11 @@ func (p *Pool) verify(ctx context.Context, scope Scope, entry peer) error {
 	if err != nil {
 		return &probeError{kind: probeFailureRejected, reason: "invalid_origin", cause: err}
 	}
-	var ip netip.Addr
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base.JoinPath("/.well-known/windshare").String(), nil)
 	if err != nil {
 		return &probeError{kind: probeFailureRejected, reason: "invalid_request", cause: err}
 	}
-	req = req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
-		if addr, ok := info.Conn.RemoteAddr().(*net.TCPAddr); ok {
-			ip = addr.AddrPort().Addr().Unmap()
-		}
-	}}))
-	resp, err := p.http.Do(req)
+	resp, remote, err := publicdial.DoObserved(p.http, req)
 	if err != nil {
 		return &probeError{kind: probeFailureTransient, reason: "descriptor_fetch_failed", cause: err}
 	}
@@ -66,7 +66,7 @@ func (p *Pool) verify(ctx context.Context, scope Scope, entry peer) error {
 	if err != nil {
 		return &probeError{kind: probeFailureRejected, reason: "descriptor_invalid", cause: err}
 	}
-	if live.RelayEndpoint != d.RelayEndpoint || !p.policy.Permits(ip) {
+	if live.RelayEndpoint != d.RelayEndpoint || remote.Route == "" {
 		return &probeError{kind: probeFailureRejected, reason: "descriptor_endpoint_or_policy", cause: serviceauthority.ErrFormat}
 	}
 	if live.Authority != nil || live.PublicRelay == serviceauthority.RelayDisabled {
@@ -80,8 +80,20 @@ func (p *Pool) verify(ctx context.Context, scope Scope, entry peer) error {
 	host := hostObservation{
 		generation: scope.Generation,
 		until:      until,
-		ip:         ip,
-		stun:       p.stunAddresses(live, ip, base.Hostname()),
+	}
+	if remote.Route == publicdial.Direct {
+		host.publicIP = remote.PublicIP
+		host.stun = p.stunAddresses(live, remote.PublicIP, base.Hostname())
+	} else {
+		host.delegatedSite = quotaSite(base.Hostname())
+		if p.sink.Enabled() {
+			p.sink.Emit(diagnostics.New("community_delegated_route", diagnostics.Fields{
+				"endpoint":           diagnostics.Text(d.RelayEndpoint),
+				"network_generation": diagnostics.Uint(scope.Generation),
+				"route":              diagnostics.Text(string(remote.Route)),
+				"stun_offered":       diagnostics.Bool(live.Services.STUN),
+			}).At(p.now()))
+		}
 	}
 	if d.Services.Relay && d.PublicRelay == serviceauthority.RelayAnonymous {
 		if !live.Services.Relay || live.PublicRelay != serviceauthority.RelayAnonymous {
@@ -104,6 +116,9 @@ func (p *Pool) verify(ctx context.Context, scope Scope, entry peer) error {
 			return pe
 		}
 		return p.remember(d, scope, host, relayObservation{scope: scope, until: until})
+	}
+	if !host.publicIP.IsValid() {
+		return &probeError{kind: probeFailureRejected, reason: "stun_requires_public_peer", cause: publicdial.ErrAddress}
 	}
 	return p.remember(d, scope, host, relayObservation{})
 }
@@ -155,17 +170,43 @@ func (p *Pool) stunAddresses(live serviceauthority.Descriptor, ip netip.Addr, re
 	return stun
 }
 
-func (p *Pool) withinAddressQuotaLocked(endpoint string, ip netip.Addr) bool {
-	prefix := publicPrefix(ip)
+func quotaSite(host string) string {
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip.Unmap().String()
+	}
+	site, err := publicsuffix.EffectiveTLDPlusOne(host)
+	if err != nil {
+		return host
+	}
+	return site
+}
+
+func (p *Pool) withinAddressQuotaLocked(endpoint string, host hostObservation) bool {
+	now := p.now()
+	if host.delegatedSite != "" {
+		total, sameSite := 0, 0
+		for identity, other := range p.peers {
+			if identity == endpoint || other.host.delegatedSite == "" || other.host.generation != host.generation || !other.host.until.After(now) {
+				continue
+			}
+			total++
+			if host.delegatedSite == other.host.delegatedSite {
+				sameSite++
+			}
+		}
+		return total < maxDelegatedPeers && sameSite < maxPeersPerSite
+	}
+	prefix := publicPrefix(host.publicIP)
 	sameIP, samePrefix := 0, 0
 	for identity, other := range p.peers {
-		if identity == endpoint || !other.host.until.After(p.now()) {
+		if identity == endpoint || !other.host.until.After(now) {
 			continue
 		}
-		if other.host.ip == ip {
+		if other.host.publicIP == host.publicIP {
 			sameIP++
 		}
-		if prefix.Contains(other.host.ip) {
+		if prefix.Contains(other.host.publicIP) {
 			samePrefix++
 		}
 	}
@@ -187,7 +228,7 @@ func (p *Pool) rememberHost(d serviceauthority.GossipDescriptor, host hostObserv
 		p.peers[d.RelayEndpoint] = latest
 		return
 	}
-	if !p.withinAddressQuotaLocked(d.RelayEndpoint, host.ip) {
+	if !p.withinAddressQuotaLocked(d.RelayEndpoint, host) {
 		return
 	}
 	latest.host = host
@@ -201,7 +242,7 @@ func (p *Pool) remember(d serviceauthority.GossipDescriptor, scope Scope, host h
 	if !ok || latest.d.NodeKey != d.NodeKey || latest.d.PublicRelay != d.PublicRelay || latest.d.Services != d.Services {
 		return serviceauthority.ErrExpired
 	}
-	if !p.withinAddressQuotaLocked(d.RelayEndpoint, host.ip) {
+	if !p.withinAddressQuotaLocked(d.RelayEndpoint, host) {
 		return &probeError{kind: probeFailureRejected, reason: "address_quota", cause: errors.New("verified community address quota")}
 	}
 	latest.host = host

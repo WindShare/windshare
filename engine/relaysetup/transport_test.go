@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyenv"
 	"github.com/windshare/windshare/connectivity/publicdial"
 )
 
@@ -173,7 +174,7 @@ func TestSeparateConsoleSwitchesBetweenDirectAndProxy(t *testing.T) {
 		Store: store,
 		Now:   func() time.Time { return now },
 		Network: Network{
-			proxy: environmentProxy(getenv),
+			proxy: proxyenv.Selector(getenv),
 			client: fakeHTTP(func(r *http.Request) (*http.Response, error) {
 				if proxy, err := selectedProxy(r); err != nil || proxy == nil || proxy.String() != fallback {
 					t.Fatalf("expected ALL_PROXY for %s, got %v, %v", r.URL.Host, proxy, err)
@@ -215,7 +216,7 @@ func TestSeparateConsoleSwitchesBetweenDirectAndProxy(t *testing.T) {
 	}
 	// A fresh enrollment asks again before using the newly configured proxy.
 	delete(env, "NO_PROXY")
-	deps.Network.proxy = environmentProxy(getenv)
+	deps.Network.proxy = proxyenv.Selector(getenv)
 	result, err := New(deps).Run(t.Context(), req, nil)
 	if err != nil || result.CredentialID != "id" || prompts != 2 || directPosts != 1 || proxiedPosts != 3 || store.saved.onlyInstallation() != nil {
 		t.Fatal("resumed pairing did not switch to proxy", err, result.CredentialID, prompts, directPosts, proxiedPosts)

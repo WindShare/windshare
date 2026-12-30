@@ -6,11 +6,13 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyenv"
 	"github.com/windshare/windshare/connectivity/publicdial"
 	"github.com/windshare/windshare/connectivity/relayplan"
 	"github.com/windshare/windshare/core/diagnostics"
@@ -38,7 +40,8 @@ func (r *Runtime) startCommunity() {
 		return
 	}
 	if r.community == nil {
-		r.community = community.New(r.config.CommunitySettingsPath, publicdial.Policy{}, r.now, r.diagnostics)
+		routes := publicdial.Routes{Proxy: proxyenv.Selector(os.Getenv), Snapshot: r.watcher.Snapshot}
+		r.community = community.New(r.config.CommunitySettingsPath, routes, r.now, r.diagnostics)
 	}
 	// Seed the runtime's observed eligibility baseline before background loops
 	// start so cold startup stays silent while subsequent in-process writes

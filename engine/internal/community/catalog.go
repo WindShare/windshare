@@ -19,7 +19,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/windshare/windshare/connectivity/publicdial"
 	"github.com/windshare/windshare/connectivity/relayplan"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
@@ -43,13 +42,14 @@ type Scope struct {
 	Generation uint64
 }
 
-// hostObservation tracks origin-independent liveness proved by a signed live
-// descriptor and dial policy (IP binding and verified STUN endpoints).
+// A live descriptor binds the identity even when a delegated route supplies
+// no public address. Only direct observations can contribute STUN endpoints.
 type hostObservation struct {
-	generation uint64
-	until      time.Time
-	ip         netip.Addr
-	stun       []string
+	generation    uint64
+	until         time.Time
+	publicIP      netip.Addr
+	delegatedSite string
+	stun          []string
 }
 
 // relayObservation tracks anonymous WebSocket relay admission for one frontend
@@ -68,8 +68,15 @@ type peer struct {
 	relaySuppressedIssuedAt uint64
 	failures                map[Scope]probeBackoff
 }
+
+type DialPolicy interface {
+	RelayOrigin(string) (*url.URL, error)
+	Permits(netip.Addr) bool
+	Client() *http.Client
+}
+
 type Pool struct {
-	policy         publicdial.Policy
+	policy         DialPolicy
 	http           *http.Client
 	path           string
 	now            func() time.Time
@@ -94,7 +101,7 @@ type Pool struct {
 	seedChecks   map[string]*probe
 }
 
-func New(path string, policy publicdial.Policy, now func() time.Time, sink diagnostics.Sink) *Pool {
+func New(path string, policy DialPolicy, now func() time.Time, sink diagnostics.Sink) *Pool {
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &Pool{
 		policy:         policy,

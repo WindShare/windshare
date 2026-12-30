@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyenv"
 	"github.com/windshare/windshare/connectivity/publicdial"
 	"github.com/windshare/windshare/core/diagnostics"
 )
@@ -67,7 +68,7 @@ func NewNetwork(base *http.Transport) Network {
 		)
 		dialer := &net.Dialer{Timeout: requestTimeout}
 		transport = &http.Transport{
-			Proxy: environmentProxy(os.Getenv), DialContext: dialer.DialContext,
+			Proxy: proxyenv.Selector(os.Getenv), DialContext: dialer.DialContext,
 			ForceAttemptHTTP2: true, IdleConnTimeout: idleTimeout, TLSHandshakeTimeout: handshakeTimeout,
 		}
 	} else {

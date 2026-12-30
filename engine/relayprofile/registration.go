@@ -44,7 +44,7 @@ func Registrations(profiles []Candidate) []Registration {
 func RegistrationURLs(candidates []Registration) ([]string, error) {
 	native := make([]relayset.Candidate, len(candidates))
 	for i, candidate := range candidates {
-		// A community route has a public-only dialer and anonymous admission.
+		// A community route owns its dial policy and uses anonymous admission.
 		// Keep that invariant at the final boundary shared by all sender factories.
 		if route := candidate.Community; route != nil && (candidate.Authorization != nil || route.Client == nil || route.Check == nil || route.Origin == "") {
 			return nil, relayset.ErrCandidate
