@@ -176,10 +176,16 @@ func (r *Runtime) Plan(ctx context.Context, intent relayprofile.Intent, frontend
 		input.ShareSequence = r.shareSequence.Add(1)
 	}
 	var facts relayplan.Input
+	var round *community.RelayRound
 	build := func() (relayplan.Plan, error) {
 		// Bootstrap may cross a network change. Rank candidates against one
 		// observation, but let registration use the egress at dial time.
 		scope.Generation = r.generation()
+		// Capture the producers before reading candidates. The final seed can
+		// finish between that snapshot and handing the plan to the sender.
+		if allowed {
+			round = r.community.BeginRelayRound(scope)
+		}
 		facts = r.planInput(input, scope, allowed, settings.BootstrapNodes)
 		return relayplan.Build(facts)
 	}
@@ -210,7 +216,7 @@ func (r *Runtime) Plan(ctx context.Context, intent relayprofile.Intent, frontend
 		r.directory.TriggerRefresh()
 	}
 	result := Selection{Plan: plan, Relays: relayprofile.Registrations(configured)}
-	result.Discovery = r.startupDiscovery(facts, scope, plan)
+	result.Discovery = r.startupDiscovery(facts, scope, plan, round)
 	result.Decision = networkconfig.Decision{DirectoryGeneration: plan.Decision.DirectoryGeneration, DirectorySerial: plan.Decision.DirectorySerial,
 		NetworkGeneration: plan.Decision.NetworkGeneration, ConfiguredOnly: only, CooldownFallback: plan.Decision.CooldownFallback}
 	result.Frontend, result.AlternateFrontend, result.Decision.FrontendReason = front.primary, front.alternate, front.reason

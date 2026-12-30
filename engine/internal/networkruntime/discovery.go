@@ -56,38 +56,43 @@ type shareDiscovery struct {
 	scope     community.Scope
 	scheduled []relayplan.Candidate
 	slots     int
-	pending   community.RelayChecks
+	round     *community.RelayRound
 	startup   community.Startup
 }
 
-func (r *Runtime) startupDiscovery(input relayplan.Input, scope community.Scope, initial relayplan.Plan) *community.Startup {
+func (r *Runtime) startupDiscovery(input relayplan.Input, scope community.Scope, initial relayplan.Plan, round *community.RelayRound) *community.Startup {
+	if round == nil {
+		return nil
+	}
 	input.CommunitySeeds = initial.DiscoverySeeds
-	d := &shareDiscovery{runtime: r, input: input, scope: scope, scheduled: initial.NetworkCandidates(), slots: initial.CommunityStandbySlots()}
+	d := &shareDiscovery{
+		runtime: r, input: input, scope: scope, round: round,
+		scheduled: initial.NetworkCandidates(), slots: initial.CommunityStandbySlots(),
+	}
+	for _, c := range d.scheduled {
+		round.Exclude(c.Identity)
+	}
 	if len(input.CommunitySeeds) > 0 {
 		d.startup.Lookup = d.discover
-	} else {
-		if d.slots == 0 || !slices.ContainsFunc(d.scheduled, func(c relayplan.Candidate) bool { return c.Source == relayplan.Community }) {
-			return nil
-		}
-		d.pending = r.community.PendingRelays(scope)
-		for _, c := range d.scheduled {
-			delete(d.pending, c.Identity)
-		}
-		if len(d.pending) == 0 {
-			return nil
-		}
+	} else if d.slots == 0 || !round.Pending() || !slices.ContainsFunc(d.scheduled, func(c relayplan.Candidate) bool { return c.Source == relayplan.Community }) {
+		return nil
 	}
-	d.startup.Standbys = d.standbys
+	if d.slots > 0 {
+		d.startup.Standbys = d.standbys
+	}
 	return &d.startup
 }
 
-func (d *shareDiscovery) eligible(exclude func(relayplan.Candidate) bool) []relayplan.Candidate {
+func (d *shareDiscovery) eligible(peers []relayplan.Candidate) []relayplan.Candidate {
 	r := d.runtime
+	if d.scope.Generation != r.generation() {
+		return nil
+	}
 	facts := d.input
-	facts.Community = slices.DeleteFunc(r.community.Candidates(d.scope), func(c relayplan.Candidate) bool {
+	facts.Community = slices.DeleteFunc(peers, func(c relayplan.Candidate) bool {
 		// A scheduled retry owns its identity even when its deadline expires.
 		// Filter before ranking so it cannot occupy the only standby slot.
-		return (exclude != nil && exclude(c)) || d.startup.Resolved(c.URL) != nil || slices.ContainsFunc(d.scheduled, func(peer relayplan.Candidate) bool {
+		return d.startup.Resolved(c.URL) != nil || slices.ContainsFunc(d.scheduled, func(peer relayplan.Candidate) bool {
 			return peer.Identity == c.Identity
 		})
 	})
@@ -103,25 +108,9 @@ func (d *shareDiscovery) eligible(exclude func(relayplan.Candidate) bool) []rela
 	return plan.UncooledCommunityCandidates()
 }
 
-// Neither a configured or disabled identity nor a cooling route should keep
-// startup alive just because another share is checking it.
-func (d *shareDiscovery) pruneChecks() {
-	if len(d.pending) == 0 {
-		return
-	}
-	eligible := d.eligible(func(c relayplan.Candidate) bool { return d.pending[c.Identity] == nil })
-	for identity := range d.pending {
-		if !slices.ContainsFunc(eligible, func(c relayplan.Candidate) bool { return c.Identity == identity }) {
-			delete(d.pending, identity)
-		}
-	}
-}
-
 func (d *shareDiscovery) discover(ctx context.Context) (relayplan.Candidate, relayprofile.Registration) {
 	r := d.runtime
-	c, ok := r.community.Discover(ctx, d.scope, d.input.CommunitySeeds, func() []relayplan.Candidate {
-		return d.eligible(nil)
-	})
+	c, ok := d.round.Discover(ctx, d.input.CommunitySeeds, d.eligible)
 	if r.diagnostics.Enabled() {
 		fields := networkendpoint.RelayDiagnosticFields(c.URL)
 		fields["share_sequence"] = diagnostics.Uint(d.input.ShareSequence)
@@ -133,8 +122,6 @@ func (d *shareDiscovery) discover(ctx context.Context) (relayplan.Candidate, rel
 	if !ok {
 		return relayplan.Candidate{}, relayprofile.Registration{}
 	}
-	d.pending = r.community.PendingRelays(d.scope)
-	delete(d.pending, c.Identity)
 	return c, r.communityRegistration(c, d.scope.Origin)
 }
 
@@ -142,32 +129,27 @@ func (d *shareDiscovery) standbys(ctx context.Context) iter.Seq[[]relayplan.Cand
 	return func(yield func([]relayplan.Candidate) bool) {
 		r := d.runtime
 		remaining := d.slots
-		d.pruneChecks()
-		// The first read covers proofs completed during registration. Later
-		// reads are restricted to the checks captured by this startup.
-		var completed []string
-		for ctx.Err() == nil && d.scope.Generation == r.generation() {
-			candidates := d.eligible(func(c relayplan.Candidate) bool {
-				if !c.Verified {
-					return true
-				}
-				if len(completed) > 0 {
-					return !slices.Contains(completed, c.Identity)
-				}
-				return len(d.input.CommunitySeeds) == 0 && d.pending[c.Identity] == nil
-			})
+		for candidates := range d.round.Standbys(ctx, d.eligible) {
+			if d.scope.Generation != r.generation() {
+				return
+			}
 			peers := make([]community.Relay, min(remaining, len(candidates)))
 			for i := range peers {
 				c := candidates[i]
-				delete(d.pending, c.Identity)
 				peers[i] = community.Relay{Candidate: c, Registration: r.communityRegistration(c, d.scope.Origin)}
 			}
-			remaining -= len(peers)
-			if !yield(d.startup.Bind(ctx, peers)) || remaining == 0 {
-				return
+			bound := d.startup.Bind(ctx, peers)
+			remaining -= len(bound)
+			if r.diagnostics.Enabled() {
+				r.diagnostics.Emit(diagnostics.New("share_community_standbys", diagnostics.Fields{
+					"share_sequence":     diagnostics.Uint(d.input.ShareSequence),
+					"network_generation": diagnostics.Text(d.input.NetworkGeneration),
+					"bound":              diagnostics.Int(int64(len(bound))),
+					"remaining_slots":    diagnostics.Int(int64(remaining)),
+					"discovery_pending":  diagnostics.Bool(d.round.Pending()),
+				}).At(r.now()))
 			}
-			completed = r.community.NextVerified(ctx, d.pending)
-			if len(completed) == 0 {
+			if !yield(bound) || remaining == 0 {
 				return
 			}
 		}

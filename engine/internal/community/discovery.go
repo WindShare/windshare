@@ -27,7 +27,7 @@ func (p *discoveryPass) pullBatch(ctx context.Context, targets []string) bool {
 	}
 	results := make([]error, len(targets))
 	pull := func(i int) {
-		err := p.sample(ctx, targets[i])
+		_, err := p.sample(ctx, targets[i])
 		results[i] = err
 		if err == nil {
 			p.startWarm()

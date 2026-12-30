@@ -46,7 +46,7 @@ type SenderStartup struct {
 	Admissions        *NetworkAdmissions
 	DiscoverCommunity func(context.Context) (relayplan.Candidate, bool)
 	// The first batch is an immediate snapshot, even if empty. Later batches
-	// are limited to verification work already in flight at startup.
+	// are limited to verified results from this startup's discovery round.
 	CommunityStandbys func(context.Context) iter.Seq[[]relayplan.Candidate]
 	ObserveFallback   func(Fallback)
 }

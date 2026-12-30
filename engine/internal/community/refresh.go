@@ -38,6 +38,7 @@ type refreshCycle struct {
 	result RefreshResult
 	done   chan struct{}
 	scope  Scope
+	relays []*verification
 }
 
 // advanceScope records a newer non-empty scope without letting a delayed
@@ -68,7 +69,11 @@ func (p *Pool) Refresh(ctx context.Context, scope Scope, seeds Seeds) RefreshRes
 	}
 	running := p.cycle
 	if running != nil {
+		previous := running.scope
 		running.advanceScope(scope)
+		if running.scope != previous {
+			p.notifyDiscoveryLocked()
+		}
 	} else {
 		running = &refreshCycle{done: make(chan struct{}), scope: scope}
 		p.cycle = running
@@ -80,6 +85,7 @@ func (p *Pool) Refresh(ctx context.Context, scope Scope, seeds Seeds) RefreshRes
 			p.mu.Lock()
 			p.cycle = nil
 			close(running.done)
+			p.notifyDiscoveryLocked()
 			p.mu.Unlock()
 		})
 	}
@@ -301,49 +307,13 @@ func (p *Pool) verifiedRelay(ctx context.Context, scope Scope, identity string) 
 }
 
 func (p *Pool) check(ctx context.Context, scope Scope, identity string, minValidity time.Duration, lane probeLane) error {
-	if p == nil {
-		return serviceauthority.ErrExpired
-	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := ctx.Err(); err != nil {
+	running, err := p.beginCheck(ctx, scope, identity, minValidity, lane)
+	if running == nil {
 		return err
 	}
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return p.ctx.Err()
-	}
-	now := p.now()
-	entry, ok := p.peers[identity]
-	if !ok || int64(entry.d.ExpiresAt) <= now.Unix() {
-		p.mu.Unlock()
-		return serviceauthority.ErrExpired
-	}
-	relayTarget := entry.d.PublicRelay == serviceauthority.RelayAnonymous && entry.d.Services.Relay
-	fresh := entry.host.valid(scope.Generation, now.Add(minValidity))
-	if relayTarget {
-		fresh = entry.verified(scope, now.Add(minValidity))
-	}
-	if fresh {
-		p.mu.Unlock()
-		return nil
-	}
-	// Fast-fail policy refusals and live-signed relay unavailability so concurrent
-	// plans do not re-dial a node that already refused this scope. Transient
-	// errors still allow an explicit Verify when relayplan falls back to the sole
-	// remaining candidate.
-	if entry.d.PublicRelay == serviceauthority.RelayAnonymous && entry.relaySuppressed(now) {
-		p.mu.Unlock()
-		return errors.New("anonymous relay unavailable")
-	}
-	if b, failed := entry.failureState(scope, now); failed && b.blocksVerification(now) {
-		p.mu.Unlock()
-		return errors.New("community verification backed off")
-	}
-	running := p.startProbeLocked(scope, entry, lane)
-	p.mu.Unlock()
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -355,6 +325,48 @@ func (p *Pool) check(ctx context.Context, scope Scope, identity string, minValid
 		}
 		return running.err
 	}
+}
+
+func (p *Pool) beginCheck(ctx context.Context, scope Scope, identity string, minValidity time.Duration, lane probeLane) (*verification, error) {
+	if p == nil {
+		return nil, serviceauthority.ErrExpired
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil, p.ctx.Err()
+	}
+	now := p.now()
+	entry, ok := p.peers[identity]
+	if !ok || int64(entry.d.ExpiresAt) <= now.Unix() {
+		return nil, serviceauthority.ErrExpired
+	}
+	relayTarget := entry.d.PublicRelay == serviceauthority.RelayAnonymous && entry.d.Services.Relay
+	fresh := entry.host.valid(scope.Generation, now.Add(minValidity))
+	if relayTarget {
+		fresh = entry.verified(scope, now.Add(minValidity))
+	}
+	if fresh {
+		return nil, nil
+	}
+	// Fast-fail policy refusals and live-signed relay unavailability so concurrent
+	// plans do not re-dial a node that already refused this scope. Transient
+	// errors still allow an explicit Verify when relayplan falls back to the sole
+	// remaining candidate.
+	if entry.d.PublicRelay == serviceauthority.RelayAnonymous && entry.relaySuppressed(now) {
+		return nil, errors.New("anonymous relay unavailable")
+	}
+	if b, failed := entry.failureState(scope, now); failed && b.blocksVerification(now) {
+		return nil, errors.New("community verification backed off")
+	}
+	running := p.startProbeLocked(scope, entry, lane)
+	if lane == probeLaneBackground && running.key.relay && p.cycle != nil {
+		p.cycle.relays = append(p.cycle.relays, running)
+	}
+	return running, nil
 }
 
 func (p *Pool) probeRetryAt(entry peer, scope Scope, lane probeLane, now time.Time) time.Time {
@@ -412,6 +424,7 @@ func (p *Pool) runProbe(running *verification, d serviceauthority.GossipDescript
 	}
 	delete(p.inflight, job)
 	close(running.done)
+	p.notifyDiscoveryLocked()
 	p.mu.Unlock()
 }
 
