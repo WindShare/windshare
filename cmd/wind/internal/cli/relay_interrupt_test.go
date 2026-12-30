@@ -45,6 +45,16 @@ func interruptFirstRelayInstallation(t *testing.T, relayURL string) (*http.Clien
 	return server.Client(), calls
 }
 
+func printedRelayTarget(t *testing.T, output, action string) string {
+	t.Helper()
+	_, rest, found := strings.Cut(output, "wind relay "+action+" ")
+	args := strings.Fields(rest)
+	if !found || len(args) == 0 || strings.Contains(args[0], "://") {
+		t.Fatalf("missing a copyable %s reference in %q", action, output)
+	}
+	return args[0]
+}
+
 func TestRelayRecoveryAfterRemoval(t *testing.T) {
 	const url = "https://relay.example"
 	client, calls := interruptFirstRelayInstallation(t, url)
@@ -61,14 +71,15 @@ func TestRelayRecoveryAfterRemoval(t *testing.T) {
 	run(ExitOK, "add", url, "--access-key", "initial-key")
 	run(ExitFailure, "onboard", url, "--no-browser")
 	resume := "wind relay add " + url
-	cancel := "wind relay cancel " + url
+	var cancel string
 	if out := run(ExitFailure, "add", url, "--anonymous"); !strings.Contains(out, resume) {
 		t.Fatalf("unchanged profile lost the resume command: %s", out)
 	}
 	run(ExitOK, "remove", url)
 	for _, args := range [][]string{{"add", url, "--access-key", "other-key"}, {"add", url}, {"onboard", url, "--no-browser"}} {
 		out := run(ExitFailure, args...)
-		if strings.Contains(out, resume) || strings.Contains(out, "Repeat the command") || !strings.Contains(out, cancel) {
+		cancel = printedRelayTarget(t, out, "cancel")
+		if strings.Contains(out, resume) || strings.Contains(out, "Repeat the command") {
 			t.Errorf("incorrect recovery commands after removal: %s", out)
 		}
 	}
@@ -76,6 +87,10 @@ func TestRelayRecoveryAfterRemoval(t *testing.T) {
 	if err != nil || saved.ProfileNumber(url) != 0 || !saved.HasPendingInstallation(url) ||
 		calls.approvals.Load() != 1 || calls.confirmations.Load() != 1 || calls.cancellations.Load() != 0 {
 		t.Fatalf("recovery changed the profile or consumed the pending installation: %v", err)
+	}
+	run(ExitOK, "cancel", cancel)
+	if calls.cancellations.Load() != 1 {
+		t.Fatal("printed cancel did not release the displayed approval")
 	}
 }
 

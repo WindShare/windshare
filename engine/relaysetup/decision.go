@@ -133,6 +133,11 @@ func (pending *installationRecord) attemptID() string {
 	return pending.OperationID + "." + strconv.FormatUint(pending.Generation, 10)
 }
 
+func (pending *installationRecord) isAttempt(attempt string) bool {
+	id, _, ok := strings.Cut(attempt, revisionSeparator)
+	return pending != nil && ok && id == pending.attemptID()
+}
+
 func (pending *installationRecord) attempt() string {
 	return pending.attemptAt(pending.RelayRevision)
 }
@@ -168,6 +173,14 @@ func (offer InstallationOffer) checkResume(choice InstallationDecision) error {
 	return nil
 }
 
+func (pending *installationRecord) checkAbandon(attempt string, offer InstallationOffer) error {
+	// The original recovery prompt can release its claim even after removal.
+	if attempt != pending.attempt() && attempt != offer.Attempt {
+		return ErrSettingsChanged
+	}
+	return nil
+}
+
 // Discovery may advertise an equivalent spelling that also names an unrelated
 // historical receipt. Only the original request can select a prior claim.
 type setupPlan struct {
@@ -185,8 +198,7 @@ func (request Request) plan(saved Snapshot) (setupPlan, error) {
 	pending := plan.prior
 	choice := request.Installation
 	if choice.Action != "" {
-		id, _, ok := strings.Cut(choice.Attempt, revisionSeparator)
-		if pending == nil || !ok || id != pending.attemptID() {
+		if !pending.isAttempt(choice.Attempt) {
 			return setupPlan{}, ErrSetupSuperseded
 		}
 	} else if pending == nil {
@@ -213,9 +225,8 @@ func (request Request) plan(saved Snapshot) (setupPlan, error) {
 			return setupPlan{}, offer.replacementError(ErrSettingsChanged)
 		}
 	case AbandonInstallation:
-		// The original recovery prompt can release its claim even after removal.
-		if choice.Attempt != pending.attempt() && choice.Attempt != offer.Attempt {
-			return setupPlan{}, ErrSettingsChanged
+		if err := pending.checkAbandon(choice.Attempt, offer); err != nil {
+			return setupPlan{}, err
 		}
 	default:
 		if err := offer.checkResume(choice); err != nil {

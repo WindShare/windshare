@@ -39,6 +39,7 @@ func IsUsageError(err error) bool {
 		errors.Is(err, ErrDiscoveryQuery) ||
 		errors.Is(err, errUnknownOperation) ||
 		errors.Is(err, errInvalidDecision) ||
+		errors.Is(err, errAmbiguousTarget) ||
 		errors.Is(err, errKeyAwaitingRevocation) ||
 		errors.Is(err, errInvalidConsoleGrant) ||
 		errors.Is(err, errGuestRequiresKeylessAdd) ||
@@ -183,6 +184,11 @@ func (run *Service) startEnrollment(ctx context.Context, saved Snapshot, request
 		GuestAvailable:   discovery.Access == "open" && request.Operation == AddProfile,
 		AccountLoginPage: discovery.AccountLoginPage, DeviceName: request.DeviceName,
 	}
+	// A retry for a retired historical grant must not pick up a fresh
+	// installation that happens to accept the same pasted address.
+	if request.URL != plan.mount && saved.revocationStatus(request.URL) == RevocationClear {
+		pending.InputURL = request.URL
+	}
 
 	// Check capacity before asking the user to approve a new destination.
 	if _, err := saved.ReplaceIdentity(pending.profile(credential{})); err != nil {
@@ -217,9 +223,7 @@ func (run *Service) startEnrollment(ctx context.Context, saved Snapshot, request
 		run.dependencies.Log.Info("relay_guest_switch", "operation_id", pending.OperationID,
 			"enrollment_id", pending.Enrollment.ID, "settings_changed", errors.Is(err, ErrSettingsChanged), "error", err)
 	}
-	if status != RevocationClear {
-		result.Revocations = status
-	}
+	result.recordCleanup(pending.RelayURL, status)
 	return result, err
 }
 

@@ -28,7 +28,7 @@ const (
 	relayAddSynopsis        = command.Name + " relay add <url> [--access-key <key> | --anonymous] [--name <device>] [--no-browser] [--trust-console <origin>]"
 	relayOnboardSynopsis    = command.Name + " relay onboard <url> [--name <device>] [--no-browser] [--trust-console <origin>]"
 	relayPreferenceSynopsis = command.Name + " relay list | mode <automatic|selected> | enable|disable|remove <url|ref> | confirm-previous <ref> | community <on|off> | frontend <url|default>"
-	relayCancelSynopsis     = command.Name + " relay cancel <url> | cleanup <url>"
+	relayCancelSynopsis     = command.Name + " relay cancel <url|ref> | cleanup <url|ref>"
 )
 
 const relayUsage = "Usage:\n" +
@@ -69,20 +69,20 @@ func (app *App) relayCommand() command.Node {
 	}
 	cleanupAction := func(name string, action func(*relaysetup.Service, context.Context, string) error, success string) command.Node {
 		label := "relay " + name
-		synopsis := label + " <url>"
+		synopsis := label + " <url|ref>"
 		return command.Leaf(command.LeafSpec{
 			Name: name,
 			Help: func() { command.WriteFlagHelp(app.stderrLines(), command.NewFlagSet(label), synopsis) },
 			Run: func(ctx context.Context, args []string) command.ExitCode {
-				address, outcome := app.parseRelayURL(command.NewFlagSet(label), synopsis, args)
+				target, outcome := app.parseRelayTarget(command.NewFlagSet(label), synopsis, "relay URL or reference", args)
 				if outcome != requestParseReady {
 					return command.ExitCode(outcome.exitCode())
 				}
 				// Cleanup needs only the local settings and the owning console.
-				if err := action(relaysetup.New(app.engineConfig.RelaySetup), ctx, address); err != nil {
+				if err := action(relaysetup.New(app.engineConfig.RelaySetup), ctx, target); err != nil {
 					app.writeCompleteLine("%s: %v", label, err)
 					if errors.Is(err, relaysetup.ErrRevocationPending) {
-						app.writeCleanupHint(address)
+						app.writeCleanupHint(target, err)
 					}
 					return command.ExitCode(relayCancelExitCode(err))
 				}
@@ -148,7 +148,7 @@ func (app *App) writeRelaySetupHelp(operation string) {
 
 func (app *App) parseRelaySetupRequest(operation string, args []string) (relaySetupCommand, requestParseOutcome) {
 	flags, cmd := newRelaySetupFlagSet(operation)
-	address, outcome := app.parseRelayURL(flags, relaySetupHelpSynopsis(operation), args)
+	address, outcome := app.parseRelayTarget(flags, relaySetupHelpSynopsis(operation), "relay URL", args)
 	if outcome != requestParseReady {
 		return relaySetupCommand{}, outcome
 	}
@@ -176,13 +176,13 @@ func (app *App) parseRelaySetupRequest(operation string, args []string) (relaySe
 	return *cmd, requestParseReady
 }
 
-func (app *App) parseRelayURL(flags *command.FlagSet, synopsis string, args []string) (string, requestParseOutcome) {
+func (app *App) parseRelayTarget(flags *command.FlagSet, synopsis, noun string, args []string) (string, requestParseOutcome) {
 	positionals, err := command.ParseInterleaved(flags, args)
 	if outcome := app.projectFlagParse(flags, synopsis, err); outcome != requestParseReady {
 		return "", outcome
 	}
 	if len(positionals) != 1 || positionals[0] == "" {
-		app.writeCompleteLine("%s: exactly one relay URL is required", flags.Name())
+		app.writeCompleteLine("%s: exactly one %s is required", flags.Name(), noun)
 		return "", requestParseUsageFailure
 	}
 	return positionals[0], requestParseReady
@@ -204,7 +204,7 @@ func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) int 
 	if setupErr != nil {
 		code := app.writeRelaySetupFailure(setupErr)
 		if receipt.Revocations != relaysetup.RevocationClear && !errors.Is(setupErr, relaysetup.ErrRevocationPending) {
-			app.writeCleanupHint(setup.request.URL)
+			app.writeCleanupHint(receipt.RelayURL, setupErr)
 		}
 		// A concrete input error takes precedence over cancellation: retrying
 		// the unchanged command would fail again.
@@ -296,7 +296,7 @@ func (app *App) writeRelaySetupReceipt(receipt relaysetup.Result) int {
 	}
 	app.writeCompleteLine("Relay saved: %s", savedRelayLabel(receipt.RelayURL, receipt.Enabled))
 	if receipt.Revocations != relaysetup.RevocationClear {
-		app.writeCleanupHint(receipt.RelayURL)
+		app.writeCleanupHint(receipt.RelayURL, nil)
 	}
 	front := receipt.FrontURL
 	if front == "" {
@@ -406,7 +406,7 @@ func (app *App) writeRelaySetupFailure(err error) int {
 // an --only path or a resume item that does not exist: the command named
 // nothing to act on, and retrying it unchanged cannot succeed.
 func relayCancelExitCode(err error) int {
-	if errors.Is(err, relaysetup.ErrNoPendingSetup) || relayconfig.IsUsageError(err) {
+	if errors.Is(err, relaysetup.ErrNoPendingSetup) || relaysetup.IsUsageError(err) {
 		return ExitUsage
 	}
 	return ExitFailure
@@ -427,14 +427,17 @@ func offeredFrontendHint(offered string, windows bool) (string, bool) {
 	return "Use your receiver website: " + relayActionCommand("frontend", target), true
 }
 
-func (app *App) writeCleanupHint(address string) {
-	app.writeCompleteLine("Remote revocation is unconfirmed. Retry with %s", relayActionCommand("cleanup", relayURLCommandArg(address, hostShellIsWindows())))
+func (app *App) writeCleanupHint(target string, err error) {
+	if pending, ok := errors.AsType[*relaysetup.PendingRevocation](err); ok {
+		target = pending.RetryTarget
+	}
+	app.writeCompleteLine("Remote revocation is unconfirmed. Retry with %s", relayActionCommand("cleanup", relayURLCommandArg(target, hostShellIsWindows())))
 }
 
 func (app *App) writeRelaySetupHint(ctx context.Context, address string, err error) {
 	if pending, ok := errors.AsType[*relaysetup.InterruptedInstallation](err); ok {
 		arg := relayURLCommandArg(address, hostShellIsWindows())
-		cancel := relayActionCommand("cancel", arg)
+		cancel := relayActionCommand("cancel", relayURLCommandArg(pending.CancelTarget(), hostShellIsWindows()))
 		switch pending.Options {
 		case relaysetup.CanResume:
 			if errors.Is(err, relaysetup.ErrInstallationPending) {
@@ -451,7 +454,7 @@ func (app *App) writeRelaySetupHint(ctx context.Context, address string, err err
 	}
 	switch {
 	case errors.Is(err, relaysetup.ErrRevocationPending):
-		app.writeCleanupHint(address)
+		app.writeCleanupHint(address, err)
 	case ctx.Err() == nil && relaysetup.SuggestAccessKey(err):
 		app.writeCompleteLine("Retry the command, or use an existing key with relay add --access-key.")
 	}

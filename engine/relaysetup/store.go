@@ -41,8 +41,8 @@ func (snapshot Snapshot) HasPendingInstallation(address string) bool {
 	return snapshot.installationFor(address) != nil
 }
 
-// A pasted address can still name a new, explicitly stored installation.
-// An unresolved receipt with that exact spelling takes priority for discard.
+// Setup may discover a resumable claim by its explicit mount. A destructive
+// action must not inherit that fallback when an older claim disappears.
 func (snapshot Snapshot) installationFor(address string) *installationRecord {
 	if len(snapshot.installations) == 0 {
 		return nil

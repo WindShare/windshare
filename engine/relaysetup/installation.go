@@ -116,6 +116,6 @@ func (run *Service) resume(ctx context.Context, pending *installationRecord, req
 	run.dependencies.Log.Info("relay_installation_resumed", "operation_id", next.OperationID, "generation", next.Generation)
 	cleanup := run.releaseSlots(ctx, saved, request, next.claimAuthority)
 	result, err := run.confirm(ctx, &next, cleanup, progress)
-	result.Revocations = cleanup.finish()
+	result.recordCleanup(next.RelayURL, cleanup.finish())
 	return result, err
 }

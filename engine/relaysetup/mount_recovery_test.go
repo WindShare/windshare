@@ -156,10 +156,9 @@ func TestFreshAuthorizationPreservesUnverifiedPairing(t *testing.T) {
 	}
 }
 
-func authorizeFreshMount(t *testing.T, store FileStore, address string) {
-	t.Helper()
+func freshMountNetwork(afterClaim fakeHTTP) Network {
 	const console = "https://private.example"
-	service := New(Dependencies{Store: store, Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
+	return fakeNetwork(func(r *http.Request) (*http.Response, error) {
 		switch r.URL.Path {
 		case "/.well-known/windshare":
 			return response(http.StatusOK, discovery{Version: 1, Access: "restricted", RelayURL: unresolvedBase, ConsoleURL: console})
@@ -167,7 +166,15 @@ func authorizeFreshMount(t *testing.T, store FileStore, address string) {
 			return enrollmentReply(console, time.Now())
 		case "/api/enrollments/claim":
 			return response(http.StatusOK, credentialResponse{ID: "fresh", AccessKey: "fresh-key"})
-		case "/api/enrollments/installed":
+		}
+		return afterClaim(r)
+	})
+}
+
+func authorizeFreshMount(t *testing.T, store FileStore, address string) {
+	t.Helper()
+	service := New(Dependencies{Store: store, Network: freshMountNetwork(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/api/enrollments/installed" {
 			return response(http.StatusOK, struct{}{})
 		}
 		t.Fatal("unexpected pairing request", r.URL)
@@ -263,6 +270,76 @@ func TestUnverifiedReceiptDoesNotCaptureAnExplicitInstallation(t *testing.T) {
 	if err := service.RetryRevocations(t.Context(), unresolvedBase); err != nil {
 		t.Fatal(err)
 	}
+	if err := service.Cleanup(t.Context(), unresolvedBase); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRepeatedCancelNeverFollowsTheAddressToAnotherPairing(t *testing.T) {
+	for _, offline := range []bool{false, true} {
+		store, original, independent := interruptedPairingsAtBothSpellings(t)
+		calls := 0
+		deps := Dependencies{Store: store, Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
+			var body map[string]string
+			if json.NewDecoder(r.Body).Decode(&body) != nil || body["enrollment_id"] != original.EnrollmentID {
+				t.Fatal("repeated cancel reached another grant")
+			}
+			calls++
+			if offline && calls == 1 {
+				return nil, errors.New("offline")
+			}
+			return response(http.StatusOK, struct{}{})
+		})}
+		err := New(deps).Cancel(t.Context(), unresolvedBase)
+		if offline && !errors.Is(err, ErrRevocationPending) || !offline && err != nil {
+			t.Fatal(err)
+		}
+		if err := New(deps).Cancel(t.Context(), unresolvedBase); !errors.Is(err, ErrNoPendingSetup) || calls != 1 {
+			t.Fatalf("second cancel: calls=%d err=%v", calls, err)
+		}
+		if offline {
+			if err := New(deps).Cleanup(t.Context(), unresolvedBase); err != nil || calls != 2 {
+				t.Fatal("original revocation was not retried", err)
+			}
+		}
+		saved, err := store.Load()
+		if err != nil || !independent.owns(saved.installationFor(unresolvedBase)) || len(saved.revocations) != 0 {
+			t.Fatal("the independent pairing is no longer recoverable from the pasted address", err)
+		}
+	}
+}
+
+func TestOverlappingPairingInputsRequireAnExplicitTarget(t *testing.T) {
+	store, old, explicit := interruptedPairingsAtBothSpellings(t)
+	explicit.InputURL = "https://other.example/é%2Fx"
+	if explicit.validate() == nil {
+		t.Fatal("accepted cancellation input from another relay")
+	}
+	explicit.InputURL = unresolvedBase
+	if _, err := store.Update(t.Context(), func(s *Snapshot) error {
+		s.trackInstallation(explicit)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
+		t.Fatal("ambiguous action reached the console")
+		return nil, nil
+	})})
+	if err := service.Cancel(t.Context(), unresolvedBase); !errors.Is(err, errAmbiguousTarget) {
+		t.Fatal("picked a pairing by map order", err)
+	}
+	if _, err := store.Update(t.Context(), func(s *Snapshot) error {
+		if err := s.retire(old); err != nil {
+			return err
+		}
+		return s.retire(explicit)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Cleanup(t.Context(), unresolvedBase); !errors.Is(err, errAmbiguousTarget) {
+		t.Fatal("combined two distinct recovery rows", err)
+	}
 }
 
 func TestAmbiguousCancellationProtectsAdoptedKey(t *testing.T) {
@@ -279,6 +356,69 @@ func TestAmbiguousCancellationProtectsAdoptedKey(t *testing.T) {
 		})})
 		if err := service.Cancel(t.Context(), unresolvedBase); err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+func TestPastedCancellationRequiresTheOriginalPairingInput(t *testing.T) {
+	for _, tc := range []struct {
+		input      string
+		oldReceipt bool
+	}{
+		{unresolvedBase, false},
+		{escapedBase, false},
+		{unresolvedBase, true},
+	} {
+		store := FileStore{Settings: relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}}
+		if tc.oldReceipt {
+			var old *installationRecord
+			store, old = interruptedFirstPairing(t)
+			queueRevocation(t, store, old)
+		}
+		calls := 0
+		deps := Dependencies{Store: store, Network: freshMountNetwork(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/api/enrollments/installed":
+				return response(200, "lost acknowledgement")
+			case "/api/enrollments/cancel":
+				calls++
+				if calls == 1 {
+					return nil, errors.New("offline")
+				}
+				return response(200, struct{}{})
+			default:
+				t.Fatal(r.URL)
+				return nil, nil
+			}
+		})}
+		_, err := New(deps).Run(t.Context(), Request{URL: tc.input, Operation: AuthorizeDevice, DeviceName: "Laptop"}, nil)
+		offer, ok := errors.AsType[*InterruptedInstallation](err)
+		if !ok {
+			t.Fatal("expected a resumable pairing", err)
+		}
+		if tc.input == escapedBase || tc.oldReceipt {
+			if err := New(deps).Cancel(t.Context(), unresolvedBase); !errors.Is(err, ErrNoPendingSetup) || calls != 0 {
+				t.Fatal("an unrelated spelling or a historical retry authorized cancellation", err)
+			}
+		}
+		target := tc.input
+		if tc.oldReceipt {
+			target = offer.CancelTarget()
+		}
+		err = New(deps).Cancel(t.Context(), target)
+		failure, ok := errors.AsType[*PendingRevocation](err)
+		if !ok || calls != 1 {
+			t.Fatal("could not cancel the fresh claim", err)
+		}
+		if tc.oldReceipt {
+			target = failure.RetryTarget
+		}
+		if err := New(deps).Cleanup(t.Context(), target); err != nil || calls != 2 {
+			t.Fatal("could not retry the fresh claim", err)
+		}
+		saved, err := store.Load()
+		if err != nil || (saved.revocationStatus(unresolvedBase) == RevocationDue) != tc.oldReceipt || saved.revocationStatus(escapedBase) != RevocationClear {
+			t.Fatal("retry did not preserve the original receipt boundary", err)
 		}
 	}
 }

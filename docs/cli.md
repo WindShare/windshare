@@ -39,19 +39,19 @@ wind relay onboard <url> [--name <device>] [--no-browser] [--trust-console <orig
 wind relay list | mode <automatic|selected> | enable <url|ref> | disable <url|ref>
 wind relay remove <url|ref> | confirm-previous <ref>
 wind relay community <on|off> | frontend <url|default>
-wind relay cancel <url> | cleanup <url>
+wind relay cancel <url|ref> | cleanup <url|ref>
 wind config import <file|-> [--front-url <url>] [-v|--verbose]
 ```
 
 - Confirm a separate console before sending your device name. CLI and desktop remember the origin locally for each paired relay. Copying `config.json` alone does not transfer consent.
 - For discovery and pairing, `HTTPS_PROXY` or `HTTP_PROXY` takes precedence over `ALL_PROXY`. `NO_PROXY` exclusions apply to both. Restart the command or app after changes.
 - Browser approval retries through outages and capacity limits until the code expires. After freeing a slot, approve the same code again. If you quit before receiving a key, start again.
-- Installation pauses when full or after 30 seconds offline. Repeat the command to resume an unchanged profile. If WindShare cannot verify the original address, run `relay cancel <url>` and pair again. Also cancel before switching access or after editing or removing the profile.
+- Installation pauses when full or after 30 seconds offline. Repeat the command to resume an unchanged profile. If the address cannot be verified, discard that attempt with the printed `relay cancel pair-…` command and pair again. `relay cancel <url>` targets the current pairing at that address.
 - A separate console requires a public HTTPS origin. For proxied requests, the proxy resolves the destination and WindShare cannot verify its final IP. Direct connections to a separate console or a relay discovered on a public IP must stay public, including on retry and cancellation. Loopback addresses may use different ports with the same scheme.
 - For browser pairing without a terminal prompt, pass `--trust-console https://console.example.com`. The origin including port must match even on retries or after prior approval. `--no-browser` leaves the approval link for you to open.
 - `relay add` opens owner pairing for a native relay with a console. Use `--anonymous` for guest access to an open relay, or `--access-key` for a manual credential. `relay onboard` explicitly pairs this device through the owner or service account.
 - New relays are enabled while a slot is free. `relay community off` keeps the official network available in automatic mode. `relay list` shows the shared CLI and desktop settings.
-- Ctrl+C abandons active pairing. SIGHUP and SIGTERM preserve a claimed key for the next attempt. `relay cleanup <url>` retries revocations without cancelling a newer installation. If records are unreadable, check the relay consoles for unused credentials.
+- Ctrl+C abandons active pairing. SIGHUP and SIGTERM preserve a claimed key for the next attempt. Retry a failed revocation with the printed `relay cleanup revoke-…` command. `relay cleanup <url>` retries all pending revocations for that address. If records are unreadable, check the relay consoles for unused credentials.
 - `config import` validates and replaces the saved sharing configuration from a JSON file or stdin (`-`). This invalidates unfinished pairings. If local records still need updating, the import reports success with a warning. If the result is uncertain, check `wind relay list` before retrying.
 - Settings live in `windshare/config.json` under the user configuration directory (or `WINDSHARE_CONFIG_FILE`). `bootstrap_nodes` accepts independent HTTPS gossip seeds. `config.json.state/` holds enrollment, network rollback protection and the signed peer cache.
 - `wind relay list` hides routing queries. Use the displayed `relay-…` reference with `--relay`, `enable`, `disable` or `remove`.

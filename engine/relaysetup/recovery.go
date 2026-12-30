@@ -2,7 +2,6 @@ package relaysetup
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"strings"
 
@@ -41,10 +40,7 @@ type RelayRecovery struct {
 }
 
 func (service *Service) Recovery() (Recovery, error) {
-	if service.dependencies.Store == nil {
-		return Recovery{}, errors.New("relay configuration storage is unavailable")
-	}
-	saved, err := service.dependencies.Store.Load()
+	saved, err := service.loadRecords()
 	if err != nil {
 		return Recovery{}, err
 	}

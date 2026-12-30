@@ -164,8 +164,8 @@ func TestRelayArgumentErrorsCompleteBeforeOperation(t *testing.T) {
 	}{
 		{[]string{"add"}, "exactly one relay URL is required"},
 		{[]string{"onboard", ""}, "exactly one relay URL is required"},
-		{[]string{"cancel"}, "exactly one relay URL is required"},
-		{[]string{"cancel", "https://relay.example", "extra"}, "exactly one relay URL is required"},
+		{[]string{"cancel"}, "exactly one relay URL or reference is required"},
+		{[]string{"cancel", "https://relay.example", "extra"}, "exactly one relay URL or reference is required"},
 		{[]string{"add", "--name"}, "--name requires a value"},
 		{[]string{"add", "--no-browser=maybe"}, `--no-browser requires a boolean value (true or false)`},
 		{[]string{"onboard", "--unknown-flag"}, `unknown option "--unknown-flag"`},
@@ -891,8 +891,16 @@ func TestRelayCancelFailureNamesCancelOnce(t *testing.T) {
 			diagnostic := test.wantErr
 			output := stderr.String()
 			if stdout.Len() != 0 || strings.Count(output, "relay cancel: ") != 1 ||
-				!strings.Contains(output, diagnostic) || !strings.Contains(output, "wind relay cleanup "+relayURL) {
+				!strings.Contains(output, diagnostic) {
 				t.Fatalf("stdout=%q stderr=%q, want one failure with %q and a retry command", stdout.String(), output, diagnostic)
+			}
+			retry := printedRelayTarget(t, output, "cleanup")
+			client, calls := interruptFirstRelayInstallation(t, relayURL)
+			cancelApp.engineConfig.RelaySetup.Network = relayTestNetwork(client)
+			for range 2 {
+				if code := cancelApp.Run(t.Context(), []string{"relay", "cleanup", retry}); code != ExitOK || calls.cancellations.Load() != 1 {
+					t.Fatalf("printed retry did not settle its receipt exactly once: exit=%d output=%s", code, stderr.String())
+				}
 			}
 		})
 	}
