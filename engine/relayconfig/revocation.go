@@ -35,15 +35,16 @@ func (store FileStore) WithRevocation(ctx context.Context, digest string, action
 // Pending keys remain saved. Cleanup must not revoke one while the user
 // is deciding whether to restore its original mount.
 func (config Config) PendingCredential(address, digest string) bool {
-	if len(config.pending) == 0 || digest == "" {
+	if len(config.Profiles) == 0 || digest == "" {
 		return false
 	}
 	ep, err := networkendpoint.NormalizeRelay(address)
 	if err != nil {
 		return false
 	}
-	for _, p := range config.pending {
-		if p.matchesProfile(ep.DialURL) && CredentialDigest(p.profile.AccessKey) == digest {
+	for _, p := range config.Profiles {
+		target, err := parseMount(p.PublicURL)
+		if err == nil && target.paused() && target.matches(ep.DialURL) && CredentialDigest(p.AccessKey) == digest {
 			return true
 		}
 	}
@@ -63,11 +64,6 @@ func checkRevocations(tx *statefile.Transaction, config Config) error {
 	}
 	for _, profile := range config.Profiles {
 		if err := check(profile.AccessKey); err != nil {
-			return err
-		}
-	}
-	for _, p := range config.pending {
-		if err := check(p.profile.AccessKey); err != nil {
 			return err
 		}
 	}

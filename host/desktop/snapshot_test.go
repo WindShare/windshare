@@ -591,8 +591,8 @@ func TestUnpublishableReadyShareStopsTaskAndSettlesAsPublicationFailure(t *testi
 			}
 			a.deps.load = func() (relayconfig.Config, error) {
 				return relayconfig.Config{
-					ActiveRelays: []string{"https://relay.example"},
-					Profiles:     []relayprofile.Candidate{{PublicURL: "https://relay.example"}},
+					SelectionOrder: []string{"https://relay.example"},
+					Profiles:       []relayprofile.Candidate{{PublicURL: "https://relay.example"}},
 				}, nil
 			}
 			a.execute(createRequest())

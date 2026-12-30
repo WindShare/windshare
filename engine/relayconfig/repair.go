@@ -5,8 +5,6 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
-
-	"github.com/windshare/windshare/engine/internal/relaymount"
 )
 
 type MountRepairKind string
@@ -42,92 +40,134 @@ const (
 	referenceLength  = 22
 )
 
-func (p pendingMount) repairKind() MountRepairKind {
-	switch {
-	case p.profile.URL == "":
-		return RepairSelection
-	case p.profile.AccessKey != "" || strings.Contains(p.profile.URL, "?"):
-		return RepairCredential
-	default:
-		return RepairAddress
-	}
+// An edit refers to one saved row, one selection, or both. These positions
+// are local to a projection. A missing row is represented by -1. Only the
+// content-bound reference leaves the projection.
+type mountLocation struct {
+	profile, selection int
 }
 
-func (p pendingMount) address() string {
-	if p.profile.URL != "" {
-		return p.profile.URL
+func (v mountView) repairs() []mountLocation {
+	var repairs []mountLocation
+	for i, m := range v.profiles {
+		if m.paused() {
+			repairs = append(repairs, mountLocation{i, v.selectionFor(i)})
+		}
 	}
-	return p.selection
+	for i, b := range v.bindings[:len(v.selections)] {
+		if b.profile < 0 {
+			repairs = append(repairs, mountLocation{-1, i})
+		}
+	}
+	return repairs
 }
 
-func (p pendingMount) reference(c Config) string {
-	var binding string
-	if p.profile.URL == "" {
-		binding = c.RelayRevision(p.selectionTarget.previousBase)
+func (p mountLocation) describe(c Config, v mountView) MountRepair {
+	var profile savedRelay
+	var selection, binding string
+	if p.selection >= 0 {
+		selection = c.SelectionOrder[p.selection]
+	}
+	kind := RepairSelection
+	address := selection
+	if p.profile >= 0 {
+		profile = savedProfile(c.Profiles[p.profile])
+		address = profile.URL
+		kind = RepairAddress
+		if profile.AccessKey != "" || strings.Contains(profile.URL, "?") {
+			kind = RepairCredential
+		}
+	} else {
+		binding = c.relayRevision(v.mountTable, v.selections[p.selection].previous.dial)
 	}
 	digest := revisionDigest(struct {
 		Profile   savedRelay
 		Selection string
 		Binding   string
-	}{p.profile, p.selection, binding})
-	return repairPrefix + digest[:referenceLength]
+	}{profile, selection, binding})
+	return MountRepair{Reference: repairPrefix + digest[:referenceLength], Address: DisplayRelayAddress(address), Selected: p.selection >= 0, Kind: kind}
 }
 
-func (p pendingMount) confirmationTarget(c Config) string {
-	if p.profile.URL == "" {
-		// A selection restores an existing credential binding. Matching just
-		// the protocol identity could select a different routing query.
-		dial := p.selectionTarget.previousDial
-		if dial == "" || c.profileIndexByDialURL(dial) < 0 || c.enabledIndexByDialURL(dial) >= 0 {
-			return ""
+func (p mountLocation) previous(v mountView) mountEndpoint {
+	if p.profile < 0 {
+		// Restoring a selection needs the original dial target, including
+		// its routing query. A shared protocol identity is insufficient.
+		prev := v.selections[p.selection].previous
+		if v.readyProfile(prev.dial) < 0 {
+			return mountEndpoint{}
 		}
-		return p.selectionTarget.previousBase
+		return prev
 	}
-	if p.selection != "" && !p.profileTarget.samePrevious(p.selectionTarget) {
-		return ""
+	prev := v.profiles[p.profile].previous
+	if p.selection >= 0 && prev.dial != v.selections[p.selection].previous.dial {
+		return mountEndpoint{}
 	}
-	return p.profileTarget.previousBase
+	return prev
 }
 
-type confirmationPlan struct {
-	previous string
-	next     Config
+// Only nonempty URL strings change. Their encoded byte deltas include JSON
+// escapes and do not depend on the rest of the saved document.
+func settingSizeChange(before, after string) int {
+	old, _ := encodeSetting(before)
+	next, _ := encodeSetting(after)
+	return len(next) - len(old)
 }
 
-// Preview and commit must validate the same edit. In particular, two dial
-// targets with distinct routing queries can still claim one protocol identity.
-func (p pendingMount) planConfirmation(c Config) (confirmationPlan, error) {
-	previous := p.confirmationTarget(c)
-	if previous == "" {
-		return confirmationPlan{}, preferenceError{message: "the previous address cannot be confirmed. Review the saved relays again"}
+// The table is scratch space private to this read. Substitute only the
+// affected parsed targets and reuse the save-time constraints. No proposal
+// mutates a saved record or affects the next proposal.
+func (p mountLocation) plan(v mountView, size int) (string, error) {
+	previous := p.previous(v)
+	if previous.dial == "" {
+		return "", preferenceError{message: "the previous address cannot be confirmed. Review the saved relays again"}
 	}
-	disk := c.document()
-	if p.profile.URL != "" {
-		disk.Profiles[p.profileIndex].URL = previous
+	target := explicitMount(previous)
+	if i := p.profile; i >= 0 {
+		if err := v.identities.check(i, target); err != nil {
+			return "", err
+		}
+		old := v.profiles[i]
+		size += settingSizeChange(old.current.base, previous.base)
+		v.profiles[i] = target
+		defer func() { v.profiles[i] = old }()
 	}
-	if p.selection != "" {
-		disk.ActiveRelays[p.selectionIndex] = previous
+	if i := p.selection; i >= 0 {
+		old := v.selections[i]
+		size += settingSizeChange(old.current.base, previous.base)
+		v.selections[i] = target
+		defer func() { v.selections[i] = old }()
 	}
-	next, err := configFromDocument(disk)
-	if err != nil {
-		return confirmationPlan{}, err
+	if _, err := v.bind(); err != nil {
+		return "", err
 	}
-	return confirmationPlan{previous: previous, next: next}, nil
+	if err := checkConfigSize(size); err != nil {
+		return "", err
+	}
+	return previous.base, nil
 }
 
 func (c Config) MountRepairs() []MountRepair {
-	if len(c.pending) == 0 {
+	v, err := c.mounts()
+	if err != nil {
 		return nil
 	}
-	repairs := make([]MountRepair, 0, len(c.pending))
-	for _, p := range c.pending {
-		repair := MountRepair{Reference: p.reference(c), Address: DisplayRelayAddress(p.address()),
-			Selected: p.selection != "", Kind: p.repairKind()}
-		plan, err := p.planConfirmation(c)
+	return c.mountRepairs(v)
+}
+
+func (c Config) mountRepairs(v mountView) []MountRepair {
+	targets := v.repairs()
+	if len(targets) == 0 {
+		return nil
+	}
+	data, baseErr := c.encodeFields()
+	repairs := make([]MountRepair, 0, len(targets))
+	for _, p := range targets {
+		repair := p.describe(c, v)
+		previous, err := p.plan(v, len(data))
 		switch {
-		case err == nil:
+		case err == nil && baseErr == nil:
 			repair.Confirmation = ConfirmationAvailable
-			repair.Previous = DisplayRelayAddress(plan.previous)
+			repair.Previous = DisplayRelayAddress(previous)
 		case errors.Is(err, ErrDuplicateRelayIdentity):
 			repair.Confirmation = ConfirmationIdentityConflict
 		default:
@@ -138,113 +178,72 @@ func (c Config) MountRepairs() []MountRepair {
 	return repairs
 }
 
-func (c Config) repairByReference(ref string) (pendingMount, error) {
-	for _, p := range c.pending {
-		if ref == p.reference(c) {
+func (c Config) repairByReference(v mountView, ref string) (mountLocation, error) {
+	for _, p := range v.repairs() {
+		if ref == p.describe(c, v).Reference {
 			return p, nil
 		}
 	}
-	return pendingMount{}, errRelayChanged
+	return mountLocation{}, errRelayChanged
 }
 
 func (c *Config) confirmPrevious(ref string) error {
-	p, err := c.repairByReference(ref)
+	v, err := c.mounts()
 	if err != nil {
 		return err
 	}
-	plan, err := p.planConfirmation(*c)
+	p, err := c.repairByReference(v, ref)
 	if err != nil {
 		return err
 	}
-	c.applyRepair(plan.next, "confirm_previous", p)
+	data, err := c.encodeFields()
+	if err != nil {
+		return err
+	}
+	previous, err := p.plan(v, len(data))
+	if err != nil {
+		return err
+	}
+	if p.profile >= 0 {
+		c.Profiles = slices.Clone(c.Profiles)
+		c.Profiles[p.profile].PublicURL = previous
+	}
+	if p.selection >= 0 {
+		c.SelectionOrder = slices.Clone(c.SelectionOrder)
+		c.SelectionOrder[p.selection] = previous
+	}
+	slog.Debug("relay_mount_repair_staged", "action", "confirm_previous", "profile_index", p.profile, "selection_index", p.selection)
 	return nil
 }
 
-func (c *Config) applyRepair(next Config, action string, p pendingMount) {
-	slog.Debug("relay_mount_repair_staged", "action", action, "profile_index", p.profileIndex, "selected", p.selection != "", "remaining", len(next.pending))
-	*c = next
-}
-
-func (c Config) pausedAddressConflict(address string) *pendingMount {
-	if len(c.pending) == 0 || !relaymount.Inspect(address).Ambiguous() {
-		return nil
-	}
-	ep, err := validateRelayAddress(address)
-	if err != nil {
-		return nil
-	}
-	for i := range c.pending {
-		p := &c.pending[i]
-		if p.profileTarget.currentDial == ep.DialURL || p.selectionTarget.currentDial == ep.DialURL {
-			return p
-		}
-	}
-	return nil
-}
-
-func (c *Config) removeRepair(ref string) (RelayRemoval, error) {
-	p, err := c.repairByReference(ref)
-	if err != nil {
-		return "", err
-	}
-	disk := c.document()
+func (c *Config) removeRecord(v mountView, target mountLocation) (RelayRemoval, error) {
+	next := *c
 	removed := RemovedSelection
-	if p.profile.URL != "" {
-		disk.Profiles = slices.Delete(disk.Profiles, p.profileIndex, p.profileIndex+1)
+	if target.profile >= 0 {
+		next.Profiles = slices.Delete(slices.Clone(c.Profiles), target.profile, target.profile+1)
 		removed = RemovedProfile
 	}
-	if p.selection != "" {
-		disk.ActiveRelays = slices.Delete(disk.ActiveRelays, p.selectionIndex, p.selectionIndex+1)
+	next.SelectionOrder = slices.Clone(c.SelectionOrder)
+	for i := len(v.selections) - 1; i >= 0; i-- {
+		drop := i == target.selection
+		if !drop && target.profile >= 0 && v.bindings[i].profile < 0 {
+			// An ambiguous selection stays reserved until its last possible
+			// saved target disappears.
+			choice := v.selections[i]
+			other := func(dial string) bool {
+				j := v.readyProfile(dial)
+				return j >= 0 && j != target.profile
+			}
+			drop = !other(choice.current.dial) && !other(choice.previous.dial)
+		}
+		if drop {
+			next.SelectionOrder = slices.Delete(next.SelectionOrder, i, i+1)
+		}
 	}
-	next, err := configFromDocument(disk)
-	if err != nil {
+	if err := next.Validate(); err != nil {
 		return "", err
 	}
-	c.applyRepair(next, "remove", p)
-	return removed, nil
-}
-
-func (c *Config) removeProfile(location profileLocation) error {
-	disk := c.document()
-	i := c.profilePosition(location.profile)
-	disk.Profiles = slices.Delete(disk.Profiles, i, i+1)
-
-	drop := make([]bool, len(disk.ActiveRelays))
-	if location.selection >= 0 {
-		drop[c.selectionPosition(location.selection)] = true
-	}
-	// A paused selection without its own profile can still refer to another
-	// saved mount. Keep its slot until the last possible target disappears.
-	for _, p := range c.pending {
-		if p.profile.URL != "" {
-			continue
-		}
-		drop[p.selectionIndex] = !c.hasOtherProfile(p.selectionTarget.previousDial, location.profile) &&
-			!c.hasOtherProfile(p.selectionTarget.currentDial, location.profile)
-	}
-	for i := len(disk.ActiveRelays) - 1; i >= 0; i-- {
-		if drop[i] {
-			disk.ActiveRelays = slices.Delete(disk.ActiveRelays, i, i+1)
-		}
-	}
-	next, err := configFromDocument(disk)
-	if err != nil {
-		return err
-	}
 	*c = next
-	return nil
-}
-
-func (c Config) hasOtherProfile(dial string, removed int) bool {
-	i := c.profileIndexByDialURL(dial)
-	return i >= 0 && i != removed
-}
-
-func (c Config) pendingProfile(dial string) *pendingMount {
-	for i := range c.pending {
-		if c.pending[i].matchesProfile(dial) {
-			return &c.pending[i]
-		}
-	}
-	return nil
+	slog.Debug("relay_mount_repair_staged", "action", "remove", "profile_index", target.profile, "selection_index", target.selection)
+	return removed, nil
 }

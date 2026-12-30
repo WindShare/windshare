@@ -25,7 +25,9 @@ func (c Config) OwnedNative() []relayprofile.Candidate {
 	var owned []relayprofile.Candidate
 	for _, p := range c.Profiles {
 		if nativeOwner(p.Role, p.Node) {
-			owned = append(owned, p)
+			if target, err := parseMount(p.PublicURL); err == nil && !target.paused() {
+				owned = append(owned, p)
+			}
 		}
 	}
 	return owned
@@ -38,11 +40,6 @@ func (c Config) ownerKeys() []string {
 	for _, p := range c.Profiles {
 		if nativeOwner(p.Role, p.Node) {
 			keys = append(keys, p.Node.NodeKey)
-		}
-	}
-	for _, p := range c.pending {
-		if nativeOwner(p.profile.Role, p.profile.Node) {
-			keys = append(keys, p.profile.Node.NodeKey)
 		}
 	}
 	return keys

@@ -9,11 +9,12 @@ import (
 )
 
 func installationResult(saved relayconfig.Config, address, credentialID string) Result {
+	inventory := saved.Inventory()
 	result := Result{
 		RelayURL: address, CredentialID: credentialID, FrontURL: saved.FrontURL,
-		ActiveRelays: saved.ActiveRelays, ReservedSlots: saved.ReservedSlots(), ConfiguredOnly: saved.ConfiguredOnly,
+		ActiveRelays: inventory.EnabledURLs(), ReservedSlots: inventory.ReservedSlots, ConfiguredOnly: saved.ConfiguredOnly,
 	}
-	for _, relay := range saved.Preferences("").Relays {
+	for _, relay := range inventory.Relays {
 		if sameRelay(relay.URL, address) {
 			result.RelayURL = relay.URL
 			result.Enabled, result.ConsoleURL, result.OfferedFrontend = relay.Enabled, relay.ConsoleURL, relay.OfferedFrontend

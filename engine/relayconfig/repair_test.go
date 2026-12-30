@@ -29,7 +29,7 @@ func mixedDocument(active ...string) document {
 		{URL: normalA, AccessKey: "key-a"},
 		{URL: uncertain, AccessKey: "private-key", Role: relayprofile.Owner, Node: relayprofile.NodeIdentity{Platform: "native", NodeKey: "private-node"}, ConsoleURL: "https://console.example", OfferedFrontend: "https://web.example", ManagedTurn: true},
 		{URL: normalB, AccessKey: "key-b"},
-	}, ActiveRelays: active, ConfiguredOnly: true}
+	}, SelectionOrder: active, ConfiguredOnly: true}
 }
 
 func readMixed(t *testing.T, d document) Config {
@@ -121,7 +121,7 @@ func TestSelectionSharesOnlyThePreviousDialTarget(t *testing.T) {
 			if err != nil || !slices.Equal(override.Candidates(), want[1:]) {
 				t.Fatal("unrelated explicit share blocked", err)
 			}
-			for _, address := range []string{d.Profiles[1].URL, d.ActiveRelays[1], base + tc.previous + query} {
+			for _, address := range []string{d.Profiles[1].URL, d.SelectionOrder[1], base + tc.previous + query} {
 				selected, err := SelectRelays(c, []string{address})
 				if err == nil && selected[0].AccessKey != "" {
 					t.Fatal("historical association granted access to a saved credential")
@@ -133,7 +133,7 @@ func TestSelectionSharesOnlyThePreviousDialTarget(t *testing.T) {
 			if err := c.confirmPrevious(repairs[0].Reference); err != nil {
 				t.Fatal(err)
 			}
-			d.Profiles[1].URL, d.ActiveRelays[1] = base+tc.previous+query, base+tc.previous+query
+			d.Profiles[1].URL, d.SelectionOrder[1] = base+tc.previous+query, base+tc.previous+query
 			if !reflect.DeepEqual(c.document(), d) || c.ReservedSlots() != 0 {
 				t.Fatal("confirmation failed to restore the original binding in place")
 			}
@@ -198,7 +198,7 @@ func TestHistoricalSelectionRequiresUniqueProfile(t *testing.T) {
 	}
 	// A direct match is still unambiguous even if an earlier dialer would
 	// have collapsed multiple saved spellings to the same target.
-	d.ActiveRelays[0] = uncertain
+	d.SelectionOrder[0] = uncertain
 	got := readMixed(t, d).MountRepairs()
 	if len(got) != 2 || !got[0].Selected || got[1].Selected {
 		t.Fatal("a historical alias shadowed the directly selected profile")
@@ -232,7 +232,7 @@ func TestUnrelatedEditPreservesPendingRecordAndSelection(t *testing.T) {
 	if err := got.RemoveRelay(normalA); err != nil {
 		t.Fatal(err)
 	}
-	if got.ProfileNumber(normalB) != 2 || !slices.Equal(got.document().ActiveRelays, []string{legacyAlias}) {
+	if got.ProfileNumber(normalB) != 2 || !slices.Equal(got.document().SelectionOrder, []string{legacyAlias}) {
 		t.Fatal("removal displaced a pending record")
 	}
 	ref := got.MountRepairs()[0].Reference
@@ -285,7 +285,7 @@ func TestConfirmationRespectsSavedIdentityUntilConflictIsRemoved(t *testing.T) {
 		if err := edit.Apply(&c); err != nil {
 			t.Fatal(err)
 		}
-		d.Profiles[1].URL, d.ActiveRelays[1] = originalMount, originalMount
+		d.Profiles[1].URL, d.SelectionOrder[1] = originalMount, originalMount
 		if !reflect.DeepEqual(c.document(), d) {
 			t.Fatal("confirmation failed to restore the original credential and order")
 		}
@@ -310,6 +310,110 @@ func TestConfirmationMustFitSavedConfiguration(t *testing.T) {
 	}
 }
 
+func TestRepairPreviewMatchesIndependentSave(t *testing.T) {
+	// Two independent credentials used to reach one identity. Each preview
+	// must start from the same settings, regardless of the order of the rows.
+	const second = "https://private.example/é%2fx?route=other"
+	const previous = "https://private.example/%C3%A9/x?route=other"
+	d := mixedDocument(second, normalB, uncertain, normalA)
+	d.Profiles = append(d.Profiles, savedRelay{URL: second, AccessKey: "other"})
+	d.ConfiguredOnly = false
+	c := readMixed(t, d)
+	before := c.SettingsRevision()
+	repairs := c.MountRepairs()
+	if len(repairs) != 2 || !slices.Equal(repairs, c.Preferences("").Repairs) || c.SettingsRevision() != before {
+		t.Fatal("preview changed the source records or disagreed with settings")
+	}
+	inventory := c.Inventory()
+	if !slices.Equal(inventory.Enabled, []EnabledRelay{{normalB, 3}, {normalA, 1}}) || inventory.ReservedSlots != 2 || !inventory.NeedsReview ||
+		len(inventory.Relays) != 2 || c.ProfileCount() != 4 || !slices.Equal(c.SelectionOrder, d.SelectionOrder) {
+		t.Fatal("saved order, usable relays and reserved slots diverged")
+	}
+	for i, edit := range []struct {
+		profile, selection int
+		address            string
+	}{{1, 2, originalMount}, {3, 0, previous}} {
+		if repairs[i].Confirmation != ConfirmationAvailable || repairs[i].Previous != DisplayRelayAddress(edit.address) {
+			t.Fatal("one preview affected the next")
+		}
+		want := d
+		want.Profiles, want.SelectionOrder = slices.Clone(d.Profiles), slices.Clone(d.SelectionOrder)
+		want.Profiles[edit.profile].URL, want.SelectionOrder[edit.selection] = edit.address, edit.address
+		expected := readMixed(t, want)
+		next := c
+		if err := next.confirmPrevious(repairs[i].Reference); err != nil {
+			t.Fatal(err)
+		}
+		data, err := Encode(next)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reloaded, err := Decode(bytes.NewReader(data))
+		if err != nil || !reflect.DeepEqual(reloaded, expected) || c.SettingsRevision() != before {
+			t.Fatal("confirmation changed an unrelated record or the source snapshot", err)
+		}
+		left := reloaded.MountRepairs()
+		if len(left) != 1 || left[0].Confirmation != ConfirmationIdentityConflict || left[0].Previous != "" {
+			t.Fatal("remaining preview ignored the newly occupied identity")
+		}
+		intent, err := ShareIntent(reloaded, nil)
+		if err != nil || intent.ReservedSlots() != 1 || len(intent.Candidates()) != 3 || reloaded.Inventory().ReservedSlots != 1 {
+			t.Fatal("settings and share startup disagree about the remaining slot", err)
+		}
+	}
+}
+
+func TestSelectionRepairCannotEnableOneProfileTwice(t *testing.T) {
+	d := mixedDocument(uncertain, normalB, originalMount)
+	d.Profiles[1].URL = originalMount
+	c := readMixed(t, d)
+	repairs := c.MountRepairs()
+	if len(repairs) != 1 || repairs[0].Kind != RepairSelection || repairs[0].Confirmation != ConfirmationUnavailable || repairs[0].Previous != "" {
+		t.Fatal("offered a duplicate selection")
+	}
+	duplicate := c
+	duplicate.SelectionOrder = []string{originalMount, normalB, originalMount}
+	if _, err := Encode(duplicate); !errors.Is(err, ErrConfig) {
+		t.Fatal("save accepted a duplicate selection", err)
+	}
+	ref := repairs[0].Reference
+	if err := c.confirmPrevious(ref); !errors.Is(err, ErrConfig) || !reflect.DeepEqual(c.document(), d) {
+		t.Fatal("failed confirmation changed the selection", err)
+	}
+	if err := c.SetEnabled(originalMount, false); err != nil {
+		t.Fatal(err)
+	}
+	repairs = c.MountRepairs()
+	if !c.Inventory().NeedsReview || len(repairs) != 1 || repairs[0].Confirmation != ConfirmationAvailable {
+		t.Fatal("the paused selection should be recoverable after disabling the duplicate")
+	}
+	if err := c.confirmPrevious(ref); err != nil || c.Inventory().NeedsReview || !slices.Equal(c.SelectionOrder, []string{originalMount, normalB}) {
+		t.Fatal("confirmation failed to restore the original slot", err)
+	}
+}
+
+func BenchmarkMountRepairs(b *testing.B) {
+	for _, tc := range []struct{ count, padding int }{{1, 0}, {8, 0}, {MaximumProfiles, 0}, {MaximumProfiles, 900}} {
+		b.Run(fmt.Sprintf("profiles=%d/padding=%d", tc.count, tc.padding), func(b *testing.B) {
+			d := document{}
+			for i := range tc.count {
+				address := fmt.Sprintf("https://r%d.example/é%%2Fx%s?route=test", i, strings.Repeat("a", tc.padding))
+				d.Profiles = append(d.Profiles, savedRelay{URL: address, AccessKey: "fake"})
+			}
+			c, err := configFromDocument(d)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if repairs := c.MountRepairs(); len(repairs) != tc.count || repairs[0].Confirmation != ConfirmationAvailable {
+					b.Fatal("missing confirmation")
+				}
+			}
+		})
+	}
+}
+
 func TestPendingMountRepairRequiresCurrentRecord(t *testing.T) {
 	d := mixedDocument(normalA)
 	ref := readMixed(t, d).MountRepairs()[0].Reference
@@ -321,7 +425,7 @@ func TestPendingMountRepairRequiresCurrentRecord(t *testing.T) {
 	if err := c.RemoveRelay(ref); !errors.Is(err, ErrInvalidPreference) {
 		t.Fatal("stale deletion accepted")
 	}
-	if err := c.confirmPrevious(c.MountRepairs()[0].Reference); err != nil || !slices.Equal(c.ActiveRelays, []string{normalA}) {
+	if err := c.confirmPrevious(c.MountRepairs()[0].Reference); err != nil || !slices.Equal(c.SelectionOrder, []string{normalA}) {
 		t.Fatal("disabled mount became active", err)
 	}
 	c = readMixed(t, mixedDocument(uncertain, normalA))
@@ -350,7 +454,7 @@ func TestRemovalCannotSwitchBetweenSavedAndPausedRelays(t *testing.T) {
 		}
 		c := readMixed(t, updated.document())
 		for _, enable := range []bool{false, true} {
-			if err := c.SetEnabled(raw, enable); err != nil || (c.enabledIndex(explicit) >= 0) != enable {
+			if err := c.SetEnabled(raw, enable); err != nil || slices.Contains(c.Inventory().EnabledURLs(), explicit) != enable {
 				t.Fatal("toggle missed the newly authorized profile", err)
 			}
 			before := c.document()
@@ -387,10 +491,10 @@ func TestRemoveProfilePreservesRecoverableSelection(t *testing.T) {
 	d.Profiles = append(d.Profiles, savedRelay{URL: newMount, AccessKey: "fresh"})
 	for _, pair := range [][2]string{{originalMount, newMount}, {newMount, originalMount}} {
 		c := readMixed(t, d)
-		if err := c.RemoveRelay(pair[0]); err != nil || !slices.Equal(c.document().ActiveRelays, d.ActiveRelays) || c.ReservedSlots() != 1 {
+		if err := c.RemoveRelay(pair[0]); err != nil || !slices.Equal(c.document().SelectionOrder, d.SelectionOrder) || c.ReservedSlots() != 1 {
 			t.Fatal("removal discarded a selection with another possible target", err)
 		}
-		if err := c.RemoveRelay(pair[1]); err != nil || c.ReservedSlots() != 0 || !slices.Equal(c.ActiveRelays, []string{normalB, normalA}) {
+		if err := c.RemoveRelay(pair[1]); err != nil || c.ReservedSlots() != 0 || !slices.Equal(c.SelectionOrder, []string{normalB, normalA}) {
 			t.Fatal("removal left an orphaned selection or reordered unrelated relays", err)
 		}
 	}
@@ -412,10 +516,10 @@ func TestPausedAddressDoesNotBlockRemovalOnAnotherRoute(t *testing.T) {
 func TestPendingMountsKeepSelectionOrderAndCapacity(t *testing.T) {
 	d := mixedDocument(normalA, uncertain, normalB)
 	d.ConfiguredOnly = false
-	for i := len(d.ActiveRelays); i < relayprofile.MaximumEndpoints; i++ {
+	for i := len(d.SelectionOrder); i < relayprofile.MaximumEndpoints; i++ {
 		raw := fmt.Sprintf("https://relay%d.example/文件(1)", i)
 		d.Profiles = append(d.Profiles, savedRelay{URL: raw})
-		d.ActiveRelays = slices.Insert(d.ActiveRelays, 1, raw)
+		d.SelectionOrder = slices.Insert(d.SelectionOrder, 1, raw)
 	}
 	c := readMixed(t, d)
 	intent, err := ShareIntent(c, nil)
@@ -426,7 +530,7 @@ func TestPendingMountsKeepSelectionOrderAndCapacity(t *testing.T) {
 		t.Fatal("profile order overwrote activation order")
 	}
 	c, err = c.ReplaceIdentity(c.CredentialProfile("https://extra.example", "test"))
-	if err != nil || c.enabledIndex("https://extra.example") >= 0 {
+	if err != nil || slices.Contains(c.Inventory().EnabledURLs(), "https://extra.example") {
 		t.Fatal("new relay took a reserved slot", err)
 	}
 	if err := c.SetEnabled(normalA, false); err != nil {
@@ -435,7 +539,7 @@ func TestPendingMountsKeepSelectionOrderAndCapacity(t *testing.T) {
 	if err := c.SetEnabled("https://extra.example", true); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(c.document().ActiveRelays, append(d.ActiveRelays[1:], "https://extra.example")) {
+	if !slices.Equal(c.document().SelectionOrder, append(d.SelectionOrder[1:], "https://extra.example")) {
 		t.Fatal("editing another selection moved suspended slots")
 	}
 }
@@ -475,7 +579,7 @@ func TestNewAddressAndInvalidDocumentsStayDistinct(t *testing.T) {
 		t.Fatal(err)
 	}
 	reloaded := readMixed(t, c.document())
-	if len(reloaded.MountRepairs()) != 0 || len(reloaded.ActiveRelays) != 1 || reloaded.Profiles[0].AccessKey != "fresh" {
+	if len(reloaded.MountRepairs()) != 0 || len(reloaded.SelectionOrder) != 1 || reloaded.Profiles[0].AccessKey != "fresh" {
 		t.Fatal("fresh input was suspended")
 	}
 	for _, raw := range []string{

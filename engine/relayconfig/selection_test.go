@@ -24,7 +24,7 @@ func TestShareIntentRejectsEmptyConfiguredSelectionAcrossCallers(t *testing.T) {
 		{name: "configured only without candidates", config: Config{ConfiguredOnly: true}, wantConfigError: true},
 		{name: "inactive profiles are not candidates", config: Config{ConfiguredOnly: true,
 			Profiles: []relayprofile.Candidate{{PublicURL: relay}}}, wantConfigError: true},
-		{name: "active configured relay", config: Config{ConfiguredOnly: true, ActiveRelays: []string{relay}},
+		{name: "active configured relay", config: Config{ConfiguredOnly: true, SelectionOrder: []string{relay}},
 			wantMode: relayprofile.ConfiguredOnly, wantCandidates: 1},
 		{name: "explicit relay overrides empty configuration", config: Config{ConfiguredOnly: true}, override: []string{relay},
 			wantMode: relayprofile.Explicit, wantCandidates: 1},
@@ -85,7 +85,7 @@ func TestShareIntentAndSelectRelaysClassifySelectionErrors(t *testing.T) {
 		},
 		{
 			name:         "invalid active relay is not misclassified as missing candidates",
-			config:       Config{ConfiguredOnly: true, ActiveRelays: []string{"https://a.example?share_id=1"}},
+			config:       Config{ConfiguredOnly: true, SelectionOrder: []string{"https://a.example?share_id=1"}},
 			want:         ErrReservedRelayQuery,
 			wantRelayURL: true,
 			wantKind:     FailureInvalidRelay,

@@ -170,7 +170,7 @@ func TestCorruptEligibilityDoesNotBrickConfigWritesAndRepairsOnSave(t *testing.T
 	}
 	cfg := emptyConfig()
 	cfg.Profiles = []relayprofile.Candidate{owner}
-	cfg.ActiveRelays = []string{owner.PublicURL}
+	cfg.SelectionOrder = []string{owner.PublicURL}
 	if err := store.Replace(cfg); err != nil {
 		t.Fatal(err)
 	}

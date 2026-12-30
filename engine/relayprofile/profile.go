@@ -39,6 +39,12 @@ func (candidate Candidate) Validate() error {
 	return (relayset.Candidate{PublicURL: candidate.PublicURL, Authorization: relayset.StaticKey(candidate.AccessKey)}).Validate()
 }
 
+// The configuration parser has already normalized both possible endpoints.
+// A credential must remain valid independently of which mount is confirmed.
+func (candidate Candidate) ValidCredential() bool {
+	return candidate.validRole() && relayset.StaticKey(candidate.AccessKey).Valid()
+}
+
 func (candidate Candidate) validRole() bool {
 	return candidate.Role == "" || candidate.AccessKey != "" &&
 		(candidate.Role == Owner || candidate.Role == Account || candidate.Role == Service)

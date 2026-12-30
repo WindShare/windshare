@@ -91,7 +91,7 @@ func TestNativeReceiptResumesOnlyWithTheOriginalProfile(t *testing.T) {
 		pending.RelayRevision = PairingRevision{Profile: encode(previous[:])}
 		_, err := store.Update(t.Context(), func(s *Snapshot) error {
 			s.Profiles = []relayprofile.Candidate{{PublicURL: address, AccessKey: key}}
-			s.ActiveRelays = []string{address}
+			s.SelectionOrder = []string{address}
 			s.trackInstallation(pending)
 			return nil
 		})

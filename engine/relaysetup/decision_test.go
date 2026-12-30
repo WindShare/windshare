@@ -144,8 +144,8 @@ func TestApprovalPollingUsesPairingRevision(t *testing.T) {
 	const other = "https://other.example"
 	const frontend = "https://new-front.example"
 	initial := relayconfig.Config{
-		Profiles:     []relayprofile.Candidate{{PublicURL: relay, AccessKey: "old-key"}, {PublicURL: other}},
-		ActiveRelays: []string{relay, other},
+		Profiles:       []relayprofile.Candidate{{PublicURL: relay, AccessKey: "old-key"}, {PublicURL: other}},
+		SelectionOrder: []string{relay, other},
 	}
 	for _, scenario := range []string{"remove", "replace-key", "identical-import", "unrelated-edits"} {
 		t.Run(scenario, func(t *testing.T) {

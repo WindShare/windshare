@@ -37,7 +37,8 @@ func TestEverySettingsSourceSuspendsUnconfirmedMounts(t *testing.T) {
 			repairs := config.MountRepairs()
 			if err != nil || len(repairs) != 1 || !repairs[0].Selected || repairs[0].Kind != tc.kind ||
 				repairs[0].Confirmation != ConfirmationAvailable || repairs[0].Previous == "" ||
-				strings.Contains(repairs[0].Address+repairs[0].Previous, "canary") || len(config.ActiveRelays) != 0 {
+				strings.Contains(repairs[0].Address+repairs[0].Previous, "canary") || len(config.Inventory().Enabled) != 0 ||
+				!slices.Equal(config.SelectionOrder, []string{tc.active}) || config.ReservedSlots() != 1 {
 				t.Fatalf("did not isolate %s: %v", tc.kind, err)
 			}
 			if err := (PreferenceEdit{Action: "confirm-previous", Value: repairs[0].Reference}).Apply(&config); err != nil {
@@ -111,11 +112,11 @@ func TestNewCredentialsPersistAnUnambiguousMount(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, err := Encode(c)
-	if err != nil || !slices.Equal(c.ActiveRelays, []string{wire}) || c.Profiles[0].PublicURL != wire {
+	if err != nil || !slices.Equal(c.SelectionOrder, []string{wire}) || c.Profiles[0].PublicURL != wire {
 		t.Fatal("committed selection did not use the explicit mount", err)
 	}
 	saved, err := Decode(bytes.NewReader(data))
-	if err != nil || !slices.Equal(saved.ActiveRelays, []string{wire}) || saved.Profiles[0].PublicURL != wire ||
+	if err != nil || !slices.Equal(saved.SelectionOrder, []string{wire}) || saved.Profiles[0].PublicURL != wire ||
 		c.RelayRevision(raw) != saved.RelayRevision(wire) {
 		t.Fatal("saved target or pairing revision changed", err)
 	}

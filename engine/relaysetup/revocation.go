@@ -33,7 +33,7 @@ func (work revocation) couldBelongTo(address string) bool {
 }
 
 func (work revocation) inUse(saved Snapshot) bool {
-	for _, profile := range saved.Profiles {
+	for _, profile := range saved.AvailableProfiles() {
 		if work.matchesKey(profile.AccessKey) && work.couldBelongTo(profile.PublicURL) {
 			return true
 		}

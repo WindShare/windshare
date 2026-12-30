@@ -35,25 +35,34 @@ func (candidate Candidate) validatedEndpoint() (v2.RelayEndpoint, error) {
 	if err != nil {
 		return v2.RelayEndpoint{}, errors.Join(ErrCandidate, err)
 	}
-	parsed, err := url.Parse(endpoint.DialURL)
-	if err != nil {
-		return v2.RelayEndpoint{}, ErrCandidate
-	}
-	for pair := range strings.SplitSeq(parsed.RawQuery, "&") {
-		key, _, _ := strings.Cut(pair, "=")
-		decoded, err := url.QueryUnescape(key)
-		if err != nil {
-			return v2.RelayEndpoint{}, ErrCandidate
-		}
-		if decoded == v2.ShareRouteQuery {
-			return v2.RelayEndpoint{}, errors.Join(ErrCandidate, ErrReservedRelayQuery)
-		}
+	if err := ValidateRegistrationQuery(endpoint.DialURL); err != nil {
+		return v2.RelayEndpoint{}, err
 	}
 	// Dynamic authorization is acquired only for a registration attempt.
-	if key, ok := candidate.Authorization.(StaticKey); ok && !validBearer(string(key)) {
+	if key, ok := candidate.Authorization.(StaticKey); ok && !key.Valid() {
 		return v2.RelayEndpoint{}, ErrCandidate
 	}
 	return endpoint, nil
+}
+
+// ValidateRegistrationQuery accepts a normalized dial URL. The sender owns
+// the share routing parameter even when its name is percent-encoded.
+func ValidateRegistrationQuery(dialURL string) error {
+	_, query, ok := strings.Cut(dialURL, "?")
+	if !ok {
+		return nil
+	}
+	for pair := range strings.SplitSeq(query, "&") {
+		key, _, _ := strings.Cut(pair, "=")
+		decoded, err := url.QueryUnescape(key)
+		if err != nil {
+			return ErrCandidate
+		}
+		if decoded == v2.ShareRouteQuery {
+			return errors.Join(ErrCandidate, ErrReservedRelayQuery)
+		}
+	}
+	return nil
 }
 
 // DuplicateRelayError locates both entries without exposing admission queries.

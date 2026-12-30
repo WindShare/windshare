@@ -11,7 +11,6 @@ import (
 	"strconv"
 
 	"github.com/windshare/windshare/connectivity/publicdial"
-	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/engine/internal/configjson"
 	"github.com/windshare/windshare/engine/internal/statefile"
 	"github.com/windshare/windshare/engine/relayprofile"
@@ -36,11 +35,10 @@ type Config struct {
 	BootstrapNodes []string
 	TURNServices   []TURNService
 	FrontURL       string
-	// Only resolved mounts can supply credentials or become dial targets.
-	// Pending records participate in persistence, consent and capacity only.
+	// Both sequences retain all saved entries in their own order, including
+	// paused addresses. Only the resolved view can supply registration keys.
 	Profiles       []relayprofile.Candidate
-	ActiveRelays   []string
-	pending        []pendingMount
+	SelectionOrder []string
 	CommunityNodes *bool
 	ConfiguredOnly bool
 }
@@ -54,7 +52,7 @@ type document struct {
 	TURNServices   []TURNService `json:"turn_services,omitempty"`
 	FrontURL       string        `json:"front_url,omitempty"`
 	Profiles       []savedRelay  `json:"profiles"`
-	ActiveRelays   []string      `json:"active_relays,omitempty"`
+	SelectionOrder []string      `json:"active_relays,omitempty"`
 	CommunityNodes *bool         `json:"community_nodes,omitempty"`
 	ConfiguredOnly bool          `json:"configured_relays_only,omitempty"`
 }
@@ -155,10 +153,22 @@ func decodeDocument(data []byte) (Config, error) {
 
 func configFromDocument(disk document) (Config, error) {
 	result := Config{BootstrapNodes: disk.BootstrapNodes, TURNServices: disk.TURNServices, FrontURL: disk.FrontURL, CommunityNodes: disk.CommunityNodes, ConfiguredOnly: disk.ConfiguredOnly}
-	if err := result.resolveMounts(disk); err != nil {
+	if disk.Profiles == nil || len(disk.Profiles) > MaximumProfiles {
+		return Config{}, ErrConfig
+	}
+	result.Profiles = make([]relayprofile.Candidate, len(disk.Profiles))
+	for i, p := range disk.Profiles {
+		result.Profiles[i] = p.candidate()
+	}
+	result.SelectionOrder = disk.SelectionOrder
+	view, err := result.mounts()
+	if err != nil {
 		return Config{}, err
 	}
-	if err := result.Validate(); err != nil {
+	if err := view.resolveGuests(&result); err != nil {
+		return Config{}, err
+	}
+	if _, err := result.encodeFields(); err != nil {
 		return Config{}, err
 	}
 	return result, nil
@@ -201,47 +211,16 @@ func (config Config) validateFields() error {
 			return configDiagnosticError{detail: err.Error(), cause: err}
 		}
 	}
-	if config.Profiles == nil || config.ProfileCount() > MaximumProfiles {
+	if config.Profiles == nil {
 		return ErrConfig
 	}
-	if config.selectedCount() > relayset.MaximumEndpoints {
-		return tooManyActiveRelaysError()
-	}
-	saved := map[string]bool{}
 	for index, profile := range config.Profiles {
-		position := config.profilePosition(index)
-		endpoint, err := validateRelayAddress(profile.PublicURL)
-		if err != nil {
-			return invalidRelayFieldError(fmt.Sprintf("profiles[%d].url", position), err)
-		}
-		if err := validateRelayMetadata(position, profile); err != nil {
+		if err := validateRelayMetadata(index, profile); err != nil {
 			return err
 		}
-		saved[endpoint.DialURL] = true
-	}
-	if _, err := relayprofile.PublicURLs(config.Profiles); err != nil {
-		if conflict, ok := errors.AsType[*relayset.DuplicateRelayError](err); ok {
-			return duplicateProfileError(config.profilePosition(conflict.First), config.profilePosition(conflict.Second))
+		if !profile.ValidCredential() {
+			return ErrConfig
 		}
-		return ErrConfig
-	}
-	return config.validateSelection(saved)
-}
-
-func (config Config) validateSelection(saved map[string]bool) error {
-	if err := config.validatePendingReferences(saved); err != nil {
-		return err
-	}
-	seen := map[string]bool{}
-	for index, address := range config.ActiveRelays {
-		endpoint, err := validateRelayAddress(address)
-		if err != nil {
-			return invalidRelayFieldError(fmt.Sprintf("active_relays[%d]", config.selectionPosition(index)), err)
-		}
-		if !saved[endpoint.DialURL] || seen[endpoint.DialURL] {
-			return activeRelayError(config.selectionPosition(index))
-		}
-		seen[endpoint.DialURL] = true
 	}
 	return nil
 }

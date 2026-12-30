@@ -1,9 +1,7 @@
 package relayconfig
 
 import (
-	"cmp"
 	"fmt"
-	"log/slog"
 	"slices"
 	"strings"
 
@@ -11,284 +9,332 @@ import (
 	"github.com/windshare/windshare/engine/relayprofile"
 )
 
-// A stored spelling can name two different dial targets. Compare full dial
-// URLs (including routing queries), never the query-free protocol identity.
+// Identity excludes the routing query. Only a full dial match may bind a
+// credential; the protocol identity is used solely for uniqueness.
+type mountEndpoint struct {
+	base, dial, identity string
+}
+
 type mountTarget struct {
-	currentDial  string
-	previousDial string
-	previousBase string
+	current, previous mountEndpoint
 }
 
-func storedTarget(forms relaymount.Targets, currentDial string) mountTarget {
-	if !forms.Ambiguous() {
-		return mountTarget{currentDial: currentDial, previousDial: currentDial, previousBase: forms.Previous}
-	}
-	// A previously decoded separator can expose an invalid path segment.
-	// Such a target cannot establish a historical match or be confirmed.
-	previous, err := validateRelayAddress(forms.Previous)
+func parseEndpoint(base string) (mountEndpoint, error) {
+	ep, err := validateRelayAddress(base)
 	if err != nil {
-		return mountTarget{currentDial: currentDial}
+		return mountEndpoint{}, err
 	}
-	return mountTarget{currentDial: currentDial, previousDial: previous.DialURL, previousBase: forms.Previous}
+	return mountEndpoint{base: base, dial: ep.DialURL, identity: ep.IdentityURL}, nil
 }
 
-func (t mountTarget) samePrevious(other mountTarget) bool {
-	return t.previousDial != "" && t.previousDial == other.previousDial
-}
-
-func (t mountTarget) explicit() bool { return t.currentDial == t.previousDial }
-
-// A selection can itself be ambiguous even when the profile is explicit.
-// Keep that reference separate so a known profile still works with --relay.
-type pendingMount struct {
-	profile         savedRelay
-	profileIndex    int
-	profileTarget   mountTarget
-	selection       string
-	selectionIndex  int
-	selectionTarget mountTarget
-}
-
-func (p pendingMount) matchesProfile(dial string) bool {
-	return dial != "" && (p.profileTarget.currentDial == dial || p.profileTarget.previousDial == dial)
-}
-
-// Only a bare guest address has no authority or discovery data to move.
-// Even without an access key, a query can itself be a routing credential.
-func (p pendingMount) addressOnly() bool {
-	return p.profile.URL != "" && !strings.Contains(p.profile.URL, "?") &&
-		p.profile == (savedRelay{URL: p.profile.URL})
-}
-
-func (p savedRelay) candidate() relayprofile.Candidate {
-	return relayprofile.Candidate{
-		Role: p.Role, Node: p.Node, ManagedTurn: p.ManagedTurn,
-		PublicURL: p.URL, AccessKey: p.AccessKey,
-		ConsoleURL: p.ConsoleURL, OfferedFrontend: p.OfferedFrontend,
+func parseMount(raw string) (mountTarget, error) {
+	current, err := parseEndpoint(raw)
+	if err != nil {
+		return mountTarget{}, err
 	}
+	target := explicitMount(current)
+	if forms := relaymount.Inspect(raw); forms.Ambiguous() {
+		// A decoded separator can expose an invalid path segment. Such a
+		// target must never match an old selection or be offered for repair.
+		target.previous, _ = parseEndpoint(forms.Previous)
+	}
+	return target, nil
 }
 
-func (c *Config) resolveMounts(disk document) error {
-	if disk.Profiles == nil || len(disk.Profiles) > MaximumProfiles {
-		return ErrConfig
+func explicitMount(ep mountEndpoint) mountTarget { return mountTarget{current: ep, previous: ep} }
+func (m mountTarget) paused() bool               { return m.current.dial != m.previous.dial }
+func (m mountTarget) matches(dial string) bool {
+	return dial != "" && (m.current.dial == dial || m.previous.dial == dial)
+}
+
+// Guest selection can disambiguate a bare address. A query may itself
+// carry authority, even without a separate access key.
+func addressOnly(p relayprofile.Candidate) bool {
+	return !strings.Contains(p.PublicURL, "?") && p == (relayprofile.Candidate{PublicURL: p.PublicURL})
+}
+
+// A projection belongs to one read or edit. Its indexes are positions in the
+// original sequences and never survive a mutation of Config.
+type mountTable struct {
+	profiles   []mountTarget
+	selections []mountTarget
+}
+
+func (c Config) profileMounts() (mountTable, error) {
+	if len(c.Profiles) > MaximumProfiles {
+		return mountTable{}, ErrConfig
 	}
-	if len(disk.ActiveRelays) > relayprofile.MaximumEndpoints {
-		return tooManyActiveRelaysError()
-	}
-	c.Profiles = make([]relayprofile.Candidate, 0, len(disk.Profiles))
-	held := map[string]int{}
-	for i, p := range disk.Profiles {
-		targets := relaymount.Inspect(p.URL)
-		if !targets.Ambiguous() {
-			c.Profiles = append(c.Profiles, p.candidate())
-			continue
-		}
-		// Only uncertainty about the mount is recoverable. A malformed
-		// credential, invalid address or duplicate is still a document error.
-		ep, err := validateRelayAddress(p.URL)
+	t := mountTable{profiles: make([]mountTarget, len(c.Profiles))}
+	for i, p := range c.Profiles {
+		m, err := parseMount(p.PublicURL)
 		if err != nil {
-			return invalidRelayFieldError(fmt.Sprintf("profiles[%d].url", i), err)
+			return mountTable{}, invalidRelayFieldError(fmt.Sprintf("profiles[%d].url", i), err)
 		}
-		if err := validateRelayMetadata(i, p.candidate()); err != nil {
-			return err
-		}
-		if p.candidate().Validate() != nil {
-			return ErrConfig
-		}
-		if first, duplicate := held[ep.IdentityURL]; duplicate {
-			return duplicateProfileError(first, i)
-		}
-		held[ep.IdentityURL] = i
-		c.pending = append(c.pending, pendingMount{profile: p, profileIndex: i, profileTarget: storedTarget(targets, ep.DialURL)})
+		t.profiles[i] = m
 	}
-	for i, raw := range disk.ActiveRelays {
-		forms := relaymount.Inspect(raw)
-		if !forms.Ambiguous() && (len(c.pending) == 0 || c.profileIndex(raw) >= 0) {
-			c.ActiveRelays = append(c.ActiveRelays, raw)
-			continue
+	return t, nil
+}
+
+func (c Config) parseMounts() (mountTable, error) {
+	if len(c.SelectionOrder) > relayprofile.MaximumEndpoints {
+		return mountTable{}, tooManyActiveRelaysError()
+	}
+	t, err := c.profileMounts()
+	if err != nil {
+		return mountTable{}, err
+	}
+	t.selections = make([]mountTarget, len(c.SelectionOrder))
+	for i, raw := range c.SelectionOrder {
+		m, err := parseMount(raw)
+		if err != nil {
+			return mountTable{}, invalidRelayFieldError(fmt.Sprintf("active_relays[%d]", i), err)
 		}
-		if err := c.holdSelection(i, raw, forms); err != nil {
-			return err
-		}
+		t.selections[i] = m
+	}
+	return t, nil
+}
+
+func (t mountTable) readyProfile(dial string) int {
+	return slices.IndexFunc(t.profiles, func(m mountTarget) bool { return !m.paused() && m.current.dial == dial })
+}
+
+func (t mountTable) pendingProfile(dial string) int {
+	return slices.IndexFunc(t.profiles, func(m mountTarget) bool { return m.paused() && m.matches(dial) })
+}
+
+// A paused credential can coexist with a new authorization. Confirming it
+// moves it into the ready namespace, including when the other relay is off.
+type identityScope struct {
+	identity string
+	paused   bool
+}
+type mountIdentities map[identityScope]int
+
+func (m mountTarget) scope() identityScope { return identityScope{m.current.identity, m.paused()} }
+
+func (ids mountIdentities) check(index int, target mountTarget) error {
+	if other, ok := ids[target.scope()]; ok && other != index {
+		return duplicateProfileError(min(index, other), max(index, other))
 	}
 	return nil
 }
 
-// A direct match takes precedence. Older writers could change just the
-// profile spelling, so a unique previous dial target also links two paused
-// rows. This relationship never supplies a credential or activates a guest.
-func (c Config) suspendedProfileIndex(index int, target mountTarget) (int, error) {
-	match := -1
-	for i := range c.pending {
-		p := &c.pending[i]
-		if p.selectionTarget.currentDial == target.currentDial {
-			return -1, activeRelayError(index)
+// Direct matches take precedence. An older writer could change only the
+// profile spelling, so a unique previous dial match also links paused rows.
+// This link never supplies authority to a new dial target.
+func (t mountTable) pausedMatch(index int, choice mountTarget) (int, error) {
+	direct, historical := -1, -1
+	ambiguous := false
+	for i, target := range t.profiles {
+		if !target.paused() {
+			continue
 		}
-		if p.matchesProfile(target.currentDial) {
-			if match >= 0 {
+		if target.matches(choice.current.dial) {
+			if direct >= 0 {
 				return -1, activeRelayError(index)
 			}
-			match = i
+			direct = i
+		} else if choice.paused() && choice.previous.dial != "" && target.previous.dial == choice.previous.dial {
+			ambiguous = historical >= 0
+			historical = i
 		}
 	}
-	if match >= 0 || target.explicit() || target.previousDial == "" {
-		return match, nil
+	if direct >= 0 {
+		return direct, nil
 	}
-	for i := range c.pending {
-		if !c.pending[i].profileTarget.samePrevious(target) {
-			continue
-		}
-		if match >= 0 {
-			return -1, activeRelayError(index)
-		}
-		match = i
+	if ambiguous {
+		return -1, activeRelayError(index)
 	}
-	if match >= 0 {
-		slog.Debug("relay_selection_matched_previous_target", "profile_index", c.pending[match].profileIndex, "selection_index", index)
-	}
-	return match, nil
+	return historical, nil
 }
 
-func (c *Config) holdSelection(index int, raw string, forms relaymount.Targets) error {
-	ep, err := validateRelayAddress(raw)
-	if err != nil {
-		return invalidRelayFieldError(fmt.Sprintf("active_relays[%d]", index), err)
+// Only a persisted explicit choice can resolve a legacy guest spelling.
+// One-time overrides and newly added credentials cannot grant such consent.
+func (v mountView) resolveGuests(c *Config) error {
+	changed := false
+	for i, b := range v.bindings[:len(v.selections)] {
+		choice := v.selections[i]
+		if b.ready || b.profile < 0 || choice.paused() || !addressOnly(c.Profiles[b.profile]) {
+			continue
+		}
+		c.Profiles[b.profile].PublicURL = choice.current.base
+		v.profiles[b.profile] = choice
+		changed = true
 	}
-	target := storedTarget(forms, ep.DialURL)
-	match, err := c.suspendedProfileIndex(index, target)
-	if err != nil {
+	if changed {
+		_, err := v.mountTable.resolve()
 		return err
 	}
-	if match < 0 {
-		if target.explicit() {
-			return activeRelayError(index)
-		}
-		// Validate selection-only references together against the final
-		// profile set, after explicit guest choices have been resolved.
-		c.pending = append(c.pending, pendingMount{selection: raw, selectionIndex: index, selectionTarget: target})
-		return nil
-	}
-	p := &c.pending[match]
-	if p.selection != "" {
-		return activeRelayError(index)
-	}
-	if target.explicit() && p.addressOnly() {
-		// The selection already names one exact target. Restore the
-		// profile at its original position, excluding earlier held rows.
-		c.Profiles = slices.Insert(c.Profiles, p.profileIndex-match, relayprofile.Candidate{PublicURL: raw})
-		c.ActiveRelays = append(c.ActiveRelays, raw)
-		c.pending = slices.Delete(c.pending, match, match+1)
-		return nil
-	}
-	p.selection, p.selectionIndex, p.selectionTarget = raw, index, target
 	return nil
 }
 
-func (c Config) ProfileCount() int {
-	n := len(c.Profiles)
-	for _, p := range c.pending {
-		if p.profile.URL != "" {
-			n++
-		}
-	}
-	return n
+// A selection without a bound profile remains paused even when a resolved
+// profile is one of its possible targets. It must be confirmed separately.
+type selectionBinding struct {
+	profile int
+	ready   bool
 }
 
-func (c Config) ReservedSlots() int {
-	n := 0
-	for _, p := range c.pending {
-		if p.selection != "" {
-			n++
+type selectionBindings [relayprofile.MaximumEndpoints]selectionBinding
+
+func (t mountTable) binding(i int) (selectionBinding, error) {
+	choice := t.selections[i]
+	if !choice.paused() {
+		if profile := t.readyProfile(choice.current.dial); profile >= 0 {
+			return selectionBinding{profile: profile, ready: true}, nil
 		}
 	}
-	return n
+	profile, err := t.pausedMatch(i, choice)
+	return selectionBinding{profile: profile}, err
 }
 
-func (c Config) selectedCount() int { return len(c.ActiveRelays) + c.ReservedSlots() }
-
-// Never let an added profile silently capture an explicit selection that
-// was attached to a suspended record when the settings were read.
-func (c Config) validatePendingReferences(saved map[string]bool) error {
-	if len(c.pending) == 0 {
-		return nil
-	}
-	selected := map[string]bool{}
-	for _, p := range c.pending {
-		if p.selection == "" {
-			continue
+func (t mountTable) bind() (selectionBindings, error) {
+	var bindings selectionBindings
+	var held [MaximumProfiles]bool
+	for i, choice := range t.selections {
+		b, err := t.binding(i)
+		if err != nil {
+			return bindings, err
 		}
-		target := p.selectionTarget
-		if target.explicit() && saved[target.currentDial] {
-			return ambiguousMountError(fmt.Sprintf("active_relays[%d]", p.selectionIndex))
-		}
-		if p.profile.URL != "" {
-			continue
-		}
-		// Several historical spellings of the same saved profile still
-		// represent one selection, even if their current dial URLs differ.
-		dial := target.currentDial
-		if !saved[dial] {
-			dial = target.previousDial
-		}
-		if !saved[dial] || selected[dial] {
-			return activeRelayError(p.selectionIndex)
-		}
-		selected[dial] = true
-	}
-	return nil
-}
-
-func (c Config) selectionPosition(index int) int {
-	if len(c.pending) == 0 {
-		return index
-	}
-	var reserved [relayprofile.MaximumEndpoints]bool
-	for _, p := range c.pending {
-		if p.selection != "" {
-			reserved[p.selectionIndex] = true
-		}
-	}
-	for i, held := range reserved {
-		if i > index {
-			break
-		}
-		if held {
-			index++
-		}
-	}
-	return index
-}
-
-// Interleave suspended records at their original positions. Activation order
-// is independent of profile order and affects relay planning after repair.
-func (c Config) restorePending(disk *document) {
-	if len(c.pending) == 0 {
-		return
-	}
-	disk.Profiles = slices.Grow(disk.Profiles, len(c.pending))
-	for _, p := range c.pending {
-		if p.profile.URL != "" {
-			disk.Profiles = slices.Insert(disk.Profiles, min(p.profileIndex, len(disk.Profiles)), p.profile)
-		}
-	}
-	ordered := slices.Clone(c.pending)
-	slices.SortFunc(ordered, func(a, b pendingMount) int { return cmp.Compare(a.selectionIndex, b.selectionIndex) })
-	for _, p := range ordered {
-		if p.selection != "" {
-			disk.ActiveRelays = slices.Insert(disk.ActiveRelays, min(p.selectionIndex, len(disk.ActiveRelays)), p.selection)
-		}
-	}
-}
-
-func (c *Config) dropEnabled(index int) {
-	if len(c.pending) > 0 {
-		pos := c.selectionPosition(index)
-		c.pending = slices.Clone(c.pending)
-		for i, p := range c.pending {
-			if p.selectionIndex > pos {
-				c.pending[i].selectionIndex--
+		for j, prior := range bindings[:i] {
+			if b.profile >= 0 && b.profile == prior.profile {
+				return bindings, activeRelayError(i)
+			}
+			if !b.ready && !prior.ready && choice.current.dial == t.selections[j].current.dial {
+				return bindings, activeRelayError(i)
 			}
 		}
+		bindings[i] = b
+		if b.profile >= 0 {
+			continue
+		}
+		if !choice.paused() {
+			return bindings, activeRelayError(i)
+		}
+		// Two historical spellings of the same saved profile still
+		// represent one paused selection.
+		fallback := t.readyProfile(choice.current.dial)
+		if fallback < 0 {
+			fallback = t.readyProfile(choice.previous.dial)
+		}
+		if fallback < 0 || held[fallback] {
+			return bindings, activeRelayError(i)
+		}
+		held[fallback] = true
 	}
-	c.ActiveRelays = slices.Delete(slices.Clone(c.ActiveRelays), index, index+1)
+	return bindings, nil
+}
+
+type mountView struct {
+	mountTable
+	identities mountIdentities
+	bindings   selectionBindings
+	reserved   int
+}
+
+func (t mountTable) resolve() (mountView, error) {
+	ids := make(mountIdentities, len(t.profiles))
+	for i, target := range t.profiles {
+		if err := ids.check(i, target); err != nil {
+			return mountView{}, err
+		}
+		ids[target.scope()] = i
+	}
+	bindings, err := t.bind()
+	if err != nil {
+		return mountView{}, err
+	}
+	v := mountView{mountTable: t, identities: ids, bindings: bindings}
+	for _, b := range bindings[:len(t.selections)] {
+		if !b.ready {
+			v.reserved++
+		}
+	}
+	return v, nil
+}
+
+func (c Config) mounts() (mountView, error) {
+	t, err := c.parseMounts()
+	if err != nil {
+		return mountView{}, err
+	}
+	return t.resolve()
+}
+
+func (v mountView) selectionFor(profile int) int {
+	return slices.IndexFunc(v.bindings[:len(v.selections)], func(b selectionBinding) bool { return b.profile == profile })
+}
+
+func (c Config) ProfileCount() int { return len(c.Profiles) }
+
+// RelayInventory is the resolved view of saved profiles. Enabled follows
+// selection order independently of the display order of Relays.
+type RelayInventory struct {
+	Relays        []RelayView
+	Enabled       []EnabledRelay
+	ReservedSlots int
+	NeedsReview   bool
+}
+
+// The saved position stays attached to the selected spelling so diagnostics
+// can identify the record even when the two URLs use different aliases.
+type EnabledRelay struct {
+	URL           string
+	ProfileNumber int
+}
+
+func (r RelayInventory) EnabledURLs() []string {
+	var urls []string
+	for _, relay := range r.Enabled {
+		urls = append(urls, relay.URL)
+	}
+	return urls
+}
+
+func (v mountView) relayViews(c Config) []RelayView {
+	relays := make([]RelayView, 0, len(v.profiles))
+	for i, m := range v.profiles {
+		if m.paused() {
+			continue
+		}
+		p := c.Profiles[i]
+		relays = append(relays, RelayView{URL: p.PublicURL, Enabled: v.selectionFor(i) >= 0,
+			ConsoleURL: p.ConsoleURL, OfferedFrontend: p.OfferedFrontend})
+	}
+	return relays
+}
+
+// Inventory does not evaluate interactive repairs for diagnostics or
+// installation receipts. Neither is allowed to activate a paused selection.
+func (c Config) Inventory() RelayInventory {
+	v, err := c.mounts()
+	if err != nil {
+		return RelayInventory{ReservedSlots: len(c.SelectionOrder)}
+	}
+	result := RelayInventory{Relays: v.relayViews(c), ReservedSlots: v.reserved}
+	result.NeedsReview = v.reserved > 0 || len(result.Relays) < len(c.Profiles)
+	for i, m := range v.selections {
+		if b := v.bindings[i]; b.ready {
+			result.Enabled = append(result.Enabled, EnabledRelay{URL: m.current.base, ProfileNumber: b.profile + 1})
+		}
+	}
+	return result
+}
+
+func (c Config) ReservedSlots() int { return c.Inventory().ReservedSlots }
+
+// AvailableProfiles excludes unresolved credentials even if their current
+// spelling would dial an explicitly authorized relay.
+func (c Config) AvailableProfiles() []relayprofile.Candidate {
+	t, err := c.profileMounts()
+	if err != nil {
+		return nil
+	}
+	ready := make([]relayprofile.Candidate, 0, len(c.Profiles))
+	for i, m := range t.profiles {
+		if !m.paused() {
+			ready = append(ready, c.Profiles[i])
+		}
+	}
+	return ready
 }

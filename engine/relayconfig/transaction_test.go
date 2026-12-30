@@ -44,7 +44,7 @@ func TestTransactionsReadLatestSettingsAcrossIndependentStores(t *testing.T) {
 		t.Fatalf("lost a committed modification: %+v, %v", saved, err)
 	}
 	_, err = (FileStore{Path: path}).Update(t.Context(), func(current *Config) error {
-		current.ActiveRelays = []string{"https://unknown.example"}
+		current.SelectionOrder = []string{"https://unknown.example"}
 		return nil
 	})
 	if !errors.Is(err, ErrConfig) {

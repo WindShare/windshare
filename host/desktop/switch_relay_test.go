@@ -24,8 +24,8 @@ func TestSwitchRelayReusesSelectionAfterJoiningUnpublishedAttempt(t *testing.T) 
 	}
 
 	relay := configured()
-	address := relay.ActiveRelays[0]
-	relay.ActiveRelays = nil
+	address := relay.SelectionOrder[0]
+	relay.SelectionOrder = nil
 	a.deps.load = func() (relayconfig.Config, error) { return relay, nil }
 	a.deps.setup = func(context.Context, SetupInput, func(relaysetup.Progress)) (SetupResult, error) {
 		return SetupResult{RelayURL: address, RelaySaved: true}, nil
@@ -151,8 +151,8 @@ func TestUseSavedSettingsRecoversFailedRelaySwitch(t *testing.T) {
 		Setup: &SetupInput{ID: "enable-b", Preference: &relayconfig.PreferenceEdit{Action: "enable", Value: relayB}},
 	})
 	a.work.Wait()
-	if !slices.Equal(settings.ActiveRelays, []string{relayB}) || len(attempts) != 2 {
-		t.Fatalf("enabling B should only update settings, enabled=%v attempts=%d", settings.ActiveRelays, len(attempts))
+	if !slices.Equal(settings.SelectionOrder, []string{relayB}) || len(attempts) != 2 {
+		t.Fatalf("enabling B should only update settings, enabled=%v attempts=%d", settings.SelectionOrder, len(attempts))
 	}
 
 	execute(Request{Command: "resume", OperationID: create.OperationID})
@@ -186,7 +186,7 @@ func TestUseSavedSettingsRecoversFailedRelaySwitch(t *testing.T) {
 func TestRelayRecoveryCommandsLeavePublishedTaskRunning(t *testing.T) {
 	a, task, starts := fixture(t)
 	create := createRequest()
-	create.Relays = configured().ActiveRelays
+	create.Relays = configured().SelectionOrder
 	a.execute(create)
 	admitted(t, a)
 	task.ready()
@@ -213,8 +213,8 @@ func TestSwitchRelayValidatesAgainstCurrentDiskSettings(t *testing.T) {
 		original.state.Startup = engine.ShareAwaitingAuthorization
 		original.state.Authorization = &engine.ShareAuthorization{Kind: engine.ShareOfficialAuthorization}
 		saved := configured()
-		address := saved.ActiveRelays[0]
-		saved.ActiveRelays = nil
+		address := saved.SelectionOrder[0]
+		saved.SelectionOrder = nil
 		a.deps.load = func() (relayconfig.Config, error) { return saved, nil }
 
 		replacement := &fakeShare{
@@ -253,8 +253,8 @@ func TestSwitchRelayValidatesAgainstCurrentDiskSettings(t *testing.T) {
 		original.state.Startup = engine.ShareAwaitingAuthorization
 		original.state.Authorization = &engine.ShareAuthorization{Kind: engine.ShareOfficialAuthorization}
 		saved := configured()
-		address := saved.ActiveRelays[0]
-		saved.ActiveRelays = nil
+		address := saved.SelectionOrder[0]
+		saved.SelectionOrder = nil
 		current := saved
 		a.deps.load = func() (relayconfig.Config, error) { return current, nil }
 
@@ -285,8 +285,8 @@ func TestSwitchRelayAdmitsRepeatedAwaitingAuthorizationShare(t *testing.T) {
 	original.state.Authorization = &engine.ShareAuthorization{Kind: engine.ShareOfficialAuthorization}
 
 	saved := configured()
-	address := saved.ActiveRelays[0]
-	saved.ActiveRelays = nil
+	address := saved.SelectionOrder[0]
+	saved.SelectionOrder = nil
 	a.deps.load = func() (relayconfig.Config, error) { return saved, nil }
 
 	create := createRequest()

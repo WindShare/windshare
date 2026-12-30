@@ -46,7 +46,7 @@ func TestExplicitGuestSelectionResolvesOnlyBareAddresses(t *testing.T) {
 
 func TestGuestOverrideDoesNotResolveAmbiguousDefaults(t *testing.T) {
 	const guest = "https://guest.example/é%2Fx"
-	c := readMixed(t, document{Profiles: []savedRelay{{URL: guest}}, ActiveRelays: []string{guest}, ConfiguredOnly: true})
+	c := readMixed(t, document{Profiles: []savedRelay{{URL: guest}}, SelectionOrder: []string{guest}, ConfiguredOnly: true})
 	repairs := c.MountRepairs()
 	if len(repairs) != 1 || repairs[0].Kind != RepairAddress {
 		t.Fatal("guest address mistaken for a credential")

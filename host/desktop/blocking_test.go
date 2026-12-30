@@ -78,7 +78,7 @@ func TestNetworkRetryLoadsNewExplicitSettingsDuringDirectoryCooldown(t *testing.
 		if len(candidates) == 0 {
 			return nil, cooldown
 		}
-		if len(candidates) != 1 || candidates[0].PublicURL != configured().ActiveRelays[0] || request.Frontend != configured().FrontURL {
+		if len(candidates) != 1 || candidates[0].PublicURL != configured().SelectionOrder[0] || request.Frontend != configured().FrontURL {
 			t.Error("retry lost the newly saved selection")
 		}
 		return start(ctx, request)
@@ -225,8 +225,8 @@ func TestFrontendAdmissionGuardsUnconfiguredBuildsAndBackupFallback(t *testing.T
 	a, _, starts := fixture(t)
 	a.deps.defaultFrontend = ""
 	currentConfig := relayconfig.Config{
-		ActiveRelays: []string{"https://relay.example"},
-		Profiles:     []relayprofile.Candidate{{PublicURL: "https://relay.example"}},
+		SelectionOrder: []string{"https://relay.example"},
+		Profiles:       []relayprofile.Candidate{{PublicURL: "https://relay.example"}},
 	}
 	a.deps.load = func() (relayconfig.Config, error) { return currentConfig, nil }
 	a.deps.setup = func(_ context.Context, input SetupInput, _ func(relaysetup.Progress)) (SetupResult, error) {

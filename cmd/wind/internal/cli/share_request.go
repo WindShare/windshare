@@ -202,10 +202,11 @@ func missingRelayCandidatesGuidance(saved relayconfig.Config, configuredOnlyFlag
 	default:
 		return humanoutput.ConfigureRelaysGuidance
 	}
-	if len(saved.Profiles) == 0 && saved.ProfileCount() > 0 {
+	available := saved.AvailableProfiles()
+	if len(available) == 0 && saved.ProfileCount() > 0 {
 		return policy + ", but no saved relay is ready. Run " + command.Name + " relay list to review saved addresses"
 	}
-	if len(saved.Profiles) == 0 {
+	if len(available) == 0 {
 		return policy + ", but no relay is saved; add one with " + command.Name + " relay add <url>" + alternatives
 	}
 	return policy + ", but no saved relay is enabled; check " + command.Name + " relay list and enable one with " + command.Name + " relay enable <url>" + alternatives

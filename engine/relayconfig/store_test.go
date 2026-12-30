@@ -28,7 +28,7 @@ func TestSaveReplacesEntireSelectionAndRetainsAddressBoundCredentials(t *testing
 		AccessKey: strings.Repeat("<>&", relayprofile.MaxAccessKeyBytes/3),
 	}}
 	for range 2 {
-		if err := Replace(Config{FrontURL: "https://front.example/app", Profiles: private, ActiveRelays: []string{private[0].PublicURL}}); err != nil {
+		if err := Replace(Config{FrontURL: "https://front.example/app", Profiles: private, SelectionOrder: []string{private[0].PublicURL}}); err != nil {
 			t.Fatal(err)
 		}
 		loaded, err := Load()

@@ -19,7 +19,7 @@ func TestTURNConfigurationSurvivesSaveAndShareSelection(t *testing.T) {
 		{ID: "backup", Kind: TURNStatic, Role: RoleFallback, URLs: []string{"turns:backup.example:443"}, Username: "user", Password: "password"},
 	}
 	relay := relayprofile.Candidate{PublicURL: "https://private.example", AccessKey: "device-key", ManagedTurn: true}
-	config := Config{TURNServices: services, Profiles: []relayprofile.Candidate{relay}, ActiveRelays: []string{relay.PublicURL}}
+	config := Config{TURNServices: services, Profiles: []relayprofile.Candidate{relay}, SelectionOrder: []string{relay.PublicURL}}
 	if err := store.Replace(config); err != nil {
 		t.Fatal(err)
 	}

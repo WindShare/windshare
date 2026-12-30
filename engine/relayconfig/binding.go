@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/engine/relayprofile"
 )
 
@@ -24,19 +23,30 @@ type profileBinding struct {
 }
 
 func (config Config) RelayRevision(address string) string {
-	endpoint, err := networkendpoint.NormalizeRelay(address)
+	ep, err := parseEndpoint(address)
 	if err != nil {
 		return ""
 	}
-	i := config.profileIndexByDialURL(endpoint.DialURL)
+	table, err := config.profileMounts()
+	if err != nil {
+		return ""
+	}
+	return config.relayRevision(table, ep.dial)
+}
+
+func (config Config) relayRevision(table mountTable, dial string) string {
+	if dial == "" {
+		return ""
+	}
+	i := table.readyProfile(dial)
 	if i < 0 {
-		if p := config.pendingProfile(endpoint.DialURL); p != nil {
+		if i := table.pendingProfile(dial); i >= 0 {
 			// An unresolved profile can match two targets. Approval to add a
 			// fresh credential at one must never be valid for the other.
 			return pairingRevisionPrefix + "pending:" + revisionDigest(struct {
 				DialURL string
 				Profile savedRelay
-			}{endpoint.DialURL, p.profile})
+			}{dial, savedProfile(config.Profiles[i])})
 		}
 		// A first installation has no prior authority. The claim already
 		// binds its mount, so the only precondition here is still absent.
@@ -44,7 +54,7 @@ func (config Config) RelayRevision(address string) string {
 	}
 	p := config.Profiles[i]
 	return pairingRevisionPrefix + revisionDigest(profileBinding{
-		DialURL: endpoint.DialURL, AccessKey: p.AccessKey, Role: p.Role, Node: p.Node,
+		DialURL: dial, AccessKey: p.AccessKey, Role: p.Role, Node: p.Node,
 		ConsoleURL: p.ConsoleURL, OfferedFrontend: p.OfferedFrontend, ManagedTurn: p.ManagedTurn,
 	})
 }
@@ -55,16 +65,24 @@ func (config Config) RestoreRelayRevision(address, recorded string) string {
 	if strings.HasPrefix(recorded, pairingRevisionPrefix) {
 		return recorded
 	}
+	ep, err := parseEndpoint(address)
+	if err != nil {
+		return recorded
+	}
+	table, err := config.profileMounts()
+	if err != nil {
+		return recorded
+	}
 	var original Config
-	if i := config.profileIndex(address); i >= 0 {
+	if i := table.readyProfile(ep.dial); i >= 0 {
 		original.Profiles = config.Profiles[i : i+1]
-	} else if ep, err := networkendpoint.NormalizeRelay(address); err == nil && config.pendingProfile(ep.DialURL) != nil {
+	} else if table.pendingProfile(ep.dial) >= 0 {
 		return recorded
 	}
 	if recorded != original.SettingsRevision() {
 		return recorded
 	}
-	return config.RelayRevision(address)
+	return config.relayRevision(table, ep.dial)
 }
 
 func ambiguousMountError(field string) error {

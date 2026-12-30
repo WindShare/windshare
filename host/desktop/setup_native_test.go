@@ -209,7 +209,7 @@ func TestNativeRemoveRelayPreferencePersistsCleanConfig(t *testing.T) {
 			{PublicURL: "https://one.example", AccessKey: "one-key"},
 			{PublicURL: "https://two.example", AccessKey: "two-key"},
 		},
-		ActiveRelays: []string{"https://one.example", "https://two.example"},
+		SelectionOrder: []string{"https://one.example", "https://two.example"},
 	}
 	if err := store.Replace(initial); err != nil {
 		t.Fatal(err)
@@ -228,7 +228,7 @@ func TestNativeRemoveRelayPreferencePersistsCleanConfig(t *testing.T) {
 	}
 	saved, err := store.Load()
 	if err != nil || len(saved.Profiles) != 1 || saved.Profiles[0].PublicURL != "https://two.example" ||
-		len(saved.ActiveRelays) != 1 {
+		len(saved.SelectionOrder) != 1 {
 		t.Fatalf("unexpected saved config: %+v err=%v", saved, err)
 	}
 }
@@ -251,7 +251,7 @@ func TestNativeRemovePausedSelectionKeepsProfileAndReportsSelection(t *testing.T
 		t.Fatal("selection removal reported as a relay removal", err)
 	}
 	saved, err := store.Load()
-	if err != nil || saved.ReservedSlots() != 0 || len(saved.ActiveRelays) != 0 ||
+	if err != nil || saved.ReservedSlots() != 0 || len(saved.SelectionOrder) != 0 ||
 		len(saved.Profiles) != 1 || saved.Profiles[0].AccessKey != "keep" {
 		t.Fatal("removing a selection must preserve the credential and release its slot", err)
 	}
@@ -271,8 +271,8 @@ func (e *recordingSetupEngine) NotifyRelaySettingsChanged(context.Context) { e.n
 func TestNativeSetupNotifiesEngineAfterSettingsUpdates(t *testing.T) {
 	store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "settings.json")}
 	initial := relayconfig.Config{
-		Profiles:     []relayprofile.Candidate{{PublicURL: "https://one.example", AccessKey: "k"}},
-		ActiveRelays: []string{"https://one.example"},
+		Profiles:       []relayprofile.Candidate{{PublicURL: "https://one.example", AccessKey: "k"}},
+		SelectionOrder: []string{"https://one.example"},
 	}
 	if err := store.Replace(initial); err != nil {
 		t.Fatal(err)
