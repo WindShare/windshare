@@ -2,6 +2,7 @@ package relayconfig
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/windshare/windshare/engine/relayprofile"
@@ -40,13 +41,8 @@ func (config Config) relayRevision(table mountTable, dial string) string {
 	}
 	i := table.readyProfile(dial)
 	if i < 0 {
-		if i := table.pendingProfile(dial); i >= 0 {
-			// An unresolved profile can match two targets. Approval to add a
-			// fresh credential at one must never be valid for the other.
-			return pairingRevisionPrefix + "pending:" + revisionDigest(struct {
-				DialURL string
-				Profile savedRelay
-			}{dial, savedProfile(config.Profiles[i])})
+		if pending := table.pendingProfiles(dial); len(pending) > 0 {
+			return pairingRevisionPrefix + "pending:" + config.pendingRevision(dial, pending)
 		}
 		// A first installation has no prior authority. The claim already
 		// binds its mount, so the only precondition here is still absent.
@@ -57,6 +53,23 @@ func (config Config) relayRevision(table mountTable, dial string) string {
 		DialURL: dial, AccessKey: p.AccessKey, Role: p.Role, Node: p.Node,
 		ConsoleURL: p.ConsoleURL, OfferedFrontend: p.OfferedFrontend, ManagedTurn: p.ManagedTurn,
 	})
+}
+
+// A new pairing at a shared address must observe changes to any matching
+// credential. Neither the first row nor the order of the rows has authority.
+func (config Config) pendingRevision(dial string, pending []int) string {
+	revisions := make([]string, len(pending))
+	for j, i := range pending {
+		revisions[j] = revisionDigest(struct {
+			DialURL string
+			Profile savedRelay
+		}{dial, savedProfile(config.Profiles[i])})
+	}
+	if len(revisions) == 1 {
+		return revisions[0]
+	}
+	slices.Sort(revisions)
+	return revisionDigest(revisions)
 }
 
 // RestoreRelayRevision upgrades a native receipt only if its original
@@ -76,7 +89,7 @@ func (config Config) RestoreRelayRevision(address, recorded string) string {
 	var original Config
 	if i := table.readyProfile(ep.dial); i >= 0 {
 		original.Profiles = config.Profiles[i : i+1]
-	} else if table.pendingProfile(ep.dial) >= 0 {
+	} else if len(table.pendingProfiles(ep.dial)) > 0 {
 		return recorded
 	}
 	if recorded != original.SettingsRevision() {

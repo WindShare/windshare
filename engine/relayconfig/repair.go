@@ -123,7 +123,7 @@ func (p mountLocation) plan(v mountView, size int) (string, error) {
 	}
 	target := explicitMount(previous)
 	if i := p.profile; i >= 0 {
-		if err := v.identities.check(i, target); err != nil {
+		if err := v.ready.check(i, previous); err != nil {
 			return "", err
 		}
 		old := v.profiles[i]

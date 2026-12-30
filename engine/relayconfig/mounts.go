@@ -98,54 +98,79 @@ func (t mountTable) readyProfile(dial string) int {
 	return slices.IndexFunc(t.profiles, func(m mountTarget) bool { return !m.paused() && m.current.dial == dial })
 }
 
-func (t mountTable) pendingProfile(dial string) int {
-	return slices.IndexFunc(t.profiles, func(m mountTarget) bool { return m.paused() && m.matches(dial) })
+func (t mountTable) pendingProfiles(dial string) []int {
+	var matches []int
+	for i, m := range t.profiles {
+		if m.paused() && m.matches(dial) {
+			matches = append(matches, i)
+		}
+	}
+	return matches
 }
 
-// A paused credential can coexist with a new authorization. Confirming it
-// moves it into the ready namespace, including when the other relay is off.
-type identityScope struct {
-	identity string
-	paused   bool
-}
-type mountIdentities map[identityScope]int
+// Even a disabled ready profile owns its protocol identity. Paused records
+// only enter this index when their original authorization is confirmed.
+type readyIdentities map[string]int
 
-func (m mountTarget) scope() identityScope { return identityScope{m.current.identity, m.paused()} }
-
-func (ids mountIdentities) check(index int, target mountTarget) error {
-	if other, ok := ids[target.scope()]; ok && other != index {
+func (ids readyIdentities) check(index int, target mountEndpoint) error {
+	if other, ok := ids[target.identity]; ok {
 		return duplicateProfileError(min(index, other), max(index, other))
 	}
 	return nil
 }
 
-// Direct matches take precedence. An older writer could change only the
-// profile spelling, so a unique previous dial match also links paused rows.
-// This link never supplies authority to a new dial target.
+func (t mountTable) indexProfiles() (readyIdentities, error) {
+	// Either path interpretation alone can collapse distinct saved rows.
+	// A routing query alone has never distinguished two relay identities.
+	type history struct{ current, previous string }
+	paused := make(map[history]int)
+	ready := make(readyIdentities, len(t.profiles))
+	for i, m := range t.profiles {
+		if m.paused() {
+			key := history{m.current.identity, m.previous.identity}
+			if first, ok := paused[key]; ok {
+				return nil, duplicateProfileError(first, i)
+			}
+			paused[key] = i
+			continue
+		}
+		if err := ready.check(i, m.current); err != nil {
+			return nil, err
+		}
+		ready[m.current.identity] = i
+	}
+	return ready, nil
+}
+
+// A historical selection names the same saved row by both dial targets.
+// Older writers could change just the profile spelling, so only a unique
+// original dial (including its query) can link different histories.
 func (t mountTable) pausedMatch(index int, choice mountTarget) (int, error) {
-	direct, historical := -1, -1
-	ambiguous := false
+	match, count := -1, 0
 	for i, target := range t.profiles {
 		if !target.paused() {
 			continue
 		}
-		if target.matches(choice.current.dial) {
-			if direct >= 0 {
-				return -1, activeRelayError(index)
+		if choice.paused() {
+			if target.previous.dial != choice.previous.dial {
+				continue
 			}
-			direct = i
-		} else if choice.paused() && choice.previous.dial != "" && target.previous.dial == choice.previous.dial {
-			ambiguous = historical >= 0
-			historical = i
+			if target.current.dial == choice.current.dial {
+				return i, nil
+			}
+			if choice.previous.dial == "" {
+				continue
+			}
+		} else if !target.matches(choice.current.dial) {
+			continue
 		}
+		match = i
+		count++
 	}
-	if direct >= 0 {
-		return direct, nil
-	}
-	if ambiguous {
+	if count > 1 {
 		return -1, activeRelayError(index)
 	}
-	return historical, nil
+	return match, nil
 }
 
 // Only a persisted explicit choice can resolve a legacy guest spelling.
@@ -190,32 +215,28 @@ func (t mountTable) binding(i int) (selectionBinding, error) {
 
 func (t mountTable) bind() (selectionBindings, error) {
 	var bindings selectionBindings
-	var held [MaximumProfiles]bool
+	var selected, held [MaximumProfiles]bool
 	for i, choice := range t.selections {
 		b, err := t.binding(i)
 		if err != nil {
 			return bindings, err
 		}
-		for j, prior := range bindings[:i] {
-			if b.profile >= 0 && b.profile == prior.profile {
-				return bindings, activeRelayError(i)
-			}
-			if !b.ready && !prior.ready && choice.current.dial == t.selections[j].current.dial {
-				return bindings, activeRelayError(i)
-			}
-		}
 		bindings[i] = b
 		if b.profile >= 0 {
+			if selected[b.profile] {
+				return bindings, activeRelayError(i)
+			}
+			selected[b.profile] = true
 			continue
 		}
 		if !choice.paused() {
 			return bindings, activeRelayError(i)
 		}
-		// Two historical spellings of the same saved profile still
-		// represent one paused selection.
-		fallback := t.readyProfile(choice.current.dial)
+		// A new authorization at the shared current address must not
+		// collapse two reservations for distinct original profiles.
+		fallback := t.readyProfile(choice.previous.dial)
 		if fallback < 0 {
-			fallback = t.readyProfile(choice.previous.dial)
+			fallback = t.readyProfile(choice.current.dial)
 		}
 		if fallback < 0 || held[fallback] {
 			return bindings, activeRelayError(i)
@@ -227,24 +248,21 @@ func (t mountTable) bind() (selectionBindings, error) {
 
 type mountView struct {
 	mountTable
-	identities mountIdentities
-	bindings   selectionBindings
-	reserved   int
+	ready    readyIdentities
+	bindings selectionBindings
+	reserved int
 }
 
 func (t mountTable) resolve() (mountView, error) {
-	ids := make(mountIdentities, len(t.profiles))
-	for i, target := range t.profiles {
-		if err := ids.check(i, target); err != nil {
-			return mountView{}, err
-		}
-		ids[target.scope()] = i
+	ready, err := t.indexProfiles()
+	if err != nil {
+		return mountView{}, err
 	}
 	bindings, err := t.bind()
 	if err != nil {
 		return mountView{}, err
 	}
-	v := mountView{mountTable: t, identities: ids, bindings: bindings}
+	v := mountView{mountTable: t, ready: ready, bindings: bindings}
 	for _, b := range bindings[:len(t.selections)] {
 		if !b.ready {
 			v.reserved++
