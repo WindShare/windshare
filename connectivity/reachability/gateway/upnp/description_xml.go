@@ -36,7 +36,7 @@ type descriptionParser struct {
 }
 
 func decodeDescription(body []byte) (deviceDescription, error) {
-	decoder := xml.NewDecoder(bytes.NewReader(body))
+	decoder := newXMLDecoder(body)
 	var parser descriptionParser
 	var path [maxXMLDepth + 1]string
 	var depth int
