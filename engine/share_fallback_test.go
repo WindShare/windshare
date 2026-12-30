@@ -207,11 +207,11 @@ func TestShareReadyAndSnapshotStayImmutableAfterRetiringUnverifiedCommunityRoute
 	coldRoute := &relayprofile.CommunityRoute{
 		Client: &http.Client{},
 		Origin: frontendURL,
-		Check: func(ctx context.Context) error {
+		Check: func(ctx context.Context) (relayprofile.ReserveSource, error) {
 			close(checkEntered)
 			<-ctx.Done()
 			close(checkCanceled)
-			return ctx.Err()
+			return nil, ctx.Err()
 		},
 	}
 	plan := relayplan.Plan{

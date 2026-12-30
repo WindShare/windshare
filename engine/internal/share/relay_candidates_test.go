@@ -146,7 +146,7 @@ func TestColdDiscoveryUsesActualPublishedRouteForIdlePolicy(t *testing.T) {
 	for _, winner := range []string{own, peer} {
 		t.Run(winner, func(t *testing.T) {
 			started := make(chan struct{})
-			route := &relayprofile.CommunityRoute{Client: &http.Client{}, Origin: "https://front.example", Check: func(context.Context) error { return nil }}
+			route := &relayprofile.CommunityRoute{Client: &http.Client{}, Origin: "https://front.example", Check: func(context.Context) (relayprofile.ReserveSource, error) { return nil, nil }}
 			route.Ready.Store(true)
 			discovery := &community.Startup{Lookup: func(ctx context.Context) (relayplan.Candidate, relayprofile.Registration) {
 				close(started)
@@ -214,18 +214,18 @@ func TestSharePublicationRetiresUnverifiedCommunityRouteBeforeRegistration(t *te
 	coldRoute := &relayprofile.CommunityRoute{
 		Client: &http.Client{},
 		Origin: "https://front.example",
-		Check: func(ctx context.Context) error {
+		Check: func(ctx context.Context) (relayprofile.ReserveSource, error) {
 			close(coldEntered)
 			<-ctx.Done()
 			close(coldCheckDone)
 			// Return nil even after ctx cancellation to exercise the post-Check ctx guard.
-			return nil
+			return nil, nil
 		},
 	}
 	warmRoute := &relayprofile.CommunityRoute{
 		Client: &http.Client{},
 		Origin: "https://front.example",
-		Check:  func(context.Context) error { return nil },
+		Check:  func(context.Context) (relayprofile.ReserveSource, error) { return nil, nil },
 	}
 	warmRoute.Ready.Store(true)
 

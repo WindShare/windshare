@@ -139,7 +139,7 @@ func TestDrainingDirectoryBootstrapsReferredRelayBeforeSlowSeedFinishes(t *testi
 	if route == nil || !route.Ready.Load() {
 		t.Fatal("bootstrap returned before the referred relay passed live verification")
 	}
-	if err := route.Check(ctx); err != nil {
+	if _, err := route.Check(ctx); err != nil {
 		t.Fatal(err)
 	}
 }

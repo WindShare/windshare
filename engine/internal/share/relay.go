@@ -38,7 +38,20 @@ func (r startupRegistrations) lookup(url string) (relayprofile.Registration, boo
 	return candidate, ok
 }
 
-func prepareRelay(prepared Prepared, candidate relayprofile.Registration, d Dependencies, o *observations) (Relay, error) {
+func prepareRelay(ctx context.Context, prepared Prepared, candidate relayprofile.Registration, d Dependencies, o *observations) (Relay, error) {
+	var reserve relayprofile.ReserveSource
+	if route := candidate.Community; route != nil {
+		var err error
+		reserve, err = route.Check(ctx)
+		if err != nil {
+			return nil, err
+		}
+		// Publication can retire a cold route while its probe is running.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		route.Ready.Store(true)
+	}
 	material := prepared.Registration()
 	shareID, shareInstance, pkHash, err := relayRegistrationIdentity(material)
 	if err != nil {
@@ -71,6 +84,7 @@ func prepareRelay(prepared Prepared, candidate relayprofile.Registration, d Depe
 		ObserveConnection:            o.attachRelay,
 		Diagnostics:                  d.Control.Diagnostics,
 		Attempts:                     attempts,
+		ReserveSource:                reserve,
 		Controls:                     d.RelayControls,
 		Clock:                        d.Clock,
 		ObserveAttempt: func(attempt relayset.Attempt) {

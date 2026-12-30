@@ -291,6 +291,9 @@ func (lifecycle *SenderLifecycle) connectAttempt(caller, recovery context.Contex
 	isAnonymousAttempt := authorization.Anonymous || (resume && lifecycle.startupAnonymous)
 	if !lifecycle.allowRecovery() {
 		cancel()
+		if admission.releaseSource != nil {
+			admission.releaseSource()
+		}
 		authorization.Reservation.Finish(serviceauthority.RegistrationNotSent)
 		return ErrStopped
 	}
@@ -300,6 +303,7 @@ func (lifecycle *SenderLifecycle) connectAttempt(caller, recovery context.Contex
 		ResumeToken: lifecycle.config.ResumeToken, Descriptor: descriptor,
 		Dial: dialOptions,
 	})
+	connection.releaseSource = admission.releaseSource
 	finished := lifecycle.config.Clock.Now()
 	attempt.HandshakeDuration = finished.Sub(started)
 	if delay := min(relayv2.RetryAfter(err), 2*senderRelaySlowRetry); delay > 0 {

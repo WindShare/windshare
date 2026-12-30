@@ -13,7 +13,7 @@ const (
 	probeFailureDecay        = 3 * time.Minute
 	maxProbeBackoff          = 5 * time.Minute
 	minRelaySuppressDuration = 15 * time.Second
-	maxFailureScopesPerPeer  = 8
+	maxScopesPerPeer         = 8
 )
 
 var (
@@ -156,7 +156,7 @@ func (p *peer) recordFailure(scope Scope, kind probeFailureKind, now time.Time) 
 		}
 	}
 	b, existed := p.failures[scope]
-	if !existed && len(p.failures) >= maxFailureScopesPerPeer {
+	if !existed && len(p.failures) >= maxScopesPerPeer {
 		var oldest Scope
 		var oldestAnchor time.Time
 		first := true
@@ -236,10 +236,8 @@ func (p *Pool) recordProbeFailureLocked(identity string, scope Scope, probed ser
 			return
 		}
 		// Keep a fresher gossip entry, but avoid re-probing it immediately in this scope.
-		if latest.relay.scope == scope {
-			latest.relay = relayObservation{}
-		}
 		if latest.host.generation == scope.Generation {
+			latest.origins = nil
 			latest.host = hostObservation{}
 		}
 		backoff := latest.recordFailure(scope, probeFailureRejected, now)
@@ -248,7 +246,7 @@ func (p *Pool) recordProbeFailureLocked(identity string, scope Scope, probed ser
 	case probeFailureRelayUnavailable:
 		// Live signed unavailability applies to relay service across every frontend
 		// origin without discarding independently verified STUN host observations.
-		latest.relay = relayObservation{}
+		latest.origins = nil
 		var backoff time.Duration
 		kind := probeFailureRelayUnavailable
 		if pe.issuedAt >= latest.d.IssuedAt {
@@ -260,11 +258,11 @@ func (p *Pool) recordProbeFailureLocked(identity string, scope Scope, probed ser
 		p.peers[identity] = latest
 		p.traceProbeFailure(identity, scope, pe, kind, backoff)
 	default:
-		if latest.relay.scope == scope {
-			latest.relay = relayObservation{}
-		}
-		if !pe.hostVerified && latest.host.generation == scope.Generation && (latest.relay.scope == (Scope{}) || latest.relay.scope == scope) {
-			latest.host = hostObservation{}
+		if latest.host.generation == scope.Generation {
+			delete(latest.origins, scope.Origin)
+			if !pe.hostVerified && !latest.hasVerifiedOrigin(now) {
+				latest.host = hostObservation{}
+			}
 		}
 		backoff := latest.recordFailure(scope, pe.kind, now)
 		p.peers[identity] = latest

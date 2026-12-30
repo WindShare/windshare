@@ -724,7 +724,7 @@ func TestCommunityVerifyFailureBackoffUnblocksSubsequentFallbackPlans(t *testing
 		t.Fatalf("plan 1 = (%+v, %v)", sel1.Relays, err)
 	}
 	for _, reg := range sel1.Relays {
-		if err := reg.Community.Check(t.Context()); err == nil {
+		if _, err := reg.Community.Check(t.Context()); err == nil {
 			t.Fatalf("expected Check failure for %s", reg.PublicURL)
 		}
 	}
@@ -734,10 +734,10 @@ func TestCommunityVerifyFailureBackoffUnblocksSubsequentFallbackPlans(t *testing
 	if err != nil || len(sel2.Relays) != 2 || sel2.Relays[0].PublicURL != urlFor("c-broken-503.example.com") || sel2.Relays[1].PublicURL != urlFor("d-healthy-1.example.com") {
 		t.Fatalf("plan 2 = (%+v, %v)", sel2.Relays, err)
 	}
-	if err := sel2.Relays[0].Community.Check(t.Context()); err == nil {
+	if _, err := sel2.Relays[0].Community.Check(t.Context()); err == nil {
 		t.Fatal("expected 503 Check failure")
 	}
-	if err := sel2.Relays[1].Community.Check(t.Context()); err != nil {
+	if _, err := sel2.Relays[1].Community.Check(t.Context()); err != nil {
 		t.Fatalf("expected healthy-1 Check success, got %v", err)
 	}
 
@@ -757,7 +757,7 @@ func TestCommunityVerifyFailureBackoffUnblocksSubsequentFallbackPlans(t *testing
 	if err != nil || len(selAlt.Relays) == 0 || selAlt.Relays[0].PublicURL != urlFor("a-sybil-403.example.com") {
 		t.Fatalf("alt-frontend plan = (%+v, %v)", selAlt.Relays, err)
 	}
-	if err := selAlt.Relays[0].Community.Check(t.Context()); err != nil {
+	if _, err := selAlt.Relays[0].Community.Check(t.Context()); err != nil {
 		t.Fatalf("a-sybil-403 should succeed on allowed alt frontend: %v", err)
 	}
 
@@ -784,7 +784,7 @@ func TestCommunityVerifyFailureBackoffUnblocksSubsequentFallbackPlans(t *testing
 	if err != nil || len(solo1.Relays) != 1 {
 		t.Fatalf("solo plan 1 = (%+v, %v)", solo1.Relays, err)
 	}
-	if err := solo1.Relays[0].Community.Check(t.Context()); err == nil {
+	if _, err := solo1.Relays[0].Community.Check(t.Context()); err == nil {
 		t.Fatal("expected initial solo 503 failure")
 	}
 	broken503Recover.Store(true)
@@ -792,7 +792,7 @@ func TestCommunityVerifyFailureBackoffUnblocksSubsequentFallbackPlans(t *testing
 	if err != nil || !solo2.Decision.CooldownFallback || len(solo2.Relays) != 1 {
 		t.Fatalf("solo retry must fall back instead of returning NoRelayCandidates: (%+v, %v)", solo2, err)
 	}
-	if err := solo2.Relays[0].Community.Check(t.Context()); err != nil {
+	if _, err := solo2.Relays[0].Community.Check(t.Context()); err != nil {
 		t.Fatalf("solo retry failed after recovery: %v", err)
 	}
 }

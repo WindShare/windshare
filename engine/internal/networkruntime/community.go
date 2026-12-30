@@ -485,7 +485,9 @@ func (r *Runtime) registration(c relayplan.Candidate, s Selection, scope communi
 
 func (r *Runtime) communityRegistration(c relayplan.Candidate, scope community.Scope) relayprofile.Registration {
 	route := &relayprofile.CommunityRoute{Client: r.community.Transport(), Origin: scope.Origin,
-		Check: func(ctx context.Context) error { return r.community.Verify(ctx, scope, c.Identity) }}
+		Check: func(ctx context.Context) (relayprofile.ReserveSource, error) {
+			return r.community.Registration(ctx, scope, c.Identity)
+		}}
 	route.Ready.Store(c.Verified)
 	return relayprofile.Registration{PublicURL: c.URL, Community: route}
 }

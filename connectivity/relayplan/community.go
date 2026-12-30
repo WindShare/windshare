@@ -161,16 +161,23 @@ func (p *Plan) filterCooledCommunity(cooled []Candidate) {
 }
 
 func (p *Plan) appendCommunityWaves(limit int, waves ...[]Candidate) {
+	width := min(TargetNetworkRegistrations, limit)
 	for _, group := range waves {
 		if len(group) == 0 {
 			continue
 		}
-		group = slices.Clone(group[:min(len(group), TargetNetworkRegistrations, limit)])
 		if len(p.Network) == 0 {
-			p.Network = group
-		} else {
-			p.Standby = append(p.Standby, group...)
+			n := min(len(group), width)
+			p.Network = slices.Clone(group[:n])
+			// Last-resort retries keep their existing probe and backoff budget.
+			if group[0].cooling() {
+				continue
+			}
+			group = group[n:]
 		}
+		// A community-only start needs a reserve of its own. Keep just one
+		// additional wave, activated only if the first wave cannot publish.
+		p.Standby = append(p.Standby, group[:min(len(group), width)]...)
 	}
 }
 
@@ -201,6 +208,33 @@ func (order selectionOrder) rankCommunity(group []Candidate) {
 	sort.SliceStable(group, func(i, j int) bool {
 		return order.communityLess(group[i], group[j])
 	})
+	// Prefer independent routes among otherwise equivalent choices. A
+	// different site must not outrank a better handshake or a verified peer.
+	seen := make(map[string]bool)
+	for i := 0; i < len(group) && i < MaximumNetworkCandidates; i++ {
+		c := group[i]
+		if !c.Verified {
+			break
+		}
+		if c.FailureDomain == "" {
+			continue
+		}
+		if seen[c.FailureDomain] {
+			for j := i + 1; j < len(group); j++ {
+				other := group[j]
+				if other.Verified != c.Verified || other.history != c.history ||
+					other.ObservedDuration/DurationBucket != c.ObservedDuration/DurationBucket {
+					break
+				}
+				if other.FailureDomain != "" && !seen[other.FailureDomain] {
+					copy(group[i+1:j+1], group[i:j])
+					group[i] = other
+					break
+				}
+			}
+		}
+		seen[group[i].FailureDomain] = true
+	}
 }
 
 func (order selectionOrder) rankCooledCommunity(group []Candidate) {

@@ -186,13 +186,6 @@ func (r *Runtime) recordRegistration(candidate relayplan.Candidate, origin strin
 		return entry, change
 	}
 	r.recordCommunityDialForbidden(candidate, origin, started, generation, attempt)
-	if change != relayplan.CooldownNone {
-		until := entry.ServerRetryAt
-		if entry.CooldownUntil.After(until) {
-			until = entry.CooldownUntil
-		}
-		r.community.DeferRegistration(generation, candidate.Identity, until)
-	}
 	return entry, change
 }
 

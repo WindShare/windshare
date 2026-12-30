@@ -98,9 +98,41 @@ type dialAdmission struct {
 	permit         AttemptPermit
 	authorization  Authorization
 	releaseControl func()
+	releaseSource  func()
 }
 
 func (lifecycle *SenderLifecycle) acquireRegistrationAttempt(ctx context.Context, resume bool, attempt uint32) (dialAdmission, error) {
+	for {
+		admission, err := lifecycle.acquireDial(ctx, resume, attempt)
+		if err != nil || lifecycle.config.ReserveSource == nil {
+			return admission, err
+		}
+		release, changed := lifecycle.config.ReserveSource()
+		if changed == nil {
+			admission.releaseSource = release
+			return admission, nil
+		}
+		// Local contention must let a standby run without reporting a failed
+		// handshake or holding a permit, ticket or resume slot while asleep.
+		admission.authorization.Reservation.Finish(serviceauthority.RegistrationNotSent)
+		if admission.releaseControl != nil {
+			admission.releaseControl()
+		}
+		if admission.permit != nil {
+			admission.permit.Release()
+		}
+		if err := lifecycle.markRetrying(normalRecovery); err != nil {
+			return dialAdmission{}, err
+		}
+		select {
+		case <-ctx.Done():
+			return dialAdmission{}, ctx.Err()
+		case <-changed:
+		}
+	}
+}
+
+func (lifecycle *SenderLifecycle) acquireDial(ctx context.Context, resume bool, attempt uint32) (dialAdmission, error) {
 	if resume {
 		return lifecycle.acquireResume(ctx)
 	}

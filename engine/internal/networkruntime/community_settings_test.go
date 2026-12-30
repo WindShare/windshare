@@ -286,7 +286,7 @@ func TestICEPoolRetainsCommunitySTUNAcrossFrontURLOverridesAndRespectsOptOut(t *
 	if err != nil || len(sel.Relays) != 1 || sel.Relays[0].Community == nil {
 		t.Fatalf("override Plan = (%+v, %v)", sel, err)
 	}
-	if err := sel.Relays[0].Community.Check(t.Context()); err != nil {
+	if _, err := sel.Relays[0].Community.Check(t.Context()); err != nil {
 		t.Fatalf("override Check failed: %v", err)
 	}
 
@@ -578,10 +578,15 @@ func TestCheckFrontendsFailoverRewarmsCommunityEvenAfterDefaultShare(t *testing.
 		t.Fatalf("post-failover Plan = (%+v, %v)", sel2, err)
 	}
 
-	// 4. Recovering BackupEntry -> LinkHost kicks and re-warms LinkHost immediately.
+	// 4. Returning to LinkHost reuses its still-live Origin proof.
+	beforeHits = wsHits.Load()
 	linkHealthy.Store(true)
 	r.checkFrontends()
-	waitVerified(linkServer.URL)
+	recovered, err := r.Plan(t.Context(), relayprofile.Plan(nil), "")
+	if err != nil || recovered.Frontend != linkServer.URL || len(recovered.Plan.Network) != 1 ||
+		!recovered.Plan.Network[0].Verified || wsHits.Load() != beforeHits {
+		t.Fatalf("return to primary = (%+v, %v), probes %d -> %d", recovered.Plan, err, beforeHits, wsHits.Load())
+	}
 
 	// 5. Built-in failover must not clobber an explicit per-share frontend override.
 	const explicitFront = "https://explicit.example"

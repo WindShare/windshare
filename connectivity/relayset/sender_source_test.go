@@ -1,0 +1,151 @@
+package relayset
+
+import (
+	"context"
+	"net/http"
+	"slices"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/windshare/windshare/connectivity/relayplan"
+	"github.com/windshare/windshare/transport/relayv2"
+)
+
+func TestCommunityStandbyRunsInOriginalShare(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		firstReady bool
+		busy       bool
+	}{
+		{name: "429 and 503"},
+		{name: "local quota", busy: true},
+		{name: "normal startup", firstReady: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				peers := []relayplan.Candidate{
+					{URL: "https://a.example.org", Source: relayplan.Community, Verified: true, FailureDomain: "example.org"},
+					{URL: "https://b.example.org", Source: relayplan.Community, Verified: true, FailureDomain: "example.org"},
+					{URL: "https://c.example.org", Source: relayplan.Community, Verified: true, FailureDomain: "example.org"},
+				}
+				plan, err := relayplan.Build(relayplan.Input{Now: start, Community: peers})
+				if err != nil {
+					t.Fatal(err)
+				}
+				admissions := NewNetworkAdmissions(plan, nil, nil)
+				var attempts, throttled, held, backupCalls atomic.Int32
+				blocked := make(chan struct{})
+				set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
+					if url == peers[2].URL {
+						backupCalls.Add(1)
+						if held.Load() != 0 {
+							t.Error("failed handshakes kept their source slots")
+						}
+						return newEndpoint(), nil
+					}
+					if tc.firstReady && url == peers[0].URL {
+						return newEndpoint(), nil
+					}
+					dialer := &senderRelayTestDialer{dial: func(context.Context, relayv2.SenderConfig) (SenderConnection, error) {
+						attempts.Add(1)
+						dialErr := &relayv2.WebSocketDialError{StatusCode: http.StatusServiceUnavailable}
+						if url == peers[0].URL {
+							throttled.Add(1)
+							dialErr.StatusCode = http.StatusTooManyRequests
+							dialErr.RetryAfter = time.Minute
+						}
+						return SenderConnection{}, &relayv2.RegistrationNotSentError{Cause: dialErr}
+					}}
+					l := newSenderRelayTestLifecycle(t, nil, dialer, nil)
+					l.config.ObserveAttempt = func(a Attempt) {
+						if tc.busy && a.State == AttemptFailed {
+							t.Error("local quota counted as a failed attempt")
+						}
+					}
+					l.config.Attempts = admissions.Control(url)
+					l.config.ReserveSource = func() (func(), <-chan struct{}) {
+						if tc.busy {
+							return nil, blocked
+						}
+						held.Add(1)
+						return func() { held.Add(-1) }, nil
+					}
+					return l, nil
+				}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cleanupSet(t, set)
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				if err := set.WaitReady(ctx); err != nil || time.Since(start) != 0 {
+					t.Fatalf("ready after %v: %v", time.Since(start), err)
+				}
+				frozen := set.FreezeRegistrations(nil)
+				if !tc.busy && !tc.firstReady && attempts.Load() != 2 {
+					t.Fatalf("standby started after %d attempts", attempts.Load())
+				}
+				set.Wake()
+				synctest.Wait()
+				if tc.firstReady {
+					if set.ReadyRelayURL() != peers[0].URL || backupCalls.Load() != 0 || slices.Contains(frozen.Candidates, peers[2].URL) {
+						t.Fatalf("standby leaked into successful startup: %+v", frozen)
+					}
+					return
+				}
+				if backupCalls.Load() != 1 || set.ReadyRelayURL() != peers[2].URL || !slices.Contains(frozen.Candidates, peers[2].URL) {
+					t.Fatalf("standby did not publish: %+v", frozen)
+				}
+				if tc.busy && attempts.Load() != 0 {
+					t.Fatal("local quota spent a handshake")
+				}
+				if !tc.busy && throttled.Load() != 1 {
+					t.Fatal("wake bypassed the server deadline")
+				}
+				if !slices.Equal(frozen.Candidates, set.Registrations().Candidates) {
+					t.Fatal("wake changed published candidates")
+				}
+			})
+		})
+	}
+}
+
+func TestSourceSlotSurvivesHandshakeUntilRetirement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		changed := make(chan struct{})
+		dialer := &senderRelayTestDialer{dial: func(context.Context, relayv2.SenderConfig) (SenderConnection, error) {
+			return NewSenderConnection(&senderRelayTestEndpoint{}), nil
+		}}
+		l := newSenderRelayTestLifecycle(t, nil, dialer, nil)
+		defer l.StopRecovery()
+		var reserved, released int
+		l.config.ReserveSource = func() (func(), <-chan struct{}) {
+			reserved++
+			if reserved == 1 {
+				return nil, changed
+			}
+			return func() { released++ }, nil
+		}
+		done := make(chan error, 1)
+		go func() { done <- l.WaitReady(t.Context()) }()
+		synctest.Wait()
+		if calls, _ := dialer.Snapshot(); len(calls) != 0 {
+			t.Fatal("dialed before a source slot opened")
+		}
+		close(changed)
+		if err := <-done; err != nil || reserved != 2 || released != 0 {
+			t.Fatalf("ready: %v, acquisitions=%d releases=%d", err, reserved, released)
+		}
+		old, err := l.detachForRecovery()
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.retireConnection(old)
+		if released != 1 {
+			t.Fatalf("release count: %d", released)
+		}
+	})
+}

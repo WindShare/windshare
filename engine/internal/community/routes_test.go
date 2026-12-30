@@ -97,7 +97,7 @@ func TestDelegatedCommunityRelay(t *testing.T) {
 			if got := pool.STUN(1); len(got) != 0 {
 				t.Fatalf("delegated address admitted as STUN: %+v", got)
 			}
-			if entry := pool.records()[0]; entry.host.publicIP.IsValid() || entry.relay.delegatedSite != "example.com" {
+			if entry := pool.records()[0]; entry.host.publicIP.IsValid() || entry.host.delegatedSite != "example.com" {
 				t.Fatalf("unexpected address evidence %+v", entry)
 			}
 			// The sender reuses this client after verification and on reconnect.
@@ -147,91 +147,6 @@ func connectProxy(t *testing.T, node *fakeCommunityNode, sockets *atomic.Int32) 
 	}))
 	t.Cleanup(server.Close)
 	return server
-}
-
-func TestDelegatedQuotaIsIndependentOfPublicAddresses(t *testing.T) {
-	now := time.Now()
-	p := New("", publicdial.Policy{}.CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
-	defer p.Close()
-	add := func(host string, generation uint64) {
-		p.peers[host] = peer{
-			d:     serviceauthority.GossipDescriptor{ExpiresAt: uint64(now.Add(time.Hour).Unix())},
-			relay: relayObservation{scope: Scope{Generation: generation}, until: now.Add(time.Minute), delegatedSite: quotaSite(host)},
-		}
-	}
-	for i := range maxPeersPerSite {
-		add(fmt.Sprintf("n%d.Example.co.uk.", i), 1)
-	}
-	add("next.example.co.uk", 1)
-	if got := delegatedAdmissions(p.peers, 1, now); len(got) != maxPeersPerSite || got["next.example.co.uk"] {
-		t.Fatalf("site limit failed: %v", got)
-	}
-	for i := range maxDelegatedPeers {
-		add(fmt.Sprintf("relay%d.example", i), 1)
-	}
-	if got := delegatedAdmissions(p.peers, 1, now); len(got) != maxDelegatedPeers {
-		t.Fatalf("delegated pool size: %d", len(got))
-	}
-	direct := hostObservation{generation: 1, until: now.Add(time.Minute), publicIP: netip.MustParseAddr("1.1.1.1")}
-	if !p.withinAddressQuotaLocked("direct", direct) {
-		t.Fatal("delegated peers blocked a public IP")
-	}
-	add("extra.example", 2)
-	if !delegatedAdmissions(p.peers, 2, now)["extra.example"] {
-		t.Fatal("stale generation blocked a new route")
-	}
-}
-
-func TestForbiddenDelegatedRelaysFreeTheirSiteForFallback(t *testing.T) {
-	now := time.Now()
-	scope := Scope{Origin: "https://share.example", Generation: 1}
-	other := Scope{Origin: "https://other.example", Generation: 1}
-	p := New("", publicdial.Policy{}.CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
-	defer p.Close()
-	peers := make([]serviceauthority.GossipDescriptor, maxPeersPerSite+1)
-	for i := range peers {
-		id := fmt.Sprintf("wss://n%d.example.com/v2/ws", i)
-		raw := envelopeWithSeed(t, byte(i+1), id, serviceauthority.GossipDomain, now, time.Hour, serviceauthority.RelayAnonymous)
-		if !p.accept(raw, "test") {
-			t.Fatal("invalid fixture", id)
-		}
-		peers[i] = p.peers[id].d
-	}
-	until := now.Add(5 * time.Minute)
-	admit := func(d serviceauthority.GossipDescriptor) error {
-		return p.remember(d, scope, hostObservation{generation: scope.Generation, until: until}, relayObservation{scope: scope, until: until, delegatedSite: "example.com"})
-	}
-	for _, d := range peers[:maxPeersPerSite] {
-		if err := admit(d); err != nil {
-			t.Fatal(err)
-		}
-		p.RecordOriginForbidden(other, d.RelayEndpoint)
-	}
-	backup := peers[maxPeersPerSite]
-	if err := admit(backup); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.Verify(t.Context(), scope, backup.RelayEndpoint); err == nil {
-		t.Fatal("unrelated origin freed an admitted relay")
-	}
-	if got := p.Candidates(scope); len(got) != maxPeersPerSite {
-		t.Fatalf("quota did not defer the backup: %+v", got)
-	}
-	for _, d := range peers[:maxPeersPerSite] {
-		p.RecordOriginForbidden(scope, d.RelayEndpoint)
-		if !p.peers[d.RelayEndpoint].host.until.After(now) {
-			t.Fatal("403 discarded the live key binding")
-		}
-	}
-	if got := p.Candidates(scope); len(got) != 1 || got[0].Identity != backup.RelayEndpoint || got[0].ProbeFailed {
-		t.Fatalf("local quota penalized a healthy backup: %+v", got)
-	}
-	if err := p.Verify(t.Context(), scope, backup.RelayEndpoint); err != nil {
-		t.Fatalf("healthy fallback blocked after 403: %v", err)
-	}
-	if got := p.Candidates(scope); len(got) != 1 || got[0].Identity != backup.RelayEndpoint || !got[0].Verified {
-		t.Fatalf("fallback candidates: %+v", got)
-	}
 }
 
 func TestCommunityDiagnosticsDistinguishProxyFromTarget(t *testing.T) {

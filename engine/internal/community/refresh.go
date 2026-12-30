@@ -15,6 +15,7 @@ import (
 	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/internal/statefile"
+	"github.com/windshare/windshare/engine/relayprofile"
 )
 
 // Seeds groups untrusted bootstrap origins into ordered fallback tiers.
@@ -171,7 +172,7 @@ func warmVerified(entry peer, scope Scope, now time.Time) bool {
 		return false
 	}
 	if entry.d.PublicRelay == serviceauthority.RelayAnonymous && entry.d.Services.Relay {
-		return entry.relay.scope == scope && entry.relay.until.After(now)
+		return entry.verified(scope, now)
 	}
 	return entry.host.generation == scope.Generation && entry.host.until.After(now)
 }
@@ -182,7 +183,7 @@ func (p *Pool) verifiedCount(scope Scope) int {
 	}
 	now := p.now()
 	count := 0
-	for _, entry := range p.admittedRecords(scope.Generation, now) {
+	for _, entry := range p.records() {
 		if warmVerified(entry, scope, now) {
 			count++
 		}
@@ -265,26 +266,34 @@ type probe struct {
 }
 
 func (p *Pool) Verify(ctx context.Context, scope Scope, identity string) error {
+	_, err := p.Registration(ctx, scope, identity)
+	return err
+}
+
+// Registration binds reconnects to the route actually verified. A cached proof
+// doesn't consume an admission slot, even if many frontends share the pool.
+func (p *Pool) Registration(ctx context.Context, scope Scope, identity string) (relayprofile.ReserveSource, error) {
 	if p == nil {
-		return serviceauthority.ErrExpired
+		return nil, serviceauthority.ErrExpired
 	}
 	if err := p.check(ctx, scope, identity, 0, probeLaneForeground); err != nil {
-		return err
+		return nil, err
 	}
-	// Recheck the same admission view used by planning. A cold verification
-	// may have raced the last slot or a server's Retry-After.
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()
 	entry := p.peers[identity]
-	if entry.d.Authority != nil || entry.d.PublicRelay != serviceauthority.RelayAnonymous || !entry.d.Services.Relay || entry.relay.scope != scope || !entry.relay.until.After(now) || int64(entry.d.ExpiresAt) <= now.Unix() {
-		return errors.New("anonymous relay unavailable")
+	if entry.d.Authority != nil || entry.d.PublicRelay != serviceauthority.RelayAnonymous || !entry.d.Services.Relay || !entry.verified(scope, now) || int64(entry.d.ExpiresAt) <= now.Unix() {
+		return nil, errors.New("anonymous relay unavailable")
 	}
-	if entry.relay.delegatedSite != "" && !delegatedAdmissions(p.peers, scope.Generation, now)[identity] {
-		p.trace("community_admission_deferred", identity, "delegated_quota")
-		return errors.New("community relay admission quota reached")
-	}
-	return nil
+	key := entry.quotaKey()
+	return func() (func(), <-chan struct{}) {
+		release, changed := p.registrations.tryReserve(key)
+		if changed != nil {
+			p.trace("community_admission_deferred", identity, "source_quota")
+		}
+		return release, changed
+	}, nil
 }
 
 func (p *Pool) check(ctx context.Context, scope Scope, identity string, minValidity time.Duration, lane probeLane) error {
@@ -312,7 +321,7 @@ func (p *Pool) check(ctx context.Context, scope Scope, identity string, minValid
 	relayTarget := entry.d.PublicRelay == serviceauthority.RelayAnonymous && entry.d.Services.Relay
 	fresh := entry.host.generation == scope.Generation && entry.host.until.After(now.Add(minValidity))
 	if relayTarget {
-		fresh = entry.relay.scope == scope && entry.relay.until.After(now.Add(minValidity))
+		fresh = entry.verified(scope, now.Add(minValidity))
 	}
 	if fresh {
 		p.mu.Unlock()
@@ -395,9 +404,13 @@ func (p *Pool) STUN(generation uint64) []icepolicy.Endpoint {
 	}
 	now := p.now()
 	var out []icepolicy.Endpoint
+	admitted := make(sourceSet)
 	for _, r := range p.records() {
 		v := r.host
-		if v.generation != generation || !v.until.After(now) || !p.client.Permits(v.publicIP) {
+		if v.generation != generation || !v.until.After(now) || len(v.stun) == 0 || !p.client.Permits(v.publicIP) {
+			continue
+		}
+		if !admitted.add(r.quotaKey()) {
 			continue
 		}
 		family := "ipv6"

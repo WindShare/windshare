@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -69,11 +68,9 @@ func checkCommunityBackup(t *testing.T, status int, delay time.Duration) {
 	}
 	r.community = community.New(path, delegatedClient{policy.CommunityClient()}, r.now, diagnostics.Sink{})
 	scope := r.scope(r.config.LinkHost)
-	slices.Sort(ids)
-	for i, id := range ids {
-		err := r.community.Verify(t.Context(), scope, id)
-		if (err == nil) != (i < 2) {
-			t.Fatalf("initial admission %s: %v", id, err)
+	for _, id := range ids {
+		if err := r.community.Verify(t.Context(), scope, id); err != nil {
+			t.Fatalf("initial verification %s: %v", id, err)
 		}
 	}
 	first, err := r.Plan(t.Context(), relayprofile.Plan(nil), "")
@@ -81,9 +78,10 @@ func checkCommunityBackup(t *testing.T, status int, delay time.Duration) {
 		t.Fatal(err)
 	}
 	defer first.ReleaseAuthorization()
-	if len(first.Plan.Network) != 2 {
+	if len(first.Plan.Network) != 2 || len(first.Plan.Standby) != 1 || !first.Plan.Standby[0].Verified {
 		t.Fatal(first.Plan)
 	}
+	backup := first.Plan.Standby[0].Identity
 	record := r.Observer(first, diagnostics.Sink{})
 	var retryAt time.Time
 	if delay > 0 {
@@ -98,13 +96,13 @@ func checkCommunityBackup(t *testing.T, status int, delay time.Duration) {
 		t.Fatal(err)
 	}
 	defer next.ReleaseAuthorization()
-	if got := next.Plan.UncooledCommunityCandidates(); len(got) != 1 || got[0].Identity != ids[2] || !got[0].Verified || got[0].ProbeFailed {
+	if got := next.Plan.UncooledCommunityCandidates(); len(got) != 1 || got[0].Identity != backup || !got[0].Verified || got[0].ProbeFailed {
 		t.Fatalf("missing healthy standby: %+v", got)
 	}
-	if err := r.community.Verify(t.Context(), scope, ids[2]); err != nil {
+	if err := r.community.Verify(t.Context(), scope, backup); err != nil {
 		t.Fatal(err)
 	}
-	if got := r.ServerRetryAt(ids[0]); !got.Equal(retryAt) {
+	if got := r.ServerRetryAt(first.Plan.Network[0].Identity); !got.Equal(retryAt) {
 		t.Fatalf("server retry deadline %v, want %v", got, retryAt)
 	}
 }

@@ -171,7 +171,7 @@ func TestRelayAssemblyRetainsNativeAuthorityAndRejectsInvalidMaterial(t *testing
 	if err := prepared.AuthorizeRegistration(); err != nil {
 		t.Fatal(err)
 	}
-	relay, err := prepareRelay(prepared, relayprofile.Registration{PublicURL: "https://relay.example"}, dependencies, o)
+	relay, err := prepareRelay(t.Context(), prepared, relayprofile.Registration{PublicURL: "https://relay.example"}, dependencies, o)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,11 +188,11 @@ func TestRelayAssemblyRetainsNativeAuthorityAndRejectsInvalidMaterial(t *testing
 		}
 	}
 	dependencies.Control.Random = exhaustedRandom{}
-	if _, err := prepareRelay(prepared, relayprofile.Registration{PublicURL: "https://relay.example"}, dependencies, o); !errors.Is(err, io.ErrUnexpectedEOF) {
+	if _, err := prepareRelay(t.Context(), prepared, relayprofile.Registration{PublicURL: "https://relay.example"}, dependencies, o); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("entropy error=%v", err)
 	}
 	dependencies.Control.Random = rand.Reader
-	if _, err := prepareRelay(prepared, relayprofile.Registration{PublicURL: "invalid-endpoint"}, dependencies, o); err == nil {
+	if _, err := prepareRelay(t.Context(), prepared, relayprofile.Registration{PublicURL: "invalid-endpoint"}, dependencies, o); err == nil {
 		t.Fatal("invalid endpoint accepted")
 	}
 }

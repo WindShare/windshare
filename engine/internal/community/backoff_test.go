@@ -716,7 +716,12 @@ func TestRecordOriginForbiddenInvalidatesScopePreservesSTUNAndOtherOrigins(t *te
 	if err := pool.Verify(t.Context(), scopeA, identity); err != nil {
 		t.Fatalf("warm Verify failed: %v", err)
 	}
-
+	if err := pool.Verify(t.Context(), scopeB, identity); err != nil {
+		t.Fatal(err)
+	}
+	if got := pool.Candidates(scopeA); len(got) != 1 || !got[0].Verified {
+		t.Fatalf("second success erased first Origin proof: %+v", got)
+	}
 	pool.RecordOriginForbidden(scopeA, identity)
 	if len(pool.Candidates(scopeA)) != 0 {
 		t.Fatalf("originA candidate remained offered after dial 403: %+v", pool.Candidates(scopeA))
@@ -725,7 +730,7 @@ func TestRecordOriginForbiddenInvalidatesScopePreservesSTUNAndOtherOrigins(t *te
 	if err := pool.Verify(t.Context(), scopeA, identity); err == nil || probes.Load() != before {
 		t.Fatalf("originA Verify did not fast-fail during dial 403 backoff: err=%v probes=%d->%d", err, before, probes.Load())
 	}
-	if got := pool.Candidates(scopeB); len(got) != 1 || got[0].ProbeFailed {
+	if got := pool.Candidates(scopeB); len(got) != 1 || !got[0].Verified || got[0].ProbeFailed {
 		t.Fatalf("originB poisoned by originA dial 403: %+v", got)
 	}
 	if stun := pool.STUN(scopeA.Generation); len(stun) != 1 {

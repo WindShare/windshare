@@ -57,6 +57,7 @@ type SenderLifecycleConfig struct {
 	ObserveAttempt               func(Attempt)
 	Diagnostics                  diagnostics.Sink
 	Attempts                     AttemptControl
+	ReserveSource                func() (release func(), changed <-chan struct{})
 	// Shared by all shares of an engine. Standalone lifecycles may omit it.
 	Controls *SenderControls
 	// Jitter is applied only in the slow phase, keeping short outages responsive.
@@ -438,6 +439,9 @@ func (lifecycle *SenderLifecycle) retireConnection(connection SenderConnection) 
 	// Its Done follows the terminal observation, so never cut diagnostics early.
 	if terminal, ok := connection.endpoint.(interface{ Done() <-chan struct{} }); ok {
 		<-terminal.Done()
+	}
+	if connection.releaseSource != nil {
+		connection.releaseSource()
 	}
 	completion := connection.CompleteObservations()
 	if connection.finishObservations != nil {

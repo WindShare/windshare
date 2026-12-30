@@ -88,6 +88,28 @@ func TestColdReferralSampleKeepsDirectSeedWithinVerificationBudget(t *testing.T)
 	}
 }
 
+func TestCommunityDiversityPreservesRankingAndBoundsStandby(t *testing.T) {
+	in := Input{Now: time.Now(), NetworkGeneration: "1"}
+	for _, name := range []string{"a", "b", "c", "d", "e", "f"} {
+		in.Community = append(in.Community, Candidate{URL: "https://" + name + ".example.org", Source: Community, Verified: true, FailureDomain: "example.org"})
+	}
+	other := Candidate{URL: "https://z.example.net", Source: Community, Verified: true, FailureDomain: "example.net"}
+	in.Community = append(in.Community, other)
+	got := selected(t, in)
+	if len(got.Network) != TargetNetworkRegistrations || got.Network[1].URL != other.URL || len(got.Standby) != TargetNetworkRegistrations {
+		t.Fatalf("diversity or standby budget lost: %+v", got)
+	}
+	for i, c := range in.Community {
+		fact := communityObservation(t, in, c.URL)
+		fact.Admitted = true
+		fact.Duration = time.Duration(i+1) * DurationBucket
+		in.Observations = append(in.Observations, fact)
+	}
+	if got := selected(t, in); got.Network[1].URL != in.Community[1].URL {
+		t.Fatalf("diversity displaced faster peers: %+v", got)
+	}
+}
+
 func TestCommunitySupplementAndFallback(t *testing.T) {
 	peer := func(host string, verified bool) Candidate {
 		return Candidate{URL: "https://" + host, Source: Community, Verified: verified, Zone: "cn", Alias: "pretend", CapacityMbps: 10000}

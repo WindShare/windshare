@@ -18,11 +18,6 @@ import (
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 )
 
-const (
-	maxPeersPerIP     = 2
-	maxPeersPerPrefix = 4
-)
-
 func (p *Pool) verify(ctx context.Context, scope Scope, entry peer) error {
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
@@ -76,12 +71,11 @@ func (p *Pool) verify(ctx context.Context, scope Scope, entry peer) error {
 		generation: scope.Generation,
 		until:      until,
 	}
-	relay := relayObservation{scope: scope, until: until}
 	if remote.Route == publicdial.DirectPublic {
 		host.publicIP = remote.PublicIP
 		host.stun = p.stunAddresses(live, remote.PublicIP, base.Hostname())
 	} else {
-		relay.delegatedSite = quotaSite(base.Hostname())
+		host.delegatedSite = quotaSite(base.Hostname())
 		if p.sink.Enabled() {
 			p.sink.Emit(diagnostics.New("community_delegated_route", diagnostics.Fields{
 				"endpoint":           diagnostics.Text(d.RelayEndpoint),
@@ -95,7 +89,7 @@ func (p *Pool) verify(ctx context.Context, scope Scope, entry peer) error {
 		if !live.Services.Relay || live.PublicRelay != serviceauthority.RelayAnonymous {
 			// Admit origin-independent STUN from the freshly signed live descriptor
 			// even while anonymous relaying is temporarily exhausted or unavailable.
-			p.rememberHost(d, host, true)
+			p.rememberHost(d, host)
 			return &probeError{
 				kind:         probeFailureRelayUnavailable,
 				reason:       liveRelayReason(live),
@@ -106,17 +100,17 @@ func (p *Pool) verify(ctx context.Context, scope Scope, entry peer) error {
 			}
 		}
 		if err := p.verifyRelayOrigin(ctx, live.RelayBaseURL(), scope.Origin); err != nil {
-			p.rememberHost(d, host, false)
+			p.rememberHost(d, host)
 			pe := classifyProbeError(err)
 			pe.hostVerified = true
 			return pe
 		}
-		return p.remember(d, scope, host, relay)
+		return p.remember(d, scope, host)
 	}
 	if !host.publicIP.IsValid() {
 		return &probeError{kind: probeFailureRejected, reason: "stun_requires_public_peer", cause: publicdial.ErrAddress}
 	}
-	return p.remember(d, scope, host, relayObservation{})
+	return p.remember(d, scope, host)
 }
 
 func (p *Pool) verifyRelayOrigin(ctx context.Context, endpoint, origin string) error {
@@ -160,72 +154,75 @@ func (p *Pool) stunAddresses(live serviceauthority.Descriptor, ip netip.Addr, re
 			// Pion receives a checked numeric destination. No later DNS lookup
 			// can change the address between ICE selection and the UDP write.
 			stun = append(stun, "stun:"+net.JoinHostPort(ip.String(), port))
-			p.trace("community_stun_admitted", address, ip.String())
+			p.trace("community_stun_verified", address, ip.String())
 		}
 	}
 	return stun
 }
 
-func (p *Pool) withinAddressQuotaLocked(endpoint string, host hostObservation) bool {
-	now := p.now()
-	prefix := publicPrefix(host.publicIP)
-	sameIP, samePrefix := 0, 0
-	for identity, other := range p.peers {
-		if identity == endpoint || !other.host.until.After(now) {
-			continue
-		}
-		if other.host.publicIP == host.publicIP {
-			sameIP++
-		}
-		if prefix.Contains(other.host.publicIP) {
-			samePrefix++
-		}
-	}
-	return sameIP < maxPeersPerIP && samePrefix < maxPeersPerPrefix
+func (p peer) verified(scope Scope, now time.Time) bool {
+	return p.host.generation == scope.Generation && p.host.until.After(now) && p.origins[scope.Origin].After(now)
 }
 
-func (p *Pool) rememberHost(d serviceauthority.GossipDescriptor, host hostObservation, clearRelay bool) {
+func (p peer) hasVerifiedOrigin(now time.Time) bool {
+	for _, until := range p.origins {
+		if until.After(now) {
+			return true
+		}
+	}
+	return false
+}
+
+// Multiple frontends can use the same live node. Keep proof lifetimes
+// independent: a successful handshake on one must never renew another.
+func (p *peer) verifyOrigin(origin string, until, now time.Time) {
+	if p.origins == nil {
+		p.origins = make(map[string]time.Time)
+	}
+	var oldest string
+	for name, expiry := range p.origins {
+		if !expiry.After(now) {
+			delete(p.origins, name)
+		} else if oldest == "" || expiry.Before(p.origins[oldest]) {
+			oldest = name
+		}
+	}
+	if _, known := p.origins[origin]; !known && len(p.origins) >= maxScopesPerPeer {
+		delete(p.origins, oldest)
+	}
+	p.origins[origin] = until
+}
+
+func (p *Pool) rememberHost(d serviceauthority.GossipDescriptor, host hostObservation) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	latest, ok := p.peers[d.RelayEndpoint]
-	if !ok || latest.d.NodeKey != d.NodeKey || latest.d.PublicRelay != d.PublicRelay || latest.d.Services != d.Services {
-		return
-	}
-	if len(host.stun) == 0 {
-		latest.host.stun = nil
-		if clearRelay || !latest.relay.until.After(p.now()) {
-			latest.host = hostObservation{}
-		}
+	if latest, ok := p.observeHostLocked(d, host); ok {
 		p.peers[d.RelayEndpoint] = latest
-		return
 	}
-	if !p.withinAddressQuotaLocked(d.RelayEndpoint, host) {
-		return
+}
+
+func (p *Pool) observeHostLocked(d serviceauthority.GossipDescriptor, host hostObservation) (peer, bool) {
+	latest, ok := p.peers[d.RelayEndpoint]
+	if !ok || latest.d.NodeKey != d.NodeKey || latest.d.PublicRelay != d.PublicRelay ||
+		latest.d.Services != d.Services || latest.host.generation > host.generation {
+		return peer{}, false
+	}
+	if latest.host.generation != host.generation {
+		latest.origins = nil
 	}
 	latest.host = host
-	p.peers[d.RelayEndpoint] = latest
+	return latest, true
 }
 
-func (p *Pool) remember(d serviceauthority.GossipDescriptor, scope Scope, host hostObservation, relay relayObservation) error {
+func (p *Pool) remember(d serviceauthority.GossipDescriptor, scope Scope, host hostObservation) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	latest, ok := p.peers[d.RelayEndpoint]
-	if !ok || latest.d.NodeKey != d.NodeKey || latest.d.PublicRelay != d.PublicRelay || latest.d.Services != d.Services {
+	latest, ok := p.observeHostLocked(d, host)
+	if !ok {
 		return serviceauthority.ErrExpired
 	}
-	if relay.delegatedSite != "" {
-		relay.priorityAt = p.now()
-		previous := latest.relay
-		if previous.delegatedSite == relay.delegatedSite && previous.scope.Generation == scope.Generation &&
-			(previous.until.After(relay.priorityAt) || previous.priorityAt.After(relay.priorityAt)) {
-			relay.priorityAt = previous.priorityAt
-		}
-	} else if !p.withinAddressQuotaLocked(d.RelayEndpoint, host) {
-		return &probeError{kind: probeFailureRejected, reason: "address_quota", cause: errors.New("verified community address quota")}
-	}
-	latest.host = host
-	if relay.scope.Origin != "" {
-		latest.relay = relay
+	if d.Services.Relay && d.PublicRelay == serviceauthority.RelayAnonymous {
+		latest.verifyOrigin(scope.Origin, host.until, p.now())
 		if p.relayVerified != nil {
 			close(p.relayVerified)
 			p.relayVerified = nil

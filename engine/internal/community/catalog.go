@@ -46,28 +46,18 @@ type Scope struct {
 // A live descriptor binds the identity even when a delegated route supplies
 // no public address. Only direct observations can contribute STUN endpoints.
 type hostObservation struct {
-	generation uint64
-	until      time.Time
-	publicIP   netip.Addr
-	stun       []string
-}
-
-// relayObservation tracks anonymous WebSocket relay admission for one frontend
-// Origin in a network generation.
-type relayObservation struct {
-	scope Scope
-	until time.Time
-	// Verified standby peers retain their proof while earlier arrivals fill
-	// the local quota. A server retry moves a peer behind available backups.
+	generation    uint64
+	until         time.Time
+	publicIP      netip.Addr
+	stun          []string
 	delegatedSite string
-	priorityAt    time.Time
 }
 
 type peer struct {
 	raw                     json.RawMessage
 	d                       serviceauthority.GossipDescriptor
 	host                    hostObservation
-	relay                   relayObservation
+	origins                 map[string]time.Time // Origin proof expiries within host.generation
 	relaySuppressedUntil    time.Time
 	relaySuppressedIssuedAt uint64
 	failures                map[Scope]probeBackoff
@@ -93,6 +83,7 @@ type Pool struct {
 	mu             sync.Mutex
 	closed         bool
 	peers          map[string]peer
+	registrations  registrationBudget
 	cycle          *refreshCycle
 	relayVerified  chan struct{}
 	cursor         int
@@ -197,7 +188,7 @@ func (p *Pool) accept(raw json.RawMessage, source string) bool {
 	}
 	if old.d.NodeKey != d.NodeKey || old.d.PublicRelay != d.PublicRelay || old.d.Services != d.Services {
 		old.host = hostObservation{}
-		old.relay = relayObservation{}
+		old.origins = nil
 		old.relaySuppressedUntil = time.Time{}
 		old.relaySuppressedIssuedAt = 0
 		old.failures = nil
@@ -208,7 +199,7 @@ func (p *Pool) accept(raw json.RawMessage, source string) bool {
 		raw:                     bytes.Clone(raw),
 		d:                       d,
 		host:                    old.host,
-		relay:                   old.relay,
+		origins:                 old.origins,
 		relaySuppressedUntil:    old.relaySuppressedUntil,
 		relaySuppressedIssuedAt: old.relaySuppressedIssuedAt,
 		failures:                old.failures,
@@ -236,28 +227,18 @@ func (p *Pool) rejectNonCommunity(d serviceauthority.GossipDescriptor, source st
 }
 
 func (p *Pool) records() []peer {
-	return p.admittedRecords(0, p.now())
-}
-
-func (p *Pool) admittedRecords(generation uint64, now time.Time) []peer {
+	now := p.now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	out := make([]peer, 0, len(p.peers))
-	var admitted map[string]bool
-	if generation != 0 {
-		admitted = delegatedAdmissions(p.peers, generation, now)
-	}
 	for k, v := range p.peers {
-		switch {
-		case int64(v.d.ExpiresAt) <= now.Unix():
+		if int64(v.d.ExpiresAt) <= now.Unix() {
 			delete(p.peers, k)
-		case generation != 0 && v.relay.scope.Generation == generation &&
-			v.relay.delegatedSite != "" && v.relay.until.After(now) && !admitted[k]:
 			continue
-		default:
-			v.failures = maps.Clone(v.failures)
-			out = append(out, v)
 		}
+		v.origins = maps.Clone(v.origins)
+		v.failures = maps.Clone(v.failures)
+		out = append(out, v)
 	}
 	slices.SortFunc(out, func(a, b peer) int { return strings.Compare(a.d.RelayEndpoint, b.d.RelayEndpoint) })
 	return out
@@ -269,7 +250,7 @@ func (p *Pool) Candidates(scope Scope) []relayplan.Candidate {
 	}
 	now := p.now()
 	var result []relayplan.Candidate
-	for _, entry := range p.admittedRecords(scope.Generation, now) {
+	for _, entry := range p.records() {
 		d := entry.d
 		if d.Authority != nil || d.PublicRelay != serviceauthority.RelayAnonymous || !d.Services.Relay {
 			continue
@@ -291,7 +272,8 @@ func (p *Pool) Candidates(scope Scope) []relayplan.Candidate {
 			Source:        relayplan.Community,
 			URL:           d.RelayBaseURL(),
 			Identity:      d.RelayEndpoint,
-			Verified:      entry.relay.scope == scope && entry.relay.until.After(now),
+			Verified:      entry.verified(scope, now),
+			FailureDomain: entry.failureDomain(scope, now),
 			IPLiteral:     err == nil,
 			CooldownUntil: cooldownUntil,
 			ProbeFailed:   recentFailure,

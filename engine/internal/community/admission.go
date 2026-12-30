@@ -4,16 +4,18 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/net/publicsuffix"
 )
 
 const (
-	// Cap admissions across unrelated domains as well as per site because
-	// delegated paths provide no independent evidence of network diversity.
+	// Delegated routes have no independent evidence of network diversity.
 	maxDelegatedPeers = maximumPeers / 4
 	maxPeersPerSite   = 2
+	maxPeersPerIP     = 2
+	maxPeersPerPrefix = 4
 )
 
 func quotaSite(host string) string {
@@ -28,87 +30,125 @@ func quotaSite(host string) string {
 	return site
 }
 
-// A standby proof cannot crowd out new discoveries. Direct host evidence
-// remains useful for STUN even when a particular Origin was refused.
+func (p peer) failureDomain(scope Scope, now time.Time) string {
+	if p.host.generation != scope.Generation || !p.host.until.After(now) {
+		return ""
+	}
+	if p.host.publicIP.IsValid() {
+		return publicPrefix(p.host.publicIP).String()
+	}
+	return p.host.delegatedSite
+}
+
+type quotaKey struct {
+	generation uint64
+	identity   string
+	site       string
+	ip         netip.Addr
+}
+
+func (p peer) quotaKey() quotaKey {
+	return quotaKey{generation: p.host.generation, identity: p.d.RelayEndpoint, site: p.host.delegatedSite, ip: p.host.publicIP}
+}
+
+// Quotas count distinct endpoints, not the number of shares or Origins using
+// each endpoint. Cache protection, STUN and live registrations have different
+// lifetimes, so each applies the same limits to its own set.
+type sourceSet map[quotaKey]int
+
+func (s sourceSet) add(key quotaKey) bool {
+	if s[key] == 0 && !s.allows(key) {
+		return false
+	}
+	s[key]++
+	return true
+}
+
+func (s sourceSet) allows(key quotaKey) bool {
+	var delegated, sameSite, sameIP, samePrefix int
+	for other := range s {
+		if other.generation != key.generation {
+			continue
+		}
+		if other.site != "" {
+			delegated++
+			if other.site == key.site {
+				sameSite++
+			}
+		} else if key.ip.IsValid() {
+			if other.ip == key.ip {
+				sameIP++
+			}
+			if publicPrefix(key.ip).Contains(other.ip) {
+				samePrefix++
+			}
+		}
+	}
+	if key.site != "" {
+		return delegated < maxDelegatedPeers && sameSite < maxPeersPerSite
+	}
+	return key.ip.IsValid() && sameIP < maxPeersPerIP && samePrefix < maxPeersPerPrefix
+}
+
+type registrationBudget struct {
+	mu      sync.Mutex
+	active  sourceSet
+	changed chan struct{}
+}
+
+func (b *registrationBudget) tryReserve(key quotaKey) (func(), <-chan struct{}) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.active == nil {
+		b.active = make(sourceSet)
+	}
+	if !b.active.add(key) {
+		if b.changed == nil {
+			b.changed = make(chan struct{})
+		}
+		return nil, b.changed
+	}
+	return func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.active[key]--
+		if b.active[key] == 0 {
+			delete(b.active, key)
+			if b.changed != nil {
+				close(b.changed)
+				b.changed = nil
+			}
+		}
+	}, nil
+}
+
+// A proof outside the source budget may be used as a standby, but cannot
+// pin cache space against other discoveries. Prefer longer-lived evidence.
 func evictionCandidate(peers map[string]peer, now time.Time) string {
-	var oldest string
-	admitted := make(map[uint64]map[string]bool)
+	ids := make([]string, 0, len(peers))
 	for id, entry := range peers {
 		if int64(entry.d.ExpiresAt) <= now.Unix() {
 			return id
 		}
-		if entry.host.publicIP.IsValid() && entry.host.until.After(now) {
-			continue
+		ids = append(ids, id)
+	}
+	slices.SortFunc(ids, func(a, b string) int {
+		if n := peers[b].host.until.Compare(peers[a].host.until); n != 0 {
+			return n
 		}
-		if entry.relay.until.After(now) {
-			if entry.relay.delegatedSite == "" {
-				continue
-			}
-			gen := entry.relay.scope.Generation
-			if _, seen := admitted[gen]; !seen {
-				admitted[gen] = delegatedAdmissions(peers, gen, now)
-			}
-			if admitted[gen][id] {
-				continue
-			}
+		return strings.Compare(a, b)
+	})
+	protected := make(sourceSet)
+	var oldest string
+	for _, id := range ids {
+		entry := peers[id]
+		useful := entry.host.until.After(now) && (entry.hasVerifiedOrigin(now) || len(entry.host.stun) > 0)
+		if useful && protected.add(entry.quotaKey()) {
+			continue
 		}
 		if oldest == "" || entry.d.ExpiresAt < peers[oldest].d.ExpiresAt {
 			oldest = id
 		}
 	}
 	return oldest
-}
-
-// DeferRegistration lets a verified standby take precedence. The signed
-// identity, origin proof and the server's retry deadline remain independent.
-func (p *Pool) DeferRegistration(generation uint64, identity string, retryAt time.Time) {
-	if p == nil || retryAt.IsZero() {
-		return
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	entry := p.peers[identity]
-	if entry.relay.delegatedSite == "" || entry.relay.scope.Generation != generation || !retryAt.After(entry.relay.priorityAt) {
-		return
-	}
-	entry.relay.priorityAt = retryAt
-	p.peers[identity] = entry
-}
-
-// A quota is a property of the current set, never a failed probe. Rank all
-// origins together so changing the frontend cannot multiply the allowance.
-func delegatedAdmissions(peers map[string]peer, generation uint64, now time.Time) map[string]bool {
-	var ready []string
-	for id, entry := range peers {
-		r := entry.relay
-		// Keep a cooling last resort if there is spare capacity. The sender
-		// enforces Retry-After, including when every route is cooling.
-		if r.scope.Generation == generation && r.delegatedSite != "" && r.until.After(now) &&
-			int64(entry.d.ExpiresAt) > now.Unix() {
-			ready = append(ready, id)
-		}
-	}
-	if len(ready) == 0 {
-		return nil
-	}
-	slices.SortFunc(ready, func(a, b string) int {
-		if n := peers[a].relay.priorityAt.Compare(peers[b].relay.priorityAt); n != 0 {
-			return n
-		}
-		return strings.Compare(a, b)
-	})
-	sites := make(map[string]int)
-	admitted := make(map[string]bool)
-	for _, id := range ready {
-		site := peers[id].relay.delegatedSite
-		if sites[site] == maxPeersPerSite {
-			continue
-		}
-		sites[site]++
-		admitted[id] = true
-		if len(admitted) == maxDelegatedPeers {
-			break
-		}
-	}
-	return admitted
 }
