@@ -16,9 +16,10 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/windshare/windshare/connectivity/networkstate"
-	"github.com/windshare/windshare/connectivity/proxyenv"
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/connectivity/publicdial"
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/serviceauthority"
 )
 
 // Report the same synthetic remote address that a TUN socket exposes to Go.
@@ -57,7 +58,7 @@ func TestDelegatedCommunityRelay(t *testing.T) {
 				// The policy treats loopback as public in this fixture. A check
 				// of RemoteAddr alone would therefore admit the proxy as STUN.
 				proxy := connectProxy(t, node, &sockets)
-				routes.Proxy = proxyenv.Selector(func(k string) string {
+				routes.Proxy = proxyroute.Selector(func(k string) string {
 					if k == "HTTPS_PROXY" {
 						return proxy.URL
 					}
@@ -86,7 +87,7 @@ func TestDelegatedCommunityRelay(t *testing.T) {
 					return mappedConn{Conn: c, remote: net.TCPAddrFromAddrPort(remote)}, nil
 				}
 			}
-			pool := New("", routes, func() time.Time { return now }, diagnostics.Sink{})
+			pool := New("", routes.CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 			defer pool.Close()
 			scope := Scope{Origin: front, Generation: 1}
 			pool.Refresh(t.Context(), scope, Seeds{Configured: []string{node.base}})
@@ -96,8 +97,8 @@ func TestDelegatedCommunityRelay(t *testing.T) {
 			if got := pool.STUN(1); len(got) != 0 {
 				t.Fatalf("delegated address admitted as STUN: %+v", got)
 			}
-			if host := pool.records()[0].host; host.publicIP.IsValid() || host.delegatedSite != "example.com" {
-				t.Fatalf("unexpected address evidence %+v", host)
+			if entry := pool.records()[0]; entry.host.publicIP.IsValid() || entry.relay.delegatedSite != "example.com" {
+				t.Fatalf("unexpected address evidence %+v", entry)
 			}
 			// The sender reuses this client after verification and on reconnect.
 			for range 2 {
@@ -150,35 +151,134 @@ func connectProxy(t *testing.T, node *fakeCommunityNode, sockets *atomic.Int32) 
 
 func TestDelegatedQuotaIsIndependentOfPublicAddresses(t *testing.T) {
 	now := time.Now()
-	p := New("", publicdial.Policy{}, func() time.Time { return now }, diagnostics.Sink{})
+	p := New("", publicdial.Policy{}.CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 	defer p.Close()
-	entry := func(host string) hostObservation {
-		return hostObservation{generation: 1, until: now.Add(time.Minute), delegatedSite: quotaSite(host)}
+	entry := func(host string) relayObservation {
+		return relayObservation{scope: Scope{Generation: 1}, until: now.Add(time.Minute), delegatedSite: quotaSite(host)}
 	}
 	for i := range maxPeersPerSite {
 		name := fmt.Sprintf("n%d.Example.co.uk.", i)
-		p.peers[name] = peer{host: entry(name)}
+		p.peers[name] = peer{relay: entry(name)}
 	}
-	if p.withinAddressQuotaLocked("new", entry("next.example.co.uk")) || !p.withinAddressQuotaLocked("n0.Example.co.uk.", entry("n0.example.co.uk")) {
+	if p.withinDelegatedQuotaLocked("new", 1, quotaSite("next.example.co.uk")) || !p.withinDelegatedQuotaLocked("n0.Example.co.uk.", 1, quotaSite("n0.example.co.uk")) {
 		t.Fatal("site limit or refresh exemption failed")
 	}
 	for i := len(p.peers); i < maxDelegatedPeers; i++ {
 		name := fmt.Sprintf("relay%d.example", i)
-		if !p.withinAddressQuotaLocked(name, entry(name)) {
+		if !p.withinDelegatedQuotaLocked(name, 1, quotaSite(name)) {
 			t.Fatal("unrelated domain blocked", name)
 		}
-		p.peers[name] = peer{host: entry(name)}
+		p.peers[name] = peer{relay: entry(name)}
 	}
-	if p.withinAddressQuotaLocked("extra", entry("extra.example")) {
+	if p.withinDelegatedQuotaLocked("extra", 1, "extra.example") {
 		t.Fatal("delegated pool overflow")
 	}
 	direct := hostObservation{generation: 1, until: now.Add(time.Minute), publicIP: netip.MustParseAddr("1.1.1.1")}
 	if !p.withinAddressQuotaLocked("direct", direct) {
 		t.Fatal("delegated peers blocked a public IP")
 	}
-	next := entry("extra.example")
-	next.generation++
-	if !p.withinAddressQuotaLocked("extra", next) {
+	if !p.withinDelegatedQuotaLocked("extra", 2, "extra.example") {
 		t.Fatal("stale generation blocked a new route")
+	}
+}
+
+func TestForbiddenDelegatedRelaysFreeTheirSiteForFallback(t *testing.T) {
+	now := time.Now()
+	scope := Scope{Origin: "https://share.example", Generation: 1}
+	other := Scope{Origin: "https://other.example", Generation: 1}
+	p := New("", publicdial.Policy{}.CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
+	defer p.Close()
+	peers := make([]serviceauthority.GossipDescriptor, maxPeersPerSite+1)
+	for i := range peers {
+		id := fmt.Sprintf("wss://n%d.example.com/v2/ws", i)
+		raw := envelopeWithSeed(t, byte(i+1), id, serviceauthority.GossipDomain, now, time.Hour, serviceauthority.RelayAnonymous)
+		if !p.accept(raw, "test") {
+			t.Fatal("invalid fixture", id)
+		}
+		peers[i] = p.peers[id].d
+	}
+	until := now.Add(5 * time.Minute)
+	admit := func(d serviceauthority.GossipDescriptor) error {
+		return p.remember(d, scope, hostObservation{generation: scope.Generation, until: until}, relayObservation{scope: scope, until: until, delegatedSite: "example.com"})
+	}
+	for _, d := range peers[:maxPeersPerSite] {
+		if err := admit(d); err != nil {
+			t.Fatal(err)
+		}
+		p.RecordOriginForbidden(other, d.RelayEndpoint)
+	}
+	backup := peers[maxPeersPerSite]
+	blocked := admit(backup)
+	if blocked == nil {
+		t.Fatal("unrelated origin freed an admitted relay")
+	}
+	p.mu.Lock()
+	p.recordProbeFailureLocked(backup.RelayEndpoint, scope, backup, blocked, now)
+	p.mu.Unlock()
+	if got := p.Candidates(scope); len(got) != maxPeersPerSite {
+		t.Fatalf("quota did not defer the backup: %+v", got)
+	}
+	for _, d := range peers[:maxPeersPerSite] {
+		p.RecordOriginForbidden(scope, d.RelayEndpoint)
+		if !p.peers[d.RelayEndpoint].host.until.After(now) {
+			t.Fatal("403 discarded the live key binding")
+		}
+	}
+	if got := p.Candidates(scope); len(got) != 1 || got[0].Identity != backup.RelayEndpoint || got[0].ProbeFailed {
+		t.Fatalf("local quota penalized a healthy backup: %+v", got)
+	}
+	if err := admit(backup); err != nil {
+		t.Fatalf("healthy fallback blocked after 403: %v", err)
+	}
+	if got := p.Candidates(scope); len(got) != 1 || got[0].Identity != backup.RelayEndpoint || !got[0].Verified {
+		t.Fatalf("fallback candidates: %+v", got)
+	}
+}
+
+func TestCommunityDiagnosticsDistinguishProxyFromTarget(t *testing.T) {
+	now := time.Now()
+	scope := Scope{Origin: "https://share.example", Generation: 42}
+	const id = "wss://node.example/v2/ws"
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusProxyAuthRequired)
+	}))
+	defer proxy.Close()
+	stream, err := diagnostics.NewStream(16, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	routes := publicdial.Routes{Proxy: proxyroute.Selector(func(name string) string {
+		if name == "HTTPS_PROXY" {
+			return strings.Replace(proxy.URL, "http://", "http://user:secret@", 1)
+		}
+		return ""
+	})}
+	p := New("", routes.CommunityClient(), func() time.Time { return now }, stream.Sink())
+	defer p.Close()
+	if !p.accept(envelope(t, id, serviceauthority.GossipDomain, now, time.Hour), "seed") {
+		t.Fatal("invalid fixture")
+	}
+	if err := p.Verify(t.Context(), scope, id); err == nil {
+		t.Fatal("expected proxy rejection")
+	}
+	p.pullBatch(t.Context(), []string{"https://node.example"}, func() { t.Error("rejected seed succeeded") })
+	stream.Close()
+	seen := map[string]bool{}
+	for record := range stream.Records() {
+		if record.Name() != "community_probe_failed" && record.Name() != "community_pull_failed" {
+			continue
+		}
+		fields := record.Payload()
+		if fields.Get("connection_problem").Text() != "proxy_auth" || fields.Get("proxy_status").Uint() != http.StatusProxyAuthRequired || strings.Contains(fields.Get("reason").Text(), "secret") {
+			t.Fatalf("incorrect proxy diagnostic: %+v", fields)
+		}
+		if record.Name() == "community_probe_failed" && fields.Get("network_generation").Uint() != scope.Generation {
+			t.Fatal("missing generation")
+		}
+		seen[record.Name()] = true
+	}
+	if len(seen) != 2 {
+		t.Fatal("missing proxy diagnostics", seen)
 	}
 }

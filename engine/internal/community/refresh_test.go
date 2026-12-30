@@ -132,7 +132,7 @@ func TestPullWarmRestartAndOriginPolicy(t *testing.T) {
 			Permit:          func(a netip.Addr) bool { return a == local },
 			Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 			TLSClientConfig: server.Client().Transport.(*http.Transport).TLSClientConfig,
-		}, func() time.Time { return now }, diagnostics.Sink{})
+		}.CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 	}
 	scope := Scope{Origin: front, Generation: 1}
 	pool := open()
@@ -191,7 +191,7 @@ func TestDisabledContributionExcludedFromPoolAndLiveSTUN(t *testing.T) {
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: server.Client().Transport.(*http.Transport).TLSClientConfig,
-	}, func() time.Time { return now }, diagnostics.Sink{})
+	}.CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 	defer pool.Close()
 
 	// Disabled gossip descriptor with STUN enabled is rejected immediately.
@@ -260,7 +260,7 @@ func TestSubpathMountedCommunityRelayVerifiesAtOriginRootAndMountWebSocket(t *te
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: server.Client().Transport.(*http.Transport).TLSClientConfig,
-	}, func() time.Time { return now }, diagnostics.Sink{})
+	}.CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 	defer pool.Close()
 
 	scope := Scope{Origin: front, Generation: 1}
@@ -320,7 +320,7 @@ func TestCancelledCallerDoesNotAbortSharedRefresh(t *testing.T) {
 	live = envelope(t, identity, serviceauthority.DescriptorDomain, now, 5*time.Minute)
 
 	path := filepath.Join(t.TempDir(), "config.json")
-	pool := New(path, testPolicy(server), func() time.Time { return now }, diagnostics.Sink{})
+	pool := New(path, testPolicy(server).CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 	defer pool.Close()
 
 	scope := Scope{Origin: front, Generation: 1}
@@ -407,7 +407,7 @@ func TestCancelledCallerDoesNotAbortSharedVerifyOrQueuedProbe(t *testing.T) {
 	gossip := envelope(t, identity, serviceauthority.GossipDomain, now, 24*time.Hour)
 	live = envelope(t, identity, serviceauthority.DescriptorDomain, now, 5*time.Minute)
 
-	pool := New("", testPolicy(server), func() time.Time { return now }, diagnostics.Sink{})
+	pool := New("", testPolicy(server).CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 	defer pool.Close()
 	if !pool.accept(gossip, "seed") {
 		t.Fatal("expected peer to be accepted")
@@ -491,7 +491,7 @@ func TestCancelledCallerDoesNotAbortSharedVerifyOrQueuedProbe(t *testing.T) {
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: tlsConfig,
-	}, func() time.Time { return now }, diagnostics.Sink{})
+	}.CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 	defer queuedPool.Close()
 
 	for _, id := range []string{idA, idB, idC} {
@@ -567,7 +567,7 @@ func TestRefreshRewarmsWhenNewerScopeArrivesMidCycle(t *testing.T) {
 	gossip = envelope(t, identity, serviceauthority.GossipDomain, now, 24*time.Hour)
 	live = envelope(t, identity, serviceauthority.DescriptorDomain, now, 5*time.Minute)
 
-	pool := New("", testPolicy(server), func() time.Time { return now }, diagnostics.Sink{})
+	pool := New("", testPolicy(server).CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 	defer pool.Close()
 
 	scope1 := Scope{Origin: frontA, Generation: 1}
@@ -635,7 +635,7 @@ func TestPreCancelledContextAndPoolCloseJoinDetachedWork(t *testing.T) {
 	seed := "https://example.com:" + port
 	identity := "wss://example.com:" + port + "/v2/ws"
 
-	pool := New("", testPolicy(server), func() time.Time { return now }, diagnostics.Sink{})
+	pool := New("", testPolicy(server).CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 	if !pool.accept(envelope(t, identity, serviceauthority.GossipDomain, now, 24*time.Hour), "seed") {
 		t.Fatal("expected peer to be accepted")
 	}
@@ -752,7 +752,7 @@ func TestRefreshSeedTierOrderDeduplicationAndBoundedAdvancement(t *testing.T) {
 	fallback := newFakeCommunityNode(t, "fb.example", 3, front, now, true)
 
 	// 1. Explicit configured seed wins before active and fallback tiers.
-	pool := New("", insecureLocalPolicy(configured.server), func() time.Time { return now }, diagnostics.Sink{})
+	pool := New("", insecureLocalPolicy(configured.server).CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 	defer pool.Close()
 	pool.Refresh(t.Context(), scope, Seeds{
 		Configured: []string{configured.base},
@@ -781,7 +781,7 @@ func TestRefreshSeedTierOrderDeduplicationAndBoundedAdvancement(t *testing.T) {
 	alive3 := newFakeCommunityNode(t, "a3.example", 13, front, now, true)
 	fbUnused := newFakeCommunityNode(t, "fbu.example", 14, front, now, true)
 
-	advPool := New("", insecureLocalPolicy(alive3.server), func() time.Time { return now }, diagnostics.Sink{})
+	advPool := New("", insecureLocalPolicy(alive3.server).CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 	defer advPool.Close()
 	advPool.cursor = 6 // Even after prior cycles moved cursor, Active still runs before Fallback.
 	advPool.Refresh(t.Context(), scope, Seeds{
@@ -804,7 +804,7 @@ func TestRefreshSeedTierOrderDeduplicationAndBoundedAdvancement(t *testing.T) {
 		deadURLs[i] = deadTier[i].base
 	}
 	fbAlive := newFakeCommunityNode(t, "fb-alive.example", 40, front, now, true)
-	capPool := New("", insecureLocalPolicy(fbAlive.server), func() time.Time { return now }, diagnostics.Sink{})
+	capPool := New("", insecureLocalPolicy(fbAlive.server).CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 	defer capPool.Close()
 	capPool.Refresh(t.Context(), scope, Seeds{
 		Active:   deadURLs,
@@ -826,7 +826,7 @@ func TestRefreshSeedTierOrderDeduplicationAndBoundedAdvancement(t *testing.T) {
 	defer blackhole.Close()
 	_, bhPort, _ := net.SplitHostPort(strings.TrimPrefix(blackhole.URL, "https://"))
 	bhSeed := "https://blackhole.example:" + bhPort
-	budgetPool := New("", insecureLocalPolicy(blackhole), func() time.Time { return now }, diagnostics.Sink{})
+	budgetPool := New("", insecureLocalPolicy(blackhole).CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 	defer budgetPool.Close()
 	budgetPool.seedPullBudget = 300 * time.Millisecond
 	started := time.Now()
@@ -852,7 +852,7 @@ func TestStaleCacheRecoveryWarmsNewlyDiscoveredPeersWithoutReprobingDeadOnes(t *
 	seed := newFakeCommunityNode(t, "seed.example", 55, front, now, true)
 	seed.sample = func() []json.RawMessage { return []json.RawMessage{okC.gossip, okD.gossip} }
 
-	pool := New("", insecureLocalPolicy(seed.server), func() time.Time { return now }, diagnostics.Sink{})
+	pool := New("", insecureLocalPolicy(seed.server).CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 	defer pool.Close()
 	if !pool.accept(deadA.gossip, "cache") || !pool.accept(deadB.gossip, "cache") {
 		t.Fatal("failed to seed stale cached peers")
@@ -885,7 +885,7 @@ func TestStaleCacheRecoveryWarmsNewlyDiscoveredPeersWithoutReprobingDeadOnes(t *
 	p3 := newFakeCommunityNode(t, "p3.example", 63, front, now, true)
 	p1.sample = func() []json.RawMessage { return []json.RawMessage{p1.gossip, p2.gossip, p3.gossip} }
 
-	partialPool := New("", insecureLocalPolicy(p1.server), func() time.Time { return now }, diagnostics.Sink{})
+	partialPool := New("", insecureLocalPolicy(p1.server).CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 	defer partialPool.Close()
 	if !partialPool.accept(p1.gossip, "cache") {
 		t.Fatal("failed to seed partial cache")
@@ -904,7 +904,7 @@ func TestStaleCacheRecoveryWarmsNewlyDiscoveredPeersWithoutReprobingDeadOnes(t *
 
 	// Offline stale cache (initial warm fails AND pull fails) must not run a second warm pass.
 	offPeers := make([]*fakeCommunityNode, 4)
-	offlinePool := New("", insecureLocalPolicy(p1.server), func() time.Time { return now }, diagnostics.Sink{})
+	offlinePool := New("", insecureLocalPolicy(p1.server).CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 	defer offlinePool.Close()
 	for i := range offPeers {
 		offPeers[i] = newFakeCommunityNode(t, string(rune('a'+i))+"-off.example", byte(70+i), front, now, false)

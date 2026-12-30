@@ -92,7 +92,7 @@ func writeCachedCommunityPool(t *testing.T, r *Runtime, peers ...cachedCommunity
 	if err := statefile.Write(t.Context(), filepath.Join(statefile.StateDirectory(p), "community-peers.json"), raw); err != nil {
 		t.Fatal(err)
 	}
-	r.community = community.New(p, publicdial.Policy{}, r.now, diagnostics.Sink{})
+	r.community = community.New(p, publicdial.Policy{}.CommunityClient(), r.now, diagnostics.Sink{})
 	r.config.CommunitySettingsPath = p
 	return p
 }
@@ -387,7 +387,7 @@ func TestBootstrapDirectoryWinDoesNotPoisonCommunityRefreshOrVerify(t *testing.T
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: server.Client().Transport.(*http.Transport).TLSClientConfig,
-	}, r.now, diagnostics.Sink{})
+	}.CommunityClient(), r.now, diagnostics.Sink{})
 
 	type planResult struct {
 		sel Selection
@@ -573,7 +573,7 @@ func TestSeedsOrderUsableDirectoryAheadOfEmbeddedAndRetainExpiredFallback(t *tes
 			}
 			return (&net.Dialer{}).DialContext(ctx, network, addr)
 		},
-	}, now, diagnostics.Sink{})
+	}.CommunityClient(), now, diagnostics.Sink{})
 
 	scope := r.scope(front)
 	r.community.Refresh(t.Context(), scope, r.seeds(relayconfig.Config{}))
@@ -713,7 +713,7 @@ func TestCommunityVerifyFailureBackoffUnblocksSubsequentFallbackPlans(t *testing
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig,
-	}, r.now, diagnostics.Sink{})
+	}.CommunityClient(), r.now, diagnostics.Sink{})
 	r.config.CommunitySettingsPath = p
 
 	urlFor := func(host string) string { return "https://" + host + ":" + port }
@@ -777,7 +777,7 @@ func TestCommunityVerifyFailureBackoffUnblocksSubsequentFallbackPlans(t *testing
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig,
-	}, r.now, diagnostics.Sink{})
+	}.CommunityClient(), r.now, diagnostics.Sink{})
 	r.config.CommunitySettingsPath = soloPath
 
 	solo1, err := r.Plan(t.Context(), relayprofile.Plan(nil), "")
@@ -874,7 +874,7 @@ func TestBootstrapCommunityWinDoesNotWaitOnSlowDirectoryAndAllFailReturnsUnavail
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: peerServer.Client().Transport.(*http.Transport).TLSClientConfig,
-	}, r.now, diagnostics.Sink{})
+	}.CommunityClient(), r.now, diagnostics.Sink{})
 
 	// Community discovery wins empty-cache bootstrap without waiting on the blocked directory mirror.
 	sel, err := r.Plan(t.Context(), relayprofile.Plan(nil), "")
@@ -899,7 +899,7 @@ func TestBootstrapCommunityWinDoesNotWaitOnSlowDirectoryAndAllFailReturnsUnavail
 	if err != nil {
 		t.Fatal(err)
 	}
-	rFail.community = community.New("", publicdial.Policy{}, rFail.now, diagnostics.Sink{})
+	rFail.community = community.New("", publicdial.Policy{}.CommunityClient(), rFail.now, diagnostics.Sink{})
 
 	_, err = rFail.Plan(t.Context(), relayprofile.Plan(nil), "")
 	var unavail *networkdirectory.UnavailableError

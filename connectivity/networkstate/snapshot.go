@@ -103,10 +103,9 @@ func (a Address) BenchmarkTunnel() bool {
 	return a.Class == ClassVPN && BenchmarkAddress(a.IP)
 }
 
-// SyntheticDNSAddress reports whether ip is a DNS-returned RFC 2544 or RFC 5180
-// benchmark address that can represent a local TUN or upstream router/gateway
-// Fake-IP mapping rather than a host interface or a non-VPN lab network.
-func (s Snapshot) SyntheticDNSAddress(ip netip.Addr) bool {
+// AllowsSyntheticDNSAddress checks for conflicts with local addresses and lab
+// networks. A gateway mapping cannot be confirmed from a host snapshot.
+func (s Snapshot) AllowsSyntheticDNSAddress(ip netip.Addr) bool {
 	if !BenchmarkAddress(ip) || len(s.state.Addresses) == 0 {
 		return false
 	}

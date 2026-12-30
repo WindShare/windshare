@@ -1,6 +1,6 @@
-// Package proxyenv selects the process proxy without silently treating a
-// malformed configuration as permission to connect directly.
-package proxyenv
+// Package proxyroute selects and executes HTTP and SOCKS proxy routes without
+// treating a failed proxy as permission to connect directly.
+package proxyroute
 
 import (
 	"cmp"
@@ -56,7 +56,7 @@ func parseProxyAddress(raw string) (*url.URL, error) {
 	}
 	proxy, err := url.Parse(raw)
 	// Parse errors can quote credentials, including in malformed userinfo.
-	if err != nil || !Valid(proxy) || strings.HasSuffix(proxy.Host, ":") {
+	if err != nil || !valid(proxy) || strings.HasSuffix(proxy.Host, ":") {
 		return nil, errors.New("invalid proxy address")
 	}
 	// net/url permits multiple colons in non-HTTP hosts. SOCKS still
@@ -70,8 +70,7 @@ func parseProxyAddress(raw string) (*url.URL, error) {
 	return proxy, nil
 }
 
-// Valid checks the authority of an environment or application-provided proxy.
-func Valid(proxy *url.URL) bool {
+func valid(proxy *url.URL) bool {
 	switch proxy.Scheme {
 	case "http", "https", "socks5", "socks5h":
 	default:

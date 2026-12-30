@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
 	"time"
 
@@ -22,8 +23,8 @@ import (
 const (
 	maxPeersPerIP     = 2
 	maxPeersPerPrefix = 4
-	// Proxy and tunnel peers share a budget so even many unrelated domains
-	// can protect at most one quarter of the cache in a network generation.
+	// Limit admitted proxy and tunnel relays together, regardless of how
+	// many unrelated domains a single provider controls.
 	maxDelegatedPeers = maximumPeers / 4
 	maxPeersPerSite   = 2
 )
@@ -32,7 +33,7 @@ func (p *Pool) verify(ctx context.Context, scope Scope, entry peer) error {
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	d := entry.d
-	base, err := p.policy.RelayOrigin(d.RelayBaseURL())
+	base, err := p.client.RelayOrigin(d.RelayBaseURL())
 	if err != nil {
 		return &probeError{kind: probeFailureRejected, reason: "invalid_origin", cause: err}
 	}
@@ -40,7 +41,7 @@ func (p *Pool) verify(ctx context.Context, scope Scope, entry peer) error {
 	if err != nil {
 		return &probeError{kind: probeFailureRejected, reason: "invalid_request", cause: err}
 	}
-	resp, remote, err := publicdial.DoObserved(p.http, req)
+	resp, remote, err := p.client.DoObserved(req)
 	if err != nil {
 		return &probeError{kind: probeFailureTransient, reason: "descriptor_fetch_failed", cause: err}
 	}
@@ -81,11 +82,12 @@ func (p *Pool) verify(ctx context.Context, scope Scope, entry peer) error {
 		generation: scope.Generation,
 		until:      until,
 	}
+	relay := relayObservation{scope: scope, until: until}
 	if remote.Route == publicdial.Direct {
 		host.publicIP = remote.PublicIP
 		host.stun = p.stunAddresses(live, remote.PublicIP, base.Hostname())
 	} else {
-		host.delegatedSite = quotaSite(base.Hostname())
+		relay.delegatedSite = quotaSite(base.Hostname())
 		if p.sink.Enabled() {
 			p.sink.Emit(diagnostics.New("community_delegated_route", diagnostics.Fields{
 				"endpoint":           diagnostics.Text(d.RelayEndpoint),
@@ -115,7 +117,7 @@ func (p *Pool) verify(ctx context.Context, scope Scope, entry peer) error {
 			pe.hostVerified = true
 			return pe
 		}
-		return p.remember(d, scope, host, relayObservation{scope: scope, until: until})
+		return p.remember(d, scope, host, relay)
 	}
 	if !host.publicIP.IsValid() {
 		return &probeError{kind: probeFailureRejected, reason: "stun_requires_public_peer", cause: publicdial.ErrAddress}
@@ -182,21 +184,39 @@ func quotaSite(host string) string {
 	return site
 }
 
+// Saturation describes the local pool, not an endpoint failure. Stop repeated
+// probes while full, but a freed slot must be usable on the very next share.
+func (p *Pool) clearAvailableQuotaLocked(entry peer, now time.Time) {
+	for scope, b := range entry.failures {
+		if b.kind != probeFailureDelegatedQuota {
+			continue
+		}
+		endpoint, err := url.Parse(entry.d.RelayEndpoint)
+		if err == nil && b.until.After(now) && !p.withinDelegatedQuotaLocked(entry.d.RelayEndpoint, scope.Generation, quotaSite(endpoint.Hostname())) {
+			continue
+		}
+		delete(entry.failures, scope)
+	}
+}
+
+func (p *Pool) withinDelegatedQuotaLocked(endpoint string, generation uint64, site string) bool {
+	now := p.now()
+	total, sameSite := 0, 0
+	for identity, other := range p.peers {
+		admitted := other.relay
+		if identity == endpoint || admitted.delegatedSite == "" || admitted.scope.Generation != generation || !admitted.until.After(now) {
+			continue
+		}
+		total++
+		if site == admitted.delegatedSite {
+			sameSite++
+		}
+	}
+	return total < maxDelegatedPeers && sameSite < maxPeersPerSite
+}
+
 func (p *Pool) withinAddressQuotaLocked(endpoint string, host hostObservation) bool {
 	now := p.now()
-	if host.delegatedSite != "" {
-		total, sameSite := 0, 0
-		for identity, other := range p.peers {
-			if identity == endpoint || other.host.delegatedSite == "" || other.host.generation != host.generation || !other.host.until.After(now) {
-				continue
-			}
-			total++
-			if host.delegatedSite == other.host.delegatedSite {
-				sameSite++
-			}
-		}
-		return total < maxDelegatedPeers && sameSite < maxPeersPerSite
-	}
 	prefix := publicPrefix(host.publicIP)
 	sameIP, samePrefix := 0, 0
 	for identity, other := range p.peers {
@@ -242,7 +262,11 @@ func (p *Pool) remember(d serviceauthority.GossipDescriptor, scope Scope, host h
 	if !ok || latest.d.NodeKey != d.NodeKey || latest.d.PublicRelay != d.PublicRelay || latest.d.Services != d.Services {
 		return serviceauthority.ErrExpired
 	}
-	if !p.withinAddressQuotaLocked(d.RelayEndpoint, host) {
+	if relay.delegatedSite != "" {
+		if !p.withinDelegatedQuotaLocked(d.RelayEndpoint, relay.scope.Generation, relay.delegatedSite) {
+			return &probeError{kind: probeFailureDelegatedQuota, reason: "delegated_quota", cause: errors.New("verified community proxy or tunnel quota")}
+		}
+	} else if !p.withinAddressQuotaLocked(d.RelayEndpoint, host) {
 		return &probeError{kind: probeFailureRejected, reason: "address_quota", cause: errors.New("verified community address quota")}
 	}
 	latest.host = host

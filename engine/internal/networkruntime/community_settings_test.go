@@ -117,7 +117,7 @@ func TestRelaySettingsChangedResetsOriginWakesDiscoveryAndDeliversNotice(t *test
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: server.Client().Transport.(*http.Transport).TLSClientConfig,
-	}, r.now, diagnostics.Sink{})
+	}.CommunityClient(), r.now, diagnostics.Sink{})
 	r.startCommunity()
 	var closed bool
 	t.Cleanup(func() {
@@ -280,7 +280,7 @@ func TestICEPoolRetainsCommunitySTUNAcrossFrontURLOverridesAndRespectsOptOut(t *
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: server.Client().Transport.(*http.Transport).TLSClientConfig,
-	}, r.now, diagnostics.Sink{})
+	}.CommunityClient(), r.now, diagnostics.Sink{})
 
 	sel, err := r.Plan(t.Context(), relayprofile.Plan(nil), overrideFront)
 	if err != nil || len(sel.Relays) != 1 || sel.Relays[0].Community == nil {
@@ -401,7 +401,7 @@ func TestUnavailabilityUsesSavedFrontURLForCustomFrontendBuilds(t *testing.T) {
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: server.Client().Transport.(*http.Transport).TLSClientConfig,
-	}, r.now, diagnostics.Sink{})
+	}.CommunityClient(), r.now, diagnostics.Sink{})
 
 	// Without a saved front_url or built-in frontend, bare build stays Unprovisioned.
 	if failure := r.Unavailability(); failure == nil || failure.Reason != networkdirectory.Unprovisioned {
@@ -518,7 +518,7 @@ func TestCheckFrontendsFailoverRewarmsCommunityEvenAfterDefaultShare(t *testing.
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: peerServer.Client().Transport.(*http.Transport).TLSClientConfig,
-	}, r.now, diagnostics.Sink{})
+	}.CommunityClient(), r.now, diagnostics.Sink{})
 	r.startCommunity()
 
 	waitVerified := func(want string) {
@@ -721,7 +721,7 @@ func TestCorruptEligibilityEmitsTraceAndSelfHeals(t *testing.T) {
 	}
 	t.Cleanup(r.Close)
 	r.config = networkconfig.Config{CommunitySettingsPath: settingsPath}
-	r.community = community.New("", publicdial.Policy{}, nowFn, stream.Sink())
+	r.community = community.New("", publicdial.Policy{}.CommunityClient(), nowFn, stream.Sink())
 
 	drainReadFailures := func() []diagnostics.Record {
 		var out []diagnostics.Record

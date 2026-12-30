@@ -63,7 +63,7 @@ func coldCommunityRelay(t *testing.T, r *Runtime) (string, json.RawMessage) {
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig,
-	}, r.now, diagnostics.Sink{})
+	}.CommunityClient(), r.now, diagnostics.Sink{})
 	return communityTestOrigin(srv), gossip
 }
 
@@ -209,7 +209,7 @@ func TestObserverRecordsCommunityDialOriginForbiddenWithoutPoisoningHealthOrOthe
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig,
-	}, func() time.Time { return now }, diagnostics.Sink{})
+	}.CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 	r.config.BootstrapNodes = []string{seed}
 
 	const altFrontend = "https://alt.example"

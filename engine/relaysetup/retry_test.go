@@ -15,6 +15,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/windshare/windshare/connectivity/proxyroute"
 )
 
 func TestPollingDeadlinesInterruptRequestsAndWaits(t *testing.T) {
@@ -58,7 +60,7 @@ func TestPollingDeadlinesInterruptRequestsAndWaits(t *testing.T) {
 					}
 					if !tc.awaitApproval && len(requests) == 1 {
 						time.Sleep(19 * time.Second)
-						return nil, proxyRejection(http.StatusServiceUnavailable)
+						return nil, proxyroute.Rejection(http.StatusServiceUnavailable)
 					}
 					<-req.Context().Done()
 					return nil, req.Context().Err()

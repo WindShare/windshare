@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/core/diagnostics"
 )
 
@@ -189,14 +190,14 @@ func TestProxyFailureRetryPolicy(t *testing.T) {
 		err   error
 		retry bool
 	}{
-		{"forbidden", proxyRejection(http.StatusForbidden), false},
-		{"unsupported CONNECT", proxyRejection(http.StatusNotImplemented), false},
-		{"timeout", proxyRejection(http.StatusRequestTimeout), true},
-		{"rate limited", proxyRejection(http.StatusTooManyRequests), true},
-		{"refused", proxyConnectFailure(&net.OpError{Op: "proxyconnect", Err: syscall.ECONNREFUSED}), true},
-		{"dns not found", proxyConnectFailure(&net.OpError{Op: "proxyconnect", Err: &net.DNSError{IsNotFound: true}}), true},
-		{"dial timeout", proxyConnectFailure(&net.OpError{Op: "proxyconnect", Err: context.DeadlineExceeded}), true},
-		{"socks nil inner error", proxyConnectFailure(&net.OpError{Op: "socks connect"}), true},
+		{"forbidden", proxyroute.Rejection(http.StatusForbidden), false},
+		{"unsupported CONNECT", proxyroute.Rejection(http.StatusNotImplemented), false},
+		{"timeout", proxyroute.Rejection(http.StatusRequestTimeout), true},
+		{"rate limited", proxyroute.Rejection(http.StatusTooManyRequests), true},
+		{"refused", proxyroute.ConnectFailure(&net.OpError{Op: "proxyconnect", Err: syscall.ECONNREFUSED}), true},
+		{"dns not found", proxyroute.ConnectFailure(&net.OpError{Op: "proxyconnect", Err: &net.DNSError{IsNotFound: true}}), true},
+		{"dial timeout", proxyroute.ConnectFailure(&net.OpError{Op: "proxyconnect", Err: context.DeadlineExceeded}), true},
+		{"socks nil inner error", proxyroute.ConnectFailure(&net.OpError{Op: "socks connect"}), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, _, retry := transientFailure(installationPoll, tc.err)

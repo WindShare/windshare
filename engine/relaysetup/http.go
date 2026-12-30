@@ -20,6 +20,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/connectivity/publicdial"
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/serviceauthority"
@@ -94,8 +95,8 @@ const (
 )
 
 func ConnectionProblemOf(err error) ConnectionProblem {
-	if proxy, ok := errors.AsType[*proxyFailure](err); ok {
-		return proxy.problem
+	if proxy, ok := errors.AsType[*proxyroute.Failure](err); ok {
+		return ConnectionProblem(proxy.Problem)
 	}
 	if transport, ok := errors.AsType[*transportError](err); ok {
 		return transport.problem()
@@ -283,8 +284,11 @@ func logFailure(logger *slog.Logger, message string, err error, attrs ...any) {
 }
 
 func failureDiagnosticAttr(err error) (slog.Attr, bool) {
-	if proxy, ok := errors.AsType[*proxyFailure](err); ok {
-		return proxy.diagnostic(), true
+	if proxy, ok := errors.AsType[*proxyroute.Failure](err); ok {
+		if proxy.Status != 0 {
+			return slog.Int("proxy_status", proxy.Status), true
+		}
+		return slog.String("proxy_problem", string(proxy.Problem)), true
 	}
 	if transport, ok := errors.AsType[*transportError](err); ok && transport.cause != nil {
 		// A proxied transport can include credentials in its underlying error
@@ -409,7 +413,7 @@ func (r routedRequest) exchange(out any) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if proxy := proxyConnectFailure(err); proxy != nil {
+		if proxy := proxyroute.ConnectFailure(err); proxy != nil {
 			return proxy
 		}
 		if errors.Is(err, publicdial.ErrAddress) {
@@ -418,9 +422,6 @@ func (r routedRequest) exchange(out any) error {
 		return &transportError{route: r.route, method: method, cause: err}
 	}
 	defer response.Body.Close()
-	if response.StatusCode == http.StatusProxyAuthRequired && requestProxy(ctx).forwardsHTTP(r.req.URL) {
-		return proxyRejection(response.StatusCode)
-	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, maximumResponseBytes+1))
 	if err != nil {
 		if ctx.Err() != nil {

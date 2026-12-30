@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/publicdial"
 	"github.com/windshare/windshare/connectivity/relayplan"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
@@ -45,11 +46,10 @@ type Scope struct {
 // A live descriptor binds the identity even when a delegated route supplies
 // no public address. Only direct observations can contribute STUN endpoints.
 type hostObservation struct {
-	generation    uint64
-	until         time.Time
-	publicIP      netip.Addr
-	delegatedSite string
-	stun          []string
+	generation uint64
+	until      time.Time
+	publicIP   netip.Addr
+	stun       []string
 }
 
 // relayObservation tracks anonymous WebSocket relay admission for one frontend
@@ -57,6 +57,9 @@ type hostObservation struct {
 type relayObservation struct {
 	scope Scope
 	until time.Time
+	// Delegated peers offer no independent STUN service. Their quota must
+	// expire with relay admission, even if a signed key binding survives.
+	delegatedSite string
 }
 
 type peer struct {
@@ -69,14 +72,15 @@ type peer struct {
 	failures                map[Scope]probeBackoff
 }
 
-type DialPolicy interface {
+type Client interface {
 	RelayOrigin(string) (*url.URL, error)
 	Permits(netip.Addr) bool
-	Client() *http.Client
+	HTTPClient() *http.Client
+	DoObserved(*http.Request) (*http.Response, publicdial.Peer, error)
 }
 
 type Pool struct {
-	policy         DialPolicy
+	client         Client
 	http           *http.Client
 	path           string
 	now            func() time.Time
@@ -101,11 +105,11 @@ type Pool struct {
 	seedChecks   map[string]*probe
 }
 
-func New(path string, policy DialPolicy, now func() time.Time, sink diagnostics.Sink) *Pool {
+func New(path string, client Client, now func() time.Time, sink diagnostics.Sink) *Pool {
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &Pool{
-		policy:         policy,
-		http:           policy.Client(),
+		client:         client,
+		http:           client.HTTPClient(),
 		now:            now,
 		sink:           sink,
 		seedPullBudget: defaultSeedPullBudget,
@@ -161,7 +165,7 @@ func readBounded(r io.Reader, n int) ([]byte, error) {
 func (p *Pool) accept(raw json.RawMessage, source string) bool {
 	d, err := serviceauthority.InspectGossip(raw, p.now())
 	if err == nil {
-		_, err = p.policy.RelayOrigin(d.RelayBaseURL())
+		_, err = p.client.RelayOrigin(d.RelayBaseURL())
 	}
 	if err != nil {
 		p.trace("community_descriptor_rejected", source, err.Error())
@@ -184,8 +188,12 @@ func (p *Pool) accept(raw json.RawMessage, source string) bool {
 	}
 	if !ok && len(p.peers) >= maximumPeers {
 		var oldest string
+		now := p.now()
 		for k, entry := range p.peers {
-			if !entry.host.until.After(p.now()) && (oldest == "" || entry.d.ExpiresAt < p.peers[oldest].d.ExpiresAt) {
+			// An inactive delegated route cannot offer independent STUN and
+			// should not displace a new candidate under capacity pressure.
+			active := entry.relay.until.After(now) || (entry.host.publicIP.IsValid() && entry.host.until.After(now))
+			if !active && (oldest == "" || entry.d.ExpiresAt < p.peers[oldest].d.ExpiresAt) {
 				oldest = k
 			}
 		}
@@ -239,10 +247,12 @@ func (p *Pool) records() []peer {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	out := make([]peer, 0, len(p.peers))
+	now := p.now()
 	for k, v := range p.peers {
-		if int64(v.d.ExpiresAt) <= p.now().Unix() {
+		if int64(v.d.ExpiresAt) <= now.Unix() {
 			delete(p.peers, k)
 		} else {
+			p.clearAvailableQuotaLocked(v, now)
 			v.failures = maps.Clone(v.failures)
 			out = append(out, v)
 		}
@@ -267,10 +277,10 @@ func (p *Pool) Candidates(scope Scope) []relayplan.Candidate {
 		}
 		var cooldownUntil time.Time
 		failure, recentFailure := entry.failureState(scope, now)
+		if recentFailure && failure.blocksVerification(now) {
+			continue
+		}
 		if recentFailure && failure.until.After(now) {
-			if failure.kind == probeFailureRejected {
-				continue
-			}
 			cooldownUntil = failure.until
 		}
 		u, _ := url.Parse(d.RelayEndpoint)
@@ -289,7 +299,7 @@ func (p *Pool) Candidates(scope Scope) []relayplan.Candidate {
 }
 
 func (p *Pool) sample(ctx context.Context, target string) error {
-	origin, err := p.policy.RelayOrigin(target)
+	origin, err := p.client.RelayOrigin(target)
 	if err != nil {
 		return err
 	}

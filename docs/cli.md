@@ -43,8 +43,8 @@ wind config import <file|-> [--front-url <url>] [-v|--verbose]
 ```
 
 - Confirm a separate console before sending your device name. CLI and desktop remember the origin locally for each paired relay. Copying `config.json` alone does not transfer consent.
-- Pairing uses `HTTPS_PROXY` or `HTTP_PROXY` by scheme. Community discovery and relay registration use `HTTPS_PROXY`. Both honor `ALL_PROXY` as a fallback and `NO_PROXY` exclusions. Restart the command or app after changes.
-- A selected proxy failure never triggers a direct retry to that target. Community relays verified through a proxy or Fake-IP address cannot supply STUN addresses.
+- Native pairing and community discovery, verification and sender registration use `HTTPS_PROXY` (`HTTP_PROXY` for HTTP), then `ALL_PROXY`. Official and configured relay registration and native receiving use the scheme-specific proxy only. All honor `NO_PROXY`. Restart the command or app after changes.
+- Pairing and community requests never retry a failed proxy directly. Community DNS may return Fake-IP addresses from a local tunnel or gateway when no public address is available. Relays verified over those addresses or a proxy cannot supply community STUN.
 - Browser approval retries through outages and capacity limits until the code expires. After freeing a slot, approve the same code again. If you quit before receiving a key, start again.
 - Installation pauses when full or after 30 seconds offline. Repeat the command to resume if the relay profile is unchanged. After editing or removing the profile, or before switching to a key or guest access in the CLI, abandon the pairing with `relay cancel <url>`.
 - A separate console requires a public HTTPS origin. For proxied requests, the proxy resolves the destination and WindShare cannot verify its final IP. Direct connections to a separate console or a relay discovered on a public IP must stay public, including on retry and cancellation. Loopback addresses may use different ports with the same scheme.

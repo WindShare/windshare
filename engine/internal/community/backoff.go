@@ -4,6 +4,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
 )
@@ -36,6 +37,7 @@ const (
 	probeFailureNone probeFailureKind = iota
 	probeFailureTransient
 	probeFailureRejected
+	probeFailureDelegatedQuota
 	probeFailureRelayUnavailable
 	probeFailureEvict
 )
@@ -46,6 +48,8 @@ func (k probeFailureKind) diagnosticName() string {
 		return "transient"
 	case probeFailureRejected:
 		return "rejected"
+	case probeFailureDelegatedQuota:
+		return "deferred"
 	case probeFailureRelayUnavailable:
 		return "relay_unavailable"
 	case probeFailureEvict:
@@ -78,6 +82,10 @@ type probeBackoff struct {
 	failures    int
 	until       time.Time
 	decayAnchor time.Time
+}
+
+func (b probeBackoff) blocksVerification(now time.Time) bool {
+	return (b.kind == probeFailureRejected || b.kind == probeFailureDelegatedQuota) && b.until.After(now)
 }
 
 func (p peer) relaySuppressed(now time.Time) bool {
@@ -233,7 +241,7 @@ func (p *Pool) recordProbeFailureLocked(identity string, scope Scope, probed ser
 		}
 		backoff := latest.recordFailure(scope, probeFailureRejected, now)
 		p.peers[identity] = latest
-		p.traceProbeFailure(identity, pe.reason, probeFailureRejected, backoff)
+		p.traceProbeFailure(identity, scope, pe, probeFailureRejected, backoff)
 	case probeFailureRelayUnavailable:
 		// Live signed unavailability applies to relay service across every frontend
 		// origin without discarding independently verified STUN host observations.
@@ -247,7 +255,7 @@ func (p *Pool) recordProbeFailureLocked(identity string, scope Scope, probed ser
 			backoff = latest.recordFailure(scope, probeFailureRejected, now)
 		}
 		p.peers[identity] = latest
-		p.traceProbeFailure(identity, pe.reason, kind, backoff)
+		p.traceProbeFailure(identity, scope, pe, kind, backoff)
 	default:
 		if latest.relay.scope == scope {
 			latest.relay = relayObservation{}
@@ -257,7 +265,7 @@ func (p *Pool) recordProbeFailureLocked(identity string, scope Scope, probed ser
 		}
 		backoff := latest.recordFailure(scope, pe.kind, now)
 		p.peers[identity] = latest
-		p.traceProbeFailure(identity, pe.reason, pe.kind, backoff)
+		p.traceProbeFailure(identity, scope, pe, pe.kind, backoff)
 	}
 }
 
@@ -282,14 +290,33 @@ func (p *Pool) RecordOriginForbidden(scope Scope, identity string) {
 	}, p.now())
 }
 
-func (p *Pool) traceProbeFailure(identity, reason string, kind probeFailureKind, backoff time.Duration) {
+func (p *Pool) traceProbeFailure(identity string, scope Scope, pe *probeError, kind probeFailureKind, backoff time.Duration) {
 	if !p.sink.Enabled() {
 		return
 	}
-	p.sink.Emit(diagnostics.New("community_probe_failed", diagnostics.Fields{
-		"source":     diagnostics.Text(identity),
-		"reason":     diagnostics.Text(reason),
-		"kind":       diagnostics.Text(kind.diagnosticName()),
-		"backoff_ms": diagnostics.Millis(backoff),
-	}).At(p.now()))
+	fields := diagnostics.Fields{
+		"source":             diagnostics.Text(identity),
+		"network_generation": diagnostics.Uint(scope.Generation),
+		"reason":             diagnostics.Text(pe.reason),
+		"kind":               diagnostics.Text(kind.diagnosticName()),
+		"backoff_ms":         diagnostics.Millis(backoff),
+	}
+	if proxy, ok := errors.AsType[*proxyroute.Failure](pe); ok {
+		proxy.AddDiagnosticFields(fields)
+	}
+	p.sink.Emit(diagnostics.New("community_probe_failed", fields).At(p.now()))
+}
+
+func (p *Pool) tracePullFailure(source string, err error) {
+	if !p.sink.Enabled() {
+		return
+	}
+	fields := diagnostics.Fields{"source": diagnostics.Text(source)}
+	if proxy, ok := errors.AsType[*proxyroute.Failure](err); ok {
+		proxy.AddDiagnosticFields(fields)
+		fields["reason"] = diagnostics.Text("proxy_failed")
+	} else {
+		fields["reason"] = diagnostics.Text(err.Error())
+	}
+	p.sink.Emit(diagnostics.New("community_pull_failed", fields).At(p.now()))
 }

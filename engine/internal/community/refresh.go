@@ -224,7 +224,7 @@ func (p *Pool) pullSeeds(cursor int, seeds Seeds, tried map[string]struct{}, sta
 }
 
 func (p *Pool) targetKey(raw string) string {
-	if origin, err := p.policy.RelayOrigin(raw); err == nil {
+	if origin, err := p.client.RelayOrigin(raw); err == nil {
 		return origin.String()
 	}
 	return raw
@@ -259,7 +259,7 @@ func (p *Pool) pullBatch(ctx context.Context, targets []string, startWarm func()
 			ready.Store(true)
 			startWarm()
 		} else if p.ctx.Err() == nil {
-			p.trace("community_pull_failed", target, err.Error())
+			p.tracePullFailure(target, err)
 		}
 	}
 	if len(targets) == 1 {
@@ -431,7 +431,8 @@ func (p *Pool) check(ctx context.Context, scope Scope, identity string, minValid
 		p.mu.Unlock()
 		return errors.New("anonymous relay unavailable")
 	}
-	if b, failed := entry.failureState(scope, now); failed && b.kind == probeFailureRejected && b.until.After(now) {
+	p.clearAvailableQuotaLocked(entry, now)
+	if b, failed := entry.failureState(scope, now); failed && b.blocksVerification(now) {
 		p.mu.Unlock()
 		return errors.New("community verification backed off")
 	}
@@ -502,7 +503,7 @@ func (p *Pool) STUN(generation uint64) []icepolicy.Endpoint {
 	var out []icepolicy.Endpoint
 	for _, r := range p.records() {
 		v := r.host
-		if v.generation != generation || !v.until.After(now) || !p.policy.Permits(v.publicIP) {
+		if v.generation != generation || !v.until.After(now) || !p.client.Permits(v.publicIP) {
 			continue
 		}
 		family := "ipv6"

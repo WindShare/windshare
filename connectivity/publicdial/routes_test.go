@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/connectivity/networkstate"
-	"github.com/windshare/windshare/connectivity/proxyenv"
+	"github.com/windshare/windshare/connectivity/proxyroute"
 )
 
 func TestSOCKSResolvesCommunityHostname(t *testing.T) {
@@ -49,7 +49,7 @@ func TestSOCKSResolvesCommunityHostname(t *testing.T) {
 		_, _ = io.ReadFull(c, domain)
 		result <- string(domain)
 	}()
-	routes := Routes{Proxy: proxyenv.Selector(func(k string) string {
+	routes := Routes{Proxy: proxyroute.Selector(func(k string) string {
 		if k == "ALL_PROXY" {
 			return "socks5://" + ln.Addr().String()
 		}
@@ -57,7 +57,7 @@ func TestSOCKSResolvesCommunityHostname(t *testing.T) {
 	}), Policy: Policy{Lookup: func(context.Context, string, string) ([]netip.Addr, error) {
 		return nil, errors.New("unexpected local resolution")
 	}}}
-	client := routes.Client()
+	client := routes.CommunityClient().HTTPClient()
 	client.Timeout = 3 * time.Second
 	defer client.CloseIdleConnections()
 	_, err = client.Get("https://relay.example")
@@ -131,12 +131,12 @@ func TestCommunityProxyCannotBypassOriginChecksOrFallBackToDirect(t *testing.T) 
 	}))
 	defer proxy.Close()
 	env := map[string]string{"ALL_PROXY": proxy.URL, "NO_PROXY": "excluded.example"}
-	routes := Routes{Proxy: proxyenv.Selector(func(k string) string { return env[k] }),
+	routes := Routes{Proxy: proxyroute.Selector(func(k string) string { return env[k] }),
 		Policy: Policy{Lookup: func(context.Context, string, string) ([]netip.Addr, error) {
 			lookups.Add(1)
 			return []netip.Addr{netip.MustParseAddr("192.168.1.1")}, nil
 		}}}
-	client := routes.Client()
+	client := routes.CommunityClient().HTTPClient()
 	defer client.CloseIdleConnections()
 	for _, target := range []string{"http://relay.example", "https://[::1]", "https://127.0.0.1",
 		"https://198.18.0.2", "https://[2001:2::1]", "https://relay.local", "https://relay.internal"} {
@@ -151,7 +151,8 @@ func TestCommunityProxyCannotBypassOriginChecksOrFallBackToDirect(t *testing.T) 
 		t.Fatalf("exclusion skipped direct policy: attempts=%d lookups=%d err=%v", attempts.Load(), lookups.Load(), err)
 	}
 	routes.Proxy = func(*http.Request) (*url.URL, error) { return nil, errors.New("secret") }
-	if _, err := routes.Client().Get("https://relay.example"); !errors.Is(err, ErrProxy) || strings.Contains(err.Error(), "secret") || lookups.Load() != 1 {
+	_, err := routes.CommunityClient().HTTPClient().Get("https://relay.example")
+	if failure := proxyroute.ConnectFailure(err); failure == nil || failure.Problem != proxyroute.Configuration || strings.Contains(err.Error(), "secret") || lookups.Load() != 1 {
 		t.Fatalf("selector failure leaked or dialed directly: %v", err)
 	}
 }

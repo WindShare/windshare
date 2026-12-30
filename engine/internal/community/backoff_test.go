@@ -103,7 +103,7 @@ func TestOrigin403BackoffIsScopedEscalatesAndRecovers(t *testing.T) {
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: server.Client().Transport.(*http.Transport).TLSClientConfig,
-	}, func() time.Time { return now }, stream.Sink())
+	}.CommunityClient(), func() time.Time { return now }, stream.Sink())
 	defer pool.Close()
 
 	if !pool.accept(signedEnvelope(t, 1, identity, serviceauthority.GossipDomain, now, 24*time.Hour, serviceauthority.RelayAnonymous, nil), "seed") {
@@ -253,7 +253,7 @@ func TestTransientFailureBackoffWarmSkipAndCallerCancelImmunity(t *testing.T) {
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: muxSrv.Client().Transport.(*http.Transport).TLSClientConfig,
-	}, func() time.Time { return now }, diagnostics.Sink{})
+	}.CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 	defer pool.Close()
 
 	if !pool.accept(badGossip, "seed") || !pool.accept(goodGossip, "seed") {
@@ -272,7 +272,7 @@ func TestTransientFailureBackoffWarmSkipAndCallerCancelImmunity(t *testing.T) {
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: muxSrv.Client().Transport.(*http.Transport).TLSClientConfig,
-	}, func() time.Time { return now }, shutdownStream.Sink())
+	}.CommunityClient(), func() time.Time { return now }, shutdownStream.Sink())
 	if !shutdownPool.accept(badGossip, "seed") {
 		t.Fatal("failed to accept peer")
 	}
@@ -394,7 +394,7 @@ func TestLiveDescriptorSuppressionAndEviction(t *testing.T) {
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig,
-	}, func() time.Time { return now }, stream.Sink())
+	}.CommunityClient(), func() time.Time { return now }, stream.Sink())
 	defer pool.Close()
 
 	if !pool.accept(signedEnvelope(t, 20, identity, serviceauthority.GossipDomain, now, 24*time.Hour, serviceauthority.RelayAnonymous, nil), "seed") {
@@ -516,7 +516,7 @@ func TestAcceptRejectsNonCommunityGossipAndAllowsSeedFallback(t *testing.T) {
 		}
 	}
 
-	pool := New("", insecureLocalPolicy(good.server), func() time.Time { return now }, diagnostics.Sink{})
+	pool := New("", insecureLocalPolicy(good.server).CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 	defer pool.Close()
 
 	// A seed returning only authority-managed or non-offering records must NOT
@@ -580,7 +580,7 @@ func TestDualServicePeerAdmitsSTUNWhenRelayBudgetExhaustedOrOriginForbidden(t *t
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig,
-	}, func() time.Time { return now }, diagnostics.Sink{})
+	}.CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 	defer pool.Close()
 
 	if !pool.accept(signedCustomEnvelope(t, 61, identity, serviceauthority.GossipDomain, now, 24*time.Hour, serviceauthority.RelayAnonymous, true, true, false), "seed") {
@@ -655,7 +655,7 @@ func TestDualServicePeerAdmitsSTUNWhenRelayBudgetExhaustedOrOriginForbidden(t *t
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig,
-	}, func() time.Time { return now }, diagnostics.Sink{})
+	}.CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 	defer quotaPool.Close()
 	for i := range maxPeersPerIP {
 		id := "wss://q" + string(rune('a'+i)) + ".example.com:" + port + "/v2/ws"
@@ -709,7 +709,7 @@ func TestRecordOriginForbiddenInvalidatesScopePreservesSTUNAndOtherOrigins(t *te
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig,
-	}, func() time.Time { return now }, diagnostics.Sink{})
+	}.CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 	defer pool.Close()
 
 	pool.accept(signedCustomEnvelope(t, 88, identity, serviceauthority.GossipDomain, now, 24*time.Hour, serviceauthority.RelayAnonymous, true, true, false), "seed")
@@ -735,7 +735,7 @@ func TestRecordOriginForbiddenInvalidatesScopePreservesSTUNAndOtherOrigins(t *te
 
 func TestCandidatesIgnoreSelfReportedCapacity(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	pool := New("", publicdial.Policy{}, func() time.Time { return now }, diagnostics.Sink{})
+	pool := New("", publicdial.Policy{}.CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 	defer pool.Close()
 
 	lowCap, highCap := uint64(125_000), ^uint64(0)

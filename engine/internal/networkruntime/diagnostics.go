@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/connectivity/relayplan"
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/diagnostics"
@@ -239,7 +240,10 @@ func attemptFields(url string, attempt relayset.Attempt, now time.Time) diagnost
 			issue.AddDiagnosticFields(fields)
 		}
 	}
-	if attempt.Failure != nil {
+	if proxy, ok := errors.AsType[*proxyroute.Failure](attempt.Failure); ok {
+		proxy.AddDiagnosticFields(fields)
+		fields["failure"] = diagnostics.Text(proxy.Error())
+	} else if attempt.Failure != nil {
 		fields["failure"] = diagnostics.Text(attempt.Failure.Error())
 	}
 	if upgrade, ok := errors.AsType[*relayv2.WebSocketDialError](attempt.Failure); ok && upgrade.StatusCode != 0 {

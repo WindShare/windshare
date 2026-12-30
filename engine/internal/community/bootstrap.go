@@ -24,7 +24,7 @@ func (p *Pool) RelayVerified() <-chan struct{} {
 func (p *Pool) UnknownSeeds(origins []string) []string {
 	var seeds []string
 	for _, raw := range origins {
-		origin, err := p.policy.RelayOrigin(raw)
+		origin, err := p.client.RelayOrigin(raw)
 		if err != nil {
 			continue
 		}
@@ -63,7 +63,7 @@ func (p *Pool) Discover(ctx context.Context, scope Scope, seeds []string, eligib
 	for _, seed := range seeds {
 		workers.Go(func() {
 			if err := p.discoverSeed(ctx, seed); err != nil && ctx.Err() == nil {
-				p.trace("community_pull_failed", seed, err.Error())
+				p.tracePullFailure(seed, err)
 			}
 			done <- struct{}{}
 		})

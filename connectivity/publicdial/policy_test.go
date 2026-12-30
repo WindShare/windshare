@@ -315,7 +315,7 @@ func TestClientEnforcesHTTPSOnlyAndSupportsTLSConfigAndIdleClose(t *testing.T) {
 			return nil, errors.New("unexpected dial")
 		},
 	}
-	client := p.Client()
+	client := p.PublicClient()
 	if _, err := client.Get("http://1.1.1.1/discovery/v1/peers"); !errors.Is(err, ErrAddress) {
 		t.Fatalf("expected ErrAddress for http://, got %v", err)
 	}
@@ -336,7 +336,7 @@ func TestClientEnforcesHTTPSOnlyAndSupportsTLSConfigAndIdleClose(t *testing.T) {
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: server.Client().Transport.(*http.Transport).TLSClientConfig,
-	}.Client()
+	}.PublicClient()
 	resp, err := tlsClient.Get("https://example.com:" + port + "/health")
 	if err != nil {
 		t.Fatalf("HTTPS request failed: %v", err)

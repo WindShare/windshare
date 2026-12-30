@@ -234,7 +234,7 @@ func (p Routes) dialCandidates(ctx context.Context, host string) ([]netip.Addr, 
 		}
 		return nil, ErrAddress
 	}
-	return selectDialCandidates(ips, snapshot.SyntheticDNSAddress), nil
+	return selectDialCandidates(ips, snapshot.AllowsSyntheticDNSAddress), nil
 }
 
 // selectDialCandidates filters permitted addresses, bounds per-family fanout,

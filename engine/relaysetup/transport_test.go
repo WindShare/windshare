@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/windshare/windshare/connectivity/proxyenv"
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/connectivity/publicdial"
 )
 
@@ -76,6 +76,48 @@ func TestSameOriginPairingUsesRelayNetwork(t *testing.T) {
 			result, err := New(deps).Run(t.Context(), Request{URL: relay, DeviceName: "Laptop", Operation: AddProfile}, nil)
 			if err != nil || gets != 1 || posts != 3 || result.CredentialID != "id" || store.saved.onlyInstallation() != nil {
 				t.Fatal(err, gets, posts, result.CredentialID)
+			}
+		})
+	}
+}
+
+func TestSameOriginPairingPinsPublicAddressesForUserDNSNames(t *testing.T) {
+	for _, host := range []string{"relay", "relay.internal"} {
+		t.Run(host, func(t *testing.T) {
+			relay := "https://" + host
+			public := netip.MustParseAddr("1.1.1.1")
+			dialed := errors.New("stopped at public dial")
+			for _, ip := range []netip.Addr{public, netip.MustParseAddr("10.0.0.1")} {
+				policy := publicdial.Policy{
+					Lookup: func(_ context.Context, _, name string) ([]netip.Addr, error) {
+						if name != host {
+							t.Errorf("resolved %s, want %s", name, host)
+						}
+						return []netip.Addr{ip}, nil
+					},
+					Dial: func(_ context.Context, _, addr string) (net.Conn, error) {
+						if addr != "1.1.1.1:443" {
+							t.Errorf("unexpected dial %s", addr)
+						}
+						return nil, dialed
+					},
+				}
+				network := Network{public: policy.PublicClient(), client: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+					if r.Method != http.MethodGet {
+						t.Fatal("pairing lost its public constraint")
+					}
+					observePeer(r, public.String())
+					return response(200, discovery{Version: 1, Access: "restricted", RelayURL: relay, ConsoleURL: relay + "/admin"})
+				})}
+				service := New(Dependencies{Store: &memoryStore{saved: prior()}, Network: network})
+				_, err := service.Run(t.Context(), Request{URL: relay, DeviceName: "Laptop", Operation: AddProfile}, nil)
+				want := dialed
+				if ip != public {
+					want = ErrPublicAddress
+				}
+				if !errors.Is(err, want) {
+					t.Fatalf("DNS %s: got %v, want %v", ip, err, want)
+				}
 			}
 		})
 	}
@@ -174,10 +216,10 @@ func TestSeparateConsoleSwitchesBetweenDirectAndProxy(t *testing.T) {
 		Store: store,
 		Now:   func() time.Time { return now },
 		Network: Network{
-			proxy: proxyenv.Selector(getenv),
+			proxy: proxyroute.Selector(getenv),
 			client: fakeHTTP(func(r *http.Request) (*http.Response, error) {
-				if proxy, err := selectedProxy(r); err != nil || proxy == nil || proxy.String() != fallback {
-					t.Fatalf("expected ALL_PROXY for %s, got %v, %v", r.URL.Host, proxy, err)
+				if proxy := proxyroute.Selected(r); proxy == nil || proxy.String() != fallback {
+					t.Fatalf("expected ALL_PROXY for %s, got %v", r.URL.Host, proxy)
 				}
 				if r.Method == http.MethodGet && r.URL.Host == "relay.example" {
 					return response(200, discovery{Version: 1, Access: "restricted", RelayURL: relay, ConsoleURL: console})
@@ -216,7 +258,7 @@ func TestSeparateConsoleSwitchesBetweenDirectAndProxy(t *testing.T) {
 	}
 	// A fresh enrollment asks again before using the newly configured proxy.
 	delete(env, "NO_PROXY")
-	deps.Network.proxy = proxyenv.Selector(getenv)
+	deps.Network.proxy = proxyroute.Selector(getenv)
 	result, err := New(deps).Run(t.Context(), req, nil)
 	if err != nil || result.CredentialID != "id" || prompts != 2 || directPosts != 1 || proxiedPosts != 3 || store.saved.onlyInstallation() != nil {
 		t.Fatal("resumed pairing did not switch to proxy", err, result.CredentialID, prompts, directPosts, proxiedPosts)
@@ -237,7 +279,7 @@ func TestPublicDiscoveryKeepsPublicDialPolicyOnResume(t *testing.T) {
 			return nil, errors.New("unexpected connection")
 		},
 	}
-	deps := Dependencies{Store: store, Network: Network{public: public.Client(), client: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+	deps := Dependencies{Store: store, Network: Network{public: public.PublicClient(), client: fakeHTTP(func(r *http.Request) (*http.Response, error) {
 		if r.Method != http.MethodGet {
 			t.Fatal("unexpected direct enrollment")
 		}
