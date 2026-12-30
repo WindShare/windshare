@@ -83,6 +83,97 @@ func TestDiscoverySettlesBeforeRequestingUserAuthorization(t *testing.T) {
 	})
 }
 
+func delayedCommunityStandby(release <-chan struct{}) *SenderStartup {
+	return &SenderStartup{CommunityStandbys: func(ctx context.Context) iter.Seq[[]relayplan.Candidate] {
+		return func(yield func([]relayplan.Candidate) bool) {
+			if !yield(nil) {
+				return
+			}
+			select {
+			case <-ctx.Done():
+			case <-release:
+				yield([]relayplan.Candidate{{URL: "late", Source: relayplan.Community, Verified: true}})
+			}
+		}
+	}}
+}
+
+func TestCommunityReserveDuringOfficialWait(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state RegistrationState
+	}{
+		{"deferred", RegistrationDeferred},
+		{"server backoff", RegistrationRetryAfter},
+		{"waiting for authorization", RegistrationWaitingAuthorization},
+		{"login required", RegistrationNeedsUserAuthorization},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				route := pendingStartupRegistration()
+				plan := relayplan.Plan{Network: []relayplan.Candidate{{URL: "official", Source: relayplan.Official}}}
+				release := make(chan struct{})
+				set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
+					if url == "official" {
+						return route, nil
+					}
+					return newEndpoint(), nil
+				}, delayedCommunityStandby(release))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cleanupSet(t, set)
+				<-route.observed
+				route.publish(tc.state)
+				synctest.Wait()
+				if set.Status().AuthorizationRequired != (tc.state == RegistrationNeedsUserAuthorization) {
+					t.Fatalf("passive watch changed login status: %+v", set.Status())
+				}
+				close(release)
+				synctest.Wait()
+				if set.ReadyRelayURL() != "late" || set.Status().AuthorizationRequired {
+					t.Fatalf("winner=%q status=%+v", set.ReadyRelayURL(), set.Status())
+				}
+			})
+		})
+	}
+}
+
+func TestOfficialFailureDoesNotProbeDuringCommunityHandshake(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		plan := relayplan.Plan{Network: []relayplan.Candidate{{URL: "official", Source: relayplan.Official}}}
+		official, peer := pendingStartupRegistration(), pendingStartupRegistration()
+		startup := &SenderStartup{
+			DiscoverCommunity: func(context.Context) (relayplan.Candidate, bool) {
+				return relayplan.Candidate{URL: "peer", Source: relayplan.Community, Verified: true}, true
+			},
+			CommunityStandbys: func(context.Context) iter.Seq[[]relayplan.Candidate] {
+				t.Error("a second seed could start a cold probe during the first peer's handshake")
+				return func(func([]relayplan.Candidate) bool) {}
+			},
+		}
+		set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
+			if url == "official" {
+				return official, nil
+			}
+			return peer, nil
+		}, startup)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanupSet(t, set)
+		<-official.observed
+		<-peer.observed
+		official.publish(RegistrationRetrying)
+		synctest.Wait()
+		peer.publish(RegistrationAvailable)
+		close(peer.ready)
+		if err := set.WaitReady(t.Context()); err != nil || set.ReadyRelayURL() != "peer" {
+			t.Fatalf("winner=%q err=%v", set.ReadyRelayURL(), err)
+		}
+	})
+}
+
 func TestPublicationCancelsStandbyLookupWithoutWaiting(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		plan := relayplan.Plan{Network: []relayplan.Candidate{{URL: "official", Source: relayplan.Official}}}
@@ -144,18 +235,6 @@ func TestLateStandbyDoesNotHideLoginOrReplaceAResumedRoute(t *testing.T) {
 				{URL: "cached", Source: relayplan.Community, Verified: true},
 			}}
 			release := make(chan struct{})
-			startup := &SenderStartup{CommunityStandbys: func(ctx context.Context) iter.Seq[[]relayplan.Candidate] {
-				return func(yield func([]relayplan.Candidate) bool) {
-					if !yield(nil) {
-						return
-					}
-					select {
-					case <-ctx.Done():
-					case <-release:
-						yield([]relayplan.Candidate{{URL: "late", Source: relayplan.Community, Verified: true}})
-					}
-				}
-			}}
 			set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
 				switch url {
 				case "official":
@@ -165,7 +244,7 @@ func TestLateStandbyDoesNotHideLoginOrReplaceAResumedRoute(t *testing.T) {
 				default:
 					return newEndpoint(), nil
 				}
-			}, startup)
+			}, delayedCommunityStandby(release))
 			if err != nil {
 				t.Fatal(err)
 			}

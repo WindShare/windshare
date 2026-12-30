@@ -225,7 +225,7 @@ func (r *Runtime) Plan(ctx context.Context, intent relayprofile.Intent, frontend
 	for _, candidate := range plan.Configured {
 		result.Decision.Candidates = append(result.Decision.Candidates, decisionCandidate(candidate))
 	}
-	result.authorization = r.shareAuthorization(ctx, result)
+	result.authorization = r.shareAuthorization(ctx, plan)
 	for _, candidate := range plan.Network {
 		result.Relays = append(result.Relays, r.registration(candidate, result, scope.Origin))
 		result.Decision.Candidates = append(result.Decision.Candidates, decisionCandidate(candidate))
@@ -239,17 +239,17 @@ func (r *Runtime) Plan(ctx context.Context, intent relayprofile.Intent, frontend
 	return result, nil
 }
 
-func (r *Runtime) shareAuthorization(ctx context.Context, selection Selection) *account.ShareAuthorization {
-	plan := selection.Plan
+func (r *Runtime) shareAuthorization(ctx context.Context, plan relayplan.Plan) *account.ShareAuthorization {
 	switch {
 	case len(plan.DirectoryCandidates()) == 0:
 		return nil
 	case r.accounts == nil:
 		return account.NewAnonymousShareAuthorization()
-	case len(plan.Configured) > 0 || selection.Discovery != nil || slices.ContainsFunc(plan.NetworkCandidates(), func(c relayplan.Candidate) bool {
+	case len(plan.Configured) > 0 || len(plan.DiscoverySeeds) > 0 || slices.ContainsFunc(plan.NetworkCandidates(), func(c relayplan.Candidate) bool {
 		return c.Source == relayplan.Community
 	}):
-		// Local account selection must not block independent routes.
+		// Only independent startup work needs to race local account selection.
+		// A passive reserve alone does not change the official startup path.
 		return r.accounts.PrepareShareAuthorization(ctx)
 	default:
 		return r.accounts.NewShareAuthorization(ctx)

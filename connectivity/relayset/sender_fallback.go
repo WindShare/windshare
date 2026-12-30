@@ -120,17 +120,20 @@ func (s *Sender) advanceStartupLocked(url string, registration routeRegistration
 		return nil
 	}
 	defer s.releaseIdleStartupLocked()
+	var notify func()
+	var advanced bool
 	if registration.canYield() {
-		if f.standbys != nil && s.cancelDiscovery == nil && f.routes[url].Source == relayplan.Community {
-			s.lookupStandbysLocked(f)
-		}
-		if notify, advanced := s.advanceWaveLocked(url, allowZoneSubstitute); advanced {
-			return notify
-		}
+		notify, advanced = s.advanceWaveLocked(url, allowZoneSubstitute)
 	} else if !registration.waitingAuthorization() {
 		return nil
 	}
-	return s.communityDuringAuthorizationLocked(f)
+	if !advanced {
+		notify = s.communityDuringAuthorizationLocked(f)
+	}
+	if f.standbys != nil && s.cancelDiscovery == nil && s.needsCommunityReserveLocked(f, url) {
+		s.lookupStandbysLocked(f)
+	}
+	return notify
 }
 
 func (s *Sender) releaseIdleStartupLocked() {

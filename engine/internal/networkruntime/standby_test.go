@@ -49,6 +49,121 @@ func (c *countedChecks) DoObserved(req *http.Request) (*http.Response, publicdia
 	return c.CommunityClient.DoObserved(req)
 }
 
+type delayedSeed struct {
+	origin  string
+	started chan struct{}
+	unblock func()
+	pulls   atomic.Int32
+}
+
+func newDelayedSeed(t *testing.T, peers []json.RawMessage) *delayedSeed {
+	t.Helper()
+	release := make(chan struct{})
+	seed := &delayedSeed{started: make(chan struct{}), unblock: sync.OnceFunc(func() { close(release) })}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if seed.pulls.Add(1) == 1 {
+			close(seed.started)
+		}
+		select {
+		case <-release:
+			_ = json.NewEncoder(w).Encode(peers)
+		case <-req.Context().Done():
+		}
+	}))
+	seed.origin = communityTestOrigin(srv)
+	t.Cleanup(srv.Close)
+	t.Cleanup(seed.unblock)
+	return seed
+}
+
+func TestOfficialStartupUsesInFlightCommunityRefresh(t *testing.T) {
+	for _, outcome := range []string{"verified before refusal", "verified after refusal", "empty refresh", "official ready"} {
+		t.Run(outcome, func(t *testing.T) {
+			r := fixtureRuntime(t)
+			srv, gossip := communityRelayServer(t, r.now(), 92)
+			peer := communityTestOrigin(srv)
+			client := &countedChecks{CommunityClient: localCommunityClient(srv)}
+			r.community = community.New("", client, r.now, diagnostics.Sink{})
+			peers := []json.RawMessage{gossip}
+			if outcome == "empty refresh" {
+				peers = peers[:0]
+			}
+			seed := newDelayedSeed(t, peers)
+			refreshed := make(chan struct{})
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			// The directory can already be refreshing the pool even when there
+			// are no unknown bootstrap addresses for this share to sample.
+			go func() {
+				defer close(refreshed)
+				r.community.Refresh(ctx, r.scope(r.config.LinkHost), community.Seeds{Active: []string{seed.origin}})
+			}()
+			select {
+			case <-seed.started:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			sel, err := r.Plan(ctx, relayprofile.Plan(nil), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sel.ReleaseAuthorization()
+			if len(sel.Plan.DiscoverySeeds) != 0 || len(sel.Plan.Network) != 1 || sel.Plan.Network[0].Source != relayplan.Official {
+				t.Fatalf("expected only the official route: %+v", sel.Plan)
+			}
+			if outcome == "verified before refusal" {
+				seed.unblock()
+				<-refreshed
+			}
+			refused := errors.New("official registration refused")
+			var attempts atomic.Int32
+			admissions := relayset.NewNetworkAdmissions(sel.Plan, nil, r.ServerRetryAt)
+			set, err := relayset.NewPlannedSender(ctx, sel.Plan, func(_ context.Context, url string) (relayset.SenderEndpoint, error) {
+				if url == peer {
+					attempts.Add(1)
+					if sel.Discovery.Resolved(url) == nil || admissions.Control(url) == nil {
+						return nil, errors.New("missing community binding")
+					}
+				} else if outcome != "official ready" {
+					return nil, refused
+				}
+				return startupEndpoint{relayset.RegistrationAvailable}, nil
+			}, sel.SenderStartup(admissions, diagnostics.Sink{}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer set.Cleanup(t.Context())
+			set.ObserveStatus(func(status relayset.SenderStatus) {
+				if status.Availability.Terminal > 0 {
+					seed.unblock()
+				}
+			})
+			err = set.WaitReady(ctx)
+			var hints link.Link
+			sel.PublishRelayHints(&hints, set.FreezeRegistrations(nil).Candidates)
+			seed.unblock()
+			<-refreshed
+			if seed.pulls.Load() != 1 {
+				t.Fatalf("seed pulls=%d", seed.pulls.Load())
+			}
+			if outcome == "empty refresh" {
+				if !errors.Is(err, refused) || attempts.Load() != 0 || client.checks.Load() != 0 {
+					t.Fatalf("empty refresh: attempts=%d checks=%d err=%v", attempts.Load(), client.checks.Load(), err)
+				}
+				return
+			}
+			want, count := peer, int32(1)
+			if outcome == "official ready" {
+				want, count = sel.Plan.Network[0].URL, 0
+			}
+			if err != nil || set.ReadyRelayURL() != want || client.checks.Load() != 1 || attempts.Load() != count ||
+				slices.Contains(hints.Relays, peer) != (want == peer) {
+				t.Fatalf("winner=%q checks=%d attempts=%d hints=%v err=%v", set.ReadyRelayURL(), client.checks.Load(), attempts.Load(), hints, err)
+			}
+		})
+	}
+}
+
 func TestSecondSeedDuringCommunityRegistration(t *testing.T) {
 	const (
 		refuse = iota
@@ -78,24 +193,13 @@ func TestSecondSeedDuringCommunityRegistration(t *testing.T) {
 			r.community = community.New("", client, r.now, diagnostics.Sink{})
 			server, gossip := communityRelayServer(t, r.now(), 93)
 			second := communityTestOrigin(server)
-			release := make(chan struct{})
-			unblock := sync.OnceFunc(func() { close(release) })
-			var pulls, attempts atomic.Int32
-			seed := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-				pulls.Add(1)
-				select {
-				case <-release:
-					if tc.outcome == emptySeed {
-						_ = json.NewEncoder(w).Encode([]json.RawMessage{})
-						return
-					}
-					_ = json.NewEncoder(w).Encode([]json.RawMessage{gossip})
-				case <-req.Context().Done():
-				}
-			}))
-			t.Cleanup(seed.Close)
-			defer unblock()
-			r.config.BootstrapNodes = []string{first, communityTestOrigin(seed)}
+			peers := []json.RawMessage{gossip}
+			if tc.outcome == emptySeed {
+				peers = peers[:0]
+			}
+			seed := newDelayedSeed(t, peers)
+			var attempts atomic.Int32
+			r.config.BootstrapNodes = []string{first, seed.origin}
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
 			sel, err := r.Plan(ctx, relayprofile.Plan(nil), "")
@@ -106,7 +210,7 @@ func TestSecondSeedDuringCommunityRegistration(t *testing.T) {
 			admissions := relayset.NewNetworkAdmissions(sel.Plan, nil, r.ServerRetryAt)
 			startup := sel.SenderStartup(admissions, diagnostics.Sink{})
 			if !tc.beforeRefusal && tc.outcome != publish && startup.CommunityStandbys != nil {
-				afterEmptyStandbySnapshot(startup, unblock)
+				afterEmptyStandbySnapshot(startup, seed.unblock)
 			}
 			refused := errors.New("first registration refused")
 			set, err := relayset.NewPlannedSender(ctx, sel.Plan, func(ctx context.Context, url string) (relayset.SenderEndpoint, error) {
@@ -114,7 +218,7 @@ func TestSecondSeedDuringCommunityRegistration(t *testing.T) {
 				case first:
 					if tc.beforeRefusal {
 						verified := r.community.RelayVerified()
-						unblock()
+						seed.unblock()
 						select {
 						case <-verified:
 						case <-ctx.Done():
@@ -148,13 +252,13 @@ func TestSecondSeedDuringCommunityRegistration(t *testing.T) {
 			}
 			err = set.WaitReady(ctx)
 			if tc.outcome == emptySeed {
-				if !errors.Is(err, refused) || attempts.Load() != 0 || pulls.Load() != 1 || client.checks.Load() != 1 {
-					t.Fatalf("exhaustion: attempts=%d pulls=%d checks=%d err=%v", attempts.Load(), pulls.Load(), client.checks.Load(), err)
+				if !errors.Is(err, refused) || attempts.Load() != 0 || seed.pulls.Load() != 1 || client.checks.Load() != 1 {
+					t.Fatalf("exhaustion: attempts=%d pulls=%d checks=%d err=%v", attempts.Load(), seed.pulls.Load(), client.checks.Load(), err)
 				}
 				return
 			}
-			if err != nil || set.ReadyRelayURL() != want || attempts.Load() != count || pulls.Load() > 1 || client.checks.Load() != 1+count {
-				t.Fatalf("ready=%q want=%q standby attempts=%d seed pulls=%d checks=%d err=%v", set.ReadyRelayURL(), want, attempts.Load(), pulls.Load(), client.checks.Load(), err)
+			if err != nil || set.ReadyRelayURL() != want || attempts.Load() != count || seed.pulls.Load() > 1 || client.checks.Load() != 1+count {
+				t.Fatalf("ready=%q want=%q standby attempts=%d seed pulls=%d checks=%d err=%v", set.ReadyRelayURL(), want, attempts.Load(), seed.pulls.Load(), client.checks.Load(), err)
 			}
 		})
 	}

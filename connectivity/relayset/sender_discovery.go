@@ -64,6 +64,21 @@ func (s *Sender) applyDiscoveryLocked(f *startupFallback, deferred string, c rel
 	return s.startAlternativeLocked(f, replace, next, FallbackReasonDiscovery)
 }
 
+// A yielding community route releases its reserve immediately. Otherwise
+// consider the whole set after promoting known alternatives: consuming a
+// second seed can start a cold check while the first peer is still dialing.
+func (s *Sender) needsCommunityReserveLocked(f *startupFallback, url string) bool {
+	if f.routes[url].Source == relayplan.Community {
+		return true
+	}
+	for _, reg := range s.routes {
+		if !reg.canYield() && !reg.waitingAuthorization() && !reg.retryInFlight() {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Sender) lookupStandbysLocked(f *startupFallback) {
 	ctx := s.beginDiscoveryLocked()
 	standbys := f.standbys

@@ -74,9 +74,11 @@ func (r *Runtime) startupDiscovery(input relayplan.Input, scope community.Scope,
 	}
 	if len(input.CommunitySeeds) > 0 {
 		d.startup.Lookup = d.discover
-	} else if d.slots == 0 || !round.Pending() || !slices.ContainsFunc(d.scheduled, func(c relayplan.Candidate) bool { return c.Source == relayplan.Community }) {
+	} else if d.slots == 0 || !round.Pending() {
 		return nil
 	}
+	// A captured refresh can supply the first community peer even when
+	// there is nothing for this share to look up in the foreground.
 	if d.slots > 0 {
 		d.startup.Standbys = d.standbys
 	}
