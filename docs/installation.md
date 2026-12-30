@@ -70,6 +70,8 @@ curl -fsSL https://raw.githubusercontent.com/WindShare/windshare/main/scripts/in
 ```
 
 Pass `--version vX.Y.Z`, `--dir <path>`, `--base-url <mirror>`, or `--no-modify-path` via `sh -s -- ...` to pin a release, change the install directory, use a download mirror, or leave shell profiles untouched.
+Refresh saved copies of `get-wind.sh` to install `windshare-cli-*` releases. The current script also recognizes older `windshare-v*` archives. Client downloads use `x64` for `amd64` / `x86_64` CPUs.
+
 macOS and Linux users can also install and upgrade via Homebrew:
 
 ```sh
@@ -98,7 +100,7 @@ bash scripts/install/install.sh ~/.local/bin
 
 If macOS Gatekeeper blocks a manually downloaded browser archive before notarized builds are enabled, clear the quarantine attribute (`xattr -d com.apple.quarantine ~/.local/bin/wind`) or use the `curl` / Homebrew installer above.
 
-The standalone Linux relay server is published separately as `wsrelay-vX.Y.Z-linux-x64.tar.gz` and `wsrelay-vX.Y.Z-linux-arm64.tar.gz` (Windows relay builds are source-only). For server operation see [wsrelay deployment](../scripts/deploy/wsrelay/README.md). The source bundle contains its deployment scripts and templates.
+The standalone Linux relay server is published separately as `wsrelay-vX.Y.Z-linux-amd64.tar.gz` and `wsrelay-vX.Y.Z-linux-arm64.tar.gz` (Windows relay builds are source-only). For server operation see [wsrelay deployment](../scripts/deploy/wsrelay/README.md). The source bundle contains its deployment scripts and templates.
 
 ## Network diagnostics
 
@@ -183,7 +185,7 @@ rustup run stable cargo build --locked --release -p windshare-relay-native --bin
 ```
 
 The executable is `.target/release/relay-native` (`.exe` on Windows). Standalone
-`wsrelay-vX.Y.Z-linux-{x64,arm64}.tar.gz` archives ship this Rust executable as `wsrelay`;
+`wsrelay-vX.Y.Z-linux-{amd64,arm64}.tar.gz` archives ship this Rust executable as `wsrelay`;
 see its `--help` and the deployment guide.
 
 Run source commands with `GOWORK=off`. Other Go dependencies are downloaded through

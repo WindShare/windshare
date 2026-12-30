@@ -45,7 +45,7 @@
     ],
     "excluded": [
       "windshare-v1.2.3-source.zip",
-      "wsrelay-v1.2.3-linux-x64.tar.gz",
+      "wsrelay-v1.2.3-linux-amd64.tar.gz",
       "windshare-cloudflare-v1.2.3.tar.gz"
     ]
   }

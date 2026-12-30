@@ -179,9 +179,9 @@ func checksumFilename(kind string) string {
 	case kindCLI:
 		return "SHA256SUMS-cli"
 	case kindRelay:
-		return "SHA256SUMS-relay-" + assetname.Platform(runtime.GOOS, runtime.GOARCH)
+		return "SHA256SUMS-relay-" + runtime.GOOS + "-" + runtime.GOARCH
 	default:
-		return "SHA256SUMS-all-" + assetname.Platform(runtime.GOOS, runtime.GOARCH)
+		return "SHA256SUMS-all-" + runtime.GOOS + "-" + runtime.GOARCH
 	}
 }
 

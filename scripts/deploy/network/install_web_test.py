@@ -578,7 +578,7 @@ class InstallWebTests(unittest.TestCase):
             "#!/usr/bin/env bash\n"
             "set -eu\n"
             "[[ $(pwd) == / ]]\n"
-            "[[ ! -e /proc/$$/fd/3 && ! -e /proc/$$/fd/8 && ! -e /proc/$$/fd/9 ]]\n"
+            "[[ ! -e /proc/$$/fd/3 && ! -e /proc/$$/fd/7 && ! -e /proc/$$/fd/8 && ! -e /proc/$$/fd/9 ]]\n"
             "[[ $1 == -u && $2 == windshare-network && $3 == -- ]]\n"
             "if [[ -n ${MOCK_RUNUSER_FORBID_PATH:-} && -e ${MOCK_RUNUSER_FORBID_PATH} ]]; then\n"
             '    echo "unexpected premature release dir: $MOCK_RUNUSER_FORBID_PATH" >&2\n'
@@ -598,6 +598,46 @@ class InstallWebTests(unittest.TestCase):
         env = os.environ.copy()
         env["PATH"] = f"{mock_bin}:{env.get('PATH', '')}"
         return script_copy, env, runuser_log
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux deployment locks")
+    def test_legacy_rollback_requires_compatible_mirror_before_switch(self):
+        layout = (INSTALL_SCRIPT.parents[3] / "scripts/ci/_releaseassets/layout").read_bytes()
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            root = work / "srv"
+            script, env, _ = self._prepare_shell_installer(work, root, lock_wait_secs=0)
+            downloads = root / "downloads"
+            version = "v1.2.3"
+            (downloads / version).mkdir(parents=True)
+            (downloads / "latest").write_text(version + "\n")
+            sums = downloads / version / "SHA256SUMS"
+            sums.write_text(f"{'a' * 64} *windshare-cli-{version}-linux-x64.tar.gz")
+
+            def deploy(index, entries):
+                archive = work / f"{index}.tar.gz"
+                digest = make_archive(archive, {"web/index.html": str(index).encode(), **entries})
+                return subprocess.run(
+                    ["bash", str(script), f"{index:040x}", digest], env=env,
+                    input=archive.read_bytes(), capture_output=True, timeout=10,
+                )
+
+            installed = deploy(2, {"web/release-layout": layout})
+            self.assertEqual(installed.returncode, 0, installed.stderr)
+            active = (root / "current").readlink()
+            rejected = deploy(1, {})
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn(b"event=web_layout_incompatible", rejected.stderr)
+            self.assertEqual((root / "current").readlink(), active)
+            self.assertEqual(list((root / "releases").iterdir()), [active])
+
+            sums.write_text(f"{'a' * 64}  windshare-{version}-linux-amd64.tar.gz\n")
+            with (root / ".locks/downloads.lock").open("r") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.assertEqual(deploy(1, {}).returncode, 75)
+                self.assertEqual((root / "current").readlink(), active)
+            rollback = deploy(1, {})
+            self.assertEqual(rollback.returncode, 0, rollback.stderr)
+            self.assertEqual((root / "current/web/index.html").read_bytes(), b"1")
 
     def test_shell_wrapper_enforces_private_lock_perms_inode_and_bounded_busy_exits(self):
         if sys.platform != "linux" and (shutil.which("bash") is None or shutil.which("flock") is None):

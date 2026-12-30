@@ -114,6 +114,18 @@ func TestParseCLITargetsAndArchiveNames(t *testing.T) {
 	if len(defaults) != len(defaultCLITargets) {
 		t.Fatalf("default target count = %d, want %d", len(defaults), len(defaultCLITargets))
 	}
+	layout, err := os.ReadFile("layout")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const version = "v1.2.3"
+	prefix := strings.TrimSuffix(string(layout), "\n") + "-" + version + "-"
+	for _, target := range defaults {
+		name := assetname.CLI(version, target.goos, target.goarch)
+		if !strings.HasPrefix(name, prefix) {
+			t.Fatalf("declared layout %q does not match %s", layout, name)
+		}
+	}
 
 	subset, err := parseCLITargets("darwin/arm64, windows/amd64")
 	if err != nil {
@@ -129,16 +141,16 @@ func TestParseCLITargetsAndArchiveNames(t *testing.T) {
 	if got := assetname.CLI("v0.1.8", "windows", "amd64"); got != "windshare-cli-v0.1.8-windows-x64.zip" {
 		t.Fatalf("windows archive name = %q", got)
 	}
-	if got := assetname.Relay("v0.1.8", "linux", "amd64"); got != "wsrelay-v0.1.8-linux-x64.tar.gz" {
+	if got := assetname.Relay("v0.1.8", "linux", "amd64"); got != "wsrelay-v0.1.8-linux-amd64.tar.gz" {
 		t.Fatalf("relay archive name = %q", got)
 	}
 	if got := checksumFilename(kindCLI); got != "SHA256SUMS-cli" {
 		t.Fatalf("cli checksum filename = %q", got)
 	}
-	if got := checksumFilename(kindRelay); !strings.HasPrefix(got, "SHA256SUMS-relay-") {
+	if got := checksumFilename(kindRelay); got != "SHA256SUMS-relay-"+runtime.GOOS+"-"+runtime.GOARCH {
 		t.Fatalf("relay checksum filename = %q", got)
 	}
-	if got := checksumFilename(kindAll); !strings.HasPrefix(got, "SHA256SUMS-all-") {
+	if got := checksumFilename(kindAll); got != "SHA256SUMS-all-"+runtime.GOOS+"-"+runtime.GOARCH {
 		t.Fatalf("all checksum filename = %q", got)
 	}
 

@@ -10,11 +10,11 @@ import (
 func TestRenderHomebrewFormula(t *testing.T) {
 	sumsText := strings.Join([]string{
 		strings.Repeat("a", 64) + "  windshare-cli-v0.2.0-darwin-x64.tar.gz",
-		strings.Repeat("b", 64) + "  windshare-cli-v0.2.0-darwin-arm64.tar.gz",
+		strings.Repeat("b", 64) + " *windshare-cli-v0.2.0-darwin-arm64.tar.gz",
 		strings.Repeat("c", 64) + "  windshare-cli-v0.2.0-linux-x64.tar.gz",
 		strings.Repeat("d", 64) + "  windshare-cli-v0.2.0-linux-arm64.tar.gz",
 		strings.Repeat("e", 64) + "  windshare-cli-v0.2.0-windows-x64.zip",
-		strings.Repeat("f", 64) + "  wsrelay-v0.2.0-linux-x64.tar.gz",
+		strings.Repeat("f", 64) + "  wsrelay-v0.2.0-linux-amd64.tar.gz",
 		strings.Repeat("9", 64) + "  wsrelay-v0.2.0-linux-arm64.tar.gz",
 	}, "\n") + "\n"
 
@@ -81,7 +81,7 @@ func TestRenderHomebrewFormulaRejectsInvalidInputs(t *testing.T) {
 	if _, err := parseSHA256Sums([]byte("not-hex  windshare-cli-v0.2.0-darwin-arm64.tar.gz\n")); err == nil {
 		t.Fatal("accepted invalid hex digest")
 	}
-	dup := strings.Repeat("a", 64) + "  same.tar.gz\n" + strings.Repeat("b", 64) + "  same.tar.gz\n"
+	dup := strings.Repeat("a", 64) + "  same.tar.gz\n" + strings.Repeat("b", 64) + " *same.tar.gz\n"
 	if _, err := parseSHA256Sums([]byte(dup)); err == nil {
 		t.Fatal("accepted duplicate checksum entry")
 	}

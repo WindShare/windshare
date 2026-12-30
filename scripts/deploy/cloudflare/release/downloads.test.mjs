@@ -11,7 +11,7 @@ test('release downloads metadata generator filters client packages from SHA256SU
   const sha = 'a'.repeat(64);
   const checksums = [
     `${sha}  windshare-v0.1.9-source.zip`,
-    `${sha}  wsrelay-v0.1.9-linux-x64.tar.gz`,
+    `${sha}  wsrelay-v0.1.9-linux-amd64.tar.gz`,
     `${sha}  windshare-cli-v0.1.9-windows-x64.zip`,
     `${sha}  windshare-cli-v0.1.9-darwin-arm64.tar.gz`,
     `${sha}  windshare-desktop-v0.1.9-darwin-arm64.dmg`,

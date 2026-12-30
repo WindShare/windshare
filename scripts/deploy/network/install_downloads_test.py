@@ -108,6 +108,29 @@ class InstallDownloadsTests(unittest.TestCase):
                 "version": retained["version"], "files": sorted(retained["cli"] + retained["desktop"]),
             })
 
+            # Once the frontend has rolled back, neither entry point may silently
+            # switch its /latest pointer back to packages it cannot install.
+            web = root / "current/web"
+            web.mkdir(parents=True)
+            version = releases[-1]["version"]
+            incoming = root / version
+            digest = sha256_bytes((incoming / "SHA256SUMS").read_bytes())
+            for mode, args in [("activate", [version]), ("install", [version, str(incoming), digest])]:
+                stage = root / f"blocked-{mode}"
+                stage.mkdir()
+                result = run_engine(mode, downloads, stage, 3, *args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("event=downloads_layout_incompatible", result.stderr)
+                self.assertEqual((downloads / "latest").read_text().strip(), retained["version"])
+                self.assertEqual(json.loads((downloads / "manifest.json").read_text())["version"], retained["version"])
+            layout = INSTALL_SCRIPT.parents[3] / "scripts/ci/_releaseassets/layout"
+            shutil.copyfile(layout, web / "release-layout")
+            restore = root / "restore"
+            restore.mkdir()
+            result = run_engine("activate", downloads, restore, 3, version)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((downloads / "latest").read_text().strip(), version)
+
     def test_installs_verifies_retains_prunes_and_activates_rollback(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -127,7 +150,7 @@ class InstallDownloadsTests(unittest.TestCase):
                     },
                     extra_checksum_entries={
                         f"windshare-{version}-source.zip": b"source-not-mirrored",
-                        f"wsrelay-{version}-linux-x64.tar.gz": b"relay-not-mirrored",
+                        f"wsrelay-{version}-linux-amd64.tar.gz": b"relay-not-mirrored",
                     },
                 )
                 result = run_engine("install", downloads, stage, 3, version, str(incoming), sums_sha)

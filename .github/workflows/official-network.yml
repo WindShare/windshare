@@ -103,6 +103,10 @@ jobs:
           test ! -e web/dist/downloads
           mkdir -p official/web
           cp -a web/dist/. official/web/
+          # Older tags have no layout declaration. Keep it absent on rollback.
+          if [[ -f scripts/ci/_releaseassets/layout ]]; then
+            cp scripts/ci/_releaseassets/layout official/web/release-layout
+          fi
           tar -czf official-web.tar.gz -C official web
           sha256sum official-web.tar.gz > official-web.sha256
           node scripts/deploy/cloudflare/release/downloads.mjs \

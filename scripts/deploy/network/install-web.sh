@@ -242,6 +242,38 @@ if [[ -L $destination || ( -e $destination && ! -d $destination ) ]]; then
     exit 1
 fi
 
+# A rollback also replaces get-wind.sh. Serialize only legacy switches with
+# mirror activation so the checked catalog cannot change before current moves.
+frontend=$candidate
+if [[ -d $destination ]]; then frontend=$destination; fi
+if [[ -f $frontend/web/release-layout ]]; then
+    [[ $(<"$frontend/web/release-layout") == windshare-cli ]] || {
+        printf 'event=web_layout_unknown revision=%s\n' "$revision" >&2
+        exit 1
+    }
+else
+    [[ ! -L $lock_dir/downloads.lock ]] || { echo 'Invalid downloads lock' >&2; exit 1; }
+    umask 077
+    exec 7>>"$lock_dir/downloads.lock"
+    umask "$old_umask"
+    if ! flock -w "$lock_wait_secs" 7; then
+        printf 'event=web_downloads_lock_busy revision=%s\n' "$revision" >&2
+        exit "$busy_exit_code"
+    fi
+    if [[ -f $root/downloads/latest ]]; then
+        version=$(<"$root/downloads/latest")
+        [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Invalid downloads/latest' >&2; exit 1; }
+        # Older mirror installers could omit the CLI from manifest.json.
+        while read -r _ filename || [[ -n ${filename:-} ]]; do
+            if [[ ${filename#\*} == "windshare-cli-$version-"* ]]; then
+                printf 'event=web_layout_incompatible revision=%s mirror=%s\n' "$revision" "$version" >&2
+                echo 'Activate a pre-rename mirror before rolling back this frontend.' >&2
+                exit 1
+            fi
+        done < "$root/downloads/$version/SHA256SUMS"
+    fi
+fi
+
 # Validate and reconcile the mirror against $candidate before promoting into releases/
 # so lock contention or mirror rejection cannot leave an unactivated release directory
 # with the newest mtime to displace healthy rollback targets during pruning.
@@ -256,16 +288,17 @@ if [[ -d "$root/directory" ]]; then
         printf 'event=web_directory_lock_busy lock=%s wait_secs=%s\n' "$root/directory" "$directory_lock_wait_secs" >&2
         exit "$busy_exit_code"
     fi
-    # Drop root privileges and close both host lock FDs before touching service-owned mirror state.
+    # The service account must never inherit a host deploy lock.
     runuser -u "$account" -- /opt/windshare-network/network-sign mirror --local-only \
         --bundle "$candidate/web/.well-known/windshare-network" \
-        --out "$root/directory/windshare-network.json" 8<&- 9>&-
+        --out "$root/directory/windshare-network.json" 7>&- 8<&- 9>&-
 fi
 if [[ ! -d $destination ]]; then mv -T -- "$candidate" "$destination"; fi
 touch -- "$destination"
 link="$root/.current.$$"
 ln -s -- "$destination" "$link"
 mv -Tf -- "$link" "$root/current"
+exec 7>&-
 exec 8<&-
 
 pruned=$(python3 -I - "$root/releases" "$destination" "$retain_releases" <<'PY'

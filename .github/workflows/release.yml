@@ -86,11 +86,9 @@ jobs:
           RELEASE_SHA: ${{ steps.release.outputs.commit_sha }}
         run: |
           set -euo pipefail
-          # Packaging runs at the candidate SHA, but this workflow consumes its archives.
-          # Inspect the candidate's published names without running its code on the authority runner.
-          cli_archive='windshare-cli-$RELEASE_VERSION-linux-x64.tar.gz'
-          if ! git grep -Fq "\"$cli_archive\"" "$RELEASE_SHA" -- .github/workflows/release.yml; then
-            echo "::error::Commit $RELEASE_SHA does not declare the windshare-cli x64 archive layout. Choose a revision with the release asset rename."
+          # Compare the producer's declared contract without executing candidate code here.
+          if ! git diff --quiet HEAD "$RELEASE_SHA" -- scripts/ci/_releaseassets/layout; then
+            echo "::error::Commit $RELEASE_SHA uses a different release asset layout. Choose a revision with the client archive rename."
             exit 1
           fi
 
@@ -326,7 +324,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - arch: x64
+          - arch: amd64
             runner: ubuntu-latest
             musl_target: x86_64-unknown-linux-musl
             apt_packages: musl-tools qemu-user
@@ -836,11 +834,11 @@ jobs:
         run: |
           set -euo pipefail
           cmp "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-source.zip" \
-              "$ASSET_ROOT/release-relay-linux-x64/windshare-$RELEASE_VERSION-source.zip"
+              "$ASSET_ROOT/release-relay-linux-amd64/windshare-$RELEASE_VERSION-source.zip"
           cmp "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-source.zip" \
               "$ASSET_ROOT/release-relay-linux-arm64/windshare-$RELEASE_VERSION-source.zip"
           (cd "$ASSET_ROOT/release-cli" && sha256sum -c SHA256SUMS-cli)
-          (cd "$ASSET_ROOT/release-relay-linux-x64" && sha256sum -c SHA256SUMS-relay-linux-x64)
+          (cd "$ASSET_ROOT/release-relay-linux-amd64" && sha256sum -c SHA256SUMS-relay-linux-amd64)
           (cd "$ASSET_ROOT/release-relay-linux-arm64" && sha256sum -c SHA256SUMS-relay-linux-arm64)
           (cd "$ASSET_ROOT/release-cloudflare" && sha256sum -c SHA256SUMS-cloudflare)
           (cd "$ASSET_ROOT/release-desktop-windows-x64" && sha256sum -c SHA256SUMS-desktop-windows-x64)
@@ -859,7 +857,7 @@ jobs:
             "windshare-cli-$RELEASE_VERSION-windows-x64.zip"
             "windshare-cli-$RELEASE_VERSION-windows-arm64.zip"
           )
-          relay_x64="wsrelay-$RELEASE_VERSION-linux-x64.tar.gz"
+          relay_amd64="wsrelay-$RELEASE_VERSION-linux-amd64.tar.gz"
           relay_arm64="wsrelay-$RELEASE_VERSION-linux-arm64.tar.gz"
           cloudflare_bundle="windshare-cloudflare-$RELEASE_VERSION.tar.gz"
           desktop_windows_x64="windshare-desktop-$RELEASE_VERSION-windows-x64.exe"
@@ -875,7 +873,7 @@ jobs:
           for name in "${cli_assets[@]}"; do
             cp -- "$ASSET_ROOT/release-cli/$name" "$PUBLISH_ROOT/$name"
           done
-          cp -- "$ASSET_ROOT/release-relay-linux-x64/$relay_x64" "$PUBLISH_ROOT/$relay_x64"
+          cp -- "$ASSET_ROOT/release-relay-linux-amd64/$relay_amd64" "$PUBLISH_ROOT/$relay_amd64"
           cp -- "$ASSET_ROOT/release-relay-linux-arm64/$relay_arm64" "$PUBLISH_ROOT/$relay_arm64"
           cp -- "$ASSET_ROOT/release-cloudflare/$cloudflare_bundle" "$PUBLISH_ROOT/$cloudflare_bundle"
           cp -- "$ASSET_ROOT/release-desktop-windows-x64/$desktop_windows_x64" "$PUBLISH_ROOT/$desktop_windows_x64"
@@ -889,7 +887,7 @@ jobs:
             mapfile -t sorted_assets < <(
               printf '%s\n' \
                 "${cli_assets[@]}" \
-                "$relay_x64" \
+                "$relay_amd64" \
                 "$relay_arm64" \
                 "$cloudflare_bundle" \
                 "$desktop_windows_x64" \
@@ -902,6 +900,30 @@ jobs:
             sha256sum "${sorted_assets[@]}" > SHA256SUMS
             sha256sum -c SHA256SUMS
           )
+
+          # Link the verified installers directly so the alphabetical CLI archives
+          # aren't mistaken for portable desktop builds.
+          repo_url="$GITHUB_SERVER_URL/$REPOSITORY"
+          download="$repo_url/releases/download/$RELEASE_VERSION"
+          guide="$repo_url/blob/$RELEASE_VERSION/docs/installation.md"
+          mac_arm="$(expected_macos_dmg "$RELEASE_VERSION" arm64 "$MACOS_DISTRIBUTION")"
+          mac_intel="$(expected_macos_dmg "$RELEASE_VERSION" x64 "$MACOS_DISTRIBUTION")"
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          ## Download WindShare Desktop
+
+          | Platform | Installer |
+          | --- | --- |
+          | Windows | [x64]($download/$desktop_windows_x64) |
+          | macOS ($MACOS_DISTRIBUTION) | [Apple Silicon]($download/$mac_arm) · [Intel]($download/$mac_intel) |
+          | Debian / Ubuntu | [x64]($download/$desktop_linux_x64_deb) · [ARM64]($download/$desktop_linux_arm64_deb) |
+          | Linux tarball | [x64]($download/$desktop_linux_x64_tar) · [ARM64]($download/$desktop_linux_arm64_tar) |
+
+          [Installation and first launch]($guide) · [SHA256SUMS]($download/SHA256SUMS)
+
+          For the [command line]($guide#release-archives), choose a **windshare-cli** archive. Refresh saved copies of [get-wind.sh]($repo_url/blob/$RELEASE_VERSION/scripts/install/get-wind.sh) to recognize the new names.
+
+          Assets also include Linux wsrelay (amd64 and arm64), the Cloudflare deployment bundle, source with pinned Pion dependencies and Sigstore build provenance.
+          EOF
 
           go run ./scripts/ci/_homebrewformula \
             -version "$RELEASE_VERSION" \
@@ -966,7 +988,7 @@ jobs:
           set -euo pipefail
           assets=()
           while read -r _ filename; do
-            assets+=("$PUBLISH_ROOT/$filename")
+            assets+=("$PUBLISH_ROOT/${filename#\*}")
           done < "$PUBLISH_ROOT/SHA256SUMS"
           assets+=("$PUBLISH_ROOT/SHA256SUMS")
           attestation_asset="$ASSET_ROOT/windshare-release-$RELEASE_VERSION.attestation.json"
@@ -976,7 +998,7 @@ jobs:
             assets+=("$ASSET_ROOT/windshare-network.json")
           fi
           gh release create "$RELEASE_VERSION" --verify-tag --title "WindShare $RELEASE_VERSION" \
-            --notes "Includes the Windows desktop installer (x64, with Explorer integration), macOS desktop disk images ($MACOS_DISTRIBUTION .dmg for Apple Silicon and Intel), Linux desktop packages (.deb and .tar.gz for x64 and arm64, with GNOME Nautilus 43+, KDE Dolphin, Cinnamon Nemo, and XFCE Thunar integration), standalone wind CLI archives for macOS, Linux, and Windows (x64 and arm64), standalone Linux wsrelay server archives (x64 and arm64), the prebuilt Cloudflare relay deployment bundle, the complete source bundle with pinned Pion dependencies, a unified SHA256SUMS manifest, and a Sigstore build provenance attestation bundle. See [Installation and first launch]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$RELEASE_VERSION/docs/installation.md)." \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
             "${assets[@]}"
 
   homebrew-tap:

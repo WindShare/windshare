@@ -376,6 +376,17 @@ def parse_client_checksums(version: str, text: str) -> dict[str, str]:
     return client_entries
 
 
+def require_compatible_frontend(downloads_dir: pathlib.Path, version: str, files: dict[str, str]) -> None:
+    # A fresh host can seed downloads before its first frontend. Legacy web
+    # switches hold downloads.lock from their own layout check through promotion.
+    current = downloads_dir.parent / "current"
+    if not current.exists() or not any(name.startswith(f"windshare-cli-{version}-") for name in files):
+        return
+    layout = current / "web/release-layout"
+    if not layout.is_file() or layout.read_bytes().rstrip(b"\n") != b"windshare-cli":
+        fail(f"event=downloads_layout_incompatible version={version}\nDeploy the new frontend before activating this mirror.")
+
+
 def publish_version_dir(staged_version: pathlib.Path, target_dir: pathlib.Path, stage_root: pathlib.Path) -> None:
     if target_dir.is_symlink() or (target_dir.exists() and not target_dir.is_dir()):
         target_dir.unlink()
@@ -480,6 +491,7 @@ def run_install(
         except UnicodeDecodeError:
             fail("SHA256SUMS is not valid UTF-8")
         client_checksums = parse_client_checksums(version, sums_text)
+        require_compatible_frontend(downloads_dir, version, client_checksums)
 
         total_bytes = 0
         for filename, expected_sha in sorted(client_checksums.items()):
@@ -526,6 +538,7 @@ def run_activate(downloads_dir: pathlib.Path, stage_root: pathlib.Path, args: li
             max_bytes=MAX_CHECKSUMS_BYTES,
         )
         client_checksums = parse_client_checksums(version, sums_text)
+        require_compatible_frontend(downloads_dir, version, client_checksums)
         total_bytes = 0
         for filename, expected_sha in sorted(client_checksums.items()):
             actual_sha, size = hash_regular_in_dir(

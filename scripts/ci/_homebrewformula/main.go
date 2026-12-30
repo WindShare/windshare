@@ -77,7 +77,11 @@ func parseSHA256Sums(content []byte) (map[string]string, error) {
 		if len(fields) != 2 {
 			return nil, fmt.Errorf("checksums line %d: expected '<sha256>  <filename>'", lineNumber)
 		}
-		digest, name := fields[0], fields[1]
+		// GNU sha256sum can mark binary input with '*' on platforms with text mode.
+		digest, name := fields[0], strings.TrimPrefix(fields[1], "*")
+		if name == "" {
+			return nil, fmt.Errorf("line %d: missing archive name", lineNumber)
+		}
 		if !sha256HexPattern.MatchString(digest) {
 			return nil, fmt.Errorf("checksums line %d: invalid SHA-256 digest %q", lineNumber, digest)
 		}

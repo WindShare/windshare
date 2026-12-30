@@ -114,7 +114,7 @@ describe('runtime release downloads manifest parsing', () => {
         'windshare-cli-v0.1.8-darwin-arm64.tar.gz',
         'windshare-cli-v0.1.8-darwin-arm64.tar.gz',
         'windshare-cli-v0.1.8-windows-x64.zip',
-        'wsrelay-v0.1.8-linux-x64.tar.gz',
+        'wsrelay-v0.1.8-linux-amd64.tar.gz',
       ],
     })).toEqual({
       version: 'v0.1.8',
@@ -166,7 +166,7 @@ describe('runtime release downloads manifest parsing', () => {
 
   it('rejects non-client artifacts and unsafe filenames', () => {
     expect(parseReleaseDownloadAsset('v0.1.3', 'windshare-v0.1.3-source.zip')).toBeUndefined()
-    expect(parseReleaseDownloadAsset('v0.1.3', 'wsrelay-v0.1.3-linux-x64.tar.gz')).toBeUndefined()
+    expect(parseReleaseDownloadAsset('v0.1.3', 'wsrelay-v0.1.3-linux-amd64.tar.gz')).toBeUndefined()
     expect(parseReleaseDownloadAsset('v0.1.3', 'SHA256SUMS')).toBeUndefined()
     expect(parseReleaseDownloadAsset('v0.1.3', 'windshare-cli-v0.1.3-windows-x64.zip.sha256')).toBeUndefined()
     expect(parseReleaseDownloadAsset('v0.1.3', '../windshare-cli-v0.1.3-windows-x64.zip')).toBeUndefined()
@@ -233,7 +233,7 @@ describe('runtime release downloads manifest parsing', () => {
   it('prefers Apple Silicon for CLI-only macOS releases when the browser omits the CPU', () => {
     const manifest = collectReleaseDownloads('v0.2.0', [
       'SHA256SUMS',
-      'wsrelay-v0.2.0-linux-x64.tar.gz',
+      'wsrelay-v0.2.0-linux-amd64.tar.gz',
       'windshare-v0.2.0-source.zip',
       'windshare-cli-v0.2.0-darwin-x64.tar.gz',
       'windshare-cli-v0.2.0-darwin-arm64.tar.gz',

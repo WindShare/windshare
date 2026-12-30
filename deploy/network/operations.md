@@ -212,10 +212,12 @@ sync independently via `windshare-install-downloads`. The `Publish official netw
 workflow can retry a released SHA/version.
 Concurrent regional uploads are not globally atomic; rerun a failed destination.
 
-For the first `windshare-cli-*` release, update `/usr/local/sbin/windshare-install-downloads`
-on each host and deploy the new frontend before switching that mirror. Both can serve
-retained releases. If an older installer omitted CLI archives, re-run `install` with the
-full client files and original `SHA256SUMS` before using `activate`.
+For the first `windshare-cli-*` release, update **both host installers** on every node.
+Deploy the new frontend first, then switch each mirror. For rollback to a pre-rename
+frontend, run `sudo /usr/local/sbin/windshare-install-downloads activate <old-version>`
+on each node first. The installers reject incompatible switches before changing the
+active release. If a previous installer omitted CLI archives, repeat `install` with
+the full client files and original `SHA256SUMS`.
 
 ## Test a new node
 

@@ -1,22 +1,20 @@
 // Package assetname keeps release packaging and Homebrew URLs on the same naming contract.
 package assetname
 
-// Platform translates Go build targets only at the distribution boundary.
-func Platform(goos, goarch string) string {
-	if goarch == "amd64" {
-		return goos + "-x64"
-	}
-	return goos + "-" + goarch
-}
-
+// Client downloads use the same CPU labels as the desktop installers.
 func CLI(version, goos, goarch string) string {
+	arch := goarch
+	if goarch == "amd64" {
+		arch = "x64"
+	}
 	extension := ".tar.gz"
 	if goos == "windows" {
 		extension = ".zip"
 	}
-	return "windshare-cli-" + version + "-" + Platform(goos, goarch) + extension
+	return "windshare-cli-" + version + "-" + goos + "-" + arch + extension
 }
 
+// Server provisioning scripts derive the suffix from GOARCH or dpkg.
 func Relay(version, goos, goarch string) string {
-	return "wsrelay-" + version + "-" + Platform(goos, goarch) + ".tar.gz"
+	return "wsrelay-" + version + "-" + goos + "-" + goarch + ".tar.gz"
 }
