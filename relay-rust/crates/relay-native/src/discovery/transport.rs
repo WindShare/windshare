@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, ensure};
+use percent_encoding::percent_decode_str;
 use reqwest::{Client, Response, redirect::Policy};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -60,23 +61,39 @@ pub(super) fn seed_origin(raw: &str) -> Result<Url> {
     parse_origin(raw, false)
 }
 
-fn parse_origin(raw: &str, allow_subpath: bool) -> Result<Url> {
+// URL parsing can erase whitespace, empty credentials and dot segments. Diagnose
+// the original spelling without including potentially sensitive input in errors.
+fn https_authority_and_path(raw: &str) -> Result<(&str, &str)> {
     ensure!(
-        !raw.contains(['?', '#', '\\'])
-            && !raw.bytes().any(|byte| byte.is_ascii_control())
-            && !raw.chars().any(|c| c.is_whitespace() || c == '\u{feff}'),
-        "expected HTTPS node address"
+        raw.trim() == raw,
+        "remove leading or trailing whitespace from the node address"
     );
-    let (scheme, after_scheme) = raw
+    ensure!(
+        !raw.chars()
+            .any(|c| c.is_ascii_control() || c.is_whitespace() || c == '\u{feff}'),
+        "node address contains whitespace, a control character or a byte order mark"
+    );
+    ensure!(
+        !raw.contains(['?', '#']),
+        "node address must not include a query or fragment"
+    );
+    ensure!(
+        !raw.contains('\\'),
+        "use forward slashes in the node address"
+    );
+    let (_, after_scheme) = raw
         .split_once("://")
-        .context("expected HTTPS node address")?;
-    ensure!(
-        scheme.eq_ignore_ascii_case("https"),
-        "expected HTTPS node address"
-    );
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+        .context("expected an https:// node address")?;
     let (authority, raw_path) = after_scheme
         .find('/')
         .map_or((after_scheme, ""), |index| after_scheme.split_at(index));
+    ensure!(!authority.is_empty(), "missing node host");
+    ensure!(
+        !authority.contains('@'),
+        "remove credentials and the @ separator from the node address"
+    );
+    ensure!(!authority.ends_with(':'), "missing port after ':'");
     // Like Go's net/url and network-authority, allow escaped UTF-8 host bytes
     // while rejecting escaped ASCII before URL parsing loses the original spelling.
     let escaped_ascii = authority
@@ -84,12 +101,14 @@ fn parse_origin(raw: &str, allow_subpath: bool) -> Result<Url> {
         .windows(2)
         .any(|pair| matches!(pair, [b'%', b'0'..=b'7']));
     ensure!(
-        !authority.is_empty()
-            && !authority.ends_with(':')
-            && !authority.contains('@')
-            && !escaped_ascii,
-        "expected HTTPS node address"
+        !escaped_ascii,
+        "do not percent-encode ASCII characters in the node host"
     );
+    Ok((authority, raw_path))
+}
+
+fn parse_origin(raw: &str, allow_subpath: bool) -> Result<Url> {
+    let (authority, raw_path) = https_authority_and_path(raw)?;
     if allow_subpath {
         validate_mount_path(raw_path)?;
     } else {
@@ -99,15 +118,7 @@ fn parse_origin(raw: &str, allow_subpath: bool) -> Result<Url> {
         );
     }
     let mut url = Url::parse(raw)?;
-    ensure!(
-        url.scheme() == "https"
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.port() != Some(0)
-            && url.query().is_none()
-            && url.fragment().is_none(),
-        "expected HTTPS node address"
-    );
+    ensure!(url.port() != Some(0), "node port must be in 1..=65535");
     match url.host().context("missing node host")? {
         url::Host::Domain(name) => {
             crate::config::validate_dns(name)?;
@@ -133,16 +144,16 @@ fn parse_origin(raw: &str, allow_subpath: bool) -> Result<Url> {
 }
 
 fn validate_canonical_ipv4(raw_host: &str, ip: Ipv4Addr) -> Result<()> {
-    // Appending a non-numeric label lets URL parsing apply IDNA without
-    // expanding shorthand, octal, hex, or integer IPv4 aliases.
-    let probe = Url::parse(&format!("https://{raw_host}.invalid"))?;
-    let Some(url::Host::Domain(domain)) = probe.host() else {
-        anyhow::bail!("noncanonical IPv4 node address");
-    };
-    let canonical = domain.strip_suffix(".invalid").unwrap_or(domain);
+    // Only IDNA mapping may change the spelling. URL parsing also expands
+    // shorthand, octal, hexadecimal and integer IPv4 aliases.
+    let ascii = idna::domain_to_ascii_from_cow(
+        percent_decode_str(raw_host).into(),
+        idna::AsciiDenyList::URL,
+    )
+    .context("invalid IPv4 node host")?;
     ensure!(
-        canonical.parse::<Ipv4Addr>() == Ok(ip),
-        "noncanonical IPv4 node address"
+        ascii.parse::<Ipv4Addr>() == Ok(ip),
+        "use four decimal octets without leading zeros for the IPv4 node address"
     );
     Ok(())
 }

@@ -210,6 +210,28 @@ fn shipped_self_hosted_example_is_valid() {
 }
 
 #[test]
+fn bootstrap_errors_identify_the_seed_and_cause_without_echoing_the_address() {
+    for (seed, reason) in [
+        ("https://seed.example ", "whitespace"),
+        ("https://user:secret@seed.example", "credentials"),
+        ("https://seed.example:", "port"),
+        ("https://seed.example/mount/..", "path"),
+        ("https://1.1", "IPv4"),
+    ] {
+        let mut config = fixture();
+        config["node"]["bootstrap_nodes"] = json!(["https://first.example", seed]);
+        let error = sized(&config, 64).err().expect("invalid seed must fail");
+        let diagnostic = format!("{error:#}");
+        assert!(
+            diagnostic.contains("node.bootstrap_nodes[1]"),
+            "{diagnostic}"
+        );
+        assert!(diagnostic.contains(reason), "{diagnostic}");
+        assert!(!diagnostic.contains("secret") && !diagnostic.contains(seed));
+    }
+}
+
+#[test]
 fn invalid_relay_budget_reports_field_specific_validation_errors() {
     let mut bad_day = fixture();
     bad_day["node"]["relay_budget"] = json!({"bytes": 1024, "reset_day_utc": 29});

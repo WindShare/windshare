@@ -195,6 +195,7 @@ fn relay_origin_and_seed_origin_reject_noncanonical_authorities_and_dot_segments
         "https://16843009",
         "https://1.1.1.1.",
         "https://1\u{3002}1",
+        "https://1%E3%80%821",
         // Empty or present userinfo and trailing empty port delimiter.
         "https://@relay.example",
         "https://:@relay.example",
@@ -242,6 +243,7 @@ fn relay_origin_and_seed_origin_reject_noncanonical_authorities_and_dot_segments
         ),
         ("https://%c3%bc.example", "https://xn--tda.example"),
         ("https://1\u{3002}1\u{3002}1\u{3002}1", "https://1.1.1.1"),
+        ("https://1%E3%80%821.1.1", "https://1.1.1.1"),
         ("https://relay.example:0443/", "https://relay.example"),
         ("https://relay.example:08443/", "https://relay.example:8443"),
     ] {

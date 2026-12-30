@@ -113,9 +113,13 @@ impl Discovery {
     }
 
     pub fn validate(seeds: &[String]) -> Result<()> {
-        ensure!(seeds.len() <= MAX_SEEDS, "too many bootstrap nodes");
-        for seed in seeds {
-            transport::seed_origin(seed)?;
+        ensure!(
+            seeds.len() <= MAX_SEEDS,
+            "node.bootstrap_nodes allows at most {MAX_SEEDS} entries"
+        );
+        for (index, seed) in seeds.iter().enumerate() {
+            transport::seed_origin(seed)
+                .with_context(|| format!("invalid node.bootstrap_nodes[{index}]"))?;
         }
         Ok(())
     }
@@ -440,7 +444,8 @@ impl Discovery {
         targets.extend(
             seeds
                 .iter()
-                .filter_map(|seed| transport::canonical_origin_str(seed).ok()),
+                .filter_map(|seed| transport::seed_origin(seed).ok())
+                .map(|url| transport::canonical_origin(&url)),
         );
         if let Some(own) = own_origin.as_deref() {
             targets.retain(|target| target != own);
