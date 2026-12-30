@@ -4,7 +4,7 @@ use crate::{
     sharing::{ShareLink, SharePublication},
 };
 use std::sync::Arc;
-use windshare_host::{ConfigFailureKind, CreationBlock, RecoveryAction};
+use windshare_host::{BlockingReason, ConfigFailureKind, CreationBlock, RecoveryAction};
 use windshare_ui::{Icon, Tone};
 
 /// How a share blocked in [`ShareState::AwaitingConfiguration`] can recover.
@@ -388,7 +388,10 @@ impl Share {
         match self.state {
             ShareState::AwaitingAuthorization(_) => (Text::AuthorizationRequired, Tone::Peach),
             ShareState::AwaitingConfiguration { .. } => (Text::SharingSetup, Tone::Peach),
-            ShareState::AwaitingNetwork { .. } => (Text::NetworkUnavailable, Tone::Peach),
+            ShareState::AwaitingNetwork { blocking, .. } => match blocking.reason {
+                BlockingReason::ProxyConfig => (Text::CheckProxySettings, Tone::Peach),
+                _ => (Text::NetworkUnavailable, Tone::Peach),
+            },
             ShareState::Preparing { .. } => (Text::PreparingLink, Tone::Peach),
             ShareState::Live { .. } => (Text::Sharing, Tone::Mint),
             ShareState::Stopped {
