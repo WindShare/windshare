@@ -127,8 +127,8 @@ and `source` builds relevant source changes.
 See the [Cloudflare deployment guide](deploy/cloudflare-relay.md).
 
 For the workflow checks, run `npm --prefix scripts/ci/workflows ci --ignore-scripts` once.
-`node --test scripts/ci/workflows/cloudflare-relay.test.mjs` checks queue selection, source deployment
-modes and Wrangler setup offline. Static CI and `bash scripts/ci/release-workflow.tests.sh` run the same tests.
+`node --test scripts/ci/workflows/*.test.mjs` checks release authority and Cloudflare deployment decisions
+offline. Static CI and `bash scripts/ci/release-workflow.tests.sh` run the same tests.
 
 Run the local Worker contracts with `npm run test:access` in `relay-rust/crates/relay-cloudflare`.
 `make hygiene` covers first deployment, updates and failure recovery offline. Standalone Worker
@@ -162,7 +162,8 @@ CI calls the reusable [native output workflow](../.github/workflows/native-outpu
 
 ## Release workflow
 
-[Source and Binary Release](../.github/workflows/release.yml) is started manually with an exact commit SHA and a root `vX.Y.Z` version. Resolution runs on the default branch and binds the version to a default-branch revision.
+[Source and Binary Release](../.github/workflows/release.yml) runs manually from the default branch with an exact commit SHA and a root `vX.Y.Z` version. The candidate and the workflow commit must both remain in the default branch's history.
+Resolution, publication and retries use helpers from the original workflow commit. Start a new run to pick up helper fixes.
 The candidate must match the publisher's [archive layout](../scripts/ci/_releaseassets/layout). Official frontend bundles carry this declaration so hosts can reject incompatible mirror switches.
 
 Linux (ext4) and Windows (NTFS) verification jobs reconstruct the deterministic source bundle directly from commit blobs, including the pinned Pion SCTP nested module, licenses, manifest, and patch, then run the build, vet, vulnerability, test, and unprivileged native-output certification gates using precompiled test binaries. In parallel, `native-output` runs [native-output.yml](../.github/workflows/native-output.yml) pinned directly to that exact commit SHA (using the checkout and `go.mod` cached toolchain rather than reconstructing `_sourcebundle`) on `macos-26` (arm64), `macos-26-intel` (amd64), and FAT/exFAT remount fixtures, while `console-bundle` verifies embedded `console-dist/` bundles against a clean rebuild. Verification jobs cache the resolved `govulncheck` binary and Cargo test builds (via `CARGO_TARGET_DIR`), while Linux owns upstream Pion patch replay and both platforms run the full extracted module, native, integration, and E2E suites.

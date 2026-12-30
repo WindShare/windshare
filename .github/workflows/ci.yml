@@ -102,10 +102,10 @@ jobs:
           version: latest
       - name: Lint workflow structure
         run: make workflow-lint
-      - name: Test Cloudflare deployment decisions
+      - name: Test release and deployment workflows
         run: |
           npm --prefix scripts/ci/workflows ci --ignore-scripts --no-audit
-          node --test scripts/ci/workflows/cloudflare-relay.test.mjs
+          node --test scripts/ci/workflows/*.test.mjs
       - name: Lint Go source
         run: make lint
       # Refresh the shared index weekly so new package entries can be published
