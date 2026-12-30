@@ -41,7 +41,7 @@ func (r *Runtime) startCommunity() {
 	}
 	if r.community == nil {
 		routes := publicdial.Routes{Proxy: proxyroute.Selector(os.Getenv), Snapshot: r.watcher.Snapshot}
-		r.community = community.New(r.config.CommunitySettingsPath, routes.CommunityClient(), r.now, r.diagnostics)
+		r.community = community.NewWithDeadlines(r.config.CommunitySettingsPath, routes.CommunityClient(), r.now, r.diagnostics, &r.health.deadlines)
 	}
 	// Seed the runtime's observed eligibility baseline before background loops
 	// start so cold startup stays silent while subsequent in-process writes

@@ -1,6 +1,6 @@
 use crate::{
     localization::{Language, OmissionExample},
-    model::Share,
+    model::{Share, ShareState},
 };
 use gpui::{Div, prelude::*, px, relative};
 use windshare_ui::{Theme, Tone, column, row, text_tooltip};
@@ -8,7 +8,13 @@ use windshare_ui::{Theme, Tone, column, row, text_tooltip};
 pub(super) fn status_notice(theme: Theme, share: &Share, locale: Language) -> Option<Div> {
     let text = if let Some(error) = share.error_message(locale) {
         theme.label(error, 15.).text_color(Tone::Rose.text(theme))
-    } else if matches!(share.state, crate::model::ShareState::Stopped { .. }) {
+    } else if let ShareState::Preparing {
+        retry_local: Some(at),
+        ..
+    } = &share.state
+    {
+        theme.caption(locale.relay_retry(at))
+    } else if matches!(share.state, ShareState::Stopped { .. }) {
         theme.caption(locale.text(crate::localization::Text::ShareAgainNewLink))
     } else {
         theme

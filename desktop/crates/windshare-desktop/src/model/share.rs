@@ -220,6 +220,7 @@ pub enum ShareState {
         error: Option<ShareError>,
     },
     Preparing {
+        retry_local: Option<String>,
         error: Option<ShareError>,
     },
     Live {
@@ -282,7 +283,7 @@ impl Share {
         match &self.state {
             ShareState::AwaitingConfiguration { error, .. }
             | ShareState::AwaitingNetwork { error, .. }
-            | ShareState::Preparing { error }
+            | ShareState::Preparing { error, .. }
             | ShareState::Stopped { error, .. }
             | ShareState::Cancelled { error }
             | ShareState::Failed { error, .. } => error.as_ref(),

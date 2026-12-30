@@ -67,7 +67,10 @@ pub fn update_share(
                     cancelled: stopping_cancelled(&share.state),
                 }
             } else {
-                ShareState::Preparing { error: None }
+                ShareState::Preparing {
+                    error: None,
+                    retry_local: None,
+                }
             };
         }
         OperationState::Rejected(_) => {
@@ -131,8 +134,20 @@ pub fn update_share(
                         error,
                     };
                 }
-                HostState::Admitting | HostState::Preparing { .. } => {
-                    share.state = ShareState::Preparing { error };
+                HostState::Admitting => {
+                    share.state = ShareState::Preparing {
+                        error,
+                        retry_local: None,
+                    };
+                }
+                HostState::Preparing {
+                    startup_retry_local,
+                    ..
+                } => {
+                    share.state = ShareState::Preparing {
+                        error,
+                        retry_local: startup_retry_local.clone(),
+                    };
                 }
                 HostState::Sharing {
                     url,

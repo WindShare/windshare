@@ -179,6 +179,10 @@ func projectTask(view *Share, current running) {
 func projectTaskSnapshot(view *Share, current running, state engine.ShareSnapshot) {
 	view.TaskID, view.State = string(current.task.ID()), Preparing
 	switch state.Startup {
+	case engine.SharePreparing:
+		if !state.StartupRetryAt.IsZero() && state.State != engine.TaskStopping {
+			view.StartupRetryLocal = state.StartupRetryAt.Local().Format(time.DateTime)
+		}
 	case engine.ShareAwaitingAuthorization:
 		view.State = AwaitingAuthorization
 		view.Authorization = state.Authorization

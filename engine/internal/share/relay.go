@@ -99,11 +99,11 @@ func prepareRelay(ctx context.Context, prepared Prepared, candidate relayprofile
 		Controls:                     d.RelayControls,
 		Clock:                        d.Clock,
 		ObserveAttempt: func(attempt relayset.Attempt) {
-			if attempt.State != relayset.AttemptParked && attempt.State != relayset.AttemptStage {
-				o.emit(Observation{RelayAttempt: &RelayAttempt{Endpoint: endpoint, Attempt: attempt}})
-			}
 			if d.ObserveAttempt != nil {
 				d.ObserveAttempt(candidate.PublicURL, attempt)
+			}
+			if attempt.State != relayset.AttemptParked && attempt.State != relayset.AttemptStage {
+				o.emit(Observation{RelayAttempt: &RelayAttempt{Endpoint: endpoint, Attempt: attempt}})
 			}
 		},
 	}

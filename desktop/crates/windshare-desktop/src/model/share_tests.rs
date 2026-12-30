@@ -257,7 +257,10 @@ fn stopping_shares_present_as_ended_and_immediately_repeatable() {
         (Text::ShareAgain, Icon::Refresh, Action::ShareAgain(7))
     ));
 
-    let preparing = share_with(ShareState::Preparing { error: None });
+    let preparing = share_with(ShareState::Preparing {
+        error: None,
+        retry_local: None,
+    });
     assert!(!preparing.finished());
     assert!(preparing.has_link_stage());
 }

@@ -164,7 +164,10 @@ impl Desktop {
                     tone: Tone::Mint,
                     symbol: Icon::Folder,
                     omissions: None,
-                    state: ShareState::Preparing { error: None },
+                    state: ShareState::Preparing {
+                        error: None,
+                        retry_local: None,
+                    },
                 },
             );
             0

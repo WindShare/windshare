@@ -371,6 +371,13 @@ impl Language {
         }
     }
 
+    pub fn relay_retry(self, local_time: &str) -> String {
+        match self {
+            Self::English => format!("Relays busy. Automatic retry after {local_time}"),
+            Self::SimplifiedChinese => format!("中转暂时繁忙，{local_time} 后自动重试"),
+        }
+    }
+
     pub fn priority_time(self, seconds: u64) -> String {
         let hours = seconds / SECONDS_PER_HOUR;
         let minutes = (seconds % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE;

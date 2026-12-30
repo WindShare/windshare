@@ -11,11 +11,14 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/connectivity/publicdial"
+	"github.com/windshare/windshare/connectivity/relayretry"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/serviceauthority"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
+	"github.com/windshare/windshare/transport/relayv2"
 )
 
 func (p *Pool) verify(ctx context.Context, scope Scope, d serviceauthority.GossipDescriptor) (hostObservation, error) {
@@ -98,7 +101,7 @@ func (p *Pool) verify(ctx context.Context, scope Scope, d serviceauthority.Gossi
 				cause:        errors.New("anonymous relay unavailable"),
 			}
 		}
-		if err := p.verifyRelayOrigin(ctx, live.RelayBaseURL(), scope.Origin); err != nil {
+		if err := p.verifyRelayOrigin(ctx, live, scope.Origin); err != nil {
 			p.rememberHost(d, host)
 			pe := classifyProbeError(err)
 			pe.hostVerified = true
@@ -112,16 +115,26 @@ func (p *Pool) verify(ctx context.Context, scope Scope, d serviceauthority.Gossi
 	return host, nil
 }
 
-func (p *Pool) verifyRelayOrigin(ctx context.Context, endpoint, origin string) error {
+func (p *Pool) verifyRelayOrigin(ctx context.Context, live serviceauthority.Descriptor, origin string) error {
+	// Registration on another share can race the descriptor fetch. Only
+	// the upgrade is throttled, so independent STUN evidence remains valid.
+	if until := p.deadlines.Until(live.RelayEndpoint, p.now()); !until.IsZero() {
+		return &relayretry.Deferred{Until: until}
+	}
 	var id v2.ShareID
 	rand.Read(id[:])
-	ep, err := v2.RelayEndpointForShare(endpoint, id)
+	ep, err := v2.RelayEndpointForShare(live.RelayBaseURL(), id)
 	if err != nil {
 		return &probeError{kind: probeFailureRejected, reason: "invalid_relay_endpoint", cause: err}
 	}
 	ws, resp, err := websocket.Dial(ctx, ep.DialURL, &websocket.DialOptions{HTTPClient: p.http, HTTPHeader: http.Header{"Origin": {origin}}}) //nolint:bodyclose
 	if err != nil {
 		if resp != nil {
+			now := p.now()
+			if delay := relayv2.UpgradeRetryAfter(resp, now); delay > 0 && proxyroute.OnlyFailure(err) == nil {
+				p.deadlines.Extend(live.RelayEndpoint, now, now.Add(delay))
+				return &relayretry.Deferred{Until: p.deadlines.Until(live.RelayEndpoint, now)}
+			}
 			switch {
 			case resp.StatusCode == http.StatusForbidden:
 				return &probeError{kind: probeFailureRejected, reason: "origin_forbidden", cause: err}
@@ -159,8 +172,12 @@ func (p *Pool) stunAddresses(live serviceauthority.Descriptor, ip netip.Addr, re
 	return stun
 }
 
+func (h hostObservation) valid(generation uint64, at time.Time) bool {
+	return h.generation == generation && h.until.After(at)
+}
+
 func (p peer) verified(scope Scope, now time.Time) bool {
-	return p.host.generation == scope.Generation && p.host.until.After(now) && p.origins[scope.Origin].After(now)
+	return p.host.valid(scope.Generation, now) && p.origins[scope.Origin].After(now)
 }
 
 func (p peer) hasVerifiedOrigin(now time.Time) bool {

@@ -499,6 +499,26 @@ func TestCommunityObservationCooldownFallbackPrioritizesDialableAndServerDeadlin
 	}
 }
 
+func TestThrottledConfiguredRouteAllowsVerifiedCommunityFallback(t *testing.T) {
+	own := "https://own.example"
+	warm := Candidate{URL: "https://peer.example", Source: Community, Verified: true}
+	cold := Candidate{URL: "https://cold.example", Source: Community}
+	in := Input{Now: time.Now(), Configured: []string{own}, Community: []Candidate{cold, warm}}
+	for _, address := range []string{own, warm.URL, cold.URL} {
+		fact := communityObservation(t, in, address)
+		fact.ServerRetryAt = in.Now.Add(time.Minute)
+		in.Observations = append(in.Observations, fact)
+	}
+	in.Observations[0].ServerRetryAt = in.Now.Add(time.Hour)
+	if plan := selected(t, in); !slices.Equal(plan.Decision.Candidates, []string{own, warm.URL}) || len(plan.Standby) != 0 {
+		t.Fatalf("automatic mode lost a verified peer or expanded cold probes: %+v", plan)
+	}
+	in.Policy.ConfiguredOnly = true
+	if plan := selected(t, in); !slices.Equal(plan.Decision.Candidates, []string{own}) || len(plan.NetworkCandidates()) != 0 {
+		t.Fatalf("explicit selection changed: %+v", plan)
+	}
+}
+
 func TestMixedRetryWavePreservesIndependentDeadlinesAndBudgets(t *testing.T) {
 	in := Input{Now: time.Now(), NetworkGeneration: "wifi"}
 	for i, delay := range []time.Duration{time.Minute, 10 * time.Second, time.Hour, 30 * time.Second} {

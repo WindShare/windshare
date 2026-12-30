@@ -169,7 +169,7 @@ type Observation struct {
 }
 
 func (o Observation) hasRecentHistory(now time.Time) bool {
-	return now.Sub(o.At) <= ObservationAge
+	return !o.At.IsZero() && now.Sub(o.At) <= ObservationAge
 }
 
 // ExpiredAt keeps a server deadline binding across shares without extending
@@ -250,6 +250,7 @@ func Build(input Input) (Plan, error) {
 		return Plan{}, ErrConfiguration
 	}
 	seen := map[string]bool{}
+	order := newSelectionOrder(input)
 	for _, raw := range input.Configured {
 		endpoint, err := networkendpoint.NormalizeRelay(raw)
 		if err != nil {
@@ -259,13 +260,13 @@ func Build(input Input) (Plan, error) {
 			return Plan{}, ErrConfiguration
 		}
 		seen[endpoint.IdentityURL] = true
-		plan.Configured = append(plan.Configured, Candidate{URL: raw, Identity: endpoint.IdentityURL, Source: Configured})
+		plan.Configured = append(plan.Configured, Candidate{URL: raw, Identity: endpoint.IdentityURL, Source: Configured,
+			ServerRetryAt: order.facts[endpoint.IdentityURL].ServerRetryAt})
 	}
 	available := min(MaximumNetworkCandidates, MaximumEndpoints-len(plan.Configured))
 	if input.Policy.ConfiguredOnly || available == 0 {
 		return finish(plan), nil
 	}
-	order := newSelectionOrder(input)
 	var ready, cooled []Candidate
 	for _, node := range input.Directory.Nodes {
 		endpoint, err := networkendpoint.NormalizeRelay(node.Relay)

@@ -13,6 +13,7 @@ import (
 
 	"github.com/windshare/windshare/connectivity/icepolicy"
 	"github.com/windshare/windshare/connectivity/proxyroute"
+	"github.com/windshare/windshare/connectivity/relayretry"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/internal/statefile"
 )
@@ -173,7 +174,7 @@ func warmVerified(entry peer, scope Scope, now time.Time) bool {
 	if entry.d.PublicRelay == serviceauthority.RelayAnonymous && entry.d.Services.Relay {
 		return entry.verified(scope, now)
 	}
-	return entry.host.generation == scope.Generation && entry.host.until.After(now)
+	return entry.host.valid(scope.Generation, now)
 }
 
 func (p *Pool) verifiedCount(scope Scope) int {
@@ -201,7 +202,7 @@ func (p *Pool) warm(ctx context.Context, scope Scope, cursor, limit int, exclude
 	var candidates []peer
 	for i := range records {
 		entry := records[(cursor+i)%len(records)]
-		if !warmEligible(entry) || entry.warmBlocked(scope, now) {
+		if !warmEligible(entry) || entry.warmBlocked(scope, now) || !p.probeRetryAt(entry, scope, probeLaneBackground, now).IsZero() {
 			continue
 		}
 		if exclude != nil {
@@ -321,7 +322,7 @@ func (p *Pool) check(ctx context.Context, scope Scope, identity string, minValid
 		return serviceauthority.ErrExpired
 	}
 	relayTarget := entry.d.PublicRelay == serviceauthority.RelayAnonymous && entry.d.Services.Relay
-	fresh := entry.host.generation == scope.Generation && entry.host.until.After(now.Add(minValidity))
+	fresh := entry.host.valid(scope.Generation, now.Add(minValidity))
 	if relayTarget {
 		fresh = entry.verified(scope, now.Add(minValidity))
 	}
@@ -341,7 +342,7 @@ func (p *Pool) check(ctx context.Context, scope Scope, identity string, minValid
 		p.mu.Unlock()
 		return errors.New("community verification backed off")
 	}
-	running := p.startProbeLocked(scope, entry.d, lane)
+	running := p.startProbeLocked(scope, entry, lane)
 	p.mu.Unlock()
 	select {
 	case <-ctx.Done():
@@ -356,12 +357,31 @@ func (p *Pool) check(ctx context.Context, scope Scope, identity string, minValid
 	}
 }
 
-func (p *Pool) startProbeLocked(scope Scope, d serviceauthority.GossipDescriptor, lane probeLane) *verification {
+func (p *Pool) probeRetryAt(entry peer, scope Scope, lane probeLane, now time.Time) time.Time {
+	d := entry.d
+	if !d.Services.Relay || d.PublicRelay != serviceauthority.RelayAnonymous {
+		return time.Time{}
+	}
+	// A throttled peer needs a warm slot only to refresh an independent
+	// STUN observation that is missing, expiring or from another network.
+	if lane == probeLaneBackground && d.Services.STUN && !entry.host.valid(scope.Generation, now.Add(minWarmValidity)) {
+		return time.Time{}
+	}
+	return p.deadlines.Until(d.RelayEndpoint, now)
+}
+
+func (p *Pool) startProbeLocked(scope Scope, entry peer, lane probeLane) *verification {
+	d := entry.d
 	key := verificationKey(scope, d)
 	if running := p.inflight[key]; running != nil {
 		return running
 	}
 	running := &verification{probe: probe{done: make(chan struct{})}, key: key}
+	if until := p.probeRetryAt(entry, scope, lane, p.now()); !until.IsZero() {
+		running.err = &relayretry.Deferred{Until: until}
+		close(running.done)
+		return running
+	}
 	p.inflight[key] = running
 	p.workers.Go(func() { p.runProbe(running, d, lane) })
 	return running

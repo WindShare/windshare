@@ -31,7 +31,7 @@ func quotaSite(host string) string {
 }
 
 func (p peer) failureDomain(scope Scope, now time.Time) string {
-	if p.host.generation != scope.Generation || !p.host.until.After(now) {
+	if !p.host.valid(scope.Generation, now) {
 		return ""
 	}
 	if p.host.publicIP.IsValid() {

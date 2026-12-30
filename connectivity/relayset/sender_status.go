@@ -1,5 +1,7 @@
 package relayset
 
+import "time"
+
 type routeRegistration struct {
 	state    RegistrationState
 	terminal bool
@@ -26,6 +28,7 @@ type SenderAvailability struct {
 type SenderStatus struct {
 	Availability          SenderAvailability
 	AuthorizationRequired bool
+	StartupRetryAt        time.Time
 }
 
 // Status reads the owner's current state even when observations were dropped.
@@ -56,8 +59,35 @@ func (s *Sender) statusLocked() SenderStatus {
 	// admitted the share, its outages belong to recovery rather than startup.
 	// A passive watch for late proofs must not delay a login prompt.
 	looking := s.cancelDiscovery != nil && s.startup != nil && (s.startup.discover != nil || s.startup.standbys != nil)
-	return SenderStatus{Availability: availability, AuthorizationRequired: !availability.EverReady &&
+	status := SenderStatus{Availability: availability, AuthorizationRequired: !availability.EverReady &&
 		!looking && blocked > 0 && blocked+availability.Terminal == availability.Total}
+	if !availability.EverReady && !looking && s.admissions != nil {
+		status.StartupRetryAt = s.admissions.startupRetryAt(s.routes)
+	}
+	return status
+}
+
+// A deadline is useful to the user only if no other live route can publish
+// sooner. Ordinary backoff, pending verification and login are distinct waits.
+func (a *NetworkAdmissions) startupRetryAt(routes map[string]routeRegistration) time.Time {
+	var earliest time.Time
+	for url, route := range routes {
+		if route.terminal {
+			continue
+		}
+		if !route.canYield() {
+			return time.Time{}
+		}
+		candidate, _ := a.route(url)
+		until := a.deadline(candidate)
+		if !until.After(a.clock.Now()) {
+			return time.Time{}
+		}
+		if earliest.IsZero() || until.Before(earliest) {
+			earliest = until
+		}
+	}
+	return earliest
 }
 
 func (s *Sender) setRegistration(url string, registration routeRegistration) {

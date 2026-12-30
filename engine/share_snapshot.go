@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"time"
 
 	"github.com/windshare/windshare/engine/internal/share"
 )
@@ -27,6 +28,7 @@ type ShareSnapshot struct {
 	Startup           ShareStartupState
 	Ready             ShareReady
 	StartupError      error
+	StartupRetryAt    time.Time
 	Authorization     *ShareAuthorization
 	RelayAvailability *RelayAvailability
 	SourceOmissions   *ShareSourceOmissions
@@ -69,7 +71,8 @@ func (current *ShareTask) controllerSnapshot() ShareSnapshot {
 	var snapshot ShareSnapshot
 	status, hasStatus := current.controller.RelayStatus()
 	_, err, settled := current.controller.Startup()
-	if settled {
+	switch {
+	case settled:
 		snapshot.Startup = ShareStartupFailed
 		snapshot.StartupError = err
 		if err == nil {
@@ -81,9 +84,11 @@ func (current *ShareTask) controllerSnapshot() ShareSnapshot {
 				snapshot.Idle = current.controller.IdleStatus()
 			}
 		}
-	} else if status.AuthorizationRequired {
+	case status.AuthorizationRequired:
 		snapshot.Startup = ShareAwaitingAuthorization
 		snapshot.Authorization = &ShareAuthorization{Kind: ShareOfficialAuthorization}
+	default:
+		snapshot.StartupRetryAt = status.StartupRetryAt
 	}
 	if hasStatus && status.Availability.Total > 0 {
 		value := relayAvailability(status.Availability)

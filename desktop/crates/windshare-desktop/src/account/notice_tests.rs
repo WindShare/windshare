@@ -206,7 +206,10 @@ fn official_authorization_wait_excludes_self_hosted_and_non_waiting_shares() {
         }),
     )));
     assert!(!is_official_authorization_wait(&share(
-        ShareState::Preparing { error: None },
+        ShareState::Preparing {
+            error: None,
+            retry_local: None
+        },
     )));
     assert!(!is_official_authorization_wait(&share(
         ShareState::Failed {

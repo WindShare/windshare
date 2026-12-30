@@ -8,9 +8,91 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/connectivity/relayplan"
+	"github.com/windshare/windshare/connectivity/relayretry"
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/nodedirectory"
 )
+
+func TestConfiguredDeadlineDoesNotConsumeNetworkAdmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		plan := admissionFixture()
+		own := relayplan.Candidate{URL: "https://own.example", Identity: "wss://own.example/v2/ws", Source: relayplan.Configured}
+		plan.Configured = []relayplan.Candidate{own}
+		var deadlines relayretry.Deadlines
+		now := time.Now()
+		deadlines.Extend(own.Identity, now, now.Add(time.Minute))
+		a := NewNetworkAdmissions(plan, nil, func(id string) time.Time { return deadlines.Until(id, time.Now()) })
+		control := a.Control(own.URL)
+		done := make(chan time.Time, 1)
+		go func() {
+			permit, err := control.Begin(t.Context(), nil)
+			if permit != nil || err != nil {
+				t.Errorf("configured route acquired a network slot: %v, %v", permit, err)
+			}
+			control.Unavailable()
+			done <- time.Now()
+		}()
+		synctest.Wait()
+		if a.inflight != 0 || a.totalActive() != 0 {
+			t.Fatal("a sleeping route held capacity")
+		}
+		permits := beginCandidates(t, a, plan)
+		defer func() {
+			for _, p := range permits {
+				p.Release()
+			}
+		}()
+		until := now.Add(time.Hour)
+		deadlines.Extend(own.Identity, now, until)
+		if elapsed := (<-done).Sub(now); elapsed != time.Hour {
+			t.Fatalf("configured dial after %v", elapsed)
+		}
+	})
+}
+
+func TestColdProbeRetryYieldsAndRechecksDeadline(t *testing.T) {
+	for _, alternative := range []bool{false, true} {
+		t.Run(fmt.Sprint("alternative=", alternative), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				node := relayplan.Candidate{URL: "https://a.example", Identity: "wss://a.example/v2/ws", Source: relayplan.Community}
+				backup := relayplan.Candidate{URL: "https://b.example", Identity: "wss://b.example/v2/ws", Source: relayplan.Community, Verified: true}
+				plan := relayplan.Plan{Network: []relayplan.Candidate{node}}
+				if alternative {
+					plan.Standby = []relayplan.Candidate{backup}
+				}
+				var deadlines relayretry.Deadlines
+				a := NewNetworkAdmissions(plan, nil, func(id string) time.Time { return deadlines.Until(id, time.Now()) })
+				until := start.Add(time.Hour)
+				set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
+					if url == node.URL && time.Now().Before(until) {
+						deadlines.Extend(node.Identity, start, until)
+						return nil, &relayretry.Deferred{Until: until}
+					}
+					return newEndpoint(), nil
+				}, &SenderStartup{Admissions: a})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer set.StopRecovery()
+				synctest.Wait()
+				if !alternative && !set.Status().StartupRetryAt.Equal(until) {
+					t.Fatal("missing retry time for sole cold route")
+				}
+				if err := set.WaitReady(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				want, when := node.URL, until
+				if alternative {
+					want, when = backup.URL, start
+				}
+				if set.ReadyRelayURL() != want || !time.Now().Equal(when) || !set.Status().StartupRetryAt.IsZero() {
+					t.Fatalf("unexpected publication %s after %v", set.ReadyRelayURL(), time.Since(start))
+				}
+			})
+		})
+	}
+}
 
 func TestPlannedSenderRetriesIndependentlyAcrossSources(t *testing.T) {
 	const (

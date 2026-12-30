@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/relayretry"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/relayprofile"
@@ -85,13 +86,16 @@ func (s *registrationSource) observeLocked(scope Scope) (hostObservation, relayp
 		if delay := sourceBackoff(entry, scope, now); delay > 0 {
 			return hostObservation{}, relayprofile.SourceReservation{Failure: errors.New("community verification backed off"), RetryAfter: delay}
 		}
-		s.pending = p.startProbeLocked(scope, s.binding, probeLaneForeground)
+		s.pending = p.startProbeLocked(scope, peer{d: s.binding}, probeLaneForeground)
 	}
 	check := s.pending
 	select {
 	case <-check.done:
 		s.pending = nil
 		if check.err != nil {
+			if wait, ok := errors.AsType[*relayretry.Deferred](check.err); ok {
+				return hostObservation{}, relayprofile.SourceReservation{Failure: check.err, RetryAfter: max(0, wait.Until.Sub(now))}
+			}
 			delay := sourceBackoff(entry, scope, now)
 			if delay <= 0 {
 				delay = transientProbeBackoff[0]

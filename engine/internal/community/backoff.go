@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/connectivity/proxyroute"
+	"github.com/windshare/windshare/connectivity/relayretry"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
 )
@@ -36,6 +37,7 @@ type probeFailureKind uint8
 const (
 	probeFailureNone probeFailureKind = iota
 	probeFailureTransient
+	probeFailureThrottled
 	probeFailureRejected
 	probeFailureRelayUnavailable
 	probeFailureEvict
@@ -43,6 +45,8 @@ const (
 
 func (k probeFailureKind) diagnosticName() string {
 	switch k {
+	case probeFailureThrottled:
+		return "server_backoff"
 	case probeFailureTransient:
 		return "transient"
 	case probeFailureRejected:
@@ -194,6 +198,9 @@ func classifyProbeError(err error) *probeError {
 	if pe, ok := errors.AsType[*probeError](err); ok {
 		return pe
 	}
+	if wait, ok := errors.AsType[*relayretry.Deferred](err); ok {
+		return &probeError{kind: probeFailureThrottled, reason: "relay_retry_after", until: wait.Until, cause: wait}
+	}
 	return &probeError{kind: probeFailureTransient, reason: "probe_failed", cause: err}
 }
 
@@ -229,6 +236,10 @@ func (p *Pool) recordProbeFailureLocked(identity string, scope Scope, probed ser
 		return
 	}
 	switch pe.kind {
+	case probeFailureThrottled:
+		// A mandatory wait is not a failed proof. In particular, neither a
+		// cached Origin nor this peer's local failure ladder should change.
+		p.traceProbeFailure(identity, scope, pe, pe.kind, max(0, pe.until.Sub(now)))
 	case probeFailureEvict:
 		if pe.issuedAt >= latest.d.IssuedAt {
 			delete(p.peers, identity)

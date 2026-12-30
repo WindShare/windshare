@@ -13,7 +13,7 @@ import (
 )
 
 func (s Selection) SenderStartup(admissions *relayset.NetworkAdmissions, sink diagnostics.Sink) *relayset.SenderStartup {
-	startup := &relayset.SenderStartup{}
+	startup := &relayset.SenderStartup{Admissions: admissions}
 	if s.Discovery != nil && s.Discovery.Lookup != nil {
 		startup.DiscoverCommunity = func(ctx context.Context) (relayplan.Candidate, bool) {
 			c, ok := s.Discovery.Resolve(ctx)

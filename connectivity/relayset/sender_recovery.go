@@ -148,11 +148,13 @@ func (lifecycle *SenderLifecycle) runRegistrationAttempt(caller, recovery contex
 	if lifecycle.registrationFailed(event, dialErr, proxy) {
 		return dialErr
 	}
-	if err := lifecycle.markRetrying(proxy); err != nil {
+	if err := lifecycle.recoveryCause(caller, recovery); err != nil {
 		return err
 	}
+	// Publish the HTTP deadline before announcing the route's wait. Sibling
+	// shares and the startup snapshot must see the same retry time.
 	lifecycle.scheduleRetry(event, schedule, proxy)
-	return nil
+	return lifecycle.markRetrying(proxy)
 }
 
 func nextAttemptNumber(attempt uint32) uint32 {
@@ -169,6 +171,8 @@ func (lifecycle *SenderLifecycle) markRetrying(proxy proxyDisposition) error {
 		return ErrStopped
 	}
 	switch {
+	case lifecycle.generation == 0 && !lifecycle.serverRetryAt.IsZero():
+		lifecycle.setRegistrationLocked(RegistrationDeferred)
 	case lifecycle.generation == 0:
 		lifecycle.setRegistrationLocked(RegistrationRetrying)
 	case proxy == awaitProxyAuthentication:
@@ -268,6 +272,10 @@ func (lifecycle *SenderLifecycle) waitForServerRetry(caller, recovery context.Co
 		}
 		remaining := lifecycle.serverRetryAt.Sub(lifecycle.config.Clock.Now())
 		if remaining <= 0 {
+			if !lifecycle.serverRetryAt.IsZero() {
+				lifecycle.serverRetryAt = time.Time{}
+				lifecycle.reportRegistration(RegistrationPending)
+			}
 			return nil
 		}
 		if err := lifecycle.config.Clock.Wait(recovery, remaining, nil); err != nil {

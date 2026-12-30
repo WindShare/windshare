@@ -21,6 +21,7 @@ import (
 
 	"github.com/windshare/windshare/connectivity/publicdial"
 	"github.com/windshare/windshare/connectivity/relayplan"
+	"github.com/windshare/windshare/connectivity/relayretry"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/internal/statefile"
@@ -71,6 +72,7 @@ type Client interface {
 }
 
 type Pool struct {
+	deadlines      *relayretry.Deadlines
 	client         Client
 	http           *http.Client
 	path           string
@@ -98,8 +100,13 @@ type Pool struct {
 }
 
 func New(path string, client Client, now func() time.Time, sink diagnostics.Sink) *Pool {
+	return NewWithDeadlines(path, client, now, sink, &relayretry.Deadlines{})
+}
+
+func NewWithDeadlines(path string, client Client, now func() time.Time, sink diagnostics.Sink, deadlines *relayretry.Deadlines) *Pool {
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &Pool{
+		deadlines:      deadlines,
 		client:         client,
 		http:           client.HTTPClient(),
 		now:            now,

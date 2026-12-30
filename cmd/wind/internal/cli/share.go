@@ -54,7 +54,7 @@ func (a *App) runShare(ctx context.Context, args []string) int {
 	}()
 	flushObservations, observationsDone := startShareObservationLoop(current.Observations(), runtime)
 
-	ready, readyErr, authRequired := awaitShareStartup(current)
+	ready, readyErr, authRequired := awaitShareStartup(current, runtime.human)
 	// Drain pre-publication observations before printing Link: so startup relay
 	// lines do not interleave after the published link and ready banner.
 	flushObservations()
@@ -206,11 +206,17 @@ func drainQueuedObservations(observations <-chan engine.Observation, runtime *co
 // desktop host, a foreground terminal command cannot complete account setup
 // concurrently, so waiting when every candidate relay requires user action
 // would block the prompt indefinitely.
-func awaitShareStartup(current *engine.ShareTask) (engine.ShareReady, error, bool) {
+func awaitShareStartup(current *engine.ShareTask, renderer *humanoutput.Renderer) (engine.ShareReady, error, bool) {
+	var announced time.Time
 	for {
 		changed := current.Changes()
 		snapshot := current.Snapshot()
 		switch snapshot.Startup {
+		case engine.SharePreparing:
+			if at := snapshot.StartupRetryAt; !at.IsZero() && !at.Equal(announced) {
+				renderer.RenderStartupRetry(at)
+				announced = at
+			}
 		case engine.ShareReadyReached:
 			return snapshot.Ready, nil, false
 		case engine.ShareStartupFailed:

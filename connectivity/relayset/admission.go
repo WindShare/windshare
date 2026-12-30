@@ -34,6 +34,7 @@ const supplementalCommunityRegistrations = 1
 // configured endpoints own their own registration lifetimes.
 type NetworkAdmissions struct {
 	mu              sync.Mutex
+	configured      []relayplan.Candidate
 	candidates      []relayplan.Candidate
 	policy          relayplan.Policy
 	states          []admissionState
@@ -130,7 +131,7 @@ func NewNetworkAdmissions(plan relayplan.Plan, clock Clock, serverRetryAt func(s
 		communityTarget = target
 	}
 	candidates := plan.NetworkCandidates()
-	a := &NetworkAdmissions{clock: clock, serverRetryAt: serverRetryAt, candidates: candidates, policy: plan.Policy,
+	a := &NetworkAdmissions{clock: clock, serverRetryAt: serverRetryAt, candidates: candidates, configured: plan.Configured, policy: plan.Policy,
 		remaining: remaining, target: target, communityTarget: communityTarget,
 		states: make([]admissionState, len(candidates)), changed: make(chan struct{}), primary: -1}
 	// Only Begin can establish eligibility. A route that stops before dialing
@@ -144,14 +145,69 @@ func NewNetworkAdmissions(plan relayplan.Plan, clock Clock, serverRetryAt func(s
 }
 
 func (a *NetworkAdmissions) Control(url string) AttemptControl {
+	candidate, index := a.route(url)
+	if index >= 0 {
+		return admissionControl{owner: a, index: index}
+	}
+	if candidate.URL != "" {
+		return configuredControl{owner: a, candidate: candidate}
+	}
+	return nil
+}
+
+// Only automatic candidates have a slot in the network election.
+func (a *NetworkAdmissions) route(url string) (relayplan.Candidate, int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for i, candidate := range a.candidates {
 		if candidate.URL == url {
-			return admissionControl{owner: a, index: i}
+			return candidate, i
 		}
 	}
-	return nil
+	for _, candidate := range a.configured {
+		if candidate.URL == url {
+			return candidate, -1
+		}
+	}
+	return relayplan.Candidate{}, -1
+}
+
+// A configured endpoint owns its registration. It shares only the server's
+// deadline, never the network target, handshake slots or backup election.
+type configuredControl struct {
+	owner     *NetworkAdmissions
+	candidate relayplan.Candidate
+}
+
+func (configuredControl) Unavailable() {}
+
+func (c configuredControl) Begin(ctx context.Context, onDeferred func()) (AttemptPermit, error) {
+	a := c.owner
+	for ctx.Err() == nil {
+		delay := a.deadline(c.candidate).Sub(a.clock.Now())
+		if delay <= 0 {
+			return nil, nil
+		}
+		if onDeferred != nil {
+			onDeferred()
+			onDeferred = nil
+			continue
+		}
+		if err := a.clock.Wait(ctx, delay, nil); err != nil {
+			return nil, err
+		}
+	}
+	return nil, ctx.Err()
+}
+
+func (a *NetworkAdmissions) deadline(candidate relayplan.Candidate) time.Time {
+	until := candidate.ServerRetryAt
+	if a.serverRetryAt != nil {
+		if latest := a.serverRetryAt(candidate.Identity); latest.After(until) {
+			until = latest
+		}
+	}
+	return until
 }
 
 // Referred peers obey the same permits and server deadlines as planned ones.
@@ -174,14 +230,9 @@ func (c admissionControl) Begin(ctx context.Context, onDeferred func()) (Attempt
 			a.mu.Unlock()
 			return nil, err
 		}
-		server := a.candidates[c.index].ServerRetryAt
 		// Another share may receive an HTTP deadline after this link is frozen.
 		// Recheck at admission, before spending a dial slot or reserving a ticket.
-		if a.serverRetryAt != nil {
-			if latest := a.serverRetryAt(a.candidates[c.index].Identity); latest.After(server) {
-				server = latest
-			}
-		}
+		server := a.deadline(a.candidates[c.index])
 		now := a.clock.Now()
 		delay := max(state.softUntil.Sub(now), server.Sub(now))
 		if eligible := delay <= 0; state.eligible != eligible {

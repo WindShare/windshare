@@ -134,6 +134,7 @@ pub enum ShareState {
     Admitting,
     Preparing {
         task_id: String,
+        startup_retry_local: Option<String>,
         error: Option<Failure>,
     },
     Sharing {

@@ -15,8 +15,8 @@ import (
 	"github.com/windshare/windshare/engine/relayprofile"
 )
 
-func (s Selection) networkLookup() func(string) (relayplan.Candidate, bool) {
-	candidates := s.Plan.NetworkCandidates()
+func (s Selection) registrationLookup() func(string) (relayplan.Candidate, bool) {
+	candidates := slices.Concat(s.Plan.Configured, s.Plan.Network, s.Plan.Standby)
 	known := make(map[string]relayplan.Candidate, len(candidates))
 	for _, c := range candidates {
 		known[c.URL] = c

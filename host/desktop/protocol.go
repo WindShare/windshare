@@ -308,20 +308,21 @@ type ShareIdle struct {
 }
 
 type Share struct {
-	Idle          *ShareIdle                 `json:"idle,omitempty"`
-	OperationID   string                     `json:"operation_id"`
-	TaskID        string                     `json:"task_id,omitempty"`
-	CreatedAt     int64                      `json:"created_at_ms"`
-	State         ShareState                 `json:"state"`
-	URL           string                     `json:"url,omitempty"`
-	BackupURL     string                     `json:"backup_url,omitempty"`
-	Selection     *Selection                 `json:"selection,omitempty"`
-	Relay         *RelayAvailability         `json:"relay,omitempty"`
-	Omissions     *SourceOmissions           `json:"omissions,omitempty"`
-	Result        *Completion                `json:"result,omitempty"`
-	Error         *Failure                   `json:"error,omitempty"`
-	Blocking      *CreationBlock             `json:"blocking,omitempty"`
-	Authorization *engine.ShareAuthorization `json:"authorization,omitempty"`
+	StartupRetryLocal string                     `json:"startup_retry_local,omitempty"`
+	Idle              *ShareIdle                 `json:"idle,omitempty"`
+	OperationID       string                     `json:"operation_id"`
+	TaskID            string                     `json:"task_id,omitempty"`
+	CreatedAt         int64                      `json:"created_at_ms"`
+	State             ShareState                 `json:"state"`
+	URL               string                     `json:"url,omitempty"`
+	BackupURL         string                     `json:"backup_url,omitempty"`
+	Selection         *Selection                 `json:"selection,omitempty"`
+	Relay             *RelayAvailability         `json:"relay,omitempty"`
+	Omissions         *SourceOmissions           `json:"omissions,omitempty"`
+	Result            *Completion                `json:"result,omitempty"`
+	Error             *Failure                   `json:"error,omitempty"`
+	Blocking          *CreationBlock             `json:"blocking,omitempty"`
+	Authorization     *engine.ShareAuthorization `json:"authorization,omitempty"`
 }
 
 type RelayAvailability struct {

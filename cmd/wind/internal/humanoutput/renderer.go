@@ -114,6 +114,17 @@ func (renderer *Renderer) RenderSharingSubject(subject SharingSubject) {
 	renderer.insert(formatSharingSubject(subject, SelectSymbols(caps.Unicode)))
 }
 
+func (renderer *Renderer) RenderStartupRetry(at time.Time) {
+	if renderer == nil {
+		return
+	}
+	renderer.mu.Lock()
+	defer renderer.mu.Unlock()
+	if renderer.mainVisible(renderer.capabilities.Snapshot()) {
+		renderer.insert(statusLine("", "Relays busy. Automatic retry after "+at.Local().Format(time.DateTime), terminalcanvas.StyleMuted))
+	}
+}
+
 func (renderer *Renderer) RenderIdleTimeout(timeout time.Duration) {
 	if renderer == nil || timeout <= 0 {
 		return

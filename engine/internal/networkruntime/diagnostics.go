@@ -128,7 +128,7 @@ func deadlineField(fields diagnostics.Fields, key string, deadline time.Time) {
 }
 
 func (r *Runtime) Observer(selection Selection, sink diagnostics.Sink) func(string, relayset.Attempt) {
-	lookup := selection.networkLookup()
+	lookup := selection.registrationLookup()
 	origin := frontendOrigin(selection.Frontend)
 	var mu sync.Mutex
 	generations := make(map[string]uint64)
@@ -145,6 +145,12 @@ func (r *Runtime) Observer(selection Selection, sink diagnostics.Sink) func(stri
 			started = generations[url]
 			mu.Unlock()
 			switch attempt.State {
+			case relayset.AttemptStage:
+				// Cancellation can suppress the final attempt result after the
+				// upgrade response. The server's deadline still binds other shares.
+				if attempt.Stage == relayv2.DialStageWebSocket && failureReason(attempt.Failure) == relayplan.CooldownServerBackoff {
+					r.health.deadlines.Extend(candidate.Identity, now, now.Add(relayv2.RetryAfter(attempt.Failure)))
+				}
 			case relayset.AttemptSucceeded, relayset.AttemptParked, relayset.AttemptFailed:
 				currentGen := r.generation()
 				entry, change = r.recordRegistration(candidate, origin, started, currentGen, now, attempt)
@@ -178,6 +184,13 @@ func (r *Runtime) Observer(selection Selection, sink diagnostics.Sink) func(stri
 }
 
 func (r *Runtime) recordRegistration(candidate relayplan.Candidate, origin string, started, generation uint64, now time.Time, attempt relayset.Attempt) (healthEntry, relayplan.CooldownReason) {
+	// User choices neither affect automatic ranking nor trigger directory refreshes.
+	if candidate.Source == relayplan.Configured {
+		if attempt.State == relayset.AttemptFailed && failureReason(attempt.Failure) == relayplan.CooldownServerBackoff {
+			r.health.deadlines.Extend(candidate.Identity, now, attempt.ServerRetryAt)
+		}
+		return healthEntry{}, relayplan.CooldownNone
+	}
 	entry, change := r.health.RecordAttempt(candidate.Identity, started, generation, now, attempt)
 	if candidate.Source != relayplan.Community {
 		if r.shouldRefreshDirectoryOnRefusal(candidate.Identity, attempt) {

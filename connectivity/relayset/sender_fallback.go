@@ -43,6 +43,7 @@ type startupFallback struct {
 }
 
 type SenderStartup struct {
+	Admissions        *NetworkAdmissions
 	DiscoverCommunity func(context.Context) (relayplan.Candidate, bool)
 	// The first batch is an immediate snapshot, even if empty. Later batches
 	// are limited to verification work already in flight at startup.
@@ -64,7 +65,7 @@ func NewPlannedSender(ctx context.Context, plan relayplan.Plan, dial SenderFacto
 	}
 	urls = append(urls, active...)
 	if len(plan.Standby) == 0 && startup.DiscoverCommunity == nil && startup.CommunityStandbys == nil {
-		return NewSender(ctx, urls, dial)
+		return newSender(ctx, urls, nil, dial, startup.Admissions)
 	}
 	limit := min(relayplan.MaximumNetworkCandidates, MaximumEndpoints-len(plan.Configured))
 	if limit == 0 || len(active) == 0 && len(plan.Standby) != 0 || len(active) > limit {
@@ -85,7 +86,7 @@ func NewPlannedSender(ctx context.Context, plan relayplan.Plan, dial SenderFacto
 	if !fallback.addStandbys(plan.Standby) {
 		return nil, ErrConfig
 	}
-	return newSender(ctx, urls, fallback, dial)
+	return newSender(ctx, urls, fallback, dial, startup.Admissions)
 }
 
 func (f *startupFallback) addStandbys(candidates []relayplan.Candidate) bool {

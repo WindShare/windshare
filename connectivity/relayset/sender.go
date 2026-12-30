@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/windshare/windshare/connectivity/relayretry"
 	"github.com/windshare/windshare/transport/relayv2"
 )
 
@@ -49,6 +50,7 @@ type Sender struct {
 	pendingRegistrations  int
 	registrationErrors    []*RegistrationFailure
 	routes                map[string]routeRegistration
+	admissions            *NetworkAdmissions
 	startup               *startupFallback
 	cancelDiscovery       context.CancelFunc
 	cancelRoute           map[string]context.CancelFunc
@@ -67,10 +69,10 @@ type Sender struct {
 }
 
 func NewSender(parent context.Context, urls []string, dial SenderFactory) (*Sender, error) {
-	return newSender(parent, urls, nil, dial)
+	return newSender(parent, urls, nil, dial, nil)
 }
 
-func newSender(parent context.Context, urls []string, fallback *startupFallback, dial SenderFactory) (*Sender, error) {
+func newSender(parent context.Context, urls []string, fallback *startupFallback, dial SenderFactory, admissions *NetworkAdmissions) (*Sender, error) {
 	if parent == nil || dial == nil || len(urls) == 0 || len(urls) > MaximumEndpoints {
 		return nil, ErrConfig
 	}
@@ -88,7 +90,7 @@ func newSender(parent context.Context, urls []string, fallback *startupFallback,
 		seen[url] = true
 	}
 	ctx, cancel := context.WithCancel(parent)
-	set := &Sender{ctx: ctx, cancel: cancel, ready: make(chan struct{}), startup: fallback,
+	set := &Sender{ctx: ctx, cancel: cancel, ready: make(chan struct{}), startup: fallback, admissions: admissions,
 		incoming: make(chan *relayv2.Channel, MaximumEndpoints), cleanupDone: make(chan struct{}),
 		routes: make(map[string]routeRegistration), cancelRoute: make(map[string]context.CancelFunc)}
 	set.mu.Lock()
@@ -119,7 +121,7 @@ func (s *Sender) startLocked(url string, dial SenderFactory) {
 
 func (s *Sender) run(ctx context.Context, url string, dial SenderFactory) {
 	defer s.workers.Done()
-	endpoint, err := dial(ctx, url)
+	endpoint, err := s.prepareEndpoint(ctx, url, dial)
 	if !s.registerDialed(url, endpoint) {
 		if endpoint != nil {
 			endpoint.StopRecovery()
@@ -146,6 +148,24 @@ func (s *Sender) run(ctx context.Context, url string, dial SenderFactory) {
 		return
 	}
 	s.acceptEndpoint(ctx, url, endpoint)
+}
+
+// A cold Origin check precedes the registration lifecycle. Yield its slot
+// to startup alternatives without making the only remaining route terminal.
+func (s *Sender) prepareEndpoint(ctx context.Context, url string, dial SenderFactory) (SenderEndpoint, error) {
+	for {
+		endpoint, err := dial(ctx, url)
+		wait, deferred := errors.AsType[*relayretry.Deferred](err)
+		if !deferred || endpoint != nil || s.admissions == nil {
+			return endpoint, err
+		}
+		s.setRegistration(url, routeRegistration{state: RegistrationDeferred})
+		clock := s.admissions.clock
+		if err := clock.Wait(ctx, max(0, wait.Until.Sub(clock.Now())), nil); err != nil {
+			return nil, err
+		}
+		s.setRegistration(url, routeRegistration{state: RegistrationPending})
+	}
 }
 
 func (s *Sender) registerDialed(url string, endpoint SenderEndpoint) bool {

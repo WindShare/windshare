@@ -161,7 +161,7 @@ type monitorSource struct{ state networkstate.State }
 
 func (s *monitorSource) Snapshot(context.Context) (networkstate.State, error) { return s.state, nil }
 
-func TestObserverProjectsOnlyDirectoryAttemptsAcrossNetworkChanges(t *testing.T) {
+func TestConfiguredSharesOnlyDeadlinesWithNetworkCandidates(t *testing.T) {
 	r := fixtureRuntime(t)
 	source := &monitorSource{}
 	now := r.now()
@@ -193,7 +193,8 @@ func TestObserverProjectsOnlyDirectoryAttemptsAcrossNetworkChanges(t *testing.T)
 	observe(node.URL, fail)
 	observe(configured.URL, fail)
 	facts := r.health.Snapshot(r.generation(), now)
-	if len(facts) != 1 || facts[0].Identity != node.Identity {
+	if len(facts) != 2 || facts[0].Identity != node.Identity || facts[1].Identity != configured.Identity ||
+		!facts[1].At.IsZero() || !facts[1].ServerRetryAt.Equal(fail.ServerRetryAt) {
 		t.Fatal("bootstrap or configured scope", facts)
 	}
 	<-stream.Records()
@@ -206,7 +207,8 @@ func TestObserverProjectsOnlyDirectoryAttemptsAcrossNetworkChanges(t *testing.T)
 		t.Fatal(own)
 	}
 	cooled, err := r.Plan(t.Context(), intent, "")
-	if err != nil || !cooled.DiagnosticRecord().Payload().Get("cooldown_fallback").Bool() || !cooled.Decision.Candidates[1].ServerRetryAt.Equal(fail.ServerRetryAt) {
+	if err != nil || !cooled.DiagnosticRecord().Payload().Get("cooldown_fallback").Bool() ||
+		!cooled.Decision.Candidates[0].ServerRetryAt.Equal(fail.ServerRetryAt) || !cooled.Decision.Candidates[1].ServerRetryAt.Equal(fail.ServerRetryAt) {
 		t.Fatal(cooled, err)
 	}
 	source.state.ResumeSequence++
@@ -218,13 +220,13 @@ func TestObserverProjectsOnlyDirectoryAttemptsAcrossNetworkChanges(t *testing.T)
 		t.Fatal("test failed to change networks")
 	}
 	observe(node.URL, relayset.Attempt{State: relayset.AttemptSucceeded})
-	if len(r.health.Snapshot(2, now)) != 0 {
+	if facts := r.health.Snapshot(2, now); len(facts) != 2 || !facts[0].At.IsZero() || !facts[1].At.IsZero() {
 		t.Fatal("late old success survived true network change")
 	}
 	observe(node.URL, start)
 	observe(node.URL, relayset.Attempt{State: relayset.AttemptSucceeded, HandshakeDuration: time.Millisecond})
 	r.health.Snapshot(1, now)
-	if newFacts := r.health.Snapshot(2, now); len(newFacts) != 1 || newFacts[0].Duration != time.Millisecond {
+	if newFacts := r.health.Snapshot(2, now); len(newFacts) != 2 || newFacts[0].Duration != time.Millisecond || !newFacts[0].ServerRetryAt.Equal(fail.ServerRetryAt) {
 		t.Fatal(newFacts)
 	}
 }

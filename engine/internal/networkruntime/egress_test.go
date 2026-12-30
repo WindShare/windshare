@@ -16,7 +16,7 @@ import (
 	"github.com/windshare/windshare/transport/relayv2"
 )
 
-func TestUnroutedIPv6RotationPreservesRelayBackoffUntilEgressChanges(t *testing.T) {
+func TestEgressChangeResetsLocalHistoryButPreservesServerWait(t *testing.T) {
 	directory := fixtureDirectory(t)
 	directory.RefreshMode = networkdirectory.RefreshManual
 	directory.Mirrors = []string{"https://mirror.example/directory"}
@@ -85,8 +85,11 @@ func TestUnroutedIPv6RotationPreservesRelayBackoffUntilEgressChanges(t *testing.
 
 		source.state.Routes = append(source.state.Routes, networkstate.Route{InterfaceIndex: 1, Family: 6})
 		settle()
-		if !r.ServerRetryAt(node.Identity).IsZero() || len(r.health.Snapshot(r.generation(), now())) != 0 {
-			t.Fatal("new default route retained old network health")
+		next = plan()
+		retry = next.Plan.Network[0]
+		if !r.ServerRetryAt(node.Identity).Equal(deadline) || !retry.ServerRetryAt.Equal(deadline) ||
+			!retry.CooldownUntil.IsZero() || retry.HistoryState() != "unmeasured" {
+			t.Fatalf("new egress should retain only the server deadline: %+v", retry)
 		}
 		synctest.Wait()
 		select {

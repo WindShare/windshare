@@ -141,18 +141,16 @@ func normalizeCommunityCandidate(c Candidate, identity string, order selectionOr
 func (p *Plan) addCooledCommunityFallback(cooled []Candidate, limit int, order selectionOrder) {
 	// A local cooldown can yield in fallback. A server deadline cannot, so
 	// sleeping directory routes alone are no reason to exclude a peer.
-	if len(cooled) == 0 || len(p.Configured) > 0 || slices.ContainsFunc(p.Network, func(c Candidate) bool {
-		return c.ServerRetryAt.IsZero()
-	}) {
+	dialable := func(c Candidate) bool { return c.ServerRetryAt.IsZero() }
+	if len(cooled) == 0 || slices.ContainsFunc(p.Configured, dialable) || slices.ContainsFunc(p.Network, dialable) {
 		p.filterCooledCommunity(cooled...)
 		return
 	}
-	p.Decision.CooldownFallback = true
 	var softNamed, softLiteral, deferred []Candidate
 	for _, c := range cooled {
 		switch {
-		case len(p.Network) > 0 && !c.Verified:
-			// Supplementing a directory retry must not consume a cold probe.
+		case len(p.Configured)+len(p.Network) > 0 && !c.Verified:
+			// Supplementing another source's retry must not consume a cold probe.
 			p.filterCooledCommunity(c)
 		case !c.ServerRetryAt.IsZero():
 			deferred = append(deferred, c)
@@ -162,6 +160,10 @@ func (p *Plan) addCooledCommunityFallback(cooled []Candidate, limit int, order s
 			softNamed = append(softNamed, c)
 		}
 	}
+	if len(softNamed)+len(softLiteral)+len(deferred) == 0 {
+		return
+	}
+	p.Decision.CooldownFallback = true
 	order.rankCooledCommunity(softNamed)
 	order.rankCooledCommunity(softLiteral)
 	order.rankCooledCommunity(deferred)

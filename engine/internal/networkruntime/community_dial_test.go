@@ -3,17 +3,20 @@ package networkruntime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
 	"github.com/windshare/windshare/connectivity/networkstate"
 	"github.com/windshare/windshare/connectivity/publicdial"
+	"github.com/windshare/windshare/connectivity/relayretry"
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/link"
@@ -69,6 +72,64 @@ func localCommunityClient(srv *httptest.Server) *publicdial.CommunityClient {
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig,
 	}.CommunityClient()
+}
+
+func TestConfiguredRegistrationAndOriginProbesShareDeadlines(t *testing.T) {
+	r := fixtureRuntime(t)
+	start := r.now().Truncate(time.Second)
+	now := start
+	r.now = func() time.Time { return now }
+	var upgrades atomic.Int32
+	var gossip, live json.RawMessage
+	until := start.Add(time.Hour)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/discovery/v1/peers":
+			_ = json.NewEncoder(w).Encode([]json.RawMessage{gossip})
+		case "/.well-known/windshare":
+			_, _ = w.Write(live)
+		case "/v2/ws":
+			upgrades.Add(1)
+			w.Header().Set("Retry-After", until.UTC().Format(http.TimeFormat))
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer srv.Close()
+	seed := communityTestOrigin(srv)
+	id := "wss://" + strings.TrimPrefix(seed, "https://") + "/v2/ws"
+	gossip = makeCommunityPeerEnvelope(t, 92, id, "example.com", serviceauthority.GossipDomain, start, 24*time.Hour, true)
+	live = makeCommunityPeerEnvelope(t, 92, id, "example.com", serviceauthority.DescriptorDomain, start, 5*time.Minute, true)
+	r.community = community.NewWithDeadlines("", localCommunityClient(srv), r.now, diagnostics.Sink{}, &r.health.deadlines)
+	explicit := func() Selection {
+		s, err := r.Plan(t.Context(), relayprofile.UseExplicit([]relayprofile.Candidate{{PublicURL: seed + "/"}}), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(s.ReleaseAuthorization)
+		return s
+	}
+	first := explicit()
+	record := r.Observer(first, diagnostics.Sink{})
+	// The share may stop after the upgrade but before a final AttemptFailed.
+	record(first.Plan.Configured[0].URL, relayset.Attempt{State: relayset.AttemptStage, Stage: relayv2.DialStageWebSocket,
+		Failure: &relayv2.WebSocketDialError{StatusCode: http.StatusTooManyRequests, RetryAfter: time.Minute}})
+	scope := r.scope(r.config.LinkHost)
+	r.community.Refresh(t.Context(), scope, community.Seeds{Configured: []string{seed}})
+	err := r.community.Verify(t.Context(), scope, id)
+	if wait, ok := errors.AsType[*relayretry.Deferred](err); !ok || !wait.Until.Equal(start.Add(time.Minute)) || upgrades.Load() != 0 {
+		t.Fatalf("configured deadline bypassed: %v, upgrades=%d", err, upgrades.Load())
+	}
+	if len(r.community.STUN(scope.Generation)) != 1 {
+		t.Fatal("independent STUN proof suppressed")
+	}
+	now = start.Add(time.Minute)
+	err = r.community.Verify(t.Context(), scope, id)
+	if wait, ok := errors.AsType[*relayretry.Deferred](err); !ok || !wait.Until.Equal(until) || upgrades.Load() != 1 {
+		t.Fatalf("probe did not honor HTTP date: %v, upgrades=%d", err, upgrades.Load())
+	}
+	if got := explicit().Plan.Configured[0]; !got.ServerRetryAt.Equal(until) || !got.CooldownUntil.IsZero() {
+		t.Fatalf("configured share did not inherit only the probe deadline: %+v", got)
+	}
 }
 
 func TestColdCommunityCanPublishAlongsideUnreachableOfficialDirectory(t *testing.T) {
