@@ -2,6 +2,8 @@
 
 Official desktop builds check GitHub daily and retry after an hour if a check fails. Open **About WindShare** to check manually, disable automatic checks, or visit [GitHub Releases](https://github.com/WindShare/windshare/releases) to download and install an update yourself.
 
+For 64-bit Intel or AMD processors (`amd64` or `x86_64`), choose `x64`. Older client packages use `amd64` in the filename. In the commands below, use the exact name of the file you downloaded.
+
 ## Windows desktop installer
 
 Download `windshare-desktop-vX.Y.Z-windows-x64.exe` from GitHub Releases, verify it against `SHA256SUMS`, and run the installer.
@@ -70,7 +72,7 @@ curl -fsSL https://raw.githubusercontent.com/WindShare/windshare/main/scripts/in
 ```
 
 Pass `--version vX.Y.Z`, `--dir <path>`, `--base-url <mirror>`, or `--no-modify-path` via `sh -s -- ...` to pin a release, change the install directory, use a download mirror, or leave shell profiles untouched.
-Refresh saved copies of `get-wind.sh` to install `windshare-cli-*` releases. The current script also recognizes older `windshare-v*` archives. Client downloads use `x64` for `amd64` / `x86_64` CPUs.
+Refresh saved copies of `get-wind.sh` to install `windshare-cli-*` releases. The current script also recognizes older `windshare-v*` archives.
 
 macOS and Linux users can also install and upgrade via Homebrew:
 
