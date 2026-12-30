@@ -40,6 +40,7 @@ func IsUsageError(err error) bool {
 		errors.Is(err, errUnknownOperation) ||
 		errors.Is(err, errInvalidDecision) ||
 		errors.Is(err, errAmbiguousTarget) ||
+		errors.Is(err, errInvalidRevocationRef) ||
 		errors.Is(err, errKeyAwaitingRevocation) ||
 		errors.Is(err, errInvalidConsoleGrant) ||
 		errors.Is(err, errGuestRequiresKeylessAdd) ||
@@ -84,7 +85,7 @@ func (run *Service) execute(ctx context.Context, request Request, progress func(
 			cleanup.status = RevocationDeferred
 		}
 		err := run.abandon(local, pending, cleanup)
-		return Result{RelayURL: request.URL, Revocations: cleanup.finish()}, err
+		return Result{RelayURL: request.URL, Revocations: cleanup.status}, err
 	}
 	if request.AccessKey != "" {
 		return run.install(ctx, plan, run.manualProfile(ctx, saved, request), relayconfig.Config.ReplaceIdentity)
@@ -214,7 +215,7 @@ func (run *Service) startEnrollment(ctx context.Context, saved Snapshot, request
 	// browser approval window, without making it a prerequisite for pairing.
 	cleanup := run.releaseSlots(ctx, current, request, pending.claimAuthority)
 	result, err := run.enroll(ctx, pending, cleanup, progress)
-	status := cleanup.finish()
+	status, refs := cleanup.finish()
 	if errors.Is(err, errGuestSelected) {
 		// A restart has already retired the prior claim. Switching to guest
 		// keeps the same settings precondition without retiring it again.
@@ -223,7 +224,7 @@ func (run *Service) startEnrollment(ctx context.Context, saved Snapshot, request
 		run.dependencies.Log.Info("relay_guest_switch", "operation_id", pending.OperationID,
 			"enrollment_id", pending.Enrollment.ID, "settings_changed", errors.Is(err, ErrSettingsChanged), "error", err)
 	}
-	result.recordCleanup(pending.RelayURL, status)
+	result.recordCleanup(pending.RelayURL, status, refs)
 	return result, err
 }
 

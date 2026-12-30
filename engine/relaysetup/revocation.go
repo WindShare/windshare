@@ -201,7 +201,7 @@ type pairingCleanup struct {
 	start     func(RevocationWork)
 	status    RevocationStatus
 	available <-chan bool
-	join      func() RevocationStatus
+	join      func() []RevocationRef
 }
 
 // An installed credential can still occupy the last device slot after the
@@ -221,13 +221,13 @@ func (run *Service) releaseSlots(ctx context.Context, saved Snapshot, request Re
 	}
 
 	available := make(chan bool, 1)
-	batch := func(parent context.Context, notify cancellationSender) RevocationStatus {
+	batch := func(parent context.Context, notify cancellationSender) []RevocationRef {
 		cleanup, cancel := context.WithTimeout(parent, cleanupTimeout)
 		defer cancel()
-		status := RevocationClear
+		var deferred []RevocationRef
 		retry := func(work revocation) bool {
 			if cleanup.Err() != nil || run.retryReceipt(cleanup, request, work, notify) != nil {
-				status = RevocationDeferred
+				deferred = append(deferred, work.reference())
 				return false
 			}
 			return true
@@ -245,11 +245,11 @@ func (run *Service) releaseSlots(ctx context.Context, saved Snapshot, request Re
 		for _, work := range previous {
 			retry(work)
 		}
-		return status
+		return deferred
 	}
 	if release.start != nil {
 		release.start(func(lifetime context.Context) RevocationStatus {
-			return batch(lifetime, run.notifyCancellation)
+			return revocationOutcome(batch(lifetime, run.notifyCancellation))
 		})
 		release.available, release.status = available, RevocationRunning
 		return release
@@ -260,7 +260,7 @@ func (run *Service) releaseSlots(ctx context.Context, saved Snapshot, request Re
 	// confirmed response and receipt removal count as a successful revocation.
 	foreground, cancel := context.WithCancel(ctx)
 	reserved := make(chan struct{})
-	done := make(chan RevocationStatus, 1)
+	done := make(chan []RevocationRef, 1)
 	go func() {
 		defer cancel()
 		var started bool
@@ -272,10 +272,10 @@ func (run *Service) releaseSlots(ctx context.Context, saved Snapshot, request Re
 			return run.notifyCancellation(ctx, work)
 		})
 	}()
-	join := func() RevocationStatus {
+	join := func() []RevocationRef {
 		select {
-		case status := <-done:
-			return status
+		case refs := <-done:
+			return refs
 		case <-reserved:
 			cancel()
 			return <-done
@@ -302,9 +302,17 @@ func (release *pairingCleanup) retryActivation(ctx context.Context, err error) b
 	}
 }
 
-func (release *pairingCleanup) finish() RevocationStatus {
-	if release.join == nil {
-		return release.status
+func revocationOutcome(deferred []RevocationRef) RevocationStatus {
+	if len(deferred) != 0 {
+		return RevocationDeferred
 	}
-	return release.join()
+	return RevocationClear
+}
+
+func (release *pairingCleanup) finish() (RevocationStatus, []RevocationRef) {
+	if release.join == nil {
+		return release.status, nil
+	}
+	deferred := release.join()
+	return revocationOutcome(deferred), deferred
 }

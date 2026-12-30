@@ -67,9 +67,9 @@ func (app *App) relayCommand() command.Node {
 			},
 		})
 	}
-	cleanupAction := func(name string, action func(*relaysetup.Service, context.Context, string) error, success string) command.Node {
+	cleanupAction := func(name string, action func(*relaysetup.Service, context.Context, string) error, scope, success string) command.Node {
 		label := "relay " + name
-		synopsis := label + " <url|ref>"
+		synopsis := label + " <url|ref>\n" + scope
 		return command.Leaf(command.LeafSpec{
 			Name: name,
 			Help: func() { command.WriteFlagHelp(app.stderrLines(), command.NewFlagSet(label), synopsis) },
@@ -107,8 +107,10 @@ func (app *App) relayCommand() command.Node {
 			preferenceAction("confirm-previous"),
 			preferenceAction("frontend"),
 			preferenceAction("community"),
-			cleanupAction("cancel", (*relaysetup.Service).Cancel, "Pending relay setup cancelled."),
-			cleanupAction("cleanup", (*relaysetup.Service).Cleanup, "Relay credential cleanup complete."),
+			cleanupAction("cancel", (*relaysetup.Service).Cancel,
+				"A URL cancels the current pairing. Use the printed pair-… reference to cancel only that attempt.", "Pending relay setup cancelled."),
+			cleanupAction("cleanup", (*relaysetup.Service).Cleanup,
+				"A URL retries all pending revocations for that relay. Use revoke-… to retry one grant.", "Relay credential cleanup complete."),
 		},
 	})
 }
@@ -204,7 +206,7 @@ func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) int 
 	if setupErr != nil {
 		code := app.writeRelaySetupFailure(setupErr)
 		if receipt.Revocations != relaysetup.RevocationClear && !errors.Is(setupErr, relaysetup.ErrRevocationPending) {
-			app.writeCleanupHint(receipt.RelayURL, setupErr)
+			app.writeDeferredCleanupHint(receipt)
 		}
 		// A concrete input error takes precedence over cancellation: retrying
 		// the unchanged command would fail again.
@@ -296,7 +298,7 @@ func (app *App) writeRelaySetupReceipt(receipt relaysetup.Result) int {
 	}
 	app.writeCompleteLine("Relay saved: %s", savedRelayLabel(receipt.RelayURL, receipt.Enabled))
 	if receipt.Revocations != relaysetup.RevocationClear {
-		app.writeCleanupHint(receipt.RelayURL, nil)
+		app.writeDeferredCleanupHint(receipt)
 	}
 	front := receipt.FrontURL
 	if front == "" {
@@ -427,10 +429,23 @@ func offeredFrontendHint(offered string, windows bool) (string, bool) {
 	return "Use your receiver website: " + relayActionCommand("frontend", target), true
 }
 
-func (app *App) writeCleanupHint(target string, err error) {
-	if pending, ok := errors.AsType[*relaysetup.PendingRevocation](err); ok {
-		target = pending.RetryTarget
+func (app *App) writeDeferredCleanupHint(receipt relaysetup.Result) {
+	if len(receipt.RevocationRefs) == 1 {
+		app.writeRevocationRetry(string(receipt.RevocationRefs[0]))
+		return
 	}
+	app.writeCleanupHint(receipt.RelayURL, nil)
+}
+
+func (app *App) writeCleanupHint(address string, err error) {
+	if pending, ok := errors.AsType[*relaysetup.PendingRevocation](err); ok {
+		app.writeRevocationRetry(pending.RetryTarget)
+		return
+	}
+	app.writeCompleteLine("Remote revocation is unconfirmed. Retry all pending revocations for this relay with %s", relayActionCommand("cleanup", relayURLCommandArg(address, hostShellIsWindows())))
+}
+
+func (app *App) writeRevocationRetry(target string) {
 	app.writeCompleteLine("Remote revocation is unconfirmed. Retry with %s", relayActionCommand("cleanup", relayURLCommandArg(target, hostShellIsWindows())))
 }
 

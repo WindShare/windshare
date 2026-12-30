@@ -191,19 +191,19 @@ func TestSavingRelayDoesNotWaitForOldRevocations(t *testing.T) {
 	app, _, _ := fixture(t)
 	started := make(chan struct{})
 	release := make(chan struct{})
-	app.deps.retryRelayRevocations = func(ctx context.Context, _ string) error {
-		close(started)
-		select {
-		case <-release:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
 	app.deps.setup = func(_ context.Context, input SetupInput, _ func(relaysetup.Progress)) (SetupResult, error) {
 		result := SetupResult{RelayURL: input.RelayURL, RelaySaved: true}
 		if input.ID == "first" {
-			result.Revocations = relaysetup.RevocationDue
+			result.Revocations = relaysetup.RevocationRunning
+			input.startRevocations(func(ctx context.Context) relaysetup.RevocationStatus {
+				close(started)
+				select {
+				case <-release:
+					return relaysetup.RevocationClear
+				case <-ctx.Done():
+					return relaysetup.RevocationDeferred
+				}
+			})
 		}
 		return result, nil
 	}
@@ -213,7 +213,7 @@ func TestSavingRelayDoesNotWaitForOldRevocations(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("missing post-commit revocation")
 	}
-	if view := app.snapshot().Setup; view.State != "finished" || !view.RelaySaved || !view.RevocationPending {
+	if view := waitSnapshotCondition(t, app, func(s Snapshot) bool { return s.Setup.State == "finished" }).Setup; !view.RelaySaved || !view.RevocationPending {
 		t.Fatalf("cleanup delayed the committed profile: %+v", view)
 	}
 	submitPairing(t, app, SetupInput{ID: "second", RelayURL: "https://second.example", RelayOperation: relaysetup.AddProfile})

@@ -65,7 +65,7 @@ type dependencies struct {
 	close                 func(context.Context) error
 	load                  func() (relayconfig.Config, error)
 	relayRecovery         func() (relaysetup.Recovery, error)
-	retryRelayRevocations func(context.Context, string) error
+	retryRelayRevocations func(context.Context, []relaysetup.RevocationRef) error
 	setup                 func(context.Context, SetupInput, func(relaysetup.Progress)) (SetupResult, error)
 	log                   func(string, any)
 	addDropped            func(uint64)

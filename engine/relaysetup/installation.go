@@ -60,7 +60,12 @@ func (run *Service) install(ctx context.Context, plan setupPlan, candidate relay
 	// Even if publication left a busy sidecar, the application can use the
 	// profile. A retry must reopen the receipt and pass the write transaction
 	// in revoke before it is allowed to contact the console.
-	result.Revocations = saved.revocationStatus(result.RelayURL)
+	for _, work := range saved.revocationsFor(result.RelayURL) {
+		result.RevocationRefs = append(result.RevocationRefs, work.reference())
+	}
+	if len(result.RevocationRefs) != 0 {
+		result.Revocations = RevocationDue
+	}
 	return result, nil
 }
 
@@ -116,6 +121,7 @@ func (run *Service) resume(ctx context.Context, pending *installationRecord, req
 	run.dependencies.Log.Info("relay_installation_resumed", "operation_id", next.OperationID, "generation", next.Generation)
 	cleanup := run.releaseSlots(ctx, saved, request, next.claimAuthority)
 	result, err := run.confirm(ctx, &next, cleanup, progress)
-	result.recordCleanup(next.RelayURL, cleanup.finish())
+	status, refs := cleanup.finish()
+	result.recordCleanup(next.RelayURL, status, refs)
 	return result, err
 }

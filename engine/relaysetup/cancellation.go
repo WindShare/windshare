@@ -12,9 +12,9 @@ const cleanupTimeout = 3 * time.Second
 
 // A failed setup may still owe a batch retry. The actual mount can differ
 // from the input, and a guest switch may already have queued its own cleanup.
-func (result *Result) recordCleanup(mount string, status RevocationStatus) {
+func (result *Result) recordCleanup(mount string, status RevocationStatus, refs []RevocationRef) {
 	if status != RevocationClear {
-		result.Revocations = status
+		result.Revocations, result.RevocationRefs = status, refs
 		if result.RelayURL == "" {
 			result.RelayURL = mount
 		}
@@ -60,7 +60,7 @@ func (run *Service) abandon(ctx context.Context, pending *installationRecord, cl
 	}
 	revoke := run.reserveRevocation(work, run.notifyCancellation)
 	if cleanup == nil || cleanup.start == nil {
-		return work.retryError(revoke(ctx))
+		return work.reference().retryError(revoke(ctx))
 	}
 	// The receipt is durable and cannot be installed. Only the remote
 	// acknowledgement may outlive this pairing, never the local decision.
@@ -82,27 +82,29 @@ func (run *Service) abandon(ctx context.Context, pending *installationRecord, cl
 	return nil
 }
 
-// Only revisit receipts for the requested relay. A missing console must not
-// prevent another credential from being saved or become a UI workflow.
-func (run *Service) retryRevocations(ctx context.Context, saved Snapshot, request Request) error {
+func (run *Service) retryRevocations(ctx context.Context, refs []RevocationRef, request Request) ([]RevocationRef, error) {
+	_, receipts, err := run.retryTargets(refs)
+	if err != nil {
+		return refs, err
+	}
 	cleanup, cancel := context.WithTimeout(ctx, cleanupTimeout)
 	defer cancel()
-	return run.cleanup(cleanup, saved.revocationsFor(request.URL), request)
+	return run.cleanup(cleanup, receipts, request)
 }
 
-func (run *Service) cleanup(ctx context.Context, receipts []revocation, request Request) error {
+func (run *Service) cleanup(ctx context.Context, receipts []revocation, request Request) ([]RevocationRef, error) {
 	var failures []error
-	var failed revocation
+	var deferred []RevocationRef
 	for _, work := range receipts {
 		if err := run.retryReceipt(ctx, request, work, run.notifyCancellation); err != nil {
-			failed = work
+			deferred = append(deferred, work.reference())
 			failures = append(failures, err)
 		}
 	}
 	if len(failures) == 1 {
-		return failed.retryError(failures[0])
+		return deferred, deferred[0].retryError(failures[0])
 	}
-	return errors.Join(failures...)
+	return deferred, errors.Join(failures...)
 }
 
 func (run *Service) retryReceipt(ctx context.Context, request Request, work revocation, notify cancellationSender) error {
@@ -147,7 +149,7 @@ func (service *Service) Cleanup(ctx context.Context, target string) error {
 	if err != nil {
 		return err
 	}
-	err = service.cleanup(ctx, receipts, Request{})
+	_, err = service.cleanup(ctx, receipts, Request{})
 	// A damaged file cannot safely identify its relay. Still process every
 	// valid receipt, but an explicit audit cannot certify a clean result.
 	if len(saved.invalidRecords) != 0 {

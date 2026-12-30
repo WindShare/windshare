@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct RelayRecovery {
@@ -11,8 +11,14 @@ pub struct RelayRecovery {
 pub struct PendingRelay {
     pub relay_url: String,
     pub installation: Option<InstallationOffer>,
-    pub revocation_pending: bool,
+    #[serde(default)]
+    pub revocations: Vec<RevocationRef>,
 }
+
+/// Opaque to the desktop. Only the engine can resolve the original grant.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(transparent)]
+pub struct RevocationRef(String);
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(tag = "options", rename_all = "snake_case")]
@@ -43,10 +49,10 @@ impl crate::Controller {
         response.recv().await.ok()
     }
 
-    pub async fn retry_relay_revocations(&self, relay_url: String) -> bool {
+    pub async fn retry_relay_revocations(&self, revocations: Vec<RevocationRef>) -> bool {
         let (reply, response) = async_channel::bounded(1);
         if self
-            .enqueue_command(crate::request::Command::RetryRelayRevocations { relay_url, reply })
+            .enqueue_command(crate::request::Command::RetryRelayRevocations { revocations, reply })
             .is_err()
         {
             return false;

@@ -2,6 +2,7 @@ package relaysetup
 
 import (
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/windshare/windshare/engine/internal/relaymount"
@@ -12,12 +13,23 @@ const (
 	revocationPrefix = "revoke-"
 )
 
-var errAmbiguousTarget = errors.New("multiple relay records match this address. Use the reference from relay setup")
+var (
+	errAmbiguousTarget      = errors.New("multiple relay records match this address. Use the reference from relay setup")
+	errInvalidRevocationRef = errors.New("invalid relay revocation reference")
+)
 
 // CancelTarget preserves the displayed generation and settings decision even
 // if a different process resumes or replaces the pairing before the next run.
 func (offer InstallationOffer) CancelTarget() string {
 	return pairingPrefix + offer.Attempt
+}
+
+// RevocationRef names a retired grant across processes. The authority to
+// contact its issuer stays in the store, even when a reference leaves it.
+type RevocationRef string
+
+func (work revocation) reference() RevocationRef {
+	return RevocationRef(revocationPrefix + work.OperationID)
 }
 
 // PendingRevocation keeps a failed discard tied to its durable receipt.
@@ -30,11 +42,11 @@ type PendingRevocation struct {
 func (e *PendingRevocation) Error() string { return e.err.Error() }
 func (e *PendingRevocation) Unwrap() error { return e.err }
 
-func (work revocation) retryError(err error) error {
+func (ref RevocationRef) retryError(err error) error {
 	if err == nil {
 		return nil
 	}
-	return &PendingRevocation{RetryTarget: revocationPrefix + work.OperationID, err: err}
+	return &PendingRevocation{RetryTarget: string(ref), err: err}
 }
 
 func (authority claimAuthority) validInputURL() bool {
@@ -93,20 +105,36 @@ func (service *Service) cancellationTarget(target string) (*installationRecord, 
 	return nil, ErrNoPendingSetup
 }
 
-func (service *Service) cleanupTargets(target string) (Snapshot, []revocation, error) {
-	if id, ok := strings.CutPrefix(target, revocationPrefix); ok {
-		if !validOperationID(id) {
-			return Snapshot{}, nil, errInvalidDecision
-		}
-		saved, err := service.loadRecords()
-		if err != nil {
-			return Snapshot{}, nil, err
+// Resolve the entire selection before sending anything. Another client may
+// already have settled a receipt, but its replacement is never part of a retry.
+func (service *Service) retryTargets(refs []RevocationRef) (Snapshot, []revocation, error) {
+	if len(refs) == 0 {
+		return Snapshot{}, nil, errInvalidRevocationRef
+	}
+	saved, err := service.loadRecords()
+	if err != nil {
+		return Snapshot{}, nil, err
+	}
+	refs = slices.Clone(refs)
+	slices.Sort(refs)
+	var matches []revocation
+	for _, ref := range slices.Compact(refs) {
+		id, ok := strings.CutPrefix(string(ref), revocationPrefix)
+		if !ok || !validOperationID(id) {
+			return Snapshot{}, nil, errInvalidRevocationRef
 		}
 		if work, found := saved.revocations[id]; found {
-			return saved, []revocation{work}, nil
+			matches = append(matches, work)
+		} else {
+			service.dependencies.Log.Debug("relay_revocation_skipped", "operation_id", id, "reason", "receipt_missing")
 		}
-		service.dependencies.Log.Debug("relay_revocation_skipped", "operation_id", id, "reason", "receipt_missing")
-		return saved, nil, nil
+	}
+	return saved, matches, nil
+}
+
+func (service *Service) cleanupTargets(target string) (Snapshot, []revocation, error) {
+	if strings.HasPrefix(target, revocationPrefix) {
+		return service.retryTargets([]RevocationRef{RevocationRef(target)})
 	}
 	saved, err := service.records(target)
 	if err != nil {

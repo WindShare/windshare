@@ -267,7 +267,7 @@ func TestUnverifiedReceiptDoesNotCaptureAnExplicitInstallation(t *testing.T) {
 		t.Fatal("a stale retry attempted to revoke a different grant", r.URL)
 		return nil, nil
 	})})
-	if err := service.RetryRevocations(t.Context(), unresolvedBase); err != nil {
+	if err := service.RetryRevocations(t.Context(), []RevocationRef{saved.revocations[p.OperationID].reference()}); err != nil {
 		t.Fatal(err)
 	}
 	if err := service.Cleanup(t.Context(), unresolvedBase); err != nil {

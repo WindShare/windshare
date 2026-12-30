@@ -122,6 +122,42 @@ func TestRevocationOnlyBlocksConflictingImportsDuringRequest(t *testing.T) {
 	}
 }
 
+func TestPostCommitCleanupCannotAdoptLaterRevocations(t *testing.T) {
+	first := pendingCredential(time.Now()).onlyInstallation()
+	store := setupFile(t, first)
+	queueRevocation(t, store, first)
+	var worker RevocationWork
+	calls := 0
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/.well-known/windshare" {
+			return nil, errors.New("offline")
+		}
+		var body map[string]string
+		if r.URL.Path != "/api/enrollments/cancel" || json.NewDecoder(r.Body).Decode(&body) != nil || body["enrollment_id"] != first.EnrollmentID {
+			t.Fatal("post-commit cleanup reached another grant")
+		}
+		calls++
+		return response(http.StatusOK, struct{}{})
+	})})
+	result, err := service.Commit(t.Context(), Request{
+		URL: first.RelayURL, Operation: AddProfile, AccessKey: "manual-key",
+		StartRevocations: func(work RevocationWork) { worker = work },
+	}, nil)
+	if err != nil || result.Revocations != RevocationRunning || worker == nil || calls != 0 {
+		t.Fatal("save did not hand off cleanup", err)
+	}
+	later := *first
+	later.OperationID, later.EnrollmentID, later.Credential.AccessKey = "later", "second-device", "second-key"
+	queueRevocation(t, store, &later)
+	if worker(t.Context()) != RevocationClear || calls != 1 {
+		t.Fatal("failed to settle the original grant")
+	}
+	after, err := store.Load()
+	if err != nil || len(after.revocations) != 1 || after.revocations[later.OperationID].EnrollmentID != later.EnrollmentID {
+		t.Fatal("post-commit cleanup consumed another grant", err)
+	}
+}
+
 func TestCleanupAttemptsEveryReceiptWithoutAbandoningNewInstallation(t *testing.T) {
 	p := pendingCredential(time.Now()).onlyInstallation()
 	store := setupFile(t, p)

@@ -34,9 +34,9 @@ type Recovery struct {
 }
 
 type RelayRecovery struct {
-	RelayURL          string             `json:"relay_url"`
-	Installation      *InstallationOffer `json:"installation,omitempty"`
-	RevocationPending bool               `json:"revocation_pending"`
+	RelayURL     string             `json:"relay_url"`
+	Installation *InstallationOffer `json:"installation,omitempty"`
+	Revocations  []RevocationRef    `json:"revocations,omitempty"`
 }
 
 func (service *Service) Recovery() (Recovery, error) {
@@ -70,19 +70,20 @@ func (service *Service) Recovery() (Recovery, error) {
 		// An active attempt needs no user intervention. The host refreshes
 		// recovery after it settles, including if setup has moved elsewhere.
 		if _, active := service.revoking.Load(work); !active {
-			row(work.claimAuthority).RevocationPending = true
+			item := row(work.claimAuthority)
+			item.Revocations = append(item.Revocations, work.reference())
 		}
+	}
+	for _, item := range view.Relays {
+		slices.Sort(item.Revocations)
 	}
 	slices.SortFunc(view.Relays, func(a, b RelayRecovery) int { return strings.Compare(a.RelayURL, b.RelayURL) })
 	return view, nil
 }
 
-// A UI retry applies to known receipts for this relay. Damaged records cannot
-// be attributed to it and are reported separately by Recovery.
-func (service *Service) RetryRevocations(ctx context.Context, address string) error {
-	saved, err := service.records(address)
-	if err != nil {
-		return err
-	}
-	return service.retryRevocations(ctx, saved, Request{URL: address})
+// A retry covers only the receipts shown to the user. Recovery reports
+// unrelated damaged records separately from this operation.
+func (service *Service) RetryRevocations(ctx context.Context, refs []RevocationRef) error {
+	_, err := service.retryRevocations(ctx, refs, Request{})
+	return err
 }
