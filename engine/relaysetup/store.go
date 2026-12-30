@@ -41,11 +41,25 @@ func (snapshot Snapshot) HasPendingInstallation(address string) bool {
 	return snapshot.installationFor(address) != nil
 }
 
-// installationFor matches the relay mount, including equivalent HTTPS and WSS
-// spellings. Only the matching attempt may commit or retire it.
+// A pasted address can still name a new, explicitly stored installation.
+// An unresolved receipt with that exact spelling takes priority for discard.
 func (snapshot Snapshot) installationFor(address string) *installationRecord {
+	if len(snapshot.installations) == 0 {
+		return nil
+	}
+	if target := relaymount.Explicit(address); target != address {
+		if unresolved := snapshot.recordedInstallation(address); unresolved != nil {
+			return unresolved
+		}
+		address = target
+	}
+	return snapshot.recordedInstallation(address)
+}
+
+func (snapshot Snapshot) recordedInstallation(address string) *installationRecord {
+	key := receiptKey(address)
 	for _, pending := range snapshot.installations {
-		if sameRelay(pending.RelayURL, address) {
+		if receiptKey(pending.RelayURL) == key {
 			return pending
 		}
 	}
@@ -149,23 +163,14 @@ func (snapshot *Snapshot) loadRecord(tx *statefile.Transaction, name string) err
 	}
 	var disk checkpointDocument
 	if err == nil && len(data) <= maximumCheckpointBytes && strictDecode(data, &disk) == nil {
-		// Only native writers create receipts. New ones already specify an
-		// unambiguous path, so a literal ambiguous mount belongs to the old dialer.
 		switch {
 		case disk.Installation != nil && disk.Revocation == nil:
 			pending := disk.Installation
-			pending.RelayURL = relaymount.Inspect(pending.RelayURL).Previous
 			if name == recordName(pending.OperationID) && pending.validate() == nil {
-				pending.RelayRevision.Profile = snapshot.RestoreRelayRevision(pending.RelayURL, pending.RelayRevision.Profile)
-				if snapshot.installationFor(pending.RelayURL) != nil {
-					return errors.New("multiple interrupted installations for the same relay")
-				}
-				snapshot.trackInstallation(pending)
-				return nil
+				return snapshot.restoreInstallation(pending)
 			}
 		case disk.Revocation != nil && disk.Installation == nil:
 			work := disk.Revocation
-			work.RelayURL = relaymount.Inspect(work.RelayURL).Previous
 			if name == recordName(work.OperationID) && work.valid() {
 				snapshot.trackRevocation(*work)
 				return nil
@@ -174,6 +179,20 @@ func (snapshot *Snapshot) loadRecord(tx *statefile.Transaction, name string) err
 	}
 	snapshot.invalidRecords = append(snapshot.invalidRecords, name)
 	slog.Warn("relay_installation_record_invalid", "record", name)
+	return nil
+}
+
+func (snapshot *Snapshot) restoreInstallation(pending *installationRecord) error {
+	if snapshot.recordedInstallation(pending.RelayURL) != nil {
+		return errors.New("multiple interrupted installations for the same relay")
+	}
+	if pending.unverifiedMount() {
+		slog.Debug("relay_installation_recovery_limited", "operation_id", pending.OperationID,
+			"generation", pending.Generation, "reason", UnverifiedMount)
+	} else {
+		pending.RelayRevision.Profile = snapshot.RestoreRelayRevision(pending.RelayURL, pending.RelayRevision.Profile)
+	}
+	snapshot.trackInstallation(pending)
 	return nil
 }
 

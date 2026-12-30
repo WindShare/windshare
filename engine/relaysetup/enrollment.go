@@ -65,7 +65,7 @@ func (run *Service) confirm(ctx context.Context, pending *installationRecord, cl
 			return relayconfig.Config{}, ErrSetupSuperseded
 		}
 		observed = current.relayRevision(pending.RelayURL)
-		if observed != pending.RelayRevision {
+		if pending.disposition(observed) != CanResume {
 			return relayconfig.Config{}, ErrSettingsChanged
 		}
 		return current.ReplaceIdentity(pending.profile(pending.Credential))

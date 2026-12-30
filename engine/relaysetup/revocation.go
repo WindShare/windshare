@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/windshare/windshare/engine/internal/relaymount"
 	"github.com/windshare/windshare/engine/internal/statefile"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
@@ -24,9 +25,16 @@ func (work revocation) matchesKey(key string) bool {
 	return key != "" && work.KeyDigest == relayconfig.CredentialDigest(key)
 }
 
+// Ownership checks are conservative in both directions. A key adopted by
+// either possible mount must not be revoked or offered as a replacement.
+func (work revocation) couldBelongTo(address string) bool {
+	targets := relaymount.Inspect(work.RelayURL)
+	return sameRelay(address, targets.Current) || targets.Ambiguous() && sameRelay(address, targets.Previous)
+}
+
 func (work revocation) inUse(saved Snapshot) bool {
 	for _, profile := range saved.Profiles {
-		if sameRelay(profile.PublicURL, work.RelayURL) && work.matchesKey(profile.AccessKey) {
+		if work.matchesKey(profile.AccessKey) && work.couldBelongTo(profile.PublicURL) {
 			return true
 		}
 	}
@@ -40,11 +48,23 @@ func (work revocation) valid() bool {
 		(relayprofile.Candidate{PublicURL: work.RelayURL}).Validate() == nil
 }
 
-func (snapshot Snapshot) revocationStatus(address string) RevocationStatus {
+func (snapshot Snapshot) revocationsFor(address string) []revocation {
+	if len(snapshot.revocations) == 0 {
+		return nil
+	}
+	key := receiptKey(address)
+	var matches []revocation
 	for _, work := range snapshot.revocations {
-		if sameRelay(work.RelayURL, address) {
-			return RevocationDue
+		if receiptKey(work.RelayURL) == key {
+			matches = append(matches, work)
 		}
+	}
+	return matches
+}
+
+func (snapshot Snapshot) revocationStatus(address string) RevocationStatus {
+	if len(snapshot.revocationsFor(address)) > 0 {
+		return RevocationDue
 	}
 	return RevocationClear
 }
@@ -139,7 +159,9 @@ func (run *Service) revoke(ctx context.Context, work revocation, notify cancella
 			if current.revocations[work.OperationID] != work {
 				return nil
 			}
-			if current.PendingCredential(work.RelayURL, work.KeyDigest) {
+			targets := relaymount.Inspect(work.RelayURL)
+			if current.PendingCredential(targets.Current, work.KeyDigest) ||
+				targets.Ambiguous() && current.PendingCredential(targets.Previous, work.KeyDigest) {
 				return relayconfig.ErrCredentialRevoking
 			}
 			if work.inUse(*current) {
@@ -184,13 +206,10 @@ type pairingCleanup struct {
 
 // An installed credential can still occupy the last device slot after the
 // client lost its acknowledgement. Only the issuing console can release it.
-func (run *Service) releaseSlots(ctx context.Context, saved Snapshot, request Request, console string) *pairingCleanup {
+func (run *Service) releaseSlots(ctx context.Context, saved Snapshot, request Request, pairing claimAuthority) *pairingCleanup {
 	var current, previous []revocation
-	for _, work := range saved.revocations {
-		if !sameRelay(request.URL, work.RelayURL) {
-			continue
-		}
-		if sameRelay(console, work.ConsoleURL) {
+	for _, work := range saved.revocationsFor(pairing.RelayURL) {
+		if sameRelay(pairing.ConsoleURL, work.ConsoleURL) {
 			current = append(current, work)
 		} else {
 			previous = append(previous, work)

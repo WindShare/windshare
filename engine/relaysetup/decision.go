@@ -52,9 +52,10 @@ func (choice InstallationDecision) ValidateInstallation(hasKey, guest bool) erro
 type InstallationOptions string
 
 const (
-	CanResume      InstallationOptions = "resume"
-	CanReplace     InstallationOptions = "replace"
-	CanOnlyAbandon InstallationOptions = "abandon"
+	CanResume       InstallationOptions = "resume"
+	CanReplace      InstallationOptions = "replace"
+	CanOnlyAbandon  InstallationOptions = "abandon"
+	UnverifiedMount InstallationOptions = "unverified_mount"
 )
 
 type InstallationOffer struct {
@@ -62,15 +63,26 @@ type InstallationOffer struct {
 	Options InstallationOptions `json:"options"`
 }
 
-func (pending *installationRecord) options(observed PairingRevision) InstallationOffer {
-	offer := InstallationOffer{Attempt: pending.attemptAt(observed), Options: CanResume}
+func (pending *installationRecord) disposition(observed PairingRevision) InstallationOptions {
 	switch {
+	case pending.unverifiedMount():
+		return UnverifiedMount
 	case pending.RelayRevision.ImportID != observed.ImportID:
-		offer.Options = CanOnlyAbandon
+		return CanOnlyAbandon
 	case pending.RelayRevision != observed:
-		offer.Options = CanReplace
+		return CanReplace
+	default:
+		return CanResume
 	}
-	return offer
+}
+
+func (pending *installationRecord) options(observed PairingRevision) InstallationOffer {
+	options := pending.disposition(observed)
+	if options == UnverifiedMount {
+		// Discard belongs to this claim, independent of edits at either possible target.
+		observed = pending.RelayRevision
+	}
+	return InstallationOffer{Attempt: pending.attemptAt(observed), Options: options}
 }
 
 type InterruptedInstallation struct {
@@ -85,6 +97,8 @@ func (e *InterruptedInstallation) Error() string {
 			return "relay settings changed. This installation can no longer be resumed"
 		case CanOnlyAbandon:
 			return "imported settings invalidated this pairing"
+		case UnverifiedMount:
+			return "the original relay address cannot be verified. Discard this pairing and authorize the relay again"
 		}
 	}
 	return e.err.Error()
@@ -166,6 +180,9 @@ func (request Request) target(saved Snapshot) (*installationRecord, error) {
 	}
 
 	offer := pending.options(saved.relayRevision(request.URL))
+	if offer.Options == UnverifiedMount && choice.Action != AbandonInstallation {
+		return nil, offer.interrupted(ErrSettingsChanged)
+	}
 	if choice.Action == "" && (request.AccessKey != "" || request.Anonymous) {
 		if offer.Options == CanOnlyAbandon {
 			return nil, nil

@@ -441,7 +441,7 @@ func (app *App) writeRelaySetupHint(ctx context.Context, address string, err err
 			}
 		case relaysetup.CanReplace:
 			app.writeCompleteLine("To switch access from the CLI, first abandon this pairing with %s", cancel)
-		case relaysetup.CanOnlyAbandon:
+		case relaysetup.CanOnlyAbandon, relaysetup.UnverifiedMount:
 			app.writeCompleteLine("To discard the old pairing, run %s", cancel)
 		}
 		return

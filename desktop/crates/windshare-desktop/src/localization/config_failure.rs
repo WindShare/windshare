@@ -77,6 +77,10 @@ impl Language {
                         self.text(super::Text::RelayImportReplaced)
                             .clone_into(&mut message);
                     }
+                    Some(InstallationOffer::UnverifiedMount { .. }) => {
+                        self.text(super::Text::RelayPairingUnverified)
+                            .clone_into(&mut message);
+                    }
                     _ => {}
                 }
             }

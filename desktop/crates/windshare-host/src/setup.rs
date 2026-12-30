@@ -20,14 +20,16 @@ pub enum InstallationOffer {
     Resume { attempt: String },
     Replace { attempt: String },
     Abandon { attempt: String },
+    UnverifiedMount { attempt: String },
 }
 
 impl InstallationOffer {
     pub fn attempt(&self) -> &str {
         match self {
-            Self::Resume { attempt } | Self::Replace { attempt } | Self::Abandon { attempt } => {
-                attempt
-            }
+            Self::Resume { attempt }
+            | Self::Replace { attempt }
+            | Self::Abandon { attempt }
+            | Self::UnverifiedMount { attempt } => attempt,
         }
     }
 }

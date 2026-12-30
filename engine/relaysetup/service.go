@@ -175,6 +175,9 @@ func wait(ctx context.Context, duration time.Duration) error {
 func (service *Service) Run(ctx context.Context, request Request, progress func(Progress)) (Result, error) {
 	result, err := service.Commit(ctx, request, progress)
 	if err == nil && result.Revocations == RevocationDue {
+		// A pasted address may also label an unresolved historical grant.
+		// Automatic cleanup belongs only to the mount actually committed.
+		request.URL = result.RelayURL
 		saved, loadErr := service.records(request.URL)
 		result.Revocations = RevocationClear
 		if loadErr != nil || service.retryRevocations(ctx, saved, request) != nil {

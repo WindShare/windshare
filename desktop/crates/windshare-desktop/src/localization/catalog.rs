@@ -329,6 +329,7 @@ messages! {
     PendingRelaySave => ("Authorized · Not saved yet", "已授权，待保存"),
     RelayProfileChanged => ("Relay settings changed. Use a new key or abandon this pairing.", "中转配置已变更，请使用新密钥或放弃此次授权。"),
     RelayImportReplaced => ("Settings imported. This pairing can no longer be saved.", "配置已导入，此次授权已无法保存。"),
+    RelayPairingUnverified => ("Cannot verify the original relay address. Abandon this pairing and authorize again.", "无法确认原中转地址，请放弃此次授权后重新授权。"),
     UseRelayKey => ("Use a key", "使用密钥"),
     RetryRevocation => ("Retry revocation", "重试撤销"),
     RetryingRevocation => ("Revoking…", "正在撤销…"),

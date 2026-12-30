@@ -78,7 +78,7 @@ func (run *Service) execute(ctx context.Context, request Request, progress func(
 		local, cancel := context.WithTimeout(ctx, cleanupTimeout)
 		defer cancel()
 		cleanup := &pairingCleanup{start: request.StartRevocations}
-		if saved.revocationStatus(request.URL) != RevocationClear {
+		if saved.revocationStatus(pending.RelayURL) != RevocationClear {
 			cleanup.status = RevocationDeferred
 		}
 		err := run.abandon(local, pending, cleanup)
@@ -205,7 +205,7 @@ func (run *Service) startEnrollment(ctx context.Context, saved Snapshot, request
 
 	// A retired key can occupy the last device slot. Give revocation the
 	// browser approval window, without making it a prerequisite for pairing.
-	cleanup := run.releaseSlots(ctx, current, request, pending.ConsoleURL)
+	cleanup := run.releaseSlots(ctx, current, request, pending.claimAuthority)
 	result, err := run.enroll(ctx, pending, cleanup, progress)
 	status := cleanup.finish()
 	if errors.Is(err, errGuestSelected) {
@@ -220,15 +220,15 @@ func (run *Service) startEnrollment(ctx context.Context, saved Snapshot, request
 }
 
 func (run *Service) prepareEnrollment(ctx context.Context, saved Snapshot, request Request, pending *browserPairing) (Snapshot, error) {
-	if request.Installation.Action != RestartInstallation && saved.revocationStatus(request.URL) == RevocationClear {
+	if request.Installation.Action != RestartInstallation && saved.revocationStatus(pending.RelayURL) == RevocationClear {
 		return run.dependencies.Store.Load()
 	}
 	// An import during discovery may have adopted a retired key. Discard
 	// obsolete receipts locally even when the import supersedes this pairing.
 	return run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
-		for id, work := range current.revocations {
-			if sameRelay(work.RelayURL, request.URL) && work.inUse(*current) {
-				delete(current.revocations, id)
+		for _, work := range current.revocationsFor(pending.RelayURL) {
+			if work.inUse(*current) {
+				delete(current.revocations, work.OperationID)
 			}
 		}
 		if request.Installation.Action != RestartInstallation {

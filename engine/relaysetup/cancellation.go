@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/windshare/windshare/engine/internal/relaymount"
 	"github.com/windshare/windshare/engine/relayconfig"
 )
 
@@ -81,10 +82,7 @@ func (run *Service) retryRevocations(ctx context.Context, saved Snapshot, reques
 
 func (run *Service) cleanup(ctx context.Context, saved Snapshot, request Request) error {
 	var failures []error
-	for _, work := range saved.revocations {
-		if !sameRelay(request.URL, work.RelayURL) {
-			continue
-		}
+	for _, work := range saved.revocationsFor(request.URL) {
 		if err := run.retryReceipt(ctx, request, work, run.notifyCancellation); err != nil {
 			failures = append(failures, err)
 		}
@@ -135,6 +133,11 @@ func (service *Service) Cleanup(ctx context.Context, address string) error {
 	saved, err := service.records(address)
 	if err != nil {
 		return err
+	}
+	// A CLI user can paste the original input. A retry from a displayed
+	// recovery row must never fall through to a different row after a race.
+	if target := relaymount.Explicit(address); target != address && saved.revocationStatus(address) == RevocationClear {
+		address = target
 	}
 	err = service.cleanup(ctx, saved, Request{URL: address})
 	// A damaged file cannot safely identify its relay. Still process every

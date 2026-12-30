@@ -326,6 +326,7 @@ impl Desktop {
             InstallationOffer::Resume { .. } => Text::PendingRelaySave,
             InstallationOffer::Replace { .. } => Text::RelayProfileChanged,
             InstallationOffer::Abandon { .. } => Text::RelayImportReplaced,
+            InstallationOffer::UnverifiedMount { .. } => Text::RelayPairingUnverified,
         };
         let action =
             |id: &'static str, label, style, decision: fn(String) -> InstallationDecision| {
@@ -364,6 +365,14 @@ impl Desktop {
                 );
             }
             InstallationOffer::Abandon { .. } => {}
+            InstallationOffer::UnverifiedMount { .. } => {
+                return controls.child(action(
+                    "abandon-install",
+                    Text::AbandonInstallation,
+                    ButtonStyle::Secondary,
+                    |attempt| InstallationDecision::Abandon { attempt },
+                ));
+            }
         }
         if !saved {
             let target = url.to_owned();
