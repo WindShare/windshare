@@ -306,7 +306,9 @@ func (lifecycle *SenderLifecycle) connectAttempt(caller, recovery context.Contex
 	connection.releaseSource = admission.releaseSource
 	finished := lifecycle.config.Clock.Now()
 	attempt.HandshakeDuration = finished.Sub(started)
-	if delay := min(relayv2.RetryAfter(err), 2*senderRelaySlowRetry); delay > 0 {
+	// The slow retry cadence bounds local backoff only. Retry-After is the
+	// earliest time this endpoint can register again, even after a wake.
+	if delay := relayv2.RetryAfter(err); delay > 0 {
 		if until := finished.Add(delay); until.After(lifecycle.serverRetryAt) {
 			lifecycle.serverRetryAt = until
 		}

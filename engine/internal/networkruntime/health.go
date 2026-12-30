@@ -64,7 +64,7 @@ func (h *nodeHealth) Snapshot(generation uint64, now time.Time) []relayplan.Obse
 	}
 	var facts []relayplan.Observation
 	for identity, entry := range h.entries {
-		if now.Sub(entry.At) > relayplan.ObservationAge {
+		if entry.ExpiredAt(now) {
 			delete(h.entries, identity)
 		} else {
 			facts = append(facts, entry.ActiveAt(now))

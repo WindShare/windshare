@@ -15,13 +15,16 @@ import (
 
 func TestCommunityStandbyRunsInOriginalShare(t *testing.T) {
 	const coldHostname = "https://cold.example.net"
+	const retry429 = 2 * time.Minute
 	for _, tc := range []struct {
 		name         string
 		firstReady   bool
 		busy         bool
 		mixedStandby bool
+		retry503     time.Duration
 	}{
 		{name: "429 and 503"},
+		{name: "long Retry-After on both relays", retry503: 3 * time.Minute},
 		{name: "verified IP before cold hostname", mixedStandby: true},
 		{name: "local quota", busy: true},
 		{name: "first ready while another registration is pending", firstReady: true},
@@ -65,11 +68,11 @@ func TestCommunityStandbyRunsInOriginalShare(t *testing.T) {
 					}
 					dialer := &senderRelayTestDialer{dial: func(context.Context, relayv2.SenderConfig) (SenderConnection, error) {
 						attempts.Add(1)
-						dialErr := &relayv2.WebSocketDialError{StatusCode: http.StatusServiceUnavailable}
+						dialErr := &relayv2.WebSocketDialError{StatusCode: http.StatusServiceUnavailable, RetryAfter: tc.retry503}
 						if url == peers[0].URL {
 							throttled.Add(1)
 							dialErr.StatusCode = http.StatusTooManyRequests
-							dialErr.RetryAfter = time.Minute
+							dialErr.RetryAfter = retry429
 						}
 						return SenderConnection{}, &relayv2.RegistrationNotSentError{Cause: dialErr}
 					}}
@@ -118,6 +121,13 @@ func TestCommunityStandbyRunsInOriginalShare(t *testing.T) {
 				}
 				if !tc.busy && throttled.Load() != 1 {
 					t.Fatal("wake bypassed the server deadline")
+				}
+				if tc.retry503 > 0 {
+					time.Sleep(min(retry429, tc.retry503) - time.Nanosecond)
+					synctest.Wait()
+					if got := attempts.Load(); got != 2 {
+						t.Fatalf("got %d attempts before either deadline expired", got)
+					}
 				}
 				if !slices.Equal(frozen.Candidates, set.Registrations().Candidates) {
 					t.Fatal("wake changed published candidates")

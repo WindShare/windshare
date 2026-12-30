@@ -28,7 +28,7 @@ func newSelectionOrder(input Input) selectionOrder {
 		order.coldPrefix = order.seedPrefix + strconv.FormatUint(input.ShareSequence, 10) + "|"
 	}
 	for _, fact := range input.Observations {
-		if fact.NetworkGeneration != input.NetworkGeneration || fact.At.After(input.Now) || input.Now.Sub(fact.At) > ObservationAge {
+		if fact.NetworkGeneration != input.NetworkGeneration || fact.At.After(input.Now) || fact.ExpiredAt(input.Now) {
 			continue
 		}
 		if previous, ok := order.facts[fact.Identity]; !ok || fact.At.After(previous.At) {
@@ -42,7 +42,7 @@ func (o selectionOrder) applyHistory(candidate *Candidate) Observation {
 	candidate.history = unmeasured
 	candidate.ObservedDuration = 0
 	fact, measured := o.facts[candidate.Identity]
-	if measured {
+	if measured && fact.hasRecentHistory(o.now) {
 		candidate.history = recentlyFailed
 		if fact.Admitted {
 			candidate.history = recentlyAdmitted

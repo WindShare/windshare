@@ -168,6 +168,16 @@ type Observation struct {
 	ServerRetryAt     time.Time
 }
 
+func (o Observation) hasRecentHistory(now time.Time) bool {
+	return now.Sub(o.At) <= ObservationAge
+}
+
+// ExpiredAt keeps a server deadline binding across shares without extending
+// the lifetime of a handshake sample used for ranking.
+func (o Observation) ExpiredAt(now time.Time) bool {
+	return !o.hasRecentHistory(now) && !o.ServerRetryAt.After(now)
+}
+
 // ActiveAt projects historical deadlines into the current scheduling decision.
 func (o Observation) ActiveAt(now time.Time) Observation {
 	if !o.CooldownUntil.After(now) {

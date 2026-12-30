@@ -21,7 +21,8 @@ func TestWakeHonorsServerDeadlineAcrossRecoveryOwners(t *testing.T) {
 	}{
 		{"HTTP", &relayv2.RegistrationNotSentError{Cause: &relayv2.WebSocketDialError{StatusCode: http.StatusServiceUnavailable, RetryAfter: 30 * time.Second}}, 30 * time.Second},
 		{"WS2E", &relayv2.RelayError{Code: v2.ErrorAccessUnavailable, RetryAfter: time.Second}, time.Second},
-		{"bounded HTTP", &relayv2.WebSocketDialError{StatusCode: http.StatusTooManyRequests, RetryAfter: time.Hour}, 2 * senderRelaySlowRetry},
+		{"long HTTP 429", &relayv2.RegistrationNotSentError{Cause: &relayv2.WebSocketDialError{StatusCode: http.StatusTooManyRequests, RetryAfter: time.Hour}}, time.Hour},
+		{"long HTTP 503", &relayv2.RegistrationNotSentError{Cause: &relayv2.WebSocketDialError{StatusCode: http.StatusServiceUnavailable, RetryAfter: 90 * time.Second}}, 90 * time.Second},
 		{"capacity without hint", &relayv2.WebSocketDialError{StatusCode: http.StatusServiceUnavailable}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -47,8 +48,8 @@ func TestWakeHonorsServerDeadlineAcrossRecoveryOwners(t *testing.T) {
 				done := make(chan error, 1)
 				go func() { done <- l.WaitReady(ctx) }()
 				synctest.Wait()
-				if failure.NextDelay != max(senderRelayRetryInitial, tc.deadline) {
-					t.Fatal("retry cadence", failure)
+				if want := max(senderRelayRetryInitial, tc.deadline); failure.NextDelay != want {
+					t.Fatalf("retry in %v, want %v", failure.NextDelay, want)
 				}
 				l.Wake()
 				synctest.Wait()

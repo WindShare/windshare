@@ -64,6 +64,40 @@ func TestNodeHealthCountsFixedWindowsAndHonorsExplicitExtensions(t *testing.T) {
 	}
 }
 
+func TestServerDeadlineOutlivesRegistrationHistory(t *testing.T) {
+	r := fixtureRuntime(t)
+	now := r.now()
+	r.now = func() time.Time { return now }
+	first, err := r.Plan(t.Context(), relayprofile.Plan(nil), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.ReleaseAuthorization()
+	node := first.Plan.Network[0]
+	until := now.Add(time.Hour)
+	observe := r.Observer(first, diagnostics.Sink{})
+	observe(node.URL, relayset.Attempt{State: relayset.AttemptStarted})
+	observe(node.URL, relayset.Attempt{State: relayset.AttemptFailed, ServerRetryAt: until,
+		Failure: &relayv2.WebSocketDialError{StatusCode: http.StatusTooManyRequests, RetryAfter: time.Hour}})
+
+	now = now.Add(relayplan.ObservationAge + time.Second)
+	next, err := r.Plan(t.Context(), relayprofile.Plan(nil), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.ReleaseAuthorization()
+	if got := r.ServerRetryAt(node.Identity); !got.Equal(until) {
+		t.Fatalf("registration deadline after history expiry = %v, want %v", got, until)
+	}
+	if c := next.Plan.Network[0]; c.Identity != node.Identity || !c.ServerRetryAt.Equal(until) || c.HistoryState() != "unmeasured" {
+		t.Fatalf("new share should retain only the server deadline: %+v", c)
+	}
+	now = until
+	if len(r.health.Snapshot(r.generation(), now)) != 0 || !r.ServerRetryAt(node.Identity).IsZero() {
+		t.Fatal("expired server deadline retained a stale observation")
+	}
+}
+
 func TestHealthBackoffLaddersAndSuccessfulPark(t *testing.T) {
 	now := time.Now()
 	hint, _ := networkendpoint.WebSocketBaseHint("https://relay.example/v2/ws")
