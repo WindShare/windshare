@@ -14,12 +14,15 @@ import (
 )
 
 func TestCommunityStandbyRunsInOriginalShare(t *testing.T) {
+	const coldHostname = "https://cold.example.net"
 	for _, tc := range []struct {
-		name       string
-		firstReady bool
-		busy       bool
+		name         string
+		firstReady   bool
+		busy         bool
+		mixedStandby bool
 	}{
 		{name: "429 and 503"},
+		{name: "verified IP before cold hostname", mixedStandby: true},
 		{name: "local quota", busy: true},
 		{name: "normal startup", firstReady: true},
 	} {
@@ -31,6 +34,10 @@ func TestCommunityStandbyRunsInOriginalShare(t *testing.T) {
 					{URL: "https://b.example.org", Source: relayplan.Community, Verified: true, FailureDomain: "example.org"},
 					{URL: "https://c.example.org", Source: relayplan.Community, Verified: true, FailureDomain: "example.org"},
 				}
+				if tc.mixedStandby {
+					peers[2] = relayplan.Candidate{URL: "https://1.1.1.1", Source: relayplan.Community, Verified: true}
+					peers = append(peers, relayplan.Candidate{URL: coldHostname, Source: relayplan.Community})
+				}
 				plan, err := relayplan.Build(relayplan.Input{Now: start, Community: peers})
 				if err != nil {
 					t.Fatal(err)
@@ -39,6 +46,10 @@ func TestCommunityStandbyRunsInOriginalShare(t *testing.T) {
 				var attempts, throttled, held, backupCalls atomic.Int32
 				blocked := make(chan struct{})
 				set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
+					if url == coldHostname {
+						t.Error("started a cold probe before the verified standby could publish")
+						return nil, context.DeadlineExceeded
+					}
 					if url == peers[2].URL {
 						backupCalls.Add(1)
 						if held.Load() != 0 {

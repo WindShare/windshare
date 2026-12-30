@@ -58,7 +58,18 @@ func (p *Plan) addCommunity(peers []Candidate, limit int, seen map[string]bool, 
 		p.Network = append(p.Network, named[0])
 		named = named[1:]
 	}
+	startsWithCommunity := len(p.Network) == 0
+	standbyStart := len(p.Standby)
 	p.appendCommunityWaves(limit, named, literal)
+	if startsWithCommunity && len(named) > 0 && len(literal) > 0 {
+		// Standby tiers run sequentially. A cold hostname in the extra
+		// community wave must not hold up a verified IP relay. Keep the
+		// existing address and quality ordering within each verification class.
+		standby := p.Standby[standbyStart:]
+		sort.SliceStable(standby, func(i, j int) bool {
+			return standby[i].Verified && !standby[j].Verified
+		})
+	}
 	p.Standby = append(p.Standby, deferred...)
 }
 

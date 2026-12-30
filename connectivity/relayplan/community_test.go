@@ -110,6 +110,26 @@ func TestCommunityDiversityPreservesRankingAndBoundsStandby(t *testing.T) {
 	}
 }
 
+func TestCommunityStartupKeepsColdStandbysBehindVerifiedRoutes(t *testing.T) {
+	a := Candidate{URL: "https://a.example.org", Source: Community, Verified: true}
+	b := Candidate{URL: "https://b.example.org", Source: Community, Verified: true}
+	warmName := Candidate{URL: "https://c.example.org", Source: Community, Verified: true}
+	coldName := Candidate{URL: "https://cold.example.org", Source: Community}
+	warmIP := Candidate{URL: "https://1.1.1.1", Source: Community, Verified: true}
+	coldIP := Candidate{URL: "https://8.8.8.8", Source: Community}
+	plan := selected(t, Input{Community: []Candidate{coldName, warmIP, b, coldIP, warmName, a}})
+	if !slices.Equal(plan.Decision.Candidates, []string{a.URL, b.URL}) {
+		t.Fatalf("initial registrations changed: %v", plan.Decision.Candidates)
+	}
+	var standby []string
+	for _, c := range plan.Standby {
+		standby = append(standby, c.URL)
+	}
+	if !slices.Equal(standby, []string{warmName.URL, warmIP.URL, coldName.URL, coldIP.URL}) {
+		t.Fatalf("standby order: %v", standby)
+	}
+}
+
 func TestCommunitySupplementAndFallback(t *testing.T) {
 	peer := func(host string, verified bool) Candidate {
 		return Candidate{URL: "https://" + host, Source: Community, Verified: verified, Zone: "cn", Alias: "pretend", CapacityMbps: 10000}
