@@ -23,9 +23,11 @@ func TestCommunityStandbyRunsInOriginalShare(t *testing.T) {
 		busy         bool
 		mixedStandby bool
 		retry503     time.Duration
+		sharedDelay  time.Duration
 	}{
 		{name: "429 and 503"},
 		{name: "long Retry-After on both relays", retry503: 3 * time.Minute},
+		{name: "another share deferred the second relay after planning", sharedDelay: retry429 / 2, retry503: retry429},
 		{name: "verified IP before cold hostname", mixedStandby: true},
 		{name: "local quota", busy: true},
 		{name: "first ready while another registration is pending", firstReady: true},
@@ -46,7 +48,12 @@ func TestCommunityStandbyRunsInOriginalShare(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				admissions := NewNetworkAdmissions(plan, nil, nil)
+				admissions := NewNetworkAdmissions(plan, nil, func(identity string) time.Time {
+					if tc.sharedDelay > 0 && identity == plan.Network[1].Identity {
+						return start.Add(tc.sharedDelay)
+					}
+					return time.Time{}
+				})
 				var attempts, throttled, held, backupCalls atomic.Int32
 				blocked := make(chan struct{})
 				set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
@@ -103,7 +110,11 @@ func TestCommunityStandbyRunsInOriginalShare(t *testing.T) {
 					t.Fatalf("ready after %v: %v", time.Since(start), err)
 				}
 				frozen := set.FreezeRegistrations(nil)
-				if !tc.busy && !tc.firstReady && attempts.Load() != 2 {
+				wantAttempts := int32(2)
+				if tc.sharedDelay > 0 {
+					wantAttempts--
+				}
+				if !tc.busy && !tc.firstReady && attempts.Load() != wantAttempts {
 					t.Fatalf("standby started after %d attempts", attempts.Load())
 				}
 				set.Wake()
@@ -123,11 +134,22 @@ func TestCommunityStandbyRunsInOriginalShare(t *testing.T) {
 				if !tc.busy && throttled.Load() != 1 {
 					t.Fatal("wake bypassed the server deadline")
 				}
-				if tc.retry503 > 0 {
-					time.Sleep(min(retry429, tc.retry503) - time.Nanosecond)
+				secondDelay := tc.retry503
+				if tc.sharedDelay > 0 {
+					secondDelay = tc.sharedDelay
+				}
+				if secondDelay > 0 {
+					time.Sleep(min(retry429, secondDelay) - time.Nanosecond)
 					synctest.Wait()
-					if got := attempts.Load(); got != 2 {
+					if got := attempts.Load(); got != wantAttempts {
 						t.Fatalf("got %d attempts before either deadline expired", got)
+					}
+				}
+				if tc.sharedDelay > 0 {
+					time.Sleep(time.Nanosecond)
+					synctest.Wait()
+					if time.Since(start) != tc.sharedDelay || attempts.Load() != wantAttempts+1 || throttled.Load() != 1 {
+						t.Fatalf("shared deadline: elapsed=%v attempts=%d registrations=%+v", time.Since(start), attempts.Load(), set.Registrations())
 					}
 				}
 				if !slices.Equal(frozen.Candidates, set.Registrations().Candidates) {

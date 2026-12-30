@@ -19,7 +19,7 @@ func TestCommunityAdmissionReservesBothOfficialSlots(t *testing.T) {
 	var events []Admission
 	a.Observe(func(event Admission) { events = append(events, event) })
 	for _, url := range []string{"community", "global", "cn"} {
-		permit, err := a.Control(url).Begin(t.Context())
+		permit, err := a.Control(url).Begin(t.Context(), nil)
 		if err != nil || !permit.Admit() {
 			t.Fatal(url, err)
 		}
@@ -56,7 +56,7 @@ func TestCommunityPermitReleaseDoesNotThawCooledOfficialBackup(t *testing.T) {
 					},
 				}
 				a := NewNetworkAdmissions(plan, nil, nil)
-				primary, err := a.Control("cn").Begin(t.Context())
+				primary, err := a.Control("cn").Begin(t.Context(), nil)
 				if err != nil || !primary.Admit() {
 					t.Fatalf("primary admission failed: %v", err)
 				}
@@ -64,12 +64,12 @@ func TestCommunityPermitReleaseDoesNotThawCooledOfficialBackup(t *testing.T) {
 
 				backup := make(chan AttemptPermit, 1)
 				go func() {
-					p, _ := a.Control("global").Begin(t.Context())
+					p, _ := a.Control("global").Begin(t.Context(), nil)
 					backup <- p
 				}()
 				synctest.Wait()
 
-				community, err := a.Control("community").Begin(t.Context())
+				community, err := a.Control("community").Begin(t.Context(), nil)
 				if err != nil {
 					t.Fatalf("community begin failed: %v", err)
 				}
@@ -118,7 +118,7 @@ func TestNetworkAdmissionsBoundsCommunityByRemainingEndpointBudget(t *testing.T)
 					ctx, cancel := context.WithCancel(t.Context())
 					done := make(chan error, 1)
 					go func() {
-						_, err := a.Control(url).Begin(ctx)
+						_, err := a.Control(url).Begin(ctx, nil)
 						done <- err
 					}()
 					synctest.Wait()
@@ -177,11 +177,11 @@ func TestNetworkAdmissionsBoundsCommunityByRemainingEndpointBudget(t *testing.T)
 					var events []Admission
 					a.Observe(func(event Admission) { events = append(events, event) })
 
-					first, err := a.Control(tc.first).Begin(t.Context())
+					first, err := a.Control(tc.first).Begin(t.Context(), nil)
 					if err != nil {
 						t.Fatal(err)
 					}
-					second, err := a.Control(tc.second).Begin(t.Context())
+					second, err := a.Control(tc.second).Begin(t.Context(), nil)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -196,7 +196,7 @@ func TestNetworkAdmissionsBoundsCommunityByRemainingEndpointBudget(t *testing.T)
 
 					waiting := make(chan AttemptPermit, 1)
 					go func() {
-						p, _ := a.Control(tc.second).Begin(t.Context())
+						p, _ := a.Control(tc.second).Begin(t.Context(), nil)
 						waiting <- p
 					}()
 					synctest.Wait()
@@ -232,15 +232,15 @@ func TestNetworkAdmissionsBoundsCommunityByRemainingEndpointBudget(t *testing.T)
 				},
 			}
 			a := NewNetworkAdmissions(plan, nil, nil)
-			comm, err := a.Control("community").Begin(t.Context())
+			comm, err := a.Control("community").Begin(t.Context(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			cn, err := a.Control("cn").Begin(t.Context())
+			cn, err := a.Control("cn").Begin(t.Context(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			global, err := a.Control("global").Begin(t.Context())
+			global, err := a.Control("global").Begin(t.Context(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -255,7 +255,7 @@ func TestNetworkAdmissionsBoundsCommunityByRemainingEndpointBudget(t *testing.T)
 			global.Release()
 
 			a.Control("community").Unavailable()
-			recovered, err := a.Control("global").Begin(t.Context())
+			recovered, err := a.Control("global").Begin(t.Context(), nil)
 			if err != nil || !recovered.Admit() {
 				t.Fatalf("backup failed to claim freed slot: %v", err)
 			}
@@ -277,7 +277,7 @@ func TestNetworkAdmissionsBoundsCommunityByRemainingEndpointBudget(t *testing.T)
 		}
 		a := NewNetworkAdmissions(plan, nil, nil)
 		for _, url := range []string{"community", "global", "cn"} {
-			permit, err := a.Control(url).Begin(t.Context())
+			permit, err := a.Control(url).Begin(t.Context(), nil)
 			if err != nil || !permit.Admit() {
 				t.Fatalf("%s failed to admit with 3 remaining slots: %v", url, err)
 			}

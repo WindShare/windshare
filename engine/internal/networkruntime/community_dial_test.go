@@ -87,7 +87,7 @@ func TestColdCommunityCanPublishAlongsideUnreachableOfficialDirectory(t *testing
 		t.Fatal("unverified seed in link")
 	}
 	c, verified := selection.Discovery.Resolve(t.Context())
-	relay := selection.Discovery.Resolved()
+	relay := selection.Discovery.Resolved(seed)
 	if !verified || c.URL != seed || relay == nil || relay.Registration.Authorization != nil || !relay.Registration.Community.Ready.Load() {
 		t.Fatalf("cold seed did not independently qualify as a relay: %+v", c)
 	}

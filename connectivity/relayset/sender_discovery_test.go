@@ -82,6 +82,53 @@ func TestDiscoverySettlesBeforeRequestingUserAuthorization(t *testing.T) {
 	})
 }
 
+func TestPublicationCancelsStandbyLookupWithoutWaiting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		plan := relayplan.Plan{Network: []relayplan.Candidate{{URL: "official", Source: relayplan.Official}}}
+		official := pendingStartupRegistration()
+		looking, canceled := make(chan struct{}), make(chan struct{})
+		startup := &SenderStartup{
+			DiscoverCommunity: func(context.Context) (relayplan.Candidate, bool) {
+				return relayplan.Candidate{URL: "peer", Source: relayplan.Community, Verified: true}, true
+			},
+			CommunityStandbys: func(ctx context.Context) []relayplan.Candidate {
+				close(looking)
+				<-ctx.Done()
+				close(canceled)
+				return []relayplan.Candidate{{URL: "late", Source: relayplan.Community, Verified: true}}
+			},
+		}
+		set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
+			switch url {
+			case "official":
+				return official, nil
+			case "peer":
+				return nil, errors.New("refused")
+			default:
+				t.Errorf("started late registration at %q", url)
+				return newEndpoint(), nil
+			}
+		}, startup)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanupSet(t, set)
+		<-official.observed
+		<-looking
+		official.publish(RegistrationAvailable)
+		close(official.ready)
+		if err := set.WaitReady(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		frozen := set.FreezeRegistrations(nil)
+		<-canceled
+		synctest.Wait()
+		if !slices.Equal(frozen.Candidates, []string{"official"}) || !slices.Equal(set.Registrations().Candidates, frozen.Candidates) {
+			t.Fatalf("frozen=%+v current=%+v", frozen, set.Registrations())
+		}
+	})
+}
+
 func TestFullOfficialWaveYieldsToVerifiedDiscoveryBeforeRequestingLogin(t *testing.T) {
 	for _, order := range []string{"discovery first", "authorization first"} {
 		t.Run(order, func(t *testing.T) {

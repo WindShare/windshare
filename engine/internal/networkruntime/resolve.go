@@ -22,7 +22,7 @@ func (s Selection) networkLookup() func(string) (relayplan.Candidate, bool) {
 		known[c.URL] = c
 	}
 	return func(url string) (relayplan.Candidate, bool) {
-		if relay := s.Discovery.Resolved(); relay != nil && relay.Candidate.URL == url {
+		if relay := s.Discovery.Resolved(url); relay != nil {
 			return relay.Candidate, true
 		}
 		c, ok := known[url]
@@ -35,10 +35,7 @@ func (s Selection) networkLookup() func(string) (relayplan.Candidate, bool) {
 func (selection Selection) PublishRelayHints(capability *link.Link, selected []string) []networkconfig.Candidate {
 	capability.Relays, capability.NodeAliases = nil, nil
 	var published []networkconfig.Candidate
-	network := selection.Plan.NetworkCandidates()
-	if relay := selection.Discovery.Resolved(); relay != nil {
-		network = append(network, relay.Candidate)
-	}
+	network := selection.Discovery.AppendCandidates(selection.Plan.NetworkCandidates())
 	for _, group := range [][]relayplan.Candidate{selection.Plan.Configured, network} {
 		for _, candidate := range group {
 			if !slices.Contains(selected, candidate.URL) {

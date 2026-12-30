@@ -31,7 +31,7 @@ type startupRegistrations struct {
 }
 
 func (r startupRegistrations) lookup(url string) (relayprofile.Registration, bool) {
-	if relay := r.discovery.Resolved(); relay != nil && relay.Candidate.URL == url {
+	if relay := r.discovery.Resolved(url); relay != nil {
 		return relay.Registration, true
 	}
 	candidate, ok := r.planned[url]

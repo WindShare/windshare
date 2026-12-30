@@ -5,8 +5,8 @@ type routeRegistration struct {
 	terminal bool
 }
 
-func (r routeRegistration) failed() bool {
-	return r.terminal || r.state == RegistrationRetrying
+func (r routeRegistration) canYield() bool {
+	return r.terminal || r.state == RegistrationRetrying || r.state == RegistrationDeferred
 }
 
 func (r routeRegistration) waitingAuthorization() bool {
@@ -73,12 +73,13 @@ func (s *Sender) setRegistrationLocked(url string, registration routeRegistratio
 }
 
 func (s *Sender) transitionRegistrationLocked(url string, registration routeRegistration, shareIncompatible bool) (func(), bool) {
-	if current, exists := s.routes[url]; !exists || current == registration || current.terminal {
+	current, exists := s.routes[url]
+	if !exists || current == registration || current.terminal {
 		return nil, false
 	}
 	s.routes[url] = registration
 	s.everReady = s.everReady || registration.state == RegistrationAvailable
-	notifyFallback := s.advanceStartupLocked(url, registration, !shareIncompatible)
+	notifyFallback := s.advanceStartupLocked(url, registration, !shareIncompatible && !current.canYield())
 	retired := false
 	// Only retire a share-incompatible route before publication freezes link
 	// candidates, and only while another non-terminal route remains active (or

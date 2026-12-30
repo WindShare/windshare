@@ -122,6 +122,7 @@ const (
 	RegistrationPending RegistrationState = iota
 	RegistrationNeedsUserAuthorization
 	RegistrationWaitingAuthorization
+	RegistrationDeferred
 	RegistrationRetrying
 	RegistrationProxyAuth
 	RegistrationAvailable
@@ -281,7 +282,7 @@ func (lifecycle *SenderLifecycle) setRegistrationLocked(state RegistrationState)
 	}
 }
 
-func (lifecycle *SenderLifecycle) showAuthorizationWait(state RegistrationState) {
+func (lifecycle *SenderLifecycle) reportRegistration(state RegistrationState) {
 	lifecycle.mu.Lock()
 	defer lifecycle.mu.Unlock()
 	if lifecycle.stopping {

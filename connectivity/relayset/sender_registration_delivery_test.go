@@ -235,7 +235,7 @@ type trackingAttemptControl struct {
 	releasedFailed atomic.Int32
 }
 
-func (c *trackingAttemptControl) Begin(context.Context) (AttemptPermit, error) {
+func (c *trackingAttemptControl) Begin(context.Context, func()) (AttemptPermit, error) {
 	return &trackingAttemptPermit{control: c}, nil
 }
 

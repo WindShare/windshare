@@ -142,8 +142,8 @@ func (*deferredRelayEndpoint) CompleteObservations() relayv2.LifecycleObservatio
 }
 
 func TestColdDiscoveryUsesActualPublishedRouteForIdlePolicy(t *testing.T) {
-	const own, peer = "https://own.example", "https://peer.example"
-	for _, winner := range []string{own, peer} {
+	const own, peer, standby = "https://own.example", "https://peer.example", "https://standby.example"
+	for _, winner := range []string{own, peer, standby} {
 		t.Run(winner, func(t *testing.T) {
 			started := make(chan struct{})
 			route := &relayprofile.CommunityRoute{Client: &http.Client{}, Origin: "https://front.example", Check: func(context.Context) (relayprofile.ReserveSource, error) { return nil, nil }}
@@ -153,18 +153,28 @@ func TestColdDiscoveryUsesActualPublishedRouteForIdlePolicy(t *testing.T) {
 				if winner == own {
 					<-ctx.Done()
 				}
-				return relayplan.Candidate{URL: peer, Source: relayplan.Community, Verified: true}, relayprofile.Registration{PublicURL: peer, Community: route}
+				return relayplan.Candidate{URL: peer, Identity: peer, Source: relayplan.Community, Verified: true}, relayprofile.Registration{PublicURL: peer, Community: route}
+			}, Standbys: func(first relayplan.Candidate) []community.Relay {
+				if winner != standby || first.URL != peer {
+					t.Error("consulted standbys without a failed first registration")
+				}
+				return []community.Relay{{
+					Candidate:    relayplan.Candidate{URL: standby, Identity: standby, Source: relayplan.Community, Verified: true},
+					Registration: relayprofile.Registration{PublicURL: standby, Community: route},
+				}}
 			}}
 			d := nativeDependencies(t)
 			d.PollNetwork = func(ctx context.Context, _ func()) { <-ctx.Done() }
 			plan := relayplan.Plan{Configured: []relayplan.Candidate{{URL: own, Source: relayplan.Configured}}}
-			d.Relays = PlannedRelays(plan, &relayset.SenderStartup{DiscoverCommunity: discovery.Resolve})
+			d.Relays = PlannedRelays(plan, &relayset.SenderStartup{
+				DiscoverCommunity: discovery.Resolve, CommunityStandbys: discovery.ResolveStandbys,
+			})
 			d.Relay = func(cfg relayset.SenderLifecycleConfig) (Relay, error) {
 				<-started
 				if cfg.Candidate.PublicURL != winner {
 					return nil, errors.New("unavailable")
 				}
-				if winner == peer && (cfg.HTTPClient != route.Client || cfg.Origin != route.Origin || cfg.Candidate.Authorization != nil) {
+				if winner != own && (cfg.HTTPClient != route.Client || cfg.Origin != route.Origin || cfg.Candidate.Authorization != nil) {
 					t.Error("community registration lost its dial policy")
 				}
 				return &readyEndpoint{testRelays: &testRelays{step: func(string) {}, stopped: make(chan struct{})}}, nil
@@ -182,7 +192,7 @@ func TestColdDiscoveryUsesActualPublishedRouteForIdlePolicy(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := desktopConfiguredTimeout
-			if winner == peer {
+			if winner != own {
 				want = publicTimeout
 			}
 			if got := d.Controller.IdleStatus(); got.Timeout != want || !slices.Contains(ready.Registrations.Admitted, winner) {

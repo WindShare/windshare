@@ -12,7 +12,8 @@ import (
 // AttemptControl limits individual handshakes, leaving retry clocks and resume
 // authority with the endpoint. Waiting for capacity must not consume a dial timeout.
 type AttemptControl interface {
-	Begin(context.Context) (AttemptPermit, error)
+	// onDeferred reports a server deadline, never contention for a dial slot.
+	Begin(ctx context.Context, onDeferred func()) (AttemptPermit, error)
 	Unavailable()
 }
 
@@ -51,12 +52,14 @@ type NetworkAdmissions struct {
 
 const (
 	AdmissionAdmitted    = "admitted"
+	AdmissionDeferred    = "deferred"
 	AdmissionParked      = "parked"
 	AdmissionUnavailable = "unavailable"
 )
 
 const (
 	AdmissionReasonPrimary         = "primary"
+	AdmissionReasonRetryAfter      = "retry_after"
 	AdmissionReasonBackup          = "backup"
 	AdmissionReasonCommunity       = "community"
 	AdmissionReasonPermitReleased  = "permit_released"
@@ -99,7 +102,7 @@ const (
 
 type admissionState struct {
 	eligible, admitted bool
-	notBefore          time.Time
+	softUntil          time.Time
 	health             candidateHealth
 }
 type admissionControl struct {
@@ -130,14 +133,12 @@ func NewNetworkAdmissions(plan relayplan.Plan, clock Clock, serverRetryAt func(s
 	a := &NetworkAdmissions{clock: clock, serverRetryAt: serverRetryAt, candidates: candidates, policy: plan.Policy,
 		remaining: remaining, target: target, communityTarget: communityTarget,
 		states: make([]admissionState, len(candidates)), changed: make(chan struct{}), primary: -1}
-	for i, candidate := range a.candidates {
-		at := candidate.ServerRetryAt
-		if !plan.Decision.CooldownFallback && candidate.CooldownUntil.After(at) {
-			at = candidate.CooldownUntil
+	// Only Begin can establish eligibility. A route that stops before dialing
+	// must never occupy backup ranking.
+	if !plan.Decision.CooldownFallback {
+		for i, candidate := range a.candidates {
+			a.states[i].softUntil = candidate.CooldownUntil
 		}
-		// Eligibility is entered only from Begin so candidates that fail or stop
-		// before dialing cannot occupy backup ranking.
-		a.states[i] = admissionState{notBefore: at}
 	}
 	return a
 }
@@ -153,16 +154,15 @@ func (a *NetworkAdmissions) Control(url string) AttemptControl {
 	return nil
 }
 
-// BindCommunity gives the single cold-start winner the same permits and
-// server backoff checks as a peer that was known when the share was planned.
+// Referred peers obey the same permits and server deadlines as planned ones.
 func (a *NetworkAdmissions) BindCommunity(c relayplan.Candidate) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.candidates = append(a.candidates, c)
-	a.states = append(a.states, admissionState{notBefore: c.ServerRetryAt})
+	a.states = append(a.states, admissionState{softUntil: c.CooldownUntil})
 }
 
-func (c admissionControl) Begin(ctx context.Context) (AttemptPermit, error) {
+func (c admissionControl) Begin(ctx context.Context, onDeferred func()) (AttemptPermit, error) {
 	a := c.owner
 	a.mu.Lock()
 	for {
@@ -174,15 +174,16 @@ func (c admissionControl) Begin(ctx context.Context) (AttemptPermit, error) {
 			a.mu.Unlock()
 			return nil, err
 		}
-		at := state.notBefore
+		server := a.candidates[c.index].ServerRetryAt
 		// Another share may receive an HTTP deadline after this link is frozen.
 		// Recheck at admission, before spending a dial slot or reserving a ticket.
 		if a.serverRetryAt != nil {
-			if latest := a.serverRetryAt(a.candidates[c.index].Identity); latest.After(at) {
-				at = latest
+			if latest := a.serverRetryAt(a.candidates[c.index].Identity); latest.After(server) {
+				server = latest
 			}
 		}
-		delay := at.Sub(a.clock.Now())
+		now := a.clock.Now()
+		delay := max(state.softUntil.Sub(now), server.Sub(now))
 		if eligible := delay <= 0; state.eligible != eligible {
 			state.eligible = eligible
 			a.notify()
@@ -191,6 +192,16 @@ func (c admissionControl) Begin(ctx context.Context) (AttemptPermit, error) {
 			a.inflight++
 			a.mu.Unlock()
 			return &admissionPermit{control: c}, nil
+		}
+		if onDeferred != nil && server.After(now) {
+			// Promotion may cancel this route or change the admission set. Recheck
+			// both the deadline and capacity after calling out without the lock.
+			a.record(c.index, AdmissionDeferred, AdmissionReasonRetryAfter)
+			a.mu.Unlock()
+			onDeferred()
+			onDeferred = nil
+			a.mu.Lock()
+			continue
 		}
 		changed := a.changed
 		a.mu.Unlock()
@@ -317,8 +328,8 @@ func (p *admissionPermit) release(failed bool) {
 // A failed, unauthorized or lost primary frees its published backup to dial.
 // Server deadlines still constrain that endpoint across all shares.
 func (a *NetworkAdmissions) releaseSoftCooldown() {
-	for i, candidate := range a.candidates {
-		a.states[i].notBefore = candidate.ServerRetryAt
+	for i := range a.states {
+		a.states[i].softUntil = time.Time{}
 	}
 }
 

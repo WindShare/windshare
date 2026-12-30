@@ -63,7 +63,7 @@ func TestCandidateValidationDoesNotSelectDynamicAuthorization(t *testing.T) {
 
 type attemptControlFunc func(context.Context) (AttemptPermit, error)
 
-func (control attemptControlFunc) Begin(ctx context.Context) (AttemptPermit, error) {
+func (control attemptControlFunc) Begin(ctx context.Context, _ func()) (AttemptPermit, error) {
 	return control(ctx)
 }
 func (attemptControlFunc) Unavailable() {}

@@ -200,7 +200,26 @@ func (lifecycle *SenderLifecycle) beginAttempt(ctx context.Context) (AttemptPerm
 	if lifecycle.config.Attempts == nil {
 		return nil, nil
 	}
-	return lifecycle.config.Attempts.Begin(ctx)
+	if lifecycle.generation != 0 {
+		return lifecycle.config.Attempts.Begin(ctx, nil)
+	}
+	deferred := false
+	permit, err := lifecycle.config.Attempts.Begin(ctx, func() {
+		deferred = true
+		lifecycle.deferRegistration()
+	})
+	if deferred && err == nil {
+		lifecycle.reportRegistration(RegistrationPending)
+	}
+	return permit, err
+}
+
+// A route waiting for its server or source budget has not failed a handshake.
+// Only an unpublished first registration needs to yield to startup standbys.
+func (lifecycle *SenderLifecycle) deferRegistration() {
+	if lifecycle.generation == 0 {
+		lifecycle.reportRegistration(RegistrationDeferred)
+	}
 }
 
 func releaseAttemptPermit(permit AttemptPermit, cause, dialErr error, proxy proxyDisposition) {

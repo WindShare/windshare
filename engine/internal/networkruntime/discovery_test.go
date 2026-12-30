@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/relayplan"
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/link"
@@ -148,7 +151,7 @@ func TestFirstShareRegistersReferredCommunityRelayDuringKnownRouteFailure(t *tes
 					}
 					return startupEndpoint{relayset.RegistrationRetrying}, nil
 				case peer:
-					relay := sel.Discovery.Resolved()
+					relay := sel.Discovery.Resolved(peer)
 					if relay == nil || relay.Registration.Authorization != nil || relay.Registration.Community.Origin != r.config.LinkHost {
 						return nil, errors.New("missing anonymous origin-scoped route")
 					}
@@ -156,7 +159,7 @@ func TestFirstShareRegistersReferredCommunityRelayDuringKnownRouteFailure(t *tes
 					if control == nil {
 						return nil, errors.New("discovered peer bypassed admission")
 					}
-					permit, err := control.Begin(ctx)
+					permit, err := control.Begin(ctx, nil)
 					if err != nil {
 						return nil, err
 					}
@@ -185,9 +188,98 @@ func TestFirstShareRegistersReferredCommunityRelayDuringKnownRouteFailure(t *tes
 				t.Fatalf("published hints=%v, registrations=%+v", capability.Relays, snapshot)
 			}
 			facts := r.health.Snapshot(r.generation(), r.now())
-			if len(facts) != 1 || facts[0].Identity != sel.Discovery.Resolved().Candidate.Identity || !facts[0].Admitted {
+			if len(facts) != 1 || facts[0].Identity != sel.Discovery.Resolved(peer).Candidate.Identity || !facts[0].Admitted {
 				t.Fatalf("wrong endpoint in registration history: %+v", facts)
 			}
 		})
+	}
+}
+
+func TestFirstSharePromotesVerifiedDiscoveryStandby(t *testing.T) {
+	t.Run("official unavailable", func(t *testing.T) { checkDiscoveryStandby(t, nil) })
+	t.Run("one network slot", func(t *testing.T) {
+		var own []relayprofile.Candidate
+		for i := range relayplan.MaximumEndpoints - 1 {
+			own = append(own, relayprofile.Candidate{PublicURL: fmt.Sprintf("https://own%d.example", i)})
+		}
+		checkDiscoveryStandby(t, own)
+	})
+}
+
+func checkDiscoveryStandby(t *testing.T, own []relayprofile.Candidate) {
+	t.Helper()
+	r := fixtureRuntime(t)
+	one, _ := coldCommunityRelay(t, r)
+	server, _ := communityRelayServer(t, r.now(), 93)
+	two := communityTestOrigin(server)
+	r.config.BootstrapNodes = []string{one, two}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	sel, err := r.Plan(ctx, relayprofile.Plan(own), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sel.ReleaseAuthorization()
+	if sel.Discovery == nil || len(sel.Relays) != len(own)+1 {
+		t.Fatal("expected a cold plan")
+	}
+	// A shared refresh can finish between planning and registration.
+	scope := r.scope(r.config.LinkHost)
+	r.community.Refresh(ctx, scope, community.Seeds{Configured: r.config.BootstrapNodes})
+	peers := r.community.Candidates(scope)
+	if len(peers) != 2 || !peers[0].Verified || !peers[1].Verified {
+		t.Fatalf("not verified: %+v", peers)
+	}
+	admissions := relayset.NewNetworkAdmissions(sel.Plan, nil, r.ServerRetryAt)
+	observe := r.Observer(sel, diagnostics.Sink{})
+	var refused atomic.Pointer[string]
+	set, err := relayset.NewPlannedSender(ctx, sel.Plan, func(ctx context.Context, url string) (relayset.SenderEndpoint, error) {
+		if url != one && url != two {
+			return nil, errors.New("planned relay unreachable")
+		}
+		if refused.CompareAndSwap(nil, &url) {
+			return nil, errors.New("first community registration refused")
+		}
+		control := admissions.Control(url)
+		if url == *refused.Load() || control == nil {
+			return nil, errors.New("standby missing independent admission")
+		}
+		relay := sel.Discovery.Resolved(url)
+		if relay == nil || relay.Registration.Community.Origin != scope.Origin || relay.Registration.Authorization != nil {
+			return nil, errors.New("standby lost its origin or anonymity")
+		}
+		permit, err := control.Begin(ctx, nil)
+		if err != nil {
+			return nil, err
+		}
+		defer permit.Release()
+		if !permit.Admit() {
+			return nil, errors.New("standby admission refused")
+		}
+		observe(url, relayset.Attempt{State: relayset.AttemptStarted})
+		observe(url, relayset.Attempt{State: relayset.AttemptSucceeded})
+		return startupEndpoint{relayset.RegistrationAvailable}, nil
+	}, sel.SenderStartup(admissions, diagnostics.Sink{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer set.Cleanup(t.Context())
+	if err := set.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	frozen := set.FreezeRegistrations(nil)
+	var capability link.Link
+	sel.PublishRelayHints(&capability, frozen.Candidates)
+	winner := set.ReadyRelayURL()
+	// Other configured registrations may still be pending at publication.
+	if !slices.Contains(capability.Relays, winner) || slices.Contains(capability.Relays, *refused.Load()) ||
+		!slices.Equal(frozen.Admitted, []string{winner}) {
+		t.Fatalf("winner=%s, hints=%v, frozen=%+v", winner, capability.Relays, frozen)
+	}
+	facts := r.health.Snapshot(r.generation(), r.now())
+	if len(facts) != 1 || !facts[0].Admitted || !slices.ContainsFunc(peers, func(p relayplan.Candidate) bool {
+		return p.URL == winner && p.Identity == facts[0].Identity
+	}) {
+		t.Fatalf("wrong standby registration history: %+v", facts)
 	}
 }

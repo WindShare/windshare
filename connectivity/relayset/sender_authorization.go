@@ -144,7 +144,9 @@ func (lifecycle *SenderLifecycle) waitForSource(ctx context.Context, source Sour
 		lifecycle.setTerminalError(source.Failure)
 		return source.Failure
 	}
-	if err := lifecycle.markRetrying(proxy); err != nil {
+	if source.Failure == nil && lifecycle.generation == 0 {
+		lifecycle.deferRegistration()
+	} else if err := lifecycle.markRetrying(proxy); err != nil {
 		return err
 	}
 	if source.Failure != nil {
@@ -161,6 +163,7 @@ func (lifecycle *SenderLifecycle) waitForSource(ctx context.Context, source Sour
 	case <-source.Changed:
 	case <-lifecycle.wake:
 	}
+	lifecycle.reportRegistration(RegistrationPending)
 	return nil
 }
 
@@ -179,7 +182,7 @@ func (lifecycle *SenderLifecycle) acquireDial(ctx context.Context, resume bool, 
 		authorization := lifecycle.config.Candidate.reserveAuthorization(lifecycle.generation > 0)
 		if authorization.State == AuthorizationReady && validBearer(authorization.Bearer) {
 			if announced != 0 {
-				lifecycle.showAuthorizationWait(RegistrationPending)
+				lifecycle.reportRegistration(RegistrationPending)
 			}
 			return dialAdmission{permit: permit, authorization: authorization}, nil
 		}
@@ -218,7 +221,7 @@ func (lifecycle *SenderLifecycle) observeAuthorizationWait(attempt uint32, autho
 		case proxy == awaitProxyAuthentication:
 			state = RegistrationProxyAuth
 		}
-		lifecycle.showAuthorizationWait(state)
+		lifecycle.reportRegistration(state)
 	}
 	var cause error = &AuthorizationError{State: authorization.State, Cause: authorization.Cause}
 	if proxy != normalRecovery {

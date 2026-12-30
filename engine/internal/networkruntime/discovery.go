@@ -21,6 +21,13 @@ func (s Selection) SenderStartup(admissions *relayset.NetworkAdmissions, sink di
 			}
 			return c, ok
 		}
+		startup.CommunityStandbys = func(ctx context.Context) []relayplan.Candidate {
+			peers := s.Discovery.ResolveStandbys(ctx)
+			for _, peer := range peers {
+				admissions.BindCommunity(peer)
+			}
+			return peers
+		}
 	}
 	if sink.Enabled() {
 		startup.ObserveFallback = func(value relayset.Fallback) {
@@ -46,9 +53,9 @@ func (r *Runtime) startupDiscovery(input relayplan.Input, scope community.Scope,
 	// Keep the original directory (including disabled identities), configured
 	// routes and sequence. Only community facts can change during this race.
 	input.CommunitySeeds = seeds
-	eligible := func() []relayplan.Candidate {
+	eligible := func(exclude func(relayplan.Candidate) bool) []relayplan.Candidate {
 		facts := input
-		facts.Community = slices.DeleteFunc(r.community.Candidates(scope), alreadyScheduled)
+		facts.Community = slices.DeleteFunc(r.community.Candidates(scope), exclude)
 		if len(facts.Community) == 0 {
 			return nil
 		}
@@ -60,8 +67,10 @@ func (r *Runtime) startupDiscovery(input relayplan.Input, scope community.Scope,
 		}
 		return plan.UncooledCommunityCandidates()
 	}
-	return &community.Startup{Lookup: func(ctx context.Context) (relayplan.Candidate, relayprofile.Registration) {
-		c, ok := r.community.Discover(ctx, scope, seeds, eligible)
+	lookup := func(ctx context.Context) (relayplan.Candidate, relayprofile.Registration) {
+		c, ok := r.community.Discover(ctx, scope, seeds, func() []relayplan.Candidate {
+			return eligible(alreadyScheduled)
+		})
 		if r.diagnostics.Enabled() {
 			r.diagnostics.Emit(diagnostics.New("share_community_discovery", diagnostics.Fields{
 				"share_sequence":     diagnostics.Uint(input.ShareSequence),
@@ -75,5 +84,22 @@ func (r *Runtime) startupDiscovery(input relayplan.Input, scope community.Scope,
 			return relayplan.Candidate{}, relayprofile.Registration{}
 		}
 		return c, r.communityRegistration(c, scope.Origin)
-	}}
+	}
+	// Re-read the verified pool only when the first referral yields. Sibling
+	// probes may have finished during registration. Never run discovery again.
+	standbys := func(first relayplan.Candidate) []community.Relay {
+		limit := min(relayplan.TargetNetworkRegistrations, relayplan.MaximumEndpoints-len(initial.Configured))
+		// Filter before ranking: with one free slot, the failed referral
+		// could otherwise occupy the entire standby wave again.
+		candidates := eligible(func(c relayplan.Candidate) bool {
+			return !c.Verified || c.Identity == first.Identity || alreadyScheduled(c)
+		})
+		peers := make([]community.Relay, min(limit, len(candidates)))
+		for i := range peers {
+			c := candidates[i]
+			peers[i] = community.Relay{Candidate: c, Registration: r.communityRegistration(c, scope.Origin)}
+		}
+		return peers
+	}
+	return &community.Startup{Lookup: lookup, Standbys: standbys}
 }
