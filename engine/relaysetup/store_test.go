@@ -89,6 +89,29 @@ func TestAmbiguousGrantCannotResumeOrRevoke(t *testing.T) {
 	}
 }
 
+func TestOfflineKeyReceiptMatchesReloadedPreferences(t *testing.T) {
+	store := FileStore{Settings: relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}}
+	service := New(Dependencies{Store: store, Network: fakeNetwork(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("offline")
+	})})
+	request := Request{URL: "https://private.example/é%2Fx", Operation: AddProfile, AccessKey: "manual"}
+	receipt, err := service.Run(t.Context(), request, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := saved.Preferences("").Relays
+	if len(rows) != 1 || rows[0].URL != "https://private.example/%C3%A9%2Fx" || !rows[0].Enabled {
+		t.Fatalf("unexpected saved relays: %+v", rows)
+	}
+	if receipt.RelayURL != rows[0].URL || receipt.Enabled != rows[0].Enabled {
+		t.Fatalf("receipt (%q, enabled=%t) disagrees with saved relay %+v", receipt.RelayURL, receipt.Enabled, rows[0])
+	}
+}
+
 func TestSetupStorePreservesEnvOriginOpAndWrapsTransactionFailures(t *testing.T) {
 	root := t.TempDir()
 	corrupt := filepath.Join(root, "corrupt.json")
