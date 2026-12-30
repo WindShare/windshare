@@ -81,7 +81,7 @@ func TestConfigImportAuthorizesExplicitPathWithSameKey(t *testing.T) {
 	const ambiguous = "https://relay.example/é%2Fx?route=private-route"
 	const explicit = "https://relay.example/%C3%A9%2Fx?route=private-route"
 	source := filepath.Join(dir, "import.json")
-	if err := os.WriteFile(source, []byte(fmt.Sprintf(document, ambiguous)), 0o600); err != nil {
+	if err := os.WriteFile(source, fmt.Appendf(nil, document, ambiguous), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var stdout, stderr bytes.Buffer
