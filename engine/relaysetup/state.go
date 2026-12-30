@@ -10,6 +10,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/core/urlhost"
 	"github.com/windshare/windshare/engine/relayprofile"
@@ -72,6 +73,10 @@ type browserPairing struct {
 }
 
 func (authority claimAuthority) validAuthority() bool {
+	// Never resume or revoke a saved grant against a reinterpreted route.
+	if networkendpoint.ExplicitRelayBase(authority.RelayURL) != authority.RelayURL {
+		return false
+	}
 	secret, err := base64.RawURLEncoding.DecodeString(authority.ClaimSecret)
 	_, destinationErr := authority.consoleDestination()
 	return err == nil && len(secret) == claimSecretBytes && destinationErr == nil &&

@@ -58,6 +58,37 @@ func TestInstallationRecordIsIndependentAndInvalidRecordsAreIgnored(t *testing.T
 	}
 }
 
+func TestAmbiguousGrantCannotResumeOrRevoke(t *testing.T) {
+	settings := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
+	store := FileStore{Settings: settings}
+	pending := pendingCredential(time.Now()).onlyInstallation()
+	pending.RelayURL += "/é%2Fx"
+	work := revocation{claimAuthority: pending.claimAuthority, EnrollmentID: pending.EnrollmentID, KeyDigest: relayconfig.CredentialDigest(pending.Credential.AccessKey)}
+	dir := filepath.Join(settings.Path+".state", "setup")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, pending.OperationID+".json")
+	for _, record := range []checkpointDocument{{Installation: pending}, {Revocation: &work}} {
+		data, err := encodeRecord(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		current, err := store.Load()
+		if err != nil || len(current.invalidRecords) != 1 || len(current.installations)+len(current.revocations) != 0 {
+			t.Fatal("ambiguous receipt authorized a request or blocked settings", err)
+		}
+	}
+	pending.RelayURL = "https://private.example/%C3%A9%2Fx"
+	work.RelayURL = pending.RelayURL
+	if pending.validate() != nil || !work.valid() {
+		t.Fatal("explicitly bound receipts must remain usable")
+	}
+}
+
 func TestSetupStorePreservesEnvOriginOpAndWrapsTransactionFailures(t *testing.T) {
 	root := t.TempDir()
 	corrupt := filepath.Join(root, "corrupt.json")

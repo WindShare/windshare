@@ -153,6 +153,7 @@ func Decode(reader io.Reader) (Config, error) {
 	if err := result.Validate(); err != nil {
 		return Config{}, err
 	}
+	result.disableUnboundRelays()
 	return result, nil
 }
 

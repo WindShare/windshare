@@ -163,6 +163,14 @@ func FuzzNormalizeRelayPathRoundTrip(f *testing.F) {
 func assertRelayPathInvariants(t *testing.T, raw string, rel Relay) {
 	t.Helper()
 
+	explicit := ExplicitRelayBase(raw)
+	if explicit != raw {
+		again, err := NormalizeRelay(explicit)
+		if err != nil || again != rel || explicit != ExplicitRelayBase(explicit) {
+			t.Fatalf("persisting %q as %q changed its target: %v", raw, explicit, err)
+		}
+	}
+
 	parsedDial, err := url.Parse(rel.DialURL)
 	if err != nil || parsedDial.String() != rel.DialURL {
 		t.Fatalf("DialURL did not round-trip for %q: %q (parsed=%v err=%v)", raw, rel.DialURL, parsedDial, err)

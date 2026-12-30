@@ -12,6 +12,22 @@ func relayPath(u url.URL) string {
 	return u.EscapedPath()
 }
 
+// ExplicitRelayBase makes a validated address safe to persist with a new
+// authorization. Keep readable paths when net/url already agrees on the route.
+// Rewriting an existing grant would silently authorize a different service.
+func ExplicitRelayBase(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.RawPath == "" {
+		return raw
+	}
+	path := relayPath(*u)
+	if path == u.EscapedPath() {
+		return raw
+	}
+	base, _, _ := strings.Cut(raw, "?")
+	return strings.TrimSuffix(base, u.RawPath) + path + raw[len(base):]
+}
+
 // The signed path retains RFC 3986 path characters and literal brackets.
 // Encoding literal bytes before net/url can discard RawPath prevents a %2F
 // from becoming a separator. Percent escapes are validated by url.Parse.

@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/engine/relayprofile"
-	v2 "github.com/windshare/windshare/relay/protocol/v2"
 )
 
 type RelayView struct {
@@ -14,6 +14,18 @@ type RelayView struct {
 	Enabled         bool   `json:"enabled"`
 	ConsoleURL      string `json:"console_url,omitempty"`
 	OfferedFrontend string `json:"offered_frontend,omitempty"`
+}
+
+func (r RelayView) NeedsReauthorization() bool { return ambiguousRelayPath(r.URL) }
+
+// A disabled but usable relay still offers a simpler way to start sharing.
+func (c Config) AllRelaysNeedReauthorization() bool {
+	for _, profile := range c.Profiles {
+		if !ambiguousRelayPath(profile.PublicURL) {
+			return false
+		}
+	}
+	return len(c.Profiles) > 0
 }
 
 type Preferences struct {
@@ -53,7 +65,7 @@ func (err preferenceError) Error() string        { return err.message }
 func (err preferenceError) Is(target error) bool { return target == ErrInvalidPreference }
 
 func matchesDialURL(address, dialURL string) bool {
-	endpoint, err := v2.NormalizeRelayEndpoint(address)
+	endpoint, err := networkendpoint.NormalizeRelay(address)
 	return err == nil && endpoint.DialURL == dialURL
 }
 
@@ -66,7 +78,7 @@ func (c Config) profileIndexByDialURL(dialURL string) int {
 }
 
 func (c Config) enabledIndex(address string) int {
-	endpoint, err := v2.NormalizeRelayEndpoint(address)
+	endpoint, err := networkendpoint.NormalizeRelay(address)
 	if err != nil {
 		return -1
 	}
@@ -80,7 +92,7 @@ func (c Config) ProfileNumber(address string) int {
 }
 
 func (c Config) profileIndex(address string) int {
-	endpoint, err := v2.NormalizeRelayEndpoint(address)
+	endpoint, err := networkendpoint.NormalizeRelay(address)
 	if err != nil {
 		return -1
 	}
@@ -107,7 +119,7 @@ func (c Config) Preferences(defaultFrontend string) Preferences {
 // credential carries no discovery metadata and cannot withdraw a published capability.
 func (c Config) CredentialProfile(address, key string) relayprofile.Candidate {
 	p := relayprofile.Candidate{PublicURL: address}
-	if index := c.profileIndex(address); index >= 0 {
+	if index := c.profileIndex(address); index >= 0 && !ambiguousRelayPath(c.Profiles[index].PublicURL) {
 		p = c.Profiles[index]
 	}
 	p.AccessKey = key
@@ -119,6 +131,9 @@ func (c Config) CredentialProfile(address, key string) relayprofile.Candidate {
 func (c Config) RefreshMetadata(p relayprofile.Candidate) (Config, error) {
 	if i := c.profileIndex(p.PublicURL); i >= 0 {
 		previous := c.Profiles[i]
+		if ambiguousRelayPath(previous.PublicURL) {
+			return Config{}, ErrRelayReauthorization
+		}
 		if previous.Node.NodeKey != "" && p.Node.NodeKey != previous.Node.NodeKey && previous.AccessKey != "" {
 			return Config{}, ErrRelayIdentityChanged
 		}
@@ -138,6 +153,7 @@ func (c Config) ReplaceIdentity(p relayprofile.Candidate) (Config, error) {
 		return Config{}, err
 	}
 	index := c.profileIndexByDialURL(endpoint.DialURL)
+	p.PublicURL = networkendpoint.ExplicitRelayBase(p.PublicURL)
 	c.Profiles = slices.Clone(c.Profiles)
 	if index < 0 {
 		if len(c.Profiles) >= MaximumProfiles {
@@ -190,6 +206,8 @@ func (c *Config) SetEnabled(address string, enabled bool) error {
 	}
 	active := c.enabledIndexByDialURL(dialURL)
 	switch {
+	case enabled && ambiguousRelayPath(c.Profiles[index].PublicURL):
+		return ErrRelayReauthorization
 	case enabled && active < 0:
 		if len(c.ActiveRelays) >= relayprofile.MaximumEndpoints {
 			return preferenceError{message: fmt.Sprintf("select at most %d relays", relayprofile.MaximumEndpoints)}

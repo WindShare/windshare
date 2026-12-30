@@ -3,6 +3,8 @@ package relayconfig
 import (
 	"errors"
 	"fmt"
+	"log/slog"
+	"slices"
 
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/networkendpoint"
@@ -20,6 +22,42 @@ var (
 	// number of relay endpoints.
 	ErrTooManyRelays = fmt.Errorf("select at most %d relays", relayset.MaximumEndpoints)
 )
+
+// An unescaped address in a saved file can name two different deployments.
+// Disable it like any other deselected relay. Keep the profile intact for
+// removal or fresh authorization, including across unrelated settings edits.
+func (c *Config) disableUnboundRelays() {
+	if len(c.ActiveRelays) == 0 {
+		return
+	}
+	blocked := make(map[string]bool)
+	for _, p := range c.Profiles {
+		if ambiguousRelayPath(p.PublicURL) {
+			endpoint, _ := networkendpoint.NormalizeRelay(p.PublicURL) // validated on decode
+			blocked[endpoint.DialURL] = true
+		}
+	}
+	c.ActiveRelays = slices.DeleteFunc(c.ActiveRelays, func(address string) bool {
+		ambiguous := ambiguousRelayPath(address)
+		if !ambiguous && len(blocked) != 0 {
+			endpoint, _ := networkendpoint.NormalizeRelay(address)
+			ambiguous = blocked[endpoint.DialURL]
+		}
+		if !ambiguous {
+			return false
+		}
+		slog.Debug("relay_disabled", "reason", "ambiguous_saved_path", "endpoint", networkendpoint.DisplayRelayAddress(address))
+		return true
+	})
+}
+
+func ambiguousRelayPath(address string) bool {
+	return networkendpoint.ExplicitRelayBase(address) != address
+}
+
+// ErrRelayReauthorization requires a fresh grant for a path whose saved
+// spelling no longer establishes which deployment the user authorized.
+var ErrRelayReauthorization = preferenceError{message: "saved relay path is ambiguous. Remove the relay and add it again with the intended address"}
 
 func ShareIntent(config Config, override []string) (relayprofile.Intent, error) {
 	var candidates []relayprofile.Candidate
@@ -43,6 +81,9 @@ func ShareIntent(config Config, override []string) (relayprofile.Intent, error) 
 		intent = intent.WithoutCommunity()
 	}
 	if err := intent.Validate(); err != nil {
+		if errors.Is(err, relayprofile.ErrCandidatesRequired) && config.AllRelaysNeedReauthorization() {
+			return relayprofile.Intent{}, errors.Join(ErrConfig, ErrRelayReauthorization, err)
+		}
 		return relayprofile.Intent{}, errors.Join(ErrConfig, err)
 	}
 	return intent, nil
@@ -79,7 +120,10 @@ func SelectRelays(config Config, override []string) ([]relayprofile.Candidate, e
 		seen[endpoint.DialURL] = true
 		// Identity excludes queries for protocol proofs. Credential matching must
 		// retain those queries so another routing target cannot inherit authority.
-		profile := profiles[endpoint.DialURL]
+		profile, found := profiles[endpoint.DialURL]
+		if found && ambiguousRelayPath(profile.PublicURL) {
+			return nil, ErrRelayReauthorization
+		}
 		profile.PublicURL = address
 		candidates = append(candidates, profile)
 	}

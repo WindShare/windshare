@@ -58,7 +58,7 @@ func (a ConsoleApprovals) Retain(config Config) ConsoleApprovals {
 	}
 	next := make(map[string]string, len(a.byMount))
 	for _, p := range config.Profiles {
-		if p.AccessKey == "" || p.ConsoleURL == "" {
+		if p.AccessKey == "" || p.ConsoleURL == "" || ambiguousRelayPath(p.PublicURL) {
 			continue
 		}
 		endpoint, err := networkendpoint.NormalizeRelay(p.PublicURL)
