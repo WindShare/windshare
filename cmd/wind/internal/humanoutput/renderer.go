@@ -186,6 +186,9 @@ func (renderer *Renderer) suppressRelayAuthorizationLocked(event engine.RelayAut
 	}
 	// Only the aggregate startup result can ask for action. A single official
 	// route may still be waiting when an independent relay publishes the link.
+	if event.State == serviceauthority.AdmissionTemporaryFailure && event.Failure != nil {
+		return true
+	}
 	if event.Generation == 0 && (isInternalRelayAuthorization(event.State) || event.State == serviceauthority.AdmissionUserActionRequired) {
 		return true
 	}
@@ -243,6 +246,12 @@ func (renderer *Renderer) RenderRelayRecovery(event engine.RelayRecovery, isShar
 		if event.State == engine.RelayRecoveryStarted || event.State == engine.RelayRecoverySuperseded {
 			return
 		}
+		// Only the final startup result can tell whether the proxy blocked
+		// every route. A healthy sibling may already be publishing the link.
+		if isShare && event.Terminal && event.Generation == 0 && event.Failure != nil &&
+			(event.Failure.Code == engine.FailureProxyAuth || event.Failure.Code == engine.FailureProxyConfig) {
+			return
+		}
 		// Before a receiver establishes any session, per-relay terminal failures
 		// belong to initial join admission rather than relay recovery. Suppressing
 		// them in default mode avoids printing a contradictory "Relay recovery
@@ -264,7 +273,8 @@ func (renderer *Renderer) RenderRelayRecovery(event engine.RelayRecovery, isShar
 }
 
 func (renderer *Renderer) RenderRelayAvailability(event engine.RelayAvailability) {
-	if renderer == nil {
+	// Before publication the startup failure owns the actionable diagnosis.
+	if renderer == nil || (!event.EverReady && event.Total > 0 && event.Terminal == event.Total) {
 		return
 	}
 	renderer.mu.Lock()

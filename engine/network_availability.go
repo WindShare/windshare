@@ -1,9 +1,39 @@
 package engine
 
 import (
+	"errors"
+
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/engine/internal/networkruntime"
 	"github.com/windshare/windshare/engine/networkdirectory"
 )
+
+func classifyNetworkBlock(cause error) (Failure, bool) {
+	blocked, _ := errors.AsType[*NetworkUnavailableError](cause)
+	if blocked != nil {
+		switch blocked.Reason {
+		case NetworkProxyAuth, NetworkProxyConfig, NetworkProxyUnavailable:
+			// A standalone decision can be projected without its diagnostic cause.
+			// Joined routes still need agreement across all independent failures.
+			type multiError interface {
+				error
+				Unwrap() []error
+			}
+			if _, joined := errors.AsType[multiError](cause); !joined {
+				return Failure{Code: FailureCode(blocked.Reason)}, true
+			}
+		default:
+			return Failure{Code: FailureNetworkUnavailable}, true
+		}
+	}
+	if proxy := proxyroute.OnlyFailure(cause); proxy != nil {
+		return Failure{Code: FailureCode(networkruntime.ProxyReason(proxy.Problem))}, true
+	}
+	if blocked != nil {
+		return Failure{Code: FailureNetworkUnavailable}, true
+	}
+	return Failure{}, false
+}
 
 var ErrNetworkUnavailable = networkdirectory.ErrUnavailable
 

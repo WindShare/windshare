@@ -16,10 +16,11 @@ func (r routeRegistration) waitingAuthorization() bool {
 // SenderAvailability describes only admission through relays. Existing direct
 // transfers have independent lifetimes and must never be inferred from this count.
 type SenderAvailability struct {
-	Available uint32
-	Total     uint32
-	EverReady bool
-	Terminal  uint32
+	Available         uint32
+	Total             uint32
+	EverReady         bool
+	Terminal          uint32
+	ProxyAuthRequired bool
 }
 
 type SenderStatus struct {
@@ -36,7 +37,7 @@ func (s *Sender) Status() SenderStatus {
 
 func (s *Sender) statusLocked() SenderStatus {
 	availability := SenderAvailability{Total: uint32(len(s.routes)), EverReady: s.everReady}
-	var blocked uint32
+	var blocked, proxyAuth uint32
 	for _, route := range s.routes {
 		switch {
 		case route.terminal:
@@ -45,8 +46,12 @@ func (s *Sender) statusLocked() SenderStatus {
 			availability.Available++
 		case route.state == RegistrationNeedsUserAuthorization:
 			blocked++
+		case route.state == RegistrationProxyAuth:
+			proxyAuth++
 		}
 	}
+	// A single rejected proxy must not interrupt an independent viable path.
+	availability.ProxyAuthRequired = proxyAuth > 0 && proxyAuth+availability.Terminal == availability.Total
 	// A pending alternative can still publish without user action. Once a route
 	// admitted the share, its outages belong to recovery rather than startup.
 	return SenderStatus{Availability: availability, AuthorizationRequired: !availability.EverReady &&

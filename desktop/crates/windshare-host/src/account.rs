@@ -453,6 +453,8 @@ impl AccountIssue {
 pub enum AccountConnectionIssue {
     Dns,
     Proxy,
+    ProxyAuth,
+    ProxyConfig,
     TlsCertificate,
     Timeout,
     Refused,

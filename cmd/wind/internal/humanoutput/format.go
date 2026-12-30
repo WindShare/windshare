@@ -93,7 +93,11 @@ func statusLine(symbol, text string, style terminalcanvas.Style) terminalcanvas.
 	)
 }
 
-const EmailRegistrationUnavailable = "Email registration is temporarily unavailable."
+const (
+	EmailRegistrationUnavailable = "Email registration is temporarily unavailable."
+	ProxyAuthRequired            = "The proxy requires authentication. Check your proxy credentials."
+	InvalidProxySettings         = "Invalid proxy settings. Check HTTPS_PROXY and ALL_PROXY, then restart WindShare."
+)
 
 const ConfigureRelaysGuidance = "add a relay with " + command.Name + " relay add <url>, or pass --relay for this share"
 
@@ -227,9 +231,9 @@ func failureCause(failure engine.Failure) string {
 	case engine.FailureNetworkUnavailable:
 		return "The WindShare network is unavailable."
 	case engine.FailureProxyAuth:
-		return "The proxy requires authentication. Check your proxy credentials."
+		return ProxyAuthRequired
 	case engine.FailureProxyConfig:
-		return "Invalid proxy settings. Check HTTPS_PROXY and ALL_PROXY, then restart WindShare."
+		return InvalidProxySettings
 	case engine.FailureProxyUnavailable:
 		return "Could not connect through the proxy. Check the proxy service and try again."
 	case engine.FailureCapabilityInvalid:

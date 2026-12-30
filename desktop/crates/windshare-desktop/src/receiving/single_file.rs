@@ -268,8 +268,9 @@ impl Desktop {
         };
 
         let show_reconnecting = session.state == ReceiveSessionState::Reconnecting
-            && !inline_transfer
-                .is_some_and(|transfer| transfer.state == ReceiveTransferState::Reconnecting);
+            && (session.error.is_some()
+                || !inline_transfer
+                    .is_some_and(|transfer| transfer.state == ReceiveTransferState::Reconnecting));
         let show_stopped = session.state == ReceiveSessionState::Stopped
             && inline_transfer.is_none_or(|transfer| {
                 transfer.state != ReceiveTransferState::Completed && !transfer.has_blocking_error()
@@ -279,7 +280,7 @@ impl Desktop {
             .gap(px(if showing_media_stage { 14. } else { 22. }))
             .child(Self::native_session_topbar(theme, session, None, cx))
             .when(show_reconnecting, |col| {
-                col.child(Self::session_reconnecting_banner(theme, cx))
+                col.child(Self::session_reconnecting_banner(theme, session, cx))
             })
             .when(show_stopped, |col| {
                 col.child(Self::session_stopped_banner(theme, cx))

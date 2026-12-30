@@ -267,6 +267,10 @@ impl Share {
                 ..
             } => Some(Text::RelayReconnecting),
             ShareState::Live {
+                relay_status: Some(windshare_host::RelayStatus::ProxyAuthRequired),
+                ..
+            } => Some(Text::ProxyAuth),
+            ShareState::Live {
                 relay_status: Some(windshare_host::RelayStatus::Unavailable),
                 ..
             } => Some(Text::RelayUnavailable),

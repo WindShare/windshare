@@ -187,10 +187,14 @@ fn terminal_relay_admission_is_distinct_from_active_recovery() {
         total: 2,
         terminal: 0,
         ever_ready: true,
+        proxy_auth_required: false,
     };
     assert_eq!(availability.status(), RelayStatus::Available);
     availability.available = 0;
     assert_eq!(availability.status(), RelayStatus::Recovering);
+    availability.proxy_auth_required = true;
+    assert_eq!(availability.status(), RelayStatus::ProxyAuthRequired);
+    availability.proxy_auth_required = false;
     availability.terminal = 2;
     assert_eq!(availability.status(), RelayStatus::Unavailable);
 }

@@ -105,6 +105,7 @@ func (lifecycle *SenderLifecycle) acquireRegistrationAttempt(ctx context.Context
 		return lifecycle.acquireResume(ctx)
 	}
 	var announced AuthorizationState
+	var lastProxy proxyDisposition
 	for {
 		permit, err := lifecycle.beginAttempt(ctx)
 		if err != nil {
@@ -125,9 +126,17 @@ func (lifecycle *SenderLifecycle) acquireRegistrationAttempt(ctx context.Context
 			authorization.Reservation.Finish(serviceauthority.RegistrationNotSent)
 			return dialAdmission{}, ErrCandidate
 		}
-		if announced != authorization.State {
-			lifecycle.observeAuthorizationWait(attempt, authorization)
-			announced = authorization.State
+		proxy := normalRecovery
+		if authorization.State == AuthorizationTemporaryFailure {
+			proxy = proxyRecovery(authorization.Cause, lifecycle.generation)
+		}
+		if announced != authorization.State || proxy != lastProxy {
+			lifecycle.observeAuthorizationWait(attempt, authorization, proxy)
+			announced, lastProxy = authorization.State, proxy
+		}
+		if proxy == stopProxyRoute {
+			lifecycle.setTerminalError(authorization.Cause)
+			return dialAdmission{}, authorization.Cause
 		}
 		// Allow another route to dial while account or attribution state changes.
 		if err := lifecycle.waitAuthorization(ctx, authorization); err != nil {
@@ -136,23 +145,29 @@ func (lifecycle *SenderLifecycle) acquireRegistrationAttempt(ctx context.Context
 	}
 }
 
-func (lifecycle *SenderLifecycle) observeAuthorizationWait(attempt uint32, authorization Authorization) {
-	if authorization.State != AuthorizationAnonymousDisallowed {
+func (lifecycle *SenderLifecycle) observeAuthorizationWait(attempt uint32, authorization Authorization, proxy proxyDisposition) {
+	if authorization.State != AuthorizationAnonymousDisallowed && proxy != stopProxyRoute {
 		state := RegistrationWaitingAuthorization
-		if authorization.State == AuthorizationUserActionRequired {
+		switch {
+		case authorization.State == AuthorizationUserActionRequired:
 			state = RegistrationNeedsUserAuthorization
+		case proxy == awaitProxyAuthentication:
+			state = RegistrationProxyAuth
 		}
 		lifecycle.showAuthorizationWait(state)
 	}
-	terminal := authorization.State == AuthorizationDenied || authorization.State == AuthorizationAnonymousDisallowed
+	var cause error = &AuthorizationError{State: authorization.State, Cause: authorization.Cause}
+	if proxy != normalRecovery {
+		cause = authorization.Cause
+	}
 	lifecycle.observeRecoveryAttempt(Attempt{
 		ShareInstance: lifecycle.config.Fresh.ShareInstance,
 		Number:        attempt,
 		State:         AttemptAuthorization,
 		Generation:    lifecycle.generation,
 		Authorization: authorization.State,
-		Failure:       &AuthorizationError{State: authorization.State, Cause: authorization.Cause},
-		Terminal:      terminal,
+		Failure:       cause,
+		Terminal:      proxy == stopProxyRoute || authorization.State == AuthorizationDenied || authorization.State == AuthorizationAnonymousDisallowed,
 	})
 }
 

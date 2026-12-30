@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/connectivity/relayplan"
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/nodedirectory"
@@ -178,6 +179,10 @@ func cooldownDelay(reason relayplan.CooldownReason, failures int) time.Duration 
 }
 
 func failureReason(err error) relayplan.CooldownReason {
+	// An unsuccessful proxy handshake carries no evidence about the relay.
+	if proxyroute.OnlyFailure(err) != nil {
+		return relayplan.CooldownNone
+	}
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, relayset.ErrStopped) || errors.Is(err, relayv2.ErrProtocol) {
 		return relayplan.CooldownNone
 	}

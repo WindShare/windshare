@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
 )
@@ -451,9 +452,11 @@ func (source *Source) selectAuthorizationLocked(node Node) serviceauthority.Regi
 	wait := share.accountWaitLocked(identity, record)
 	if identity == attributionPending && share.allowsAnonymousFallbackLocked(record) {
 		policy := source.anonymousPolicyLocked(node)
-		// The CLI can cancel the share on a user-action result. Only that
-		// decision needs a wakeup even when the first probe fails.
-		if wait.State == serviceauthority.AdmissionUserActionRequired && source.discover && policy == nodeAnonymousUnknown {
+		blocked := proxyroute.OnlyFailure(wait.Cause).RequiresAction()
+		// Before ending startup, allow the initial signed policy to authorize
+		// an anonymous path independent of the blocked account service.
+		if source.discover && policy == nodeAnonymousUnknown &&
+			(wait.State == serviceauthority.AdmissionUserActionRequired || blocked) {
 			policy = service.nodes.initialPolicy(source.address, node)
 		}
 		switch policy {
@@ -461,6 +464,10 @@ func (source *Source) selectAuthorizationLocked(node Node) serviceauthority.Regi
 			return serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionReady, Anonymous: true}
 		case nodeAnonymousDiscovering:
 			return serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionPendingSetup, Changed: service.changed}
+		}
+		if _, retained := share.nodes[source.address]; retained && blocked {
+			delete(share.nodes, source.address)
+			service.nodes.release(source.address)
 		}
 	}
 	if wait.State == serviceauthority.AdmissionExpired && !record.sameDevice(service.record) {
@@ -472,9 +479,22 @@ func (source *Source) selectAuthorizationLocked(node Node) serviceauthority.Regi
 func (share *ShareAuthorization) accountWaitLocked(identity shareAttribution, record Record) serviceauthority.RegistrationAuthorization {
 	service := share.service
 	authorization := serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionPendingSetup, Changed: service.changed}
-	state, issue := service.registrationStatusLocked(service.state, service.config.Now())
+	now := service.config.Now()
+	state, issue := service.registrationStatusLocked(service.state, now)
+	proxy := issue.ConnectionIssue.proxyFailure()
 	switch {
-	case identity == attributionAccount || share.credential != nil && !record.sameDevice(service.record):
+	case share.credential != nil && !record.sameDevice(service.record):
+		authorization.State = serviceauthority.AdmissionExpired
+	case state == Unavailable && proxy.RequiresAction():
+		// Expired evidence can outlive the share that caused it. A fresh
+		// attempt must wait for the worker to recheck the proxy.
+		if !service.retryAt.IsZero() && !now.Before(service.retryAt) {
+			service.wakeRefreshLocked()
+			return authorization
+		}
+		authorization.State = serviceauthority.AdmissionTemporaryFailure
+		authorization.Cause = &admissionFailure{Failure: issue, cause: proxy}
+	case identity == attributionAccount:
 		authorization.State = serviceauthority.AdmissionExpired
 	case state == StorageError || state == RegistrationPaused:
 		authorization.State, authorization.Cause = serviceauthority.AdmissionUserActionRequired, &admissionFailure{Failure: issue}

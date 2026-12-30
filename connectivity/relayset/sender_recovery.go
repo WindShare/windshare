@@ -123,7 +123,8 @@ func (lifecycle *SenderLifecycle) runRegistrationAttempt(caller, recovery contex
 	lifecycle.observeRecoveryAttempt(*event)
 	dialErr := lifecycle.connectAttempt(caller, recovery, event, admission)
 	cause := lifecycle.recoveryCause(caller, recovery)
-	releaseAttemptPermit(admission.permit, cause, dialErr)
+	proxy := proxyRecovery(dialErr, event.Generation)
+	releaseAttemptPermit(admission.permit, cause, dialErr, proxy)
 	event.Duration = lifecycle.config.Clock.Now().Sub(started)
 	switch {
 	case cause != nil:
@@ -141,13 +142,16 @@ func (lifecycle *SenderLifecycle) runRegistrationAttempt(caller, recovery contex
 		event.State = AttemptAuthorization
 		return nil
 	}
-	if err := lifecycle.terminalDialFailure(event, admission.authorization, dialErr); err != nil {
+	if err := lifecycle.anonymousAccessDenied(event, admission.authorization, dialErr); err != nil {
 		return err
 	}
-	if err := lifecycle.markRetrying(); err != nil {
+	if lifecycle.registrationFailed(event, dialErr, proxy) {
+		return dialErr
+	}
+	if err := lifecycle.markRetrying(proxy); err != nil {
 		return err
 	}
-	lifecycle.scheduleRetry(event, schedule)
+	lifecycle.scheduleRetry(event, schedule, proxy)
 	return nil
 }
 
@@ -158,32 +162,29 @@ func nextAttemptNumber(attempt uint32) uint32 {
 	return attempt + 1
 }
 
-func (lifecycle *SenderLifecycle) terminalDialFailure(event *Attempt, authorization Authorization, dialErr error) error {
-	if authErr := lifecycle.anonymousAccessDenied(event, authorization, dialErr); authErr != nil {
-		return authErr
-	}
-	if lifecycle.registrationFailed(event, dialErr) {
-		return dialErr
-	}
-	return nil
-}
-
-func (lifecycle *SenderLifecycle) markRetrying() error {
+func (lifecycle *SenderLifecycle) markRetrying(proxy proxyDisposition) error {
 	lifecycle.mu.Lock()
 	defer lifecycle.mu.Unlock()
 	if lifecycle.stopping {
 		return ErrStopped
 	}
-	if lifecycle.generation == 0 {
+	switch {
+	case lifecycle.generation == 0:
 		lifecycle.setRegistrationLocked(RegistrationRetrying)
+	case proxy == awaitProxyAuthentication:
+		lifecycle.setRegistrationLocked(RegistrationProxyAuth)
+	default:
+		lifecycle.setRegistrationLocked(RegistrationPending)
 	}
 	return nil
 }
 
-func (lifecycle *SenderLifecycle) scheduleRetry(event *Attempt, schedule *recoverySchedule) {
+func (lifecycle *SenderLifecycle) scheduleRetry(event *Attempt, schedule *recoverySchedule, proxy proxyDisposition) {
 	now := lifecycle.config.Clock.Now()
 	schedule.slow = schedule.slow || !now.Add(schedule.delay).Before(schedule.deadline)
-	event.NextDelay = max(lifecycle.retryDelay(schedule.delay, schedule.slow), event.ServerRetryAt.Sub(now))
+	// Once authentication is restored, unrelated failures still get their
+	// original fast recovery window.
+	event.NextDelay = max(lifecycle.retryDelay(schedule.delay, schedule.slow || proxy == awaitProxyAuthentication), event.ServerRetryAt.Sub(now))
 	// Announce the actual wait crossing the fast window without delaying this retry further.
 	schedule.slow = schedule.slow || !now.Add(event.NextDelay).Before(schedule.deadline)
 	lifecycle.observeRecoveryAttempt(*event)
@@ -202,20 +203,21 @@ func (lifecycle *SenderLifecycle) beginAttempt(ctx context.Context) (AttemptPerm
 	return lifecycle.config.Attempts.Begin(ctx)
 }
 
-func releaseAttemptPermit(permit AttemptPermit, cause, dialErr error) {
+func releaseAttemptPermit(permit AttemptPermit, cause, dialErr error, proxy proxyDisposition) {
 	if permit == nil {
 		return
 	}
-	if cause == nil && dialErr != nil && !errors.Is(dialErr, errParked) && !errors.Is(dialErr, errReauthorize) {
+	if proxy == normalRecovery && cause == nil && dialErr != nil && !errors.Is(dialErr, errParked) && !errors.Is(dialErr, errReauthorize) {
 		permit.ReleaseFailed()
 		return
 	}
 	permit.Release()
 }
 
-func (lifecycle *SenderLifecycle) registrationFailed(event *Attempt, failure error) bool {
+func (lifecycle *SenderLifecycle) registrationFailed(event *Attempt, failure error, proxy proxyDisposition) bool {
 	event.State, event.Failure = AttemptFailed, failure
 	lifecycle.resumeNext, event.Terminal = classifyRegistrationFailure(event.Resume, failure)
+	event.Terminal = event.Terminal || proxy == stopProxyRoute
 	// A previously admitted route can return 404 during a proxy restart or 403
 	// during transient proxy/WAF policy reloads. Only an initial, unsent
 	// registration can retire missing routes or Origin-checked 403 refusals.

@@ -122,6 +122,7 @@ const (
 	RegistrationNeedsUserAuthorization
 	RegistrationWaitingAuthorization
 	RegistrationRetrying
+	RegistrationProxyAuth
 	RegistrationAvailable
 )
 

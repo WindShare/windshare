@@ -117,7 +117,7 @@ func (service *Service) callWithTimeout(ctx context.Context, route, bearer strin
 	if err != nil {
 		failed := &requestFailure{cause: err}
 		switch describeConnectionIssue(err) {
-		case ConnectionDNS, ConnectionProxy, ConnectionTLS, ConnectionRefused:
+		case ConnectionDNS, ConnectionProxy, ConnectionProxyAuth, ConnectionProxyConfig, ConnectionTLS, ConnectionRefused:
 			return failed
 		default:
 			return Unconfirmed.failure(failed)
@@ -168,18 +168,31 @@ func decodeAuthorityFault(route string, status int, data []byte) error {
 type ConnectionIssue string
 
 const (
-	ConnectionProxy   ConnectionIssue = "proxy"
-	ConnectionDNS     ConnectionIssue = "dns"
-	ConnectionTLS     ConnectionIssue = "tls_certificate"
-	ConnectionTimeout ConnectionIssue = "timeout"
-	ConnectionRefused ConnectionIssue = "refused"
+	ConnectionProxy       ConnectionIssue = ConnectionIssue(proxyroute.Connection)
+	ConnectionProxyAuth   ConnectionIssue = ConnectionIssue(proxyroute.Authentication)
+	ConnectionProxyConfig ConnectionIssue = ConnectionIssue(proxyroute.Configuration)
+	ConnectionDNS         ConnectionIssue = "dns"
+	ConnectionTLS         ConnectionIssue = "tls_certificate"
+	ConnectionTimeout     ConnectionIssue = "timeout"
+	ConnectionRefused     ConnectionIssue = "refused"
 )
+
+// Account snapshots retain only safe fields. Restore the transport decision
+// without retaining the original request or its credentials.
+func (issue ConnectionIssue) proxyFailure() *proxyroute.Failure {
+	switch issue {
+	case ConnectionProxyAuth, ConnectionProxyConfig, ConnectionProxy:
+		return &proxyroute.Failure{Problem: proxyroute.Problem(issue)}
+	default:
+		return nil
+	}
+}
 
 // Proxy and DNS operations can themselves time out or be refused. Report the
 // most specific failing step without exposing hosts, URLs or proxy credentials.
 func describeConnectionIssue(err error) ConnectionIssue {
-	if proxyroute.ConnectFailure(err) != nil {
-		return ConnectionProxy
+	if proxy := proxyroute.ConnectFailure(err); proxy != nil {
+		return ConnectionIssue(proxy.Problem)
 	}
 	if _, ok := errors.AsType[*net.DNSError](err); ok {
 		return ConnectionDNS

@@ -62,6 +62,7 @@ fn share_wire_contract_enforces_state_specific_payloads() {
                 total: 2,
                 ever_ready: true,
                 terminal: 0,
+                proxy_auth_required: false,
             }),
         }
     );

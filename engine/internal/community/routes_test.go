@@ -261,6 +261,9 @@ func TestCommunityDiagnosticsDistinguishProxyFromTarget(t *testing.T) {
 	if err := p.Verify(t.Context(), scope, id); err == nil {
 		t.Fatal("expected proxy rejection")
 	}
+	if got := p.Candidates(scope); len(got) != 1 || got[0].ProbeFailed || !got[0].CooldownUntil.IsZero() || got[0].Verified {
+		t.Fatalf("proxy refusal changed peer health or granted admission: %+v", got)
+	}
 	pass := discoveryPass{Pool: p, startWarm: func() { t.Error("rejected seed succeeded") }}
 	pass.pullBatch(t.Context(), []string{"https://node.example"})
 	stream.Close()

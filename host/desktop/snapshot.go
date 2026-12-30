@@ -200,10 +200,11 @@ func projectTaskSnapshot(view *Share, current running, state engine.ShareSnapsho
 	}
 	if state.Result == nil && view.State == Sharing && state.RelayAvailability != nil {
 		view.Relay = &RelayAvailability{
-			Available: state.RelayAvailability.Available,
-			Total:     state.RelayAvailability.Total,
-			EverReady: state.RelayAvailability.EverReady,
-			Terminal:  state.RelayAvailability.Terminal,
+			Available:         state.RelayAvailability.Available,
+			Total:             state.RelayAvailability.Total,
+			EverReady:         state.RelayAvailability.EverReady,
+			Terminal:          state.RelayAvailability.Terminal,
+			ProxyAuthRequired: state.RelayAvailability.ProxyAuthRequired,
 		}
 	}
 	view.Omissions = omissions.Project(state.SourceOmissions)

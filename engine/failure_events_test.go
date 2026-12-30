@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
@@ -128,6 +129,35 @@ func TestDescribeFailureCoversDomainCategoriesAndContext(t *testing.T) {
 				t.Fatal("missing diagnostic value")
 			}
 		})
+	}
+}
+
+func TestProxyDiagnosisRequiresAgreementAcrossRelayAttempts(t *testing.T) {
+	dial := func(problem proxyroute.Problem) error {
+		return &relayv2.WebSocketDialError{Cause: &url.Error{Op: "Get", URL: "https://relay.example", Err: &proxyroute.Failure{Problem: problem}}}
+	}
+	auth, config := dial(proxyroute.Authentication), dial(proxyroute.Configuration)
+	blocked := &NetworkUnavailableError{Reason: NetworkProxyAuth}
+	registration := &relayset.RegistrationFailure{URL: "https://relay.example", Cause: &relayv2.RegistrationNotSentError{Cause: auth}}
+	direct := &relayv2.WebSocketDialError{StatusCode: 503}
+	for _, tc := range []struct {
+		err  error
+		want FailureCode
+	}{
+		{receive.Failure{Cause: config}, FailureProxyConfig},
+		{receive.Failure{Cause: blocked}, FailureProxyAuth},
+		{errors.Join(blocked, direct), FailureNetworkUnavailable},
+		{dial(proxyroute.Connection), FailureProxyUnavailable},
+		{errors.Join(registration, auth), FailureProxyAuth},
+		{errors.Join(auth, config), FailureRelayUnavailable},
+		{errors.Join(registration, errors.Join(auth, direct)), FailureRelayUnavailable},
+		{errors.Join(direct, registration), FailureRelayUnavailable},
+		{&relayv2.WebSocketDialError{StatusCode: 407}, FailureRelayUnavailable},
+		{errors.Join(auth, &relayv2.RelayError{Code: v2.ErrorAccessDenied}), FailureRelayAccessDenied},
+	} {
+		if got, ok := DescribeFailure(tc.err); !ok || got.Code != tc.want {
+			t.Errorf("%v: got %v, want %v", tc.err, got.Code, tc.want)
+		}
 	}
 }
 

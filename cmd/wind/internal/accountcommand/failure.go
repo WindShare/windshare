@@ -248,6 +248,10 @@ func describeStorage(storage account.StorageFailure) string {
 
 func connectionMessage(issue account.ConnectionIssue) string {
 	switch issue {
+	case account.ConnectionProxyAuth:
+		return humanoutput.ProxyAuthRequired
+	case account.ConnectionProxyConfig:
+		return humanoutput.InvalidProxySettings
 	case account.ConnectionProxy:
 		return "Could not connect through the proxy. Check your proxy settings."
 	case account.ConnectionDNS:

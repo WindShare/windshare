@@ -325,10 +325,11 @@ type Share struct {
 }
 
 type RelayAvailability struct {
-	Available uint32 `json:"available"`
-	Total     uint32 `json:"total"`
-	EverReady bool   `json:"ever_ready"`
-	Terminal  uint32 `json:"terminal"`
+	Available         uint32 `json:"available"`
+	Total             uint32 `json:"total"`
+	EverReady         bool   `json:"ever_ready"`
+	Terminal          uint32 `json:"terminal"`
+	ProxyAuthRequired bool   `json:"proxy_auth_required,omitempty"`
 }
 
 type Selection struct {
@@ -488,25 +489,38 @@ func configFailure(code string, err error) *ConfigFailure {
 func engineFailure(code string, err error) *Failure {
 	result := failure(code, err)
 	if described, ok := engine.DescribeFailure(err); ok && described.Valid() {
-		result.EngineCode = string(described.Code)
-		if described.Code == engine.FailureDestinationBinding && described.DestinationBinding.Valid() {
-			result.DestinationBinding = described.DestinationBinding.String()
-		}
-		if described.RetryAfter > 0 {
-			result.RetryAfterMs = described.RetryAfter.Milliseconds()
-		}
-		result.SourcePath = described.SourcePath
-		if described.Code == engine.FailureSourceInvalidName && described.SourceInvalidName.Valid() {
-			result.SourceInvalidName = &SourceInvalidName{
-				Reason:    described.SourceInvalidName.Reason.String(),
-				CodePoint: described.SourceInvalidName.CodePoint(),
-			}
-		}
-		if described.SelectionCollision != nil {
-			collision := *described.SelectionCollision
-			result.SelectionCollision = &collision
-		}
+		result.applyEngineFailure(described)
 	}
 	return result
+}
+
+func snapshotFailure(code string, described *engine.Failure) *Failure {
+	if described == nil {
+		return nil
+	}
+	result := &Failure{Code: code, Message: string(described.Code)}
+	result.applyEngineFailure(*described)
+	return result
+}
+
+func (result *Failure) applyEngineFailure(described engine.Failure) {
+	result.EngineCode = string(described.Code)
+	if described.Code == engine.FailureDestinationBinding && described.DestinationBinding.Valid() {
+		result.DestinationBinding = described.DestinationBinding.String()
+	}
+	if described.RetryAfter > 0 {
+		result.RetryAfterMs = described.RetryAfter.Milliseconds()
+	}
+	result.SourcePath = described.SourcePath
+	if described.Code == engine.FailureSourceInvalidName && described.SourceInvalidName.Valid() {
+		result.SourceInvalidName = &SourceInvalidName{
+			Reason:    described.SourceInvalidName.Reason.String(),
+			CodePoint: described.SourceInvalidName.CodePoint(),
+		}
+	}
+	if described.SelectionCollision != nil {
+		collision := *described.SelectionCollision
+		result.SelectionCollision = &collision
+	}
 }
 func (m Message) bytes() ([]byte, error) { return json.Marshal(m) }

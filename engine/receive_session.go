@@ -148,17 +148,18 @@ type ReceiveSessionRequest struct {
 }
 
 type ReceiveSessionSnapshot struct {
-	State         ReceiveSessionState
-	TaskState     TaskState
-	ShareInstance catalog.ShareInstance
-	SyntheticRoot catalog.DirectoryID
-	Connectivity  ConnectivityPolicy
-	ContentPath   ContentPath
-	ScanProgress  *ReceiveCatalogScanProgress
-	Stop          ReceiveStopEvidence
-	Failure       *Failure
-	Error         error
-	Result        *TaskResult[ReceiveSessionResult]
+	State          ReceiveSessionState
+	TaskState      TaskState
+	ShareInstance  catalog.ShareInstance
+	SyntheticRoot  catalog.DirectoryID
+	Connectivity   ConnectivityPolicy
+	ContentPath    ContentPath
+	ScanProgress   *ReceiveCatalogScanProgress
+	ReconnectCause *Failure
+	Stop           ReceiveStopEvidence
+	Failure        *Failure
+	Error          error
+	Result         *TaskResult[ReceiveSessionResult]
 }
 
 // ReceiveSession owns a joined share connection for progressive directory
@@ -295,14 +296,15 @@ func projectReceiveSessionSnapshot(state receive.SessionSnapshot) ReceiveSession
 		}
 	}
 	return ReceiveSessionSnapshot{
-		State:         state.State,
-		ShareInstance: state.ShareInstance,
-		SyntheticRoot: state.SyntheticRoot,
-		Connectivity:  state.Connectivity,
-		ContentPath:   path,
-		ScanProgress:  state.ScanProgress,
-		Stop:          state.Stop,
-		Failure:       failure,
-		Error:         state.Err,
+		State:          state.State,
+		ShareInstance:  state.ShareInstance,
+		SyntheticRoot:  state.SyntheticRoot,
+		Connectivity:   state.Connectivity,
+		ContentPath:    path,
+		ScanProgress:   state.ScanProgress,
+		ReconnectCause: proxyAuthFailure(state.ReconnectCause),
+		Stop:           state.Stop,
+		Failure:        failure,
+		Error:          state.Err,
 	}
 }

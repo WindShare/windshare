@@ -81,6 +81,8 @@ const fn primary_text(failure: AccountIssue, page: AccountPage) -> Text {
         Code::AccountServiceUnreachable { connection_issue } => match connection_issue {
             Some(Connection::Dns) => Text::AccountDns,
             Some(Connection::Proxy) => Text::AccountProxy,
+            Some(Connection::ProxyAuth) => Text::ProxyAuth,
+            Some(Connection::ProxyConfig) => Text::ProxyConfig,
             Some(Connection::TlsCertificate) => Text::AccountTls,
             Some(Connection::Timeout) => Text::AccountConnectionTimeout,
             Some(Connection::Refused) => Text::AccountConnectionRefused,

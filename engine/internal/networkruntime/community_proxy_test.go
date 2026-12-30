@@ -116,16 +116,36 @@ func TestProxyBlockPreservesDirectoryDecision(t *testing.T) {
 		Reason: networkdirectory.SnapshotUnavailable, RetryAt: retry,
 		Cause: networkdirectory.MirrorFailures{auth, auth},
 	}
+	if got := directoryBlock(directory); got.Reason != ProxyAuth || !got.RetryAt.Equal(retry) || !errors.Is(got, auth) {
+		t.Fatalf("directory-only path lost proxy rejection: %v", got)
+	}
 	if got := proxyBlock(auth, directory); got == nil || got.Reason != ProxyAuth || !got.RetryAt.Equal(retry) {
 		t.Fatalf("lost proxy problem or retry deadline: %v", got)
 	}
 	directory.Cause = networkdirectory.MirrorFailures{auth, errors.New("direct mirror failed")}
+	if got := directoryBlock(directory); got != directory {
+		t.Fatalf("mixed mirror results masked: %v", got)
+	}
 	if got := proxyBlock(auth, directory); got != nil {
 		t.Fatalf("mixed mirror failures blamed the proxy: %v", got)
 	}
 	directory.Reason = networkdirectory.TrustStateInvalid
 	if got := proxyBlock(auth, directory); got != nil {
 		t.Fatalf("trust state failure masked: %v", got)
+	}
+}
+
+func TestProxyDialFailuresPreserveRelayHealth(t *testing.T) {
+	var health nodeHealth
+	start := time.Now()
+	health.RecordAttempt("relay", 1, 1, start, relayset.Attempt{State: relayset.AttemptSucceeded})
+	for i, problem := range []proxyroute.Problem{proxyroute.Configuration, proxyroute.Authentication, proxyroute.Connection} {
+		err := &relayv2.RegistrationNotSentError{Cause: &relayv2.WebSocketDialError{Cause: &proxyroute.Failure{Problem: problem}}}
+		now := start.Add(time.Duration(i+1) * failureCountWindow)
+		health.RecordAttempt("relay", 1, 1, now, relayset.Attempt{State: relayset.AttemptFailed, Failure: err})
+		if got := health.Snapshot(1, now); len(got) != 1 || !got[0].Admitted || !got[0].At.Equal(start) || !got[0].CooldownUntil.IsZero() {
+			t.Fatalf("proxy %v changed relay health: %+v", problem, got)
+		}
 	}
 }
 

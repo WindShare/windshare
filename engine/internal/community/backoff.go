@@ -215,6 +215,12 @@ func liveRelayReason(live serviceauthority.Descriptor) string {
 
 func (p *Pool) recordProbeFailureLocked(identity string, scope Scope, probed serviceauthority.GossipDescriptor, err error, now time.Time) {
 	pe := classifyProbeError(err)
+	// A proxy refusal cannot invalidate an unexpired signed observation or
+	// impose a peer cooldown. The failed check still rejects this attempt.
+	if proxyroute.OnlyFailure(pe) != nil {
+		p.traceProbeFailure(identity, scope, pe, probeFailureNone, 0)
+		return
+	}
 	latest, ok := p.peers[identity]
 	if !ok || latest.d.NodeKey != probed.NodeKey {
 		return
@@ -299,6 +305,7 @@ func (p *Pool) traceProbeFailure(identity string, scope Scope, pe *probeError, k
 		"backoff_ms":         diagnostics.Millis(backoff),
 	}
 	if proxy, ok := errors.AsType[*proxyroute.Failure](pe); ok {
+		fields["kind"] = diagnostics.Text("proxy")
 		proxy.AddDiagnosticFields(fields)
 	}
 	p.sink.Emit(diagnostics.New("community_probe_failed", fields).At(p.now()))

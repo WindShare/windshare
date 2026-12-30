@@ -50,14 +50,15 @@ type CatalogScanProgress struct {
 }
 
 type SessionSnapshot struct {
-	State         SessionState
-	ShareInstance catalog.ShareInstance
-	SyntheticRoot catalog.DirectoryID
-	Connectivity  ConnectivityPolicy
-	ContentPath   ContentPath
-	ScanProgress  *CatalogScanProgress
-	Stop          StopEvidence
-	Err           error
+	State          SessionState
+	ShareInstance  catalog.ShareInstance
+	SyntheticRoot  catalog.DirectoryID
+	Connectivity   ConnectivityPolicy
+	ContentPath    ContentPath
+	ScanProgress   *CatalogScanProgress
+	ReconnectCause error
+	Stop           StopEvidence
+	Err            error
 }
 
 type DirectoryPage struct {
@@ -518,15 +519,20 @@ func (s *Session) Snapshot() SessionSnapshot {
 		copyVal := *s.scanProgress
 		scan = &copyVal
 	}
+	var reconnectCause error
+	if s.state == SessionReconnecting && s.activeSession != nil && s.activeSession.recovery != nil {
+		reconnectCause = s.activeSession.recovery.owner.ReconnectCause()
+	}
 	return SessionSnapshot{
-		State:         s.state,
-		ShareInstance: s.shareInstance,
-		SyntheticRoot: s.syntheticRoot,
-		Connectivity:  s.request.Connectivity,
-		ContentPath:   s.contentPath,
-		ScanProgress:  scan,
-		Stop:          s.stop,
-		Err:           s.err,
+		State:          s.state,
+		ShareInstance:  s.shareInstance,
+		SyntheticRoot:  s.syntheticRoot,
+		Connectivity:   s.request.Connectivity,
+		ContentPath:    s.contentPath,
+		ScanProgress:   scan,
+		ReconnectCause: reconnectCause,
+		Stop:           s.stop,
+		Err:            s.err,
 	}
 }
 

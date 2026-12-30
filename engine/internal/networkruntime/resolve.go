@@ -188,7 +188,7 @@ func (d *aliasDiscovery) snapshot() ([]string, *relayset.PendingDiscovery) {
 		pending.Schedule = relayset.ScheduleDiscovery(lookup.RetryAfter)
 	}
 	if lookup.Failure != nil {
-		pending.Cause = lookup.Failure
+		pending.Cause = directoryBlock(lookup.Failure)
 	}
 	return resolved, pending
 }

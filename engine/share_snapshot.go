@@ -86,13 +86,8 @@ func (current *ShareTask) controllerSnapshot() ShareSnapshot {
 		snapshot.Authorization = &ShareAuthorization{Kind: ShareOfficialAuthorization}
 	}
 	if hasStatus && status.Availability.Total > 0 {
-		value := status.Availability
-		snapshot.RelayAvailability = &RelayAvailability{
-			Available: value.Available,
-			Total:     value.Total,
-			EverReady: value.EverReady,
-			Terminal:  value.Terminal,
-		}
+		value := relayAvailability(status.Availability)
+		snapshot.RelayAvailability = &value
 	}
 	if omissions, hasOmissions := current.controller.SourceOmissions(); hasOmissions {
 		snapshot.SourceOmissions = &omissions

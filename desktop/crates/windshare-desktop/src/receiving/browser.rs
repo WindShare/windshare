@@ -226,7 +226,7 @@ impl Desktop {
                         col.child(Self::explorer_breadcrumbs(theme, session, cx))
                     })
                     .when(show_reconnecting, |col| {
-                        col.child(Self::session_reconnecting_banner(theme, cx))
+                        col.child(Self::session_reconnecting_banner(theme, session, cx))
                     })
                     .when(show_stopped, |col| {
                         col.child(Self::session_stopped_banner(theme, cx))
@@ -297,8 +297,16 @@ impl Desktop {
             .child(theme.caption(locale.text(Text::ShareEndedDetail)))
     }
 
-    pub(super) fn session_reconnecting_banner(theme: Theme, cx: &Context<Self>) -> Div {
+    pub(super) fn session_reconnecting_banner(
+        theme: Theme,
+        session: &ReceiveSession,
+        cx: &Context<Self>,
+    ) -> Div {
         let locale = language(cx);
+        let message = session.error.as_ref().map_or_else(
+            || locale.text(Text::ReconnectingSenderDetail).to_owned(),
+            |failure| locale.failure_message(failure),
+        );
         column()
             .gap(px(8.))
             .px(px(14.))
@@ -311,7 +319,7 @@ impl Desktop {
                     .child(icon(Icon::Refresh, 15.).text_color(Tone::Peach.text(theme)))
                     .child(
                         theme
-                            .label(locale.text(Text::ReconnectingSenderDetail), 14.)
+                            .label(message, 14.)
                             .text_color(Tone::Peach.text(theme)),
                     ),
             )

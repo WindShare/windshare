@@ -85,6 +85,8 @@ pub struct RelayAvailability {
     pub total: u32,
     pub ever_ready: bool,
     pub terminal: u32,
+    #[serde(default)]
+    pub proxy_auth_required: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -97,6 +99,7 @@ pub struct ShareIdle {
 pub enum RelayStatus {
     Available,
     Recovering,
+    ProxyAuthRequired,
     Unavailable,
 }
 
@@ -104,6 +107,8 @@ impl RelayAvailability {
     pub const fn status(&self) -> RelayStatus {
         if self.available > 0 {
             RelayStatus::Available
+        } else if self.proxy_auth_required {
+            RelayStatus::ProxyAuthRequired
         } else if self.total > 0 && self.terminal == self.total {
             RelayStatus::Unavailable
         } else {

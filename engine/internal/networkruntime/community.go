@@ -430,7 +430,11 @@ func (r *Runtime) bootstrap(ctx context.Context, scope community.Scope, settings
 		}
 	}
 	if last != nil {
-		return relayplan.Plan{}, unavailable(last, networkdirectory.SnapshotUnavailable)
+		blocked := unavailable(last, networkdirectory.SnapshotUnavailable)
+		if !allow && scope.Generation == r.generation() && ctx.Err() == nil {
+			blocked = directoryBlock(blocked)
+		}
+		return relayplan.Plan{}, blocked
 	}
 	return build()
 }

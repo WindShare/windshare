@@ -38,6 +38,12 @@ func (failure *Failure) Error() string {
 
 func (failure *Failure) Unwrap() error { return failure.cause }
 
+// RequiresAction distinguishes a rejected configuration or identity from a
+// proxy that can become reachable again without changing any settings.
+func (failure *Failure) RequiresAction() bool {
+	return failure != nil && (failure.Problem == Configuration || failure.Problem == Authentication)
+}
+
 func (failure *Failure) AddDiagnosticFields(fields diagnostics.Fields) {
 	fields["connection_problem"] = diagnostics.Text(string(failure.Problem))
 	if failure.Status != 0 {
@@ -58,13 +64,28 @@ func Rejection(status int) *Failure {
 func SharedFailure(attempts []error) *Failure {
 	var shared *Failure
 	for _, err := range attempts {
-		failure, ok := errors.AsType[*Failure](err)
-		if !ok || failure == nil || shared != nil && shared.Problem != failure.Problem {
+		failure := OnlyFailure(err)
+		if failure == nil || shared != nil && shared.Problem != failure.Problem {
 			return nil
 		}
 		shared = failure
 	}
 	return shared
+}
+
+// OnlyFailure follows single-route wrappers but requires agreement at every
+// fan-in. errors.As on a joined error would let one proxy blame every route.
+func OnlyFailure(err error) *Failure {
+	for err != nil {
+		switch cause := err.(type) { //nolint:errorlint // Inspect one level at a time to preserve sibling evidence.
+		case *Failure:
+			return cause
+		case interface{ Unwrap() []error }:
+			return SharedFailure(cause.Unwrap())
+		}
+		err = errors.Unwrap(err)
+	}
+	return nil
 }
 
 // ConnectFailure recognizes errors before the destination TLS handshake.

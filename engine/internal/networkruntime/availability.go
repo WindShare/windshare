@@ -20,6 +20,34 @@ const (
 	ProxyUnavailable  networkdirectory.BlockingReason = "proxy_unavailable"
 )
 
+func ProxyReason(problem proxyroute.Problem) networkdirectory.BlockingReason {
+	switch problem {
+	case proxyroute.Authentication:
+		return ProxyAuth
+	case proxyroute.Configuration:
+		return ProxyConfig
+	default:
+		return ProxyUnavailable
+	}
+}
+
+// The directory also reports snapshot expiry. Only its independent mirror
+// attempts can implicate the proxy, and trust errors must retain precedence.
+func directoryProxy(blocked *networkdirectory.UnavailableError) *proxyroute.Failure {
+	if blocked == nil || blocked.Reason != networkdirectory.SnapshotUnavailable {
+		return nil
+	}
+	attempts, _ := errors.AsType[networkdirectory.MirrorFailures](blocked.Cause)
+	return proxyroute.SharedFailure(attempts)
+}
+
+func directoryBlock(blocked *networkdirectory.UnavailableError) *networkdirectory.UnavailableError {
+	if proxy := directoryProxy(blocked); proxy != nil {
+		return &networkdirectory.UnavailableError{Reason: ProxyReason(proxy.Problem), Cause: proxy, RetryAt: blocked.RetryAt}
+	}
+	return blocked
+}
+
 // A missing official source cannot explain why all independent community
 // seeds failed. Preserve distinct directory failures (especially trust errors).
 func proxyBlock(failure *proxyroute.Failure, directoryErr error) *networkdirectory.UnavailableError {
@@ -28,20 +56,11 @@ func proxyBlock(failure *proxyroute.Failure, directoryErr error) *networkdirecto
 		return nil
 	}
 	if blocked != nil && blocked.Reason != networkdirectory.Unprovisioned {
-		attempts, _ := errors.AsType[networkdirectory.MirrorFailures](blocked.Cause)
-		other := proxyroute.SharedFailure(attempts)
-		if blocked.Reason != networkdirectory.SnapshotUnavailable || other == nil || other.Problem != failure.Problem {
+		if other := directoryProxy(blocked); other == nil || other.Problem != failure.Problem {
 			return nil
 		}
 	}
-	reason := ProxyUnavailable
-	switch failure.Problem {
-	case proxyroute.Authentication:
-		reason = ProxyAuth
-	case proxyroute.Configuration:
-		reason = ProxyConfig
-	}
-	result := unavailable(failure, reason)
+	result := unavailable(failure, ProxyReason(failure.Problem))
 	if blocked != nil {
 		result.RetryAt = blocked.RetryAt
 	}
@@ -61,6 +80,9 @@ func (r *Runtime) Unavailability() *networkdirectory.UnavailableError {
 		return unavailable(r.directoryError, networkdirectory.Unprovisioned)
 	}
 	if failure := r.directory.Unavailability(); failure != nil {
+		if r.community == nil {
+			return directoryBlock(failure)
+		}
 		return failure
 	}
 	plan, err := r.defaultPlan()

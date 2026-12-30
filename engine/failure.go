@@ -21,7 +21,6 @@ import (
 	"github.com/windshare/windshare/engine/internal/receive"
 	"github.com/windshare/windshare/engine/internal/share"
 	"github.com/windshare/windshare/engine/internal/task"
-	"github.com/windshare/windshare/engine/networkdirectory"
 	"github.com/windshare/windshare/engine/output"
 	"github.com/windshare/windshare/engine/relayprofile"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
@@ -341,12 +340,8 @@ func classifyTransportError(cause error) (Failure, bool) {
 	if f, ok := classifyRelayAndAuthorizationErrors(cause); ok {
 		return f, true
 	}
-	if blocked, ok := errors.AsType[*networkdirectory.UnavailableError](cause); ok && blocked != nil {
-		switch blocked.Reason {
-		case networkruntime.ProxyAuth, networkruntime.ProxyConfig, networkruntime.ProxyUnavailable:
-			return Failure{Code: FailureCode(blocked.Reason)}, true
-		}
-		return Failure{Code: FailureNetworkUnavailable}, true
+	if f, ok := classifyNetworkBlock(cause); ok {
+		return f, true
 	}
 	if _, ok := errors.AsType[*relayv2.WebSocketDialError](cause); ok {
 		return Failure{Code: FailureRelayUnavailable}, true
