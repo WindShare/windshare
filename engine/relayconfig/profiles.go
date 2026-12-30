@@ -232,6 +232,19 @@ func (c *Config) SetEnabled(target string, enabled bool) error {
 	if err != nil {
 		return err
 	}
+	// A repair reference identifies a saved choice, but cannot authorize
+	// either interpretation of its address.
+	if strings.HasPrefix(target, repairPrefix) {
+		row, err := c.repairByReference(v, target)
+		if err != nil {
+			return err
+		}
+		if enabled {
+			return preferenceError{message: "review the saved address before enabling this relay"}
+		}
+		c.deselect(row)
+		return nil
+	}
 	ep, err := v.resolveTarget(target)
 	if err != nil {
 		return err
@@ -246,10 +259,18 @@ func (c *Config) SetEnabled(target string, enabled bool) error {
 			return preferenceError{message: fmt.Sprintf("select at most %d relays", relayprofile.MaximumEndpoints)}
 		}
 		c.SelectionOrder = append(slices.Clone(c.SelectionOrder), c.Profiles[row.profile].PublicURL)
-	case !enabled && row.selection >= 0:
-		c.SelectionOrder = slices.Delete(slices.Clone(c.SelectionOrder), row.selection, row.selection+1)
+	case !enabled:
+		c.deselect(row)
 	}
 	return nil
+}
+
+func (c *Config) deselect(row mountLocation) {
+	if row.selection < 0 {
+		return
+	}
+	c.SelectionOrder = slices.Delete(slices.Clone(c.SelectionOrder), row.selection, row.selection+1)
+	slog.Debug("relay_deselection_staged", "profile_index", row.profile, "selection_index", row.selection)
 }
 
 type RelayRemoval string

@@ -53,7 +53,7 @@ messages! {
     SelectedRelayDetail => ("Use only the relays you turn on below.", "分享时只使用下方已启用的中转。"),
     NoEnabledRelays => ("Custom relays only. Turn on at least one to share.", "当前仅用自定义中转，启用至少一台后才能分享。"),
     RelaySlotsFull => ("All eight relay slots are in use. Turn one off to make room for another.", "8 个中转名额均已占用。停用一台即可腾出位置。"),
-    RelaySlotsPaused => ("All eight selected relays are paused. Review their addresses or remove an entry to free a slot.", "所选的 8 个中转均已暂停。请核对地址，或移除一项以腾出名额。"),
+    RelaySlotsPaused => ("All eight selected relays are paused. Turn off a relay or remove a selection to free a slot.", "所选的 8 个中转均已暂停。停用中转或移除一项选择即可腾出名额。"),
     CustomRelays => ("Custom relays", "自定义中转"),
     RelayAddressPaused => ("Paused · Check address", "已暂停 · 地址待确认"),
     RelayAddressInUse => ("Another saved relay uses the previous address. This entry can’t be restored yet.", "原地址已有中转记录，暂时无法恢复。"),

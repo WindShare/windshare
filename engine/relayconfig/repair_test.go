@@ -544,6 +544,66 @@ func TestPendingMountsKeepSelectionOrderAndCapacity(t *testing.T) {
 	}
 }
 
+func TestDisablePausedRelayReleasesOnlyItsSlot(t *testing.T) {
+	d := mixedDocument(normalB, uncertain, normalA)
+	d.ConfiguredOnly = false
+	for i := len(d.SelectionOrder); i < relayprofile.MaximumEndpoints; i++ {
+		url := fmt.Sprintf("https://relay%d.example", i)
+		d.Profiles = append(d.Profiles, savedRelay{URL: url})
+		d.SelectionOrder = append(d.SelectionOrder, url)
+	}
+	d.Profiles = append(d.Profiles, savedRelay{URL: newMount, AccessKey: "fresh"})
+	c := readMixed(t, d)
+	ref := c.MountRepairs()[0].Reference
+	if err := c.SetEnabled(newMount, true); !errors.Is(err, ErrInvalidPreference) {
+		t.Fatal("paused relay did not reserve its slot", err)
+	}
+	disable := PreferenceEdit{Action: "disable", Value: ref}
+	if result, err := disable.ApplyWithResult(&c); err != nil || result.Removal != "" {
+		t.Fatal("disabling a paused relay must not report a removal", err)
+	}
+	d.SelectionOrder = slices.Delete(d.SelectionOrder, 1, 2)
+	if !reflect.DeepEqual(c.document(), d) || c.ReservedSlots() != 0 || c.Preferences("").AtCapacity {
+		t.Fatal("disabling changed more than the paused selection or held its slot")
+	}
+	if err := c.SetEnabled(newMount, true); err != nil {
+		t.Fatal(err)
+	}
+	d.SelectionOrder = append(d.SelectionOrder, newMount)
+	c = readMixed(t, c.document())
+	repair := c.MountRepairs()[0]
+	if repair.Selected || repair.Reference == ref || repair.Confirmation != ConfirmationAvailable {
+		t.Fatal("disabled record must still require confirmation")
+	}
+	if err := disable.Apply(&c); !errors.Is(err, ErrInvalidPreference) || !reflect.DeepEqual(c.document(), d) {
+		t.Fatal("stale reference affected the new authorization", err)
+	}
+	if err := c.confirmPrevious(repair.Reference); err != nil || !slices.Equal(c.SelectionOrder, d.SelectionOrder) {
+		t.Fatal("confirming a disabled relay changed the selection", err)
+	}
+}
+
+func TestDisableUnconfirmedMountPreservesScope(t *testing.T) {
+	for _, profile := range []string{uncertain, originalMount} {
+		d := mixedDocument(uncertain)
+		d.Profiles[1].URL = profile
+		c := readMixed(t, d)
+		ref := c.MountRepairs()[0].Reference
+		if err := c.SetEnabled(ref, true); !errors.Is(err, ErrInvalidPreference) || !reflect.DeepEqual(c.document(), d) {
+			t.Fatal("a mount reference cannot enable a relay", err)
+		}
+		if err := c.SetEnabled(ref, false); err != nil {
+			t.Fatal(err)
+		}
+		if !c.ConfiguredOnly || len(c.SelectionOrder) != 0 || !reflect.DeepEqual(c.document().Profiles, d.Profiles) {
+			t.Fatal("clearing the last selection changed the saved profiles or mode")
+		}
+		if _, err := ShareIntent(c, nil); !errors.Is(err, relayprofile.ErrCandidatesRequired) || NeedsMountReview(err) {
+			t.Fatal("empty selection must not authorize the built-in network or require repair", err)
+		}
+	}
+}
+
 func TestPendingMountCannotBeMistakenForAbsentOrReassigned(t *testing.T) {
 	c := readMixed(t, mixedDocument(originalMount))
 	empty := emptyConfig()

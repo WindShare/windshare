@@ -15,12 +15,17 @@ pub(super) fn repair_row<V: 'static>(
 ) -> Div {
     let locale = language(cx);
     let selection_only = repair.kind == MountRepairKind::Selection;
-    let label = match repair.confirmation {
-        MountConfirmation::IdentityConflict => Text::RelayAddressInUse,
-        _ if selection_only => Text::RelaySelectionPaused,
-        MountConfirmation::Unavailable => Text::RelayAddressConflict,
-        MountConfirmation::Available { .. } if repair.selected => Text::RelayAddressPaused,
-        MountConfirmation::Available { .. } => Text::RelayAddressInactive,
+    let label = if selection_only {
+        Text::RelaySelectionPaused
+    } else if repair.selected {
+        Text::RelayAddressPaused
+    } else {
+        Text::RelayAddressInactive
+    };
+    let conflict = match repair.confirmation {
+        MountConfirmation::IdentityConflict => Some(Text::RelayAddressInUse),
+        MountConfirmation::Unavailable if !selection_only => Some(Text::RelayAddressConflict),
+        _ => None,
     };
     let mut actions = row().gap(px(8.)).flex_wrap();
     if let MountConfirmation::Available { previous } = &repair.confirmation {
@@ -53,8 +58,19 @@ pub(super) fn repair_row<V: 'static>(
             })),
         );
     }
-    let repair = repair.clone();
+    if repair.selected && !selection_only {
+        let edit = PreferenceEdit::Disable(repair.reference.clone());
+        actions = actions.child(
+            Button::new(("disable-mount", index), locale.text(Text::DisableRelay))
+                .icon(Icon::Pause)
+                .compact()
+                .style(ButtonStyle::Secondary)
+                .disabled(busy)
+                .on_press(cx.listener(move |this, (), _, cx| apply(this, edit.clone(), cx))),
+        );
+    }
     let address = repair.address.clone();
+    let edit = PreferenceEdit::Remove(repair.reference.clone());
     let remove = if selection_only {
         Text::RemoveRelaySelection
     } else {
@@ -71,15 +87,8 @@ pub(super) fn repair_row<V: 'static>(
                 } else {
                     Text::RemoveRelayDetail
                 };
-                let prompt = format!("{}\n\n{}", repair.address, language(cx).text(detail));
-                ask(
-                    remove,
-                    &prompt,
-                    PreferenceEdit::Remove(repair.reference.clone()),
-                    apply,
-                    window,
-                    cx,
-                );
+                let prompt = format!("{address}\n\n{}", language(cx).text(detail));
+                ask(remove, &prompt, edit.clone(), apply, window, cx);
             })),
     );
     column()
@@ -92,7 +101,10 @@ pub(super) fn repair_row<V: 'static>(
                 .caption(locale.text(label))
                 .text_color(Tone::Peach.text(theme)),
         )
-        .child(theme.label(address, 14.).line_clamp(2))
+        .child(theme.label(repair.address.clone(), 14.).line_clamp(2))
+        .when_some(conflict, |row, message| {
+            row.child(theme.caption(locale.text(message)))
+        })
         .child(actions)
 }
 

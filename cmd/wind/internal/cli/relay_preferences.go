@@ -145,8 +145,11 @@ func (app *App) writeRelayRepair(repair relayconfig.MountRepair) {
 		if repair.Kind == relayconfig.RepairCredential {
 			app.writeCompleteLine("  Only if you authorized %s, run %s relay confirm-previous %s", repair.Previous, command.Name, repair.Reference)
 		} else {
-			app.writeCompleteLine("  To keep using %s, run %s relay confirm-previous %s", repair.Previous, command.Name, repair.Reference)
+			app.writeCompleteLine("  To confirm %s, run %s relay confirm-previous %s", repair.Previous, command.Name, repair.Reference)
 		}
+	}
+	if repair.Selected && repair.Kind != relayconfig.RepairSelection {
+		app.writeCompleteLine("  Free the slot and keep this relay with %s relay disable %s", command.Name, repair.Reference)
 	}
 	app.writeCompleteLine("  Remove this %s with %s relay remove %s", kind, command.Name, repair.Reference)
 }
@@ -155,7 +158,7 @@ func relaySelectionWarning(view relayconfig.Preferences) string {
 	enabled := view.HasEnabledRelay()
 	switch {
 	case view.AtCapacity && !enabled:
-		return "All eight selected relays are paused. Review their addresses or remove an entry to free a slot."
+		return "All eight selected relays are paused. Disable a relay or remove a selection to free a slot."
 	case view.AtCapacity && view.Mode == relayconfig.Automatic:
 		return "All eight relay slots are selected. Disable a relay to make room for the built-in network."
 	case view.Mode != relayconfig.Selected || enabled:
