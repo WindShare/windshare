@@ -409,11 +409,11 @@ func TestAuthorizationWaitPreservesActiveOfficialRoutesWithoutChurn(t *testing.T
 	waitValue(t, global1.observed)
 
 	cn1.publish(RegistrationNeedsUserAuthorization)
-	if set.Status().AuthorizationRequired {
+	if set.Status().Authorization != NoAuthorizationAction {
 		t.Fatal("authorization required while global1 is still pending")
 	}
 	global1.publish(RegistrationNeedsUserAuthorization)
-	if status := set.Status(); !status.AuthorizationRequired {
+	if status := set.Status(); status.Authorization != AuthorizationRequired {
 		t.Fatalf("expected authorization required, got %+v", status)
 	}
 	if got := set.Registrations().Candidates; !slices.Equal(got, []string{"cn1", "global1"}) {

@@ -191,6 +191,12 @@ func (s *Sender) finishRegistration(url string, err error) (bool, func()) {
 	return selected, notifyFallback
 }
 
+// An admission can arrive before WaitReady returns. Neither recovery nor
+// shutdown should reopen candidate selection or ask for account setup.
+func (s *Sender) startupOpenLocked() bool {
+	return !s.everReady && s.firstReady == "" && !s.frozen && !s.stopping && s.ctx.Err() == nil
+}
+
 func (s *Sender) endStartupLocked() {
 	if s.cancelDiscovery != nil {
 		s.cancelDiscovery()

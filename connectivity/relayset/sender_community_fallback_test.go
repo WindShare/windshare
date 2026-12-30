@@ -360,7 +360,7 @@ func TestFullNetworkPreservesLoginAfterCommunityAttempt(t *testing.T) {
 				b.publish(RegistrationNeedsUserAuthorization)
 				synctest.Wait()
 				if outcome == "retrying" {
-					if set.Status().AuthorizationRequired || !slices.Contains(set.Registrations().Candidates, "peer") {
+					if set.Status().Authorization != NoAuthorizationAction || !slices.Contains(set.Registrations().Candidates, "peer") {
 						t.Fatalf("login requested before community attempt: %+v", set.Registrations())
 					}
 					community.publish(RegistrationRetrying)
@@ -370,13 +370,13 @@ func TestFullNetworkPreservesLoginAfterCommunityAttempt(t *testing.T) {
 				if outcome == "unverified" || outcome == "deferred" {
 					want = append(want, "b")
 				}
-				if !set.Status().AuthorizationRequired || !slices.Equal(set.Registrations().Candidates, want) {
+				if set.Status().Authorization != AuthorizationRequired || !slices.Equal(set.Registrations().Candidates, want) {
 					t.Fatalf("status=%+v registrations=%+v", set.Status(), set.Registrations())
 				}
 				a.publish(RegistrationAvailable)
 				close(a.ready)
 				synctest.Wait()
-				if set.ReadyRelayURL() != "a" || set.Status().AuthorizationRequired {
+				if set.ReadyRelayURL() != "a" || set.Status().Authorization != NoAuthorizationAction {
 					t.Fatalf("original route did not resume after login: %+v", set.Status())
 				}
 			})

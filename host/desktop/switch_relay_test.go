@@ -16,7 +16,7 @@ import (
 
 func TestSwitchRelayReusesSelectionAfterJoiningUnpublishedAttempt(t *testing.T) {
 	a, original, starts := fixture(t)
-	original.state.Startup = engine.ShareAwaitingAuthorization
+	original.state.Startup = engine.ShareAuthorizationOptional
 	original.state.Authorization = &engine.ShareAuthorization{Kind: engine.ShareOfficialAuthorization}
 	create := createRequest()
 	a.execute(create)
@@ -93,7 +93,7 @@ func TestUseSavedSettingsRecoversFailedRelaySwitch(t *testing.T) {
 	const relayA = "https://old-relay.example/v2/ws"
 	const relayB = "https://healthy-relay.example"
 	a, original, _ := fixture(t)
-	original.state.Startup = engine.ShareAwaitingAuthorization
+	original.state.Startup = engine.ShareAuthorizationRequired
 	original.state.Authorization = &engine.ShareAuthorization{Kind: engine.ShareOfficialAuthorization}
 	settings := relayconfig.Config{Profiles: []relayprofile.Candidate{{PublicURL: relayA}, {PublicURL: relayB}}}
 	a.deps.load = func() (relayconfig.Config, error) { return settings, nil }
@@ -212,7 +212,7 @@ func TestRelayRecoveryCommandsLeavePublishedTaskRunning(t *testing.T) {
 func TestSwitchRelayValidatesAgainstCurrentDiskSettings(t *testing.T) {
 	t.Run("accepts saved relay without prior preferences load", func(t *testing.T) {
 		a, original, starts := fixture(t)
-		original.state.Startup = engine.ShareAwaitingAuthorization
+		original.state.Startup = engine.ShareAuthorizationRequired
 		original.state.Authorization = &engine.ShareAuthorization{Kind: engine.ShareOfficialAuthorization}
 		saved := configured()
 		address := saved.ActiveRelays[0]
@@ -252,7 +252,7 @@ func TestSwitchRelayValidatesAgainstCurrentDiskSettings(t *testing.T) {
 
 	t.Run("rejects relay removed from disk and refreshes preferences", func(t *testing.T) {
 		a, original, starts := fixture(t)
-		original.state.Startup = engine.ShareAwaitingAuthorization
+		original.state.Startup = engine.ShareAuthorizationRequired
 		original.state.Authorization = &engine.ShareAuthorization{Kind: engine.ShareOfficialAuthorization}
 		saved := configured()
 		address := saved.ActiveRelays[0]
@@ -282,7 +282,7 @@ func TestSwitchRelayValidatesAgainstCurrentDiskSettings(t *testing.T) {
 func TestSwitchRelayRejectsAmbiguousPathBeforeCancelling(t *testing.T) {
 	const address = "https://relay.example/é%2Fx?ticket=private"
 	a, original, starts := fixture(t)
-	original.state.Startup = engine.ShareAwaitingAuthorization
+	original.state.Startup = engine.ShareAuthorizationRequired
 	original.state.Authorization = &engine.ShareAuthorization{Kind: engine.ShareOfficialAuthorization}
 	store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "settings.json")}
 	if err := store.Replace(relayconfig.Config{

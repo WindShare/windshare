@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/engine/internal/share"
 )
 
@@ -11,7 +12,10 @@ type ShareStartupState uint8
 
 const (
 	SharePreparing ShareStartupState = iota
-	ShareAwaitingAuthorization
+	// Optional authorization can unblock an official relay while this share
+	// still has an independent path to publication.
+	ShareAuthorizationOptional
+	ShareAuthorizationRequired
 	ShareReadyReached
 	ShareStartupFailed
 )
@@ -84,8 +88,11 @@ func (current *ShareTask) controllerSnapshot() ShareSnapshot {
 				snapshot.Idle = current.controller.IdleStatus()
 			}
 		}
-	case status.AuthorizationRequired:
-		snapshot.Startup = ShareAwaitingAuthorization
+	case status.Authorization != relayset.NoAuthorizationAction:
+		snapshot.Startup = ShareAuthorizationOptional
+		if status.Authorization == relayset.AuthorizationRequired {
+			snapshot.Startup = ShareAuthorizationRequired
+		}
 		snapshot.Authorization = &ShareAuthorization{Kind: ShareOfficialAuthorization}
 	default:
 		snapshot.StartupRetryAt = status.StartupRetryAt

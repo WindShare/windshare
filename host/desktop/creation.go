@@ -265,7 +265,7 @@ func (a *Application) switchRelay(id, relayURL string, loaded *relayconfig.Prefe
 	switch current := op.phase.(type) {
 	case running:
 		state := current.task.Snapshot()
-		if state.State != engine.TaskRunning || state.Startup != engine.ShareAwaitingAuthorization {
+		if state.State != engine.TaskRunning || state.Authorization == nil {
 			return nil
 		}
 		active = &current

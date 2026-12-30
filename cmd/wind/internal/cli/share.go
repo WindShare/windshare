@@ -202,17 +202,15 @@ func drainQueuedObservations(observations <-chan engine.Observation, runtime *co
 	}
 }
 
-// awaitShareStartup resolves initial publication for the CLI. Unlike the
-// desktop host, a foreground terminal command cannot complete account setup
-// concurrently, so waiting when every candidate relay requires user action
-// would block the prompt indefinitely.
+// The foreground command must yield the terminal for account setup only
+// when the share can no longer publish without user intervention.
 func awaitShareStartup(current *engine.ShareTask, renderer *humanoutput.Renderer) (engine.ShareReady, error, bool) {
 	var announced time.Time
 	for {
 		changed := current.Changes()
 		snapshot := current.Snapshot()
 		switch snapshot.Startup {
-		case engine.SharePreparing:
+		case engine.SharePreparing, engine.ShareAuthorizationOptional:
 			if at := snapshot.StartupRetryAt; !at.IsZero() && !at.Equal(announced) {
 				renderer.RenderStartupRetry(at)
 				announced = at
@@ -221,11 +219,11 @@ func awaitShareStartup(current *engine.ShareTask, renderer *humanoutput.Renderer
 			return snapshot.Ready, nil, false
 		case engine.ShareStartupFailed:
 			return engine.ShareReady{}, snapshot.StartupError, false
-		case engine.ShareAwaitingAuthorization:
-			if current.CancelBeforeReady() {
+		case engine.ShareAuthorizationRequired:
+			if snapshot.State == engine.TaskRunning && current.CancelBeforeReady() {
 				return engine.ShareReady{}, nil, true
 			}
-			// Publication or failure won the race against cancellation; return it.
+			// Preserve a concurrent publication, failure or explicit stop.
 			ready, err := current.Ready(context.Background())
 			return ready, err, false
 		}

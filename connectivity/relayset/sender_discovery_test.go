@@ -73,12 +73,12 @@ func TestDiscoverySettlesBeforeRequestingUserAuthorization(t *testing.T) {
 		<-route.observed
 		route.publish(RegistrationNeedsUserAuthorization)
 		synctest.Wait()
-		if status := set.Status(); status.AuthorizationRequired || status.Availability.Total != 1 {
+		if status := set.Status(); status.Authorization != NoAuthorizationAction || status.Availability.Total != 1 {
 			t.Fatalf("pending discovery exposed as an endpoint or blocked on account: %+v", status)
 		}
 		close(release)
 		synctest.Wait()
-		if !set.Status().AuthorizationRequired {
+		if set.Status().Authorization != AuthorizationRequired {
 			t.Fatal("exhausted discovery hid the required account action")
 		}
 	})
@@ -127,12 +127,16 @@ func TestCommunityReserveDuringOfficialWait(t *testing.T) {
 				<-route.observed
 				route.publish(tc.state)
 				synctest.Wait()
-				if set.Status().AuthorizationRequired != (tc.state == RegistrationNeedsUserAuthorization) {
-					t.Fatalf("passive watch changed login status: %+v", set.Status())
+				want := NoAuthorizationAction
+				if tc.state == RegistrationNeedsUserAuthorization {
+					want = AuthorizationOptional
+				}
+				if set.Status().Authorization != want {
+					t.Fatalf("unexpected authorization while awaiting a proof: %+v", set.Status())
 				}
 				close(release)
 				synctest.Wait()
-				if set.ReadyRelayURL() != "late" || set.Status().AuthorizationRequired {
+				if set.ReadyRelayURL() != "late" || set.Status().Authorization != NoAuthorizationAction {
 					t.Fatalf("winner=%q status=%+v", set.ReadyRelayURL(), set.Status())
 				}
 			})
@@ -267,20 +271,18 @@ func TestLateStandbyDoesNotHideLoginOrReplaceAResumedRoute(t *testing.T) {
 				official.publish(RegistrationNeedsUserAuthorization)
 				cached.publish(RegistrationRetrying)
 				synctest.Wait()
-				// A retry can still succeed without user action. The CLI cancels
-				// startup on a login prompt, so only a final rejection qualifies.
-				if set.Status().AuthorizationRequired {
+				if set.Status().Authorization != NoAuthorizationAction {
 					t.Fatal("retryable registration prompted for login")
 				}
 				close(cached.ready)
 				synctest.Wait()
-				if !set.Status().AuthorizationRequired {
-					t.Fatal("pending proof hid the login prompt")
+				if set.Status().Authorization != AuthorizationOptional {
+					t.Fatal("a pending proof should permit login without requiring it")
 				}
 				close(release)
 			}
 			synctest.Wait()
-			if set.ReadyRelayURL() != "late" || set.Status().AuthorizationRequired {
+			if set.ReadyRelayURL() != "late" || set.Status().Authorization != NoAuthorizationAction {
 				t.Fatalf("resume=%v winner=%s status=%+v", resume, set.ReadyRelayURL(), set.Status())
 			}
 		})
@@ -323,7 +325,7 @@ func TestFullOfficialWaveYieldsToVerifiedDiscoveryBeforeRequestingLogin(t *testi
 				}
 				defer cleanupSet(t, set)
 				set.ObserveStatus(func(status SenderStatus) {
-					if status.AuthorizationRequired || status.Availability.Total > relayplan.MaximumNetworkCandidates {
+					if status.Authorization != NoAuthorizationAction || status.Availability.Total > relayplan.MaximumNetworkCandidates {
 						t.Errorf("unexpected intermediate status: %+v", status)
 					}
 				})

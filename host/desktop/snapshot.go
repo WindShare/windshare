@@ -183,7 +183,7 @@ func projectTaskSnapshot(view *Share, current running, state engine.ShareSnapsho
 		if !state.StartupRetryAt.IsZero() && state.State != engine.TaskStopping {
 			view.StartupRetryLocal = state.StartupRetryAt.Local().Format(time.DateTime)
 		}
-	case engine.ShareAwaitingAuthorization:
+	case engine.ShareAuthorizationOptional, engine.ShareAuthorizationRequired:
 		view.State = AwaitingAuthorization
 		view.Authorization = state.Authorization
 	case engine.ShareReadyReached:

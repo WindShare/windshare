@@ -312,7 +312,7 @@ func TestCommunityPublishesDuringOfficialAccountWait(t *testing.T) {
 	if err := set.WaitReady(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if set.ReadyRelayURL() != "community" || set.Status().AuthorizationRequired || !slices.Equal(set.Registrations().Candidates, []string{"cn", "community", "global"}) {
+	if set.ReadyRelayURL() != "community" || set.Status().Authorization != NoAuthorizationAction || !slices.Equal(set.Registrations().Candidates, []string{"cn", "community", "global"}) {
 		t.Fatal(set.Status(), set.Registrations())
 	}
 }
@@ -368,7 +368,7 @@ func TestCommunityAuthBypassRotatesAcrossFailedStandbys(t *testing.T) {
 	if err := set.WaitReady(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if set.ReadyRelayURL() != "comm-ip" || set.Status().AuthorizationRequired ||
+	if set.ReadyRelayURL() != "comm-ip" || set.Status().Authorization != NoAuthorizationAction ||
 		!slices.Equal(set.Registrations().Candidates, []string{"cn", "comm-ip", "global"}) ||
 		!slices.Equal(set.Registrations().Rejected, []string{"comm2"}) {
 		t.Fatal(set.Status(), set.Registrations())
@@ -432,10 +432,10 @@ func TestNeedsUserAuthorizationPreservesOfficialRoutesAndRotatesCommunityStandby
 	}
 	defer cleanupSet(t, set)
 	var mu sync.Mutex
-	sawAuthRequired := false
+	sawPrompt := false
 	set.ObserveStatus(func(status SenderStatus) {
 		mu.Lock()
-		sawAuthRequired = sawAuthRequired || status.AuthorizationRequired
+		sawPrompt = sawPrompt || status.Authorization != NoAuthorizationAction
 		mu.Unlock()
 	})
 	for _, url := range []string{"cn1", "global1"} {
@@ -448,10 +448,10 @@ func TestNeedsUserAuthorizationPreservesOfficialRoutesAndRotatesCommunityStandby
 		t.Fatal(err)
 	}
 	mu.Lock()
-	premature := sawAuthRequired
+	premature := sawPrompt
 	mu.Unlock()
 	if premature {
-		t.Fatal("AuthorizationRequired turned true while another community standby was available")
+		t.Fatal("prompted for authorization while another community standby was available")
 	}
 	if set.ReadyRelayURL() != "comm2" || !slices.Equal(set.Registrations().Candidates, []string{"cn1", "comm2", "global1"}) {
 		t.Fatal(set.ReadyRelayURL(), set.Registrations())
@@ -492,7 +492,7 @@ func TestNeedsUserAuthorizationReportsRequiredOnlyAfterCommunityStandbysExhauste
 	defer cleanupSet(t, set)
 	authRequired := make(chan struct{}, 1)
 	set.ObserveStatus(func(status SenderStatus) {
-		if status.AuthorizationRequired {
+		if status.Authorization == AuthorizationRequired {
 			select {
 			case authRequired <- struct{}{}:
 			default:
@@ -504,15 +504,15 @@ func TestNeedsUserAuthorizationReportsRequiredOnlyAfterCommunityStandbysExhauste
 		pending[url].publish(RegistrationNeedsUserAuthorization)
 	}
 	waitValue(t, pending["comm1"].observed)
-	if set.Status().AuthorizationRequired {
-		t.Fatal("AuthorizationRequired turned true while comm1 was pending")
+	if set.Status().Authorization != NoAuthorizationAction {
+		t.Fatal("prompted for authorization while comm1 was pending")
 	}
 	// A retrying first probe must be retired when replaced so it cannot suppress
 	// AuthorizationRequired once the final community standby fails terminally.
 	pending["comm1"].publish(RegistrationRetrying)
 	waitValue(t, comm2Dialed)
 	waitValue(t, authRequired)
-	if !set.Status().AuthorizationRequired || !slices.Equal(set.Registrations().Candidates, []string{"cn1", "global1"}) {
+	if set.Status().Authorization != AuthorizationRequired || !slices.Equal(set.Registrations().Candidates, []string{"cn1", "global1"}) {
 		t.Fatal(set.Status(), set.Registrations())
 	}
 }

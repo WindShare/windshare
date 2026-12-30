@@ -6,13 +6,18 @@ import (
 	"github.com/windshare/windshare/connectivity/relayplan"
 )
 
+func (s *Sender) awaitingDiscoverySnapshotLocked() bool {
+	f := s.startup
+	return s.cancelDiscovery != nil && f != nil && (f.discover != nil || f.standbys != nil)
+}
+
 func (s *Sender) startDiscoveryLocked(f *startupFallback) {
 	ctx := s.beginDiscoveryLocked()
 	s.workers.Go(func() {
 		c, ok := f.discover(ctx)
 		s.mu.Lock()
 		var notify func()
-		if s.canDiscoverLocked(ctx) {
+		if s.startupOpenLocked() {
 			notify = s.applyDiscoveryLocked(f, c, ok)
 		}
 		s.finishDiscoveryLocked()
@@ -56,7 +61,7 @@ func (s *Sender) lookupStandbysLocked(f *startupFallback) {
 	s.workers.Go(func() {
 		for peers := range standbys(ctx) {
 			s.mu.Lock()
-			if !s.canDiscoverLocked(ctx) {
+			if !s.startupOpenLocked() {
 				s.mu.Unlock()
 				break
 			}
@@ -115,10 +120,6 @@ func (s *Sender) beginDiscoveryLocked() context.Context {
 	s.cancelDiscovery = cancel
 	s.pendingRegistrations++
 	return ctx
-}
-
-func (s *Sender) canDiscoverLocked(ctx context.Context) bool {
-	return ctx.Err() == nil && !s.stopping && !s.frozen && s.firstReady == "" && !s.everReady
 }
 
 func (s *Sender) finishDiscoveryLocked() {

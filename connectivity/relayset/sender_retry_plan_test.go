@@ -660,7 +660,7 @@ func TestCommunityRetryDoesNotHideLogin(t *testing.T) {
 				<-official.observed
 				official.publish(RegistrationNeedsUserAuthorization)
 				synctest.Wait()
-				if status := set.Status(); !status.AuthorizationRequired || !status.StartupRetryAt.IsZero() {
+				if status := set.Status(); status.Authorization != AuthorizationRequired || !status.StartupRetryAt.IsZero() {
 					t.Fatalf("deadline hid login: %+v", status)
 				}
 			})

@@ -120,7 +120,7 @@ func (f *startupFallback) addStandbys(candidates []relayplan.Candidate) bool {
 
 func (s *Sender) advanceStartupLocked(url string, registration routeRegistration, allowZoneSubstitute bool) func() {
 	f := s.startup
-	if f == nil || s.frozen || s.everReady || s.firstReady != "" || s.stopping || s.ctx.Err() != nil {
+	if f == nil || !s.startupOpenLocked() {
 		return nil
 	}
 	defer s.releaseIdleStartupLocked()

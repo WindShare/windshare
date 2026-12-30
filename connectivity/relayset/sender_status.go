@@ -42,10 +42,20 @@ type SenderAvailability struct {
 	ProxyProblem proxyroute.Problem
 }
 
+// AuthorizationAction describes user intervention for the whole startup.
+// A particular relay may require credentials while another can still admit the share.
+type AuthorizationAction uint8
+
+const (
+	NoAuthorizationAction AuthorizationAction = iota
+	AuthorizationOptional
+	AuthorizationRequired
+)
+
 type SenderStatus struct {
-	Availability          SenderAvailability
-	AuthorizationRequired bool
-	StartupRetryAt        time.Time
+	Availability   SenderAvailability
+	Authorization  AuthorizationAction
+	StartupRetryAt time.Time
 }
 
 // Status reads the owner's current state even when observations were dropped.
@@ -80,13 +90,20 @@ func (s *Sender) statusLocked() SenderStatus {
 	case proxyCertificate > 0 && proxyCertificate == remaining:
 		availability.ProxyProblem = proxyroute.Certificate
 	}
-	// A pending alternative can still publish without user action. Once a route
-	// admitted the share, its outages belong to recovery rather than startup.
-	// A passive watch for late proofs must not delay a login prompt.
-	looking := s.cancelDiscovery != nil && s.startup != nil && (s.startup.discover != nil || s.startup.standbys != nil)
-	status := SenderStatus{Availability: availability, AuthorizationRequired: !availability.EverReady &&
-		!looking && blocked > 0 && blocked+availability.Terminal == availability.Total}
-	if !availability.EverReady && !looking && s.admissions != nil {
+	status := SenderStatus{Availability: availability}
+	if !s.startupOpenLocked() || s.awaitingDiscoverySnapshotLocked() {
+		return status
+	}
+	switch {
+	case blocked > 0 && blocked == remaining:
+		// An empty first batch permits a prompt. Only the end of this round
+		// rules out a late proof that could publish without user action.
+		if s.cancelDiscovery != nil {
+			status.Authorization = AuthorizationOptional
+		} else {
+			status.Authorization = AuthorizationRequired
+		}
+	case s.admissions != nil:
 		status.StartupRetryAt = s.admissions.startupRetryAt(s.routes)
 	}
 	return status
