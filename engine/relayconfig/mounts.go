@@ -3,29 +3,54 @@ package relayconfig
 import (
 	"cmp"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 
-	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/engine/internal/relaymount"
 	"github.com/windshare/windshare/engine/relayprofile"
 )
 
+// A stored spelling can name two different dial targets. Compare full dial
+// URLs (including routing queries), never the query-free protocol identity.
+type mountTarget struct {
+	currentDial  string
+	previousDial string
+	previousBase string
+}
+
+func storedTarget(forms relaymount.Targets, currentDial string) mountTarget {
+	if !forms.Ambiguous() {
+		return mountTarget{currentDial: currentDial, previousDial: currentDial, previousBase: forms.Previous}
+	}
+	// A previously decoded separator can expose an invalid path segment.
+	// Such a target cannot establish a historical match or be confirmed.
+	previous, err := validateRelayAddress(forms.Previous)
+	if err != nil {
+		return mountTarget{currentDial: currentDial}
+	}
+	return mountTarget{currentDial: currentDial, previousDial: previous.DialURL, previousBase: forms.Previous}
+}
+
+func (t mountTarget) samePrevious(other mountTarget) bool {
+	return t.previousDial != "" && t.previousDial == other.previousDial
+}
+
+func (t mountTarget) explicit() bool { return t.currentDial == t.previousDial }
+
 // A selection can itself be ambiguous even when the profile is explicit.
 // Keep that reference separate so a known profile still works with --relay.
 type pendingMount struct {
-	targets        relaymount.Targets
-	profile        savedRelay
-	profileIndex   int
-	selection      string
-	selectionIndex int
+	profile         savedRelay
+	profileIndex    int
+	profileTarget   mountTarget
+	selection       string
+	selectionIndex  int
+	selectionTarget mountTarget
 }
 
 func (p pendingMount) matchesProfile(dial string) bool {
-	if p.profile.URL == "" {
-		return false
-	}
-	return matchesDialURL(p.targets.Current, dial) || matchesDialURL(p.targets.Previous, dial)
+	return dial != "" && (p.profileTarget.currentDial == dial || p.profileTarget.previousDial == dial)
 }
 
 // Only a bare guest address has no authority or discovery data to move.
@@ -74,7 +99,7 @@ func (c *Config) resolveMounts(disk document) error {
 			return duplicateProfileError(first, i)
 		}
 		held[ep.IdentityURL] = i
-		c.pending = append(c.pending, pendingMount{targets: targets, profile: p, profileIndex: i})
+		c.pending = append(c.pending, pendingMount{profile: p, profileIndex: i, profileTarget: storedTarget(targets, ep.DialURL)})
 	}
 	for i, raw := range disk.ActiveRelays {
 		forms := relaymount.Inspect(raw)
@@ -89,45 +114,73 @@ func (c *Config) resolveMounts(disk document) error {
 	return nil
 }
 
+// A direct match takes precedence. Older writers could change just the
+// profile spelling, so a unique previous dial target also links two paused
+// rows. This relationship never supplies a credential or activates a guest.
+func (c Config) suspendedProfileIndex(index int, target mountTarget) (int, error) {
+	match := -1
+	for i := range c.pending {
+		p := &c.pending[i]
+		if p.selectionTarget.currentDial == target.currentDial {
+			return -1, activeRelayError(index)
+		}
+		if p.matchesProfile(target.currentDial) {
+			if match >= 0 {
+				return -1, activeRelayError(index)
+			}
+			match = i
+		}
+	}
+	if match >= 0 || target.explicit() || target.previousDial == "" {
+		return match, nil
+	}
+	for i := range c.pending {
+		if !c.pending[i].profileTarget.samePrevious(target) {
+			continue
+		}
+		if match >= 0 {
+			return -1, activeRelayError(index)
+		}
+		match = i
+	}
+	if match >= 0 {
+		slog.Debug("relay_selection_matched_previous_target", "profile_index", c.pending[match].profileIndex, "selection_index", index)
+	}
+	return match, nil
+}
+
 func (c *Config) holdSelection(index int, raw string, forms relaymount.Targets) error {
 	ep, err := validateRelayAddress(raw)
 	if err != nil {
 		return invalidRelayFieldError(fmt.Sprintf("active_relays[%d]", index), err)
 	}
-	// Match the complete dial address, including routing queries. Never
-	// infer authorization from either possible spelling of an unresolved URL.
-	match := -1
-	for i, p := range c.pending {
-		if p.selection != "" && matchesDialURL(p.selection, ep.DialURL) {
-			return activeRelayError(index)
-		}
-		if p.matchesProfile(ep.DialURL) {
-			if match >= 0 {
-				return activeRelayError(index)
-			}
-			match = i
-		}
+	target := storedTarget(forms, ep.DialURL)
+	match, err := c.suspendedProfileIndex(index, target)
+	if err != nil {
+		return err
 	}
-	if match >= 0 {
-		p := &c.pending[match]
-		if p.selection != "" {
+	if match < 0 {
+		if target.explicit() {
 			return activeRelayError(index)
 		}
-		if !forms.Ambiguous() && p.addressOnly() {
-			// The selection already names one exact target. Restore the
-			// profile at its original position, excluding earlier held rows.
-			c.Profiles = slices.Insert(c.Profiles, p.profileIndex-match, relayprofile.Candidate{PublicURL: raw})
-			c.ActiveRelays = append(c.ActiveRelays, raw)
-			c.pending = slices.Delete(c.pending, match, match+1)
-			return nil
-		}
-		p.selection, p.selectionIndex = raw, index
+		// Validate selection-only references together against the final
+		// profile set, after explicit guest choices have been resolved.
+		c.pending = append(c.pending, pendingMount{selection: raw, selectionIndex: index, selectionTarget: target})
 		return nil
 	}
-	if !forms.Ambiguous() || (c.profileIndex(forms.Current) < 0 && c.profileIndex(forms.Previous) < 0) {
+	p := &c.pending[match]
+	if p.selection != "" {
 		return activeRelayError(index)
 	}
-	c.pending = append(c.pending, pendingMount{targets: forms, selection: raw, selectionIndex: index})
+	if target.explicit() && p.addressOnly() {
+		// The selection already names one exact target. Restore the
+		// profile at its original position, excluding earlier held rows.
+		c.Profiles = slices.Insert(c.Profiles, p.profileIndex-match, relayprofile.Candidate{PublicURL: raw})
+		c.ActiveRelays = append(c.ActiveRelays, raw)
+		c.pending = slices.Delete(c.pending, match, match+1)
+		return nil
+	}
+	p.selection, p.selectionIndex, p.selectionTarget = raw, index, target
 	return nil
 }
 
@@ -156,18 +209,31 @@ func (c Config) selectedCount() int { return len(c.ActiveRelays) + c.ReservedSlo
 // Never let an added profile silently capture an explicit selection that
 // was attached to a suspended record when the settings were read.
 func (c Config) validatePendingReferences(saved map[string]bool) error {
+	if len(c.pending) == 0 {
+		return nil
+	}
+	selected := map[string]bool{}
 	for _, p := range c.pending {
 		if p.selection == "" {
 			continue
 		}
-		forms := relaymount.Inspect(p.selection)
-		ep, _ := networkendpoint.NormalizeRelay(forms.Current)
-		if !forms.Ambiguous() && saved[ep.DialURL] {
+		target := p.selectionTarget
+		if target.explicit() && saved[target.currentDial] {
 			return ambiguousMountError(fmt.Sprintf("active_relays[%d]", p.selectionIndex))
 		}
-		if p.profile.URL == "" && !saved[ep.DialURL] && c.profileIndex(forms.Previous) < 0 {
+		if p.profile.URL != "" {
+			continue
+		}
+		// Several historical spellings of the same saved profile still
+		// represent one selection, even if their current dial URLs differ.
+		dial := target.currentDial
+		if !saved[dial] {
+			dial = target.previousDial
+		}
+		if !saved[dial] || selected[dial] {
 			return activeRelayError(p.selectionIndex)
 		}
+		selected[dial] = true
 	}
 	return nil
 }

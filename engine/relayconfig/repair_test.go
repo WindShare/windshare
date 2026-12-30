@@ -19,6 +19,7 @@ const (
 	normalA       = "https://a.example"
 	normalB       = "https://b.example"
 	uncertain     = "https://private.example/é%2Fx?route=private-query"
+	legacyAlias   = "https://private.example/é%2fx?route=private-query"
 	originalMount = "https://private.example/%C3%A9/x?route=private-query"
 	newMount      = "https://private.example/%C3%A9%2Fx?route=private-query"
 )
@@ -94,8 +95,120 @@ func TestPendingMountPreservesScopeWithoutUsablePrivateRelay(t *testing.T) {
 	}
 }
 
+func TestSelectionSharesOnlyThePreviousDialTarget(t *testing.T) {
+	for _, tc := range []struct{ profile, selection, previous string }{
+		{"é%2Fx", "é%2fx", "%C3%A9/x"},
+		{"é%2fx", "é%2Fx", "%C3%A9/x"},
+		{"é%2F%41", "é%2fA", "%C3%A9/A"},
+	} {
+		t.Run(tc.profile, func(t *testing.T) {
+			const base = "https://private.example/"
+			const query = "?route=private-query"
+			d := mixedDocument(normalB, base+tc.selection+query, normalA)
+			d.Profiles[1].URL = base + tc.profile + query
+			c := readMixed(t, d)
+			repairs := c.MountRepairs()
+			if len(repairs) != 1 || repairs[0].Kind != RepairCredential || !repairs[0].Selected ||
+				repairs[0].Previous != base+tc.previous || c.ReservedSlots() != 1 {
+				t.Fatal("expected one paused credential with its original selection")
+			}
+			intent, err := ShareIntent(c, nil)
+			want := []relayprofile.Candidate{d.Profiles[2].candidate(), d.Profiles[0].candidate()}
+			if err != nil || !slices.Equal(intent.Candidates(), want) || intent.Mode() != relayprofile.ConfiguredOnly {
+				t.Fatal("healthy selection changed", err)
+			}
+			override, err := ShareIntent(c, []string{normalA})
+			if err != nil || !slices.Equal(override.Candidates(), want[1:]) {
+				t.Fatal("unrelated explicit share blocked", err)
+			}
+			for _, address := range []string{d.Profiles[1].URL, d.ActiveRelays[1], base + tc.previous + query} {
+				selected, err := SelectRelays(c, []string{address})
+				if err == nil && selected[0].AccessKey != "" {
+					t.Fatal("historical association granted access to a saved credential")
+				}
+			}
+			if !reflect.DeepEqual(c.document(), d) {
+				t.Fatal("loading changed saved spellings or order")
+			}
+			if err := c.confirmPrevious(repairs[0].Reference); err != nil {
+				t.Fatal(err)
+			}
+			d.Profiles[1].URL, d.ActiveRelays[1] = base+tc.previous+query, base+tc.previous+query
+			if !reflect.DeepEqual(c.document(), d) || c.ReservedSlots() != 0 {
+				t.Fatal("confirmation failed to restore the original binding in place")
+			}
+		})
+	}
+}
+
+func TestHistoricalAssociationRejectsInvalidSelections(t *testing.T) {
+	for _, tc := range []struct{ profile, selection string }{
+		{"a%2Fx", "a%2fx"},
+		{"%C3%A9%2Fx", "%C3%A9%2fx"},
+		{"é%2Fx?route=a%2Fb", "é%2fx?route=a%2fb"},
+		{"é%2Fx", "é%2fy"},
+		{"é%2F..", "é%2f.."},
+	} {
+		const base = "https://private.example/"
+		d := mixedDocument(normalB, base+tc.selection)
+		d.Profiles[1].URL = base + tc.profile
+		if _, err := configFromDocument(d); !errors.Is(err, ErrConfig) {
+			t.Errorf("accepted mismatched or invalid targets %v", tc)
+		}
+	}
+	for _, profile := range []string{uncertain, originalMount} {
+		for _, order := range [][]string{{uncertain, legacyAlias}, {legacyAlias, uncertain}} {
+			d := mixedDocument(order...)
+			d.Profiles[1].URL = profile
+			if _, err := configFromDocument(d); !errors.Is(err, ErrConfig) {
+				t.Fatal("accepted a duplicate selection")
+			}
+		}
+	}
+}
+
+func TestHistoricalSelectionKeepsItsBindingAcrossNewAuthorization(t *testing.T) {
+	c := readMixed(t, mixedDocument(legacyAlias))
+	repair := c.MountRepairs()[0]
+	next, err := c.ReplaceIdentity(c.CredentialProfile(legacyAlias, "new-key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloaded := readMixed(t, next.document())
+	if !slices.Equal(reloaded.MountRepairs(), []MountRepair{repair}) {
+		t.Fatal("a new authorization captured the historical selection on reload")
+	}
+	got, err := SelectRelays(reloaded, nil)
+	if err != nil || len(got) != 1 || got[0].AccessKey != "new-key" {
+		t.Fatal("new authorization did not remain independent", err)
+	}
+	if err := reloaded.RemoveRelay(legacyAlias); !errors.Is(err, errRemovalNeedsReference) {
+		t.Fatal("ambiguous selection allowed removal by address", err)
+	}
+	if err := reloaded.RemoveRelay(SavedRelayTarget(got[0].PublicURL)); err != nil || !reflect.DeepEqual(reloaded.document(), c.document()) {
+		t.Fatal("deleting the new authorization changed the original selection or key", err)
+	}
+}
+
+func TestHistoricalSelectionRequiresUniqueProfile(t *testing.T) {
+	d := mixedDocument("https://private.example/é%2F%78?route=private-query")
+	d.Profiles = append(d.Profiles, savedRelay{URL: legacyAlias})
+	if _, err := configFromDocument(d); !errors.Is(err, ErrConfig) {
+		t.Fatal("historical selection was assigned to an arbitrary profile")
+	}
+	// A direct match is still unambiguous even if an earlier dialer would
+	// have collapsed multiple saved spellings to the same target.
+	d.ActiveRelays[0] = uncertain
+	got := readMixed(t, d).MountRepairs()
+	if len(got) != 2 || !got[0].Selected || got[1].Selected {
+		t.Fatal("a historical alias shadowed the directly selected profile")
+	}
+}
+
 func TestUnrelatedEditPreservesPendingRecordAndSelection(t *testing.T) {
-	d := mixedDocument(normalB, uncertain, normalA)
+	// Older installs could update a profile's spelling without rewriting
+	// the selection, since both addresses reached the same dial target.
+	d := mixedDocument(normalB, legacyAlias, normalA)
 	store := FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
 	data, _ := json.Marshal(d)
 	if err := os.WriteFile(store.Path, data, privateFileMode); err != nil {
@@ -119,7 +232,7 @@ func TestUnrelatedEditPreservesPendingRecordAndSelection(t *testing.T) {
 	if err := got.RemoveRelay(normalA); err != nil {
 		t.Fatal(err)
 	}
-	if got.ProfileNumber(normalB) != 2 || !slices.Equal(got.document().ActiveRelays, []string{uncertain}) {
+	if got.ProfileNumber(normalB) != 2 || !slices.Equal(got.document().ActiveRelays, []string{legacyAlias}) {
 		t.Fatal("removal displaced a pending record")
 	}
 	ref := got.MountRepairs()[0].Reference

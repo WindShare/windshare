@@ -53,7 +53,7 @@ func (p pendingMount) address() string {
 func (p pendingMount) reference(c Config) string {
 	var binding string
 	if p.profile.URL == "" {
-		binding = c.RelayRevision(p.targets.Previous)
+		binding = c.RelayRevision(p.selectionTarget.previousBase)
 	}
 	digest := revisionDigest(struct {
 		Profile   savedRelay
@@ -64,24 +64,20 @@ func (p pendingMount) reference(c Config) string {
 }
 
 func (p pendingMount) previous(c Config) string {
-	previous := p.targets.Previous
-	ep, err := validateRelayAddress(previous)
-	if err != nil {
-		return ""
-	}
 	if p.profile.URL == "" {
-		if c.profileIndexByDialURL(ep.DialURL) < 0 || c.enabledIndexByDialURL(ep.DialURL) >= 0 {
+		dial := p.selectionTarget.previousDial
+		if dial == "" || c.profileIndexByDialURL(dial) < 0 || c.enabledIndexByDialURL(dial) >= 0 {
 			return ""
 		}
-		return previous
+		return p.selectionTarget.previousBase
 	}
-	if c.profileIndexByDialURL(ep.DialURL) >= 0 {
+	if p.profileTarget.previousDial == "" || c.profileIndexByDialURL(p.profileTarget.previousDial) >= 0 {
 		return ""
 	}
-	if p.selection != "" && !matchesDialURL(relaymount.Inspect(p.selection).Previous, ep.DialURL) {
+	if p.selection != "" && !p.profileTarget.samePrevious(p.selectionTarget) {
 		return ""
 	}
-	return previous
+	return p.profileTarget.previousBase
 }
 
 func (c Config) MountRepairs() []MountRepair {
@@ -145,7 +141,7 @@ func (c Config) pausedAddressConflict(address string) *pendingMount {
 	}
 	for i := range c.pending {
 		p := &c.pending[i]
-		if matchesDialURL(p.address(), ep.DialURL) {
+		if p.profileTarget.currentDial == ep.DialURL || p.selectionTarget.currentDial == ep.DialURL {
 			return p
 		}
 	}
@@ -187,8 +183,8 @@ func (c *Config) removeProfile(location profileLocation) error {
 		if p.profile.URL != "" {
 			continue
 		}
-		drop[p.selectionIndex] = !c.hasOtherProfile(p.targets.Previous, location.profile) &&
-			!c.hasOtherProfile(p.targets.Current, location.profile)
+		drop[p.selectionIndex] = !c.hasOtherProfile(p.selectionTarget.previousDial, location.profile) &&
+			!c.hasOtherProfile(p.selectionTarget.currentDial, location.profile)
 	}
 	for i := len(disk.ActiveRelays) - 1; i >= 0; i-- {
 		if drop[i] {
@@ -203,8 +199,8 @@ func (c *Config) removeProfile(location profileLocation) error {
 	return nil
 }
 
-func (c Config) hasOtherProfile(address string, removed int) bool {
-	i := c.profileIndex(address)
+func (c Config) hasOtherProfile(dial string, removed int) bool {
+	i := c.profileIndexByDialURL(dial)
 	return i >= 0 && i != removed
 }
 
