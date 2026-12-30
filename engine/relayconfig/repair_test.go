@@ -103,14 +103,16 @@ func TestSelectionSharesOnlyThePreviousDialTarget(t *testing.T) {
 	} {
 		t.Run(tc.profile, func(t *testing.T) {
 			const base = "https://private.example/"
-			const query = "?route=private-query"
+			const query = "?route=private%2Fquery&next=a?b"
 			d := mixedDocument(normalB, base+tc.selection+query, normalA)
 			d.Profiles[1].URL = base + tc.profile + query
 			c := readMixed(t, d)
 			repairs := c.MountRepairs()
-			if len(repairs) != 1 || repairs[0].Kind != RepairCredential || !repairs[0].Selected ||
-				repairs[0].Previous != base+tc.previous || c.ReservedSlots() != 1 {
+			if len(repairs) != 1 || repairs[0].Kind != RepairCredential || !repairs[0].Selected || c.ReservedSlots() != 1 {
 				t.Fatal("expected one paused credential with its original selection")
+			}
+			if repairs[0].Address != base+tc.profile+"?…" || repairs[0].Previous != base+tc.previous+"?…" {
+				t.Fatal("both repair addresses must indicate the hidden routing query")
 			}
 			intent, err := ShareIntent(c, nil)
 			want := []relayprofile.Candidate{d.Profiles[2].candidate(), d.Profiles[0].candidate()}
@@ -333,7 +335,7 @@ func TestRepairPreviewMatchesIndependentSave(t *testing.T) {
 		profile, selection int
 		address            string
 	}{{1, 2, originalMount}, {3, 0, previous}} {
-		if repairs[i].Confirmation != ConfirmationAvailable || repairs[i].Previous != DisplayRelayAddress(edit.address) {
+		if repairs[i].Confirmation != ConfirmationAvailable || repairs[i].Previous != "https://private.example/%C3%A9/x?…" {
 			t.Fatal("one preview affected the next")
 		}
 		want := d

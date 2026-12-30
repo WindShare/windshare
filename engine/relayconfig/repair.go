@@ -35,10 +35,21 @@ type MountRepair struct {
 }
 
 const (
-	repairPrefix     = "mount-"
-	savedRelayPrefix = "relay-"
-	referenceLength  = 22
+	repairPrefix      = "mount-"
+	savedRelayPrefix  = "relay-"
+	referenceLength   = 22
+	hiddenQuerySuffix = "?…"
 )
+
+// A redacted route must not look like a complete, queryless address
+// when the user decides whether to keep the original authorization.
+func repairAddressLabel(address string) string {
+	base := DisplayRelayAddress(address)
+	if base != address {
+		return base + hiddenQuerySuffix
+	}
+	return base
+}
 
 // An edit refers to one saved row, one selection, or both. These positions
 // are local to a projection. A missing row is represented by -1. Only the
@@ -85,7 +96,12 @@ func (p mountLocation) describe(c Config, v mountView) MountRepair {
 		Selection string
 		Binding   string
 	}{profile, selection, binding})
-	return MountRepair{Reference: repairPrefix + digest[:referenceLength], Address: DisplayRelayAddress(address), Selected: p.selection >= 0, Kind: kind}
+	return MountRepair{
+		Reference: repairPrefix + digest[:referenceLength],
+		Address:   repairAddressLabel(address),
+		Selected:  p.selection >= 0,
+		Kind:      kind,
+	}
 }
 
 func (p mountLocation) previous(v mountView) mountEndpoint {
@@ -167,7 +183,7 @@ func (c Config) mountRepairs(v mountView) []MountRepair {
 		switch {
 		case err == nil && baseErr == nil:
 			repair.Confirmation = ConfirmationAvailable
-			repair.Previous = DisplayRelayAddress(previous)
+			repair.Previous = repairAddressLabel(previous)
 		case errors.Is(err, ErrDuplicateRelayIdentity):
 			repair.Confirmation = ConfirmationIdentityConflict
 		default:
