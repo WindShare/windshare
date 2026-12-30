@@ -79,9 +79,17 @@ func relayHints(page *url.URL, capability Link) (url.Values, error) {
 	return query, nil
 }
 
+var browserPathEscapes = strings.NewReplacer("|", "%7C", "^", "%5E")
+
 func encodeRelayHint(raw, pageOrigin string) string {
 	// A path or query can select a different service on the same origin.
 	relay, err := url.Parse(raw)
+	// Browser URL parsers disagree on these literals. Only the path needs
+	// escaping, since the routing query is opaque and must survive verbatim.
+	if err == nil && relay.Host != "" && strings.ContainsAny(relay.RawPath, "|^") {
+		base, _, _ := strings.Cut(raw, "?")
+		return browserPathEscapes.Replace(base) + raw[len(base):]
+	}
 	if err != nil || relay.Host == "" || relay.Host == originRelayHint || relay.User != nil ||
 		relay.RawQuery != "" || relay.ForceQuery || strings.ContainsRune(raw, '#') ||
 		(relay.EscapedPath() != "" && relay.EscapedPath() != "/") {

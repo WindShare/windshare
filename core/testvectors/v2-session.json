@@ -394,6 +394,54 @@
           "relayIdentityB64": "1KusFwEplH4Czxe736xHB7rBPqKwPPkLyN+NNRssN9k="
         },
         {
+          "name": "raw-utf8-path-preserves-escapes",
+          "relayBaseUrl": "https://relay.example/文件%2Fteam%41",
+          "accepted": true,
+          "dialEndpoint": "wss://relay.example/%E6%96%87%E4%BB%B6%2Fteam%41/v2/ws",
+          "relayIdentityEndpoint": "wss://relay.example/%E6%96%87%E4%BB%B6%2Fteam%41/v2/ws",
+          "relayIdentityB64": "+LfzIvV31KsZNDW3HCjob3i3d+qGw6g/Sdgp9w35p/w="
+        },
+        {
+          "name": "raw-utf8-path-preserves-escape-case",
+          "relayBaseUrl": "https://relay.example/é/a%2fb",
+          "accepted": true,
+          "dialEndpoint": "wss://relay.example/%C3%A9/a%2fb/v2/ws",
+          "relayIdentityEndpoint": "wss://relay.example/%C3%A9/a%2fb/v2/ws",
+          "relayIdentityB64": "JnfDqCMxp8+GUZCvfL4CLGKKkrbeoN3/UwvvuHGuDRo="
+        },
+        {
+          "name": "ascii-quote-path-preserves-escapes",
+          "relayBaseUrl": "https://relay.example/a\"%2Fb",
+          "accepted": true,
+          "dialEndpoint": "wss://relay.example/a%22%2Fb/v2/ws",
+          "relayIdentityEndpoint": "wss://relay.example/a%22%2Fb/v2/ws",
+          "relayIdentityB64": "zl1Gy4mX7KPJqhMOjw6U5jvWGi4sBUMzFHI48MxcR2A="
+        },
+        {
+          "name": "raw-utf8-path-keeps-subdelims",
+          "relayBaseUrl": "https://relay.example/é(beta)'",
+          "accepted": true,
+          "dialEndpoint": "wss://relay.example/%C3%A9(beta)'/v2/ws",
+          "relayIdentityEndpoint": "wss://relay.example/%C3%A9(beta)'/v2/ws",
+          "relayIdentityB64": "ljmwP+DduFX8sl9W9285LGFBe399nhn+pUfjuVFsYmI="
+        },
+        {
+          "name": "raw-utf8-path-keeps-apostrophe",
+          "relayBaseUrl": "https://relay.example/é's",
+          "accepted": true,
+          "dialEndpoint": "wss://relay.example/%C3%A9's/v2/ws",
+          "relayIdentityEndpoint": "wss://relay.example/%C3%A9's/v2/ws",
+          "relayIdentityB64": "EUKUviiL9kcdZQQ71idJvtTlpAB44otAOBRtDjQEwIM="
+        },
+        {
+          "name": "raw-utf8-path-escapes-braces",
+          "relayBaseUrl": "https://relay.example/é{x}",
+          "accepted": true,
+          "dialEndpoint": "wss://relay.example/%C3%A9%7Bx%7D/v2/ws",
+          "relayIdentityEndpoint": "wss://relay.example/%C3%A9%7Bx%7D/v2/ws",
+          "relayIdentityB64": "ssPRVGy06vXsrMH+/Wf0Gg1pVRcZ8QRzI7vOE6kX6sQ="
+        },
+        {
           "name": "invalid-path-escape",
           "relayBaseUrl": "https://relay.example/%ZZ",
           "accepted": false

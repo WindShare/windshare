@@ -8,7 +8,7 @@ import (
 // BaseFromWebSocketURL converts a full endpoint back to a candidate base.
 // The escaped mount and routing query participate in dialing and must round-trip.
 func BaseFromWebSocketURL(endpoint url.URL) (url.URL, bool) {
-	path := strings.TrimSuffix(endpoint.EscapedPath(), "/")
+	path := strings.TrimSuffix(relayPath(endpoint), "/")
 	mount, ok := strings.CutSuffix(path, WebSocketPath)
 	if !ok {
 		return url.URL{}, false

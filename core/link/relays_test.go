@@ -29,6 +29,8 @@ func TestRelayHintOmissionPreservesEndpointSelection(t *testing.T) {
 		{"other port", "https://relay.example", "wss://relay.example:8443", false},
 		{"other security", "https://relay.example", "ws://relay.example", false},
 		{"relay subpath", "https://relay.example/app", "wss://relay.example/app", false},
+		{"invalid literal space", "https://relay.example", "wss://relay.example/é %2Fx", false},
+		{"invalid backslash", "https://relay.example", "wss://relay.example/é\\%2Fx", false},
 		{"relay query credentials", "https://relay.example", "wss://relay.example?token=abc", false},
 		{"explicit empty query", "https://relay.example", "wss://relay.example?", false},
 		{"encoded root path", "https://relay.example", "wss://relay.example/%2F", false},
@@ -74,6 +76,26 @@ func TestRelayHintOmissionPreservesEndpointSelection(t *testing.T) {
 				t.Fatalf("explicit endpoint changed: %v", parsed.Relays)
 			}
 		})
+	}
+}
+
+func TestRelayHintEscapesBrowserDependentLiteralsOnlyWhenNeeded(t *testing.T) {
+	for _, tc := range []struct{ path, want string }{
+		{"/文件", "/文件"},
+		{"/文件%20夹", "/文件%20夹"},
+		{"/a|b^", "/a%7Cb%5E"},
+		{"/文件%2fteam%41", "/文件%2fteam%41"},
+		{"/é|%2Fx^?token=%2F/a", "/é%7C%2Fx%5E?token=%2F/a"},
+	} {
+		const base = "https://relay.example"
+		full, err := newLink(base + tc.path).URL("https://share.example")
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := link.Parse(full)
+		if err != nil || !slices.Equal(parsed.Relays, []string{base + tc.want}) {
+			t.Fatalf("unexpected hint for %q: %v", tc.path, err)
+		}
 	}
 }
 

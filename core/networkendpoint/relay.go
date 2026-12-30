@@ -79,7 +79,7 @@ func NormalizeRelay(raw string) (Relay, error) {
 	if err := canonicalizeRelayAuthority(parsed); err != nil {
 		return Relay{}, err
 	}
-	escapedPath := parsed.EscapedPath()
+	escapedPath := relayPath(*parsed)
 	for segment := range strings.SplitSeq(escapedPath, "/") {
 		decoded, decodeErr := url.PathUnescape(segment)
 		if decodeErr != nil || !utf8.ValidString(decoded) || decoded == "." || decoded == ".." {
