@@ -212,12 +212,23 @@ sync independently via `windshare-install-downloads`. The `Publish official netw
 workflow can retry a released SHA/version.
 Concurrent regional uploads are not globally atomic; rerun a failed destination.
 
-For the first `windshare-cli-*` release, update **both host installers** on every node.
-Deploy the new frontend first, then switch each mirror. For rollback to a pre-rename
-frontend, run `sudo /usr/local/sbin/windshare-install-downloads activate <old-version>`
-on each node first. The installers reject incompatible switches before changing the
-active release. If a previous installer omitted CLI archives, repeat `install` with
-the full client files and original `SHA256SUMS`.
+Before the first `windshare-cli-*` release, update **both host installers** on every node
+from the workflow revision (root-owned, mode 0755). When moving to the new layout,
+CI checks both scripts' SHA-256 before installing the frontend. Deploy the frontend
+first, then switch the mirrors. To roll back to a pre-rename frontend, first run
+`sudo /usr/local/sbin/windshare-install-downloads activate <old-version>` on each node.
+
+After each independent mirror `install` or `activate`, run this from the deployment
+checkout with Bash, curl and Node 24. Use the node's address, bypassing split DNS.
+
+```sh
+bash scripts/deploy/network/verify-mainland.sh downloads "$NODE_HOST" "$VERSION"
+```
+
+The probe checks the target version, matches the full client manifest against
+`SHA256SUMS` and reads a byte from a CLI archive. If CLI files are missing, update
+the installer, repeat `install` with all client files and the original `SHA256SUMS`,
+then rerun the probe.
 
 ## Test a new node
 
