@@ -3,7 +3,6 @@ package relaysetup
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -108,7 +107,7 @@ func (failure *transportError) problem() ConnectionProblem {
 	switch {
 	case isTimeoutError(failure.cause):
 		return problemTimeout
-	case isTLSCertificateError(failure.cause):
+	case proxyroute.IsCertificateError(failure.cause):
 		return problemCertificate
 	case isTLSHandshakeError(failure.cause):
 		return problemHandshake
@@ -318,23 +317,6 @@ func isTimeoutError(err error) bool {
 	}
 	netErr, ok := errors.AsType[net.Error](err)
 	return ok && netErr.Timeout()
-}
-
-func isTLSCertificateError(err error) bool {
-	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
-		return true
-	}
-	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
-		return true
-	}
-	if _, ok := errors.AsType[x509.HostnameError](err); ok {
-		return true
-	}
-	if _, ok := errors.AsType[x509.CertificateInvalidError](err); ok {
-		return true
-	}
-	_, ok := errors.AsType[x509.SystemRootsError](err)
-	return ok
 }
 
 func isTLSHandshakeError(err error) bool {

@@ -10,8 +10,8 @@ pub use receive::{
     ReceiveTransferKind, ReceiveTransferState,
 };
 pub use share::{
-    BlockingReason, CollisionMembers, Completion, CreationBlock, Failure, Outcome, RecoveryAction,
-    RelayAvailability, RelayStatus, SelectedRoot, Selection, SelectionCollision,
+    BlockingReason, CollisionMembers, Completion, CreationBlock, Failure, Outcome, ProxyProblem,
+    RecoveryAction, RelayAvailability, RelayStatus, SelectedRoot, Selection, SelectionCollision,
     SetupConnectionProblem, Share, ShareAuthorization, ShareIdle, ShareState, SiblingConflictKind,
     SourceInvalidName, SourceOmission, SourceOmissionCause, SourceOmissionReason, SourceOmissions,
     StopReason,

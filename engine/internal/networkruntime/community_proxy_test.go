@@ -234,7 +234,7 @@ func TestProxyDialFailuresPreserveRelayHealth(t *testing.T) {
 	var health nodeHealth
 	start := time.Now()
 	health.RecordAttempt("relay", 1, 1, start, relayset.Attempt{State: relayset.AttemptSucceeded})
-	for i, problem := range []proxyroute.Problem{proxyroute.Configuration, proxyroute.Authentication, proxyroute.Connection} {
+	for i, problem := range []proxyroute.Problem{proxyroute.Configuration, proxyroute.Authentication, proxyroute.Certificate, proxyroute.Connection} {
 		err := &relayv2.RegistrationNotSentError{Cause: &relayv2.WebSocketDialError{Cause: &proxyroute.Failure{Problem: problem}}}
 		now := start.Add(time.Duration(i+1) * failureCountWindow)
 		health.RecordAttempt("relay", 1, 1, now, relayset.Attempt{State: relayset.AttemptFailed, Failure: err})
@@ -247,11 +247,16 @@ func TestProxyDialFailuresPreserveRelayHealth(t *testing.T) {
 func TestCommunityOnlyShareReportsProxyFailure(t *testing.T) {
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(http.StatusProxyAuthRequired) }))
 	defer proxy.Close()
+	untrusted := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("unverified proxy received a request")
+	}))
+	defer untrusted.Close()
 	for _, tc := range []struct {
 		name, address string
 		reason        networkdirectory.BlockingReason
 	}{
 		{"authentication", proxy.URL, ProxyAuth},
+		{"certificate", untrusted.URL, ProxyCertificate},
 		{"configuration", "http://user:secret@proxy.example:invalid", ProxyConfig},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

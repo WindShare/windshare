@@ -174,8 +174,11 @@ func relayAvailabilityLine(event engine.RelayAvailability, symbols Symbols) (str
 	if event.EverReady {
 		message = "New receivers are waiting for relay recovery. Healthy direct transfers can continue; the same link will recover automatically."
 	}
-	if event.ProxyAuthRequired {
+	switch event.ProxyProblem {
+	case engine.FailureProxyAuth:
 		message = "New receivers are waiting for proxy authentication. Check your proxy credentials. WindShare will retry automatically."
+	case engine.FailureProxyCertificate:
+		message = ProxyCertificateInvalid + " WindShare will retry automatically."
 	}
 	if event.Terminal == event.Total {
 		message = "New receivers cannot join: all relays need attention. Healthy direct transfers can continue."

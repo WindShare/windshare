@@ -268,6 +268,10 @@ func attemptFields(url string, attempt relayset.Attempt, now time.Time) diagnost
 	if proxy, ok := errors.AsType[*proxyroute.Failure](attempt.Failure); ok {
 		proxy.AddDiagnosticFields(fields)
 		fields["failure"] = diagnostics.Text(proxy.Error())
+	} else if attempt.Failure != nil && attempt.State == relayset.AttemptStage && proxyroute.IsCertificateError(attempt.Failure) {
+		// The TLS callback runs before net/http identifies the failing hop.
+		// Certificate errors can quote private proxy names and issuer data.
+		fields["failure"] = diagnostics.Text("TLS certificate verification failed")
 	} else if attempt.Failure != nil {
 		fields["failure"] = diagnostics.Text(attempt.Failure.Error())
 	}

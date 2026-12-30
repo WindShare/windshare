@@ -8,13 +8,14 @@ import (
 )
 
 const (
-	problemProxy       ConnectionProblem = ConnectionProblem(proxyroute.Connection)
-	problemProxyAuth   ConnectionProblem = ConnectionProblem(proxyroute.Authentication)
-	problemProxyConfig ConnectionProblem = ConnectionProblem(proxyroute.Configuration)
+	problemProxy            ConnectionProblem = ConnectionProblem(proxyroute.Connection)
+	problemProxyAuth        ConnectionProblem = ConnectionProblem(proxyroute.Authentication)
+	problemProxyCertificate ConnectionProblem = ConnectionProblem(proxyroute.Certificate)
+	problemProxyConfig      ConnectionProblem = ConnectionProblem(proxyroute.Configuration)
 )
 
 func (problem ConnectionProblem) IsProxy() bool {
-	return problem == problemProxy || problem == problemProxyAuth || problem == problemProxyConfig
+	return problem == problemProxy || problem == problemProxyAuth || problem == problemProxyCertificate || problem == problemProxyConfig
 }
 
 func (network Network) proxyFor(req *http.Request) (*url.URL, error) {

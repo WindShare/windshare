@@ -176,10 +176,8 @@ func (lifecycle *SenderLifecycle) markRetrying(proxy proxyDisposition) error {
 		lifecycle.setRegistrationLocked(RegistrationRetryAfter)
 	case lifecycle.generation == 0:
 		lifecycle.setRegistrationLocked(RegistrationRetrying)
-	case proxy == awaitProxyAuthentication:
-		lifecycle.setRegistrationLocked(RegistrationProxyAuth)
 	default:
-		lifecycle.setRegistrationLocked(RegistrationPending)
+		lifecycle.setRegistrationLocked(proxy.registrationWait(RegistrationPending))
 	}
 	return nil
 }
@@ -187,9 +185,9 @@ func (lifecycle *SenderLifecycle) markRetrying(proxy proxyDisposition) error {
 func (lifecycle *SenderLifecycle) scheduleRetry(event *Attempt, schedule *recoverySchedule, proxy proxyDisposition) {
 	now := lifecycle.config.Clock.Now()
 	schedule.slow = schedule.slow || !now.Add(schedule.delay).Before(schedule.deadline)
-	// Once authentication is restored, unrelated failures still get their
+	// Once the proxy is repaired, unrelated failures still get their
 	// original fast recovery window.
-	event.NextDelay = max(lifecycle.retryDelay(schedule.delay, schedule.slow || proxy == awaitProxyAuthentication), event.ServerRetryAt.Sub(now))
+	event.NextDelay = max(lifecycle.retryDelay(schedule.delay, schedule.slow || proxy.waitingForRepair()), event.ServerRetryAt.Sub(now))
 	// Announce the actual wait crossing the fast window without delaying this retry further.
 	schedule.slow = schedule.slow || !now.Add(event.NextDelay).Before(schedule.deadline)
 	lifecycle.observeRecoveryAttempt(*event)

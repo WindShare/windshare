@@ -82,6 +82,7 @@ const fn primary_text(failure: AccountIssue, page: AccountPage) -> Text {
             Some(Connection::Dns) => Text::AccountDns,
             Some(Connection::Proxy) => Text::AccountProxy,
             Some(Connection::ProxyAuth) => Text::ProxyAuth,
+            Some(Connection::ProxyCertificate) => Text::ProxyCertificate,
             Some(Connection::ProxyConfig) => Text::ProxyConfig,
             Some(Connection::TlsCertificate) => Text::AccountTls,
             Some(Connection::Timeout) => Text::AccountConnectionTimeout,

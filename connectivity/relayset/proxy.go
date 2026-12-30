@@ -9,11 +9,11 @@ const (
 	retryProxyConnection
 	stopProxyRoute
 	awaitProxyAuthentication
+	awaitProxyCertificate
 )
 
-// Process settings are fixed, but authentication can be restored outside
-// WindShare. Preserve a previously admitted route without making a new share
-// or join wait for the user to repair credentials.
+// The proxy can renew its certificate or restore credentials while a share is
+// live. Keep admitted routes recoverable without holding up a new share or join.
 func proxyRecovery(err error, generation uint64) proxyDisposition {
 	failure := proxyroute.OnlyFailure(err)
 	if failure == nil {
@@ -22,10 +22,30 @@ func proxyRecovery(err error, generation uint64) proxyDisposition {
 	if !failure.RequiresAction() {
 		return retryProxyConnection
 	}
-	if failure.Problem == proxyroute.Authentication && generation > 0 {
-		return awaitProxyAuthentication
+	if generation > 0 {
+		switch failure.Problem {
+		case proxyroute.Authentication:
+			return awaitProxyAuthentication
+		case proxyroute.Certificate:
+			return awaitProxyCertificate
+		}
 	}
 	return stopProxyRoute
+}
+
+func (p proxyDisposition) waitingForRepair() bool {
+	return p == awaitProxyAuthentication || p == awaitProxyCertificate
+}
+
+func (p proxyDisposition) registrationWait(fallback RegistrationState) RegistrationState {
+	switch p {
+	case awaitProxyAuthentication:
+		return RegistrationProxyAuth
+	case awaitProxyCertificate:
+		return RegistrationProxyCertificate
+	default:
+		return fallback
+	}
 }
 
 // ReconnectCause reports an actionable wait only when every remaining
@@ -34,14 +54,16 @@ func (recovery *ReceiverRecovery) ReconnectCause() error {
 	recovery.mu.Lock()
 	defer recovery.mu.Unlock()
 	var cause error
+	var shared proxyDisposition
 	for _, route := range recovery.routes {
 		if route.disabled != nil || route.stop != nil {
 			continue
 		}
-		if proxyRecovery(route.backoff.cause, route.generation) != awaitProxyAuthentication {
+		wait := proxyRecovery(route.backoff.cause, route.generation)
+		if !wait.waitingForRepair() || cause != nil && wait != shared {
 			return nil
 		}
-		cause = route.backoff.cause
+		shared, cause = wait, route.backoff.cause
 	}
 	return cause
 }

@@ -97,6 +97,7 @@ func TestDescribeFailureCoversDomainCategoriesAndContext(t *testing.T) {
 		{"boundary ck busy", transferfault.Wrap(faultCkBusy, errors.New("ck")), FailureOutputBusy},
 		{"directory unavailable", &networkdirectory.UnavailableError{}, FailureNetworkUnavailable},
 		{"proxy authentication", &NetworkUnavailableError{Reason: NetworkProxyAuth}, FailureProxyAuth},
+		{"proxy certificate", &NetworkUnavailableError{Reason: NetworkProxyCertificate}, FailureProxyCertificate},
 		{"proxy configuration", &NetworkUnavailableError{Reason: NetworkProxyConfig}, FailureProxyConfig},
 		{"proxy unavailable", &NetworkUnavailableError{Reason: NetworkProxyUnavailable}, FailureProxyUnavailable},
 		{"ws dial", &relayv2.WebSocketDialError{}, FailureRelayUnavailable},
@@ -137,6 +138,7 @@ func TestProxyDiagnosisRequiresAgreementAcrossRelayAttempts(t *testing.T) {
 		return &relayv2.WebSocketDialError{Cause: &url.Error{Op: "Get", URL: "https://relay.example", Err: &proxyroute.Failure{Problem: problem}}}
 	}
 	auth, config := dial(proxyroute.Authentication), dial(proxyroute.Configuration)
+	certificate := dial(proxyroute.Certificate)
 	blocked := &NetworkUnavailableError{Reason: NetworkProxyAuth}
 	registration := &relayset.RegistrationFailure{URL: "https://relay.example", Cause: &relayv2.RegistrationNotSentError{Cause: auth}}
 	direct := &relayv2.WebSocketDialError{StatusCode: 503}
@@ -149,6 +151,9 @@ func TestProxyDiagnosisRequiresAgreementAcrossRelayAttempts(t *testing.T) {
 		{errors.Join(blocked, direct), FailureNetworkUnavailable},
 		{dial(proxyroute.Connection), FailureProxyUnavailable},
 		{errors.Join(registration, auth), FailureProxyAuth},
+		{errors.Join(certificate, certificate), FailureProxyCertificate},
+		{errors.Join(certificate, auth), FailureRelayUnavailable},
+		{errors.Join(certificate, direct), FailureRelayUnavailable},
 		{errors.Join(auth, config), FailureRelayUnavailable},
 		{errors.Join(registration, errors.Join(auth, direct)), FailureRelayUnavailable},
 		{errors.Join(direct, registration), FailureRelayUnavailable},

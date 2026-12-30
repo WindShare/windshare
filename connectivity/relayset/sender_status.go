@@ -1,6 +1,10 @@
 package relayset
 
-import "time"
+import (
+	"time"
+
+	"github.com/windshare/windshare/connectivity/proxyroute"
+)
 
 type routeRegistration struct {
 	state    RegistrationState
@@ -29,11 +33,11 @@ func (r routeRegistration) waitingAuthorization() bool {
 // SenderAvailability describes only admission through relays. Existing direct
 // transfers have independent lifetimes and must never be inferred from this count.
 type SenderAvailability struct {
-	Available         uint32
-	Total             uint32
-	EverReady         bool
-	Terminal          uint32
-	ProxyAuthRequired bool
+	Available    uint32
+	Total        uint32
+	EverReady    bool
+	Terminal     uint32
+	ProxyProblem proxyroute.Problem
 }
 
 type SenderStatus struct {
@@ -51,7 +55,7 @@ func (s *Sender) Status() SenderStatus {
 
 func (s *Sender) statusLocked() SenderStatus {
 	availability := SenderAvailability{Total: uint32(len(s.routes)), EverReady: s.everReady}
-	var blocked, proxyAuth uint32
+	var blocked, proxyAuth, proxyCertificate uint32
 	for _, route := range s.routes {
 		switch {
 		case route.terminal:
@@ -62,10 +66,18 @@ func (s *Sender) statusLocked() SenderStatus {
 			blocked++
 		case route.state == RegistrationProxyAuth:
 			proxyAuth++
+		case route.state == RegistrationProxyCertificate:
+			proxyCertificate++
 		}
 	}
 	// A single rejected proxy must not interrupt an independent viable path.
-	availability.ProxyAuthRequired = proxyAuth > 0 && proxyAuth+availability.Terminal == availability.Total
+	remaining := availability.Total - availability.Terminal
+	switch {
+	case proxyAuth > 0 && proxyAuth == remaining:
+		availability.ProxyProblem = proxyroute.Authentication
+	case proxyCertificate > 0 && proxyCertificate == remaining:
+		availability.ProxyProblem = proxyroute.Certificate
+	}
 	// A pending alternative can still publish without user action. Once a route
 	// admitted the share, its outages belong to recovery rather than startup.
 	// A passive watch for late proofs must not delay a login prompt.

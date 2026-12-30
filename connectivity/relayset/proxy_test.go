@@ -19,7 +19,7 @@ func proxyDialFailure(failure *proxyroute.Failure) error {
 
 func TestProxyRejectionEndsOnlyInitialRoute(t *testing.T) {
 	for _, failure := range []*proxyroute.Failure{
-		{Problem: proxyroute.Configuration}, proxyroute.Rejection(http.StatusProxyAuthRequired),
+		{Problem: proxyroute.Configuration}, {Problem: proxyroute.Certificate}, proxyroute.Rejection(http.StatusProxyAuthRequired),
 	} {
 		t.Run(string(failure.Problem), func(t *testing.T) {
 			clock := newSenderRelayTestClock()
@@ -73,34 +73,52 @@ func TestAccountProxyRejectionStopsInitialRegistration(t *testing.T) {
 	}
 }
 
-func TestProxyAuthNoticeRequiresAllRemainingRoutes(t *testing.T) {
-	sender := &Sender{everReady: true, routes: map[string]routeRegistration{"blocked": {state: RegistrationProxyAuth}}}
-	for _, route := range []routeRegistration{
-		{state: RegistrationPending}, {state: RegistrationAvailable}, {state: RegistrationRetrying},
-		{state: RegistrationProxyAuth}, {terminal: true},
+func TestProxyNoticeRequiresAllRemainingRoutes(t *testing.T) {
+	for state, problem := range map[RegistrationState]proxyroute.Problem{
+		RegistrationProxyAuth: proxyroute.Authentication, RegistrationProxyCertificate: proxyroute.Certificate,
 	} {
-		sender.routes["other"] = route
-		if sender.Status().Availability.ProxyAuthRequired != (route.terminal || route.state == RegistrationProxyAuth) {
-			t.Fatalf("incorrect proxy notice with sibling %+v", route)
+		sender := &Sender{everReady: true, routes: map[string]routeRegistration{"blocked": {state: state}}}
+		for _, route := range []routeRegistration{
+			{state: RegistrationPending}, {state: RegistrationAvailable}, {state: RegistrationRetrying},
+			{state: RegistrationProxyAuth}, {state: RegistrationProxyCertificate}, {terminal: true},
+		} {
+			sender.routes["other"] = route
+			var want proxyroute.Problem
+			if route.terminal || route.state == state {
+				want = problem
+			}
+			if got := sender.Status().Availability.ProxyProblem; got != want {
+				t.Fatalf("%s with sibling %+v: got %q, want %q", problem, route, got, want)
+			}
 		}
 	}
 }
 
 func TestSenderStillPublishesWithRejectedProxy(t *testing.T) {
-	blocked := proxyDialFailure(proxyroute.Rejection(http.StatusProxyAuthRequired))
-	direct := newEndpoint()
-	set, err := NewSender(t.Context(), []string{"proxied", "direct"}, func(_ context.Context, url string) (SenderEndpoint, error) {
-		if url == "proxied" {
-			return nil, blocked
-		}
-		return direct, nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cleanupSet(t, set)
-	if err := set.WaitReady(t.Context()); err != nil || set.ReadyRelayURL() != "direct" || set.Status().Availability.ProxyAuthRequired {
-		t.Fatalf("ready=%s status=%v err=%v", set.ReadyRelayURL(), set.Status(), err)
+	for _, problem := range []proxyroute.Problem{proxyroute.Authentication, proxyroute.Certificate} {
+		t.Run(string(problem), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				blocked := proxyDialFailure(&proxyroute.Failure{Problem: problem})
+				rejected := make(chan struct{})
+				direct := newEndpoint()
+				set, err := NewSender(t.Context(), []string{"proxied", "direct"}, func(_ context.Context, url string) (SenderEndpoint, error) {
+					if url == "proxied" {
+						close(rejected)
+						return nil, blocked
+					}
+					<-rejected
+					return direct, nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cleanupSet(t, set)
+				if err := set.WaitReady(t.Context()); err != nil || set.ReadyRelayURL() != "direct" || set.Status().Availability.ProxyProblem != "" || time.Since(start) != 0 {
+					t.Fatalf("ready=%s status=%v err=%v", set.ReadyRelayURL(), set.Status(), err)
+				}
+			})
+		})
 	}
 }
 
@@ -142,6 +160,7 @@ func TestSenderRecoversAfterProxyOutage(t *testing.T) {
 		wait    RegistrationState
 	}{
 		{proxyroute.Rejection(http.StatusProxyAuthRequired), senderRelaySlowRetry, RegistrationProxyAuth},
+		{&proxyroute.Failure{Problem: proxyroute.Certificate}, senderRelaySlowRetry, RegistrationProxyCertificate},
 		{&proxyroute.Failure{Problem: proxyroute.Connection}, senderRelayRetryInitial, RegistrationPending},
 	} {
 		t.Run(string(tc.failure.Problem), func(t *testing.T) {
@@ -171,7 +190,10 @@ func TestSenderRecoversAfterProxyOutage(t *testing.T) {
 }
 
 func TestReceiverProxyNoticeWaitsForAllRemainingRoutes(t *testing.T) {
-	owner, err := NewReceiverRecovery(ReceiverRecoveryOptions{})
+	var notice error
+	owner, err := NewReceiverRecovery(ReceiverRecoveryOptions{
+		Observe: func(o ReceiverRecoveryObservation) { notice = o.Err },
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,9 +213,28 @@ func TestReceiverProxyNoticeWaitsForAllRemainingRoutes(t *testing.T) {
 	if !errors.Is(owner.ReconnectCause(), auth) {
 		t.Fatal("missing shared authentication problem")
 	}
+	cert := &proxyroute.Failure{Problem: proxyroute.Certificate}
+	owner.recordFailure(b, cert)
+	owner.scheduleEndpointRetry(b, receiverRetryPace{}, nil)
+	if cause := owner.ReconnectCause(); cause != nil || notice != nil {
+		t.Fatalf("conflicting proxy diagnoses: cause=%v notice=%v", cause, notice)
+	}
+	owner.recordFailure(a, cert)
+	owner.scheduleEndpointRetry(a, receiverRetryPace{}, nil)
+	if !errors.Is(owner.ReconnectCause(), cert) || !errors.Is(notice, cert) {
+		t.Fatal("missing shared certificate problem")
+	}
 }
 
-func TestReceiverReplacesSessionAfterProxyReauthentication(t *testing.T) {
+func TestReceiverReplacesSessionAfterProxyRepair(t *testing.T) {
+	for _, problem := range []proxyroute.Problem{proxyroute.Authentication, proxyroute.Certificate} {
+		t.Run(string(problem), func(t *testing.T) {
+			testReceiverProxyRepair(t, problem)
+		})
+	}
+}
+
+func testReceiverProxyRepair(t *testing.T, problem proxyroute.Problem) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := liveDiscoveryConfig(t, "http://127.0.0.1:18090", "http://127.0.0.1:18091")
 		var owner *ReceiverRecovery
@@ -219,7 +260,7 @@ func TestReceiverReplacesSessionAfterProxyReauthentication(t *testing.T) {
 		cfg.Dial = func(ctx context.Context, req relayv2.ReceiverConfig) (ReceiverConnection, error) {
 			calls++
 			if calls == 1 {
-				return nil, &relayv2.WebSocketDialError{Cause: proxyroute.Rejection(http.StatusProxyAuthRequired)}
+				return nil, &relayv2.WebSocketDialError{Cause: &proxyroute.Failure{Problem: problem}}
 			}
 			return dial(ctx, req)
 		}
@@ -229,7 +270,7 @@ func TestReceiverReplacesSessionAfterProxyReauthentication(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer set.Close()
-		if !proxyroute.OnlyFailure(blocked).RequiresAction() || owner.ReconnectCause() != nil {
+		if f := proxyroute.OnlyFailure(blocked); !f.RequiresAction() || f.Problem != problem || owner.ReconnectCause() != nil {
 			t.Fatalf("proxy wait reason before=%v after=%v", blocked, owner.ReconnectCause())
 		}
 		if calls != 2 || time.Since(start) != receiverSlowRetryDelay {

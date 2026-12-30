@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -220,6 +222,50 @@ func acceptSOCKS(server net.Conn) error {
 	}
 	_, err := server.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 80})
 	return err
+}
+
+func TestHTTPSProxyCertificateBelongsToFailingHop(t *testing.T) {
+	var tunnels atomic.Int32
+	proxy := httptest.NewUnstartedServer(nil)
+	proxy.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodConnect {
+			t.Errorf("unexpected request %s", req.Method)
+			return
+		}
+		tunnels.Add(1)
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\n\r\n")
+		// The proxy's trusted certificate does not cover relay.invalid.
+		_ = tls.Server(conn, proxy.TLS).Handshake()
+	})
+	proxy.StartTLS()
+	defer proxy.Close()
+	addr, _ := url.Parse(proxy.URL)
+	addr.User = url.UserPassword("user", "proxy-secret")
+	request := func(base *http.Transport) error {
+		t.Helper()
+		tr := NewTransport(base, time.Second)
+		defer tr.CloseIdleConnections()
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://relay.invalid", nil)
+		_, err := tr.RoundTrip(Bind(req, addr))
+		if _, ok := errors.AsType[*tls.CertificateVerificationError](err); !ok {
+			t.Fatalf("missing verification failure: %v", err)
+		}
+		return err
+	}
+	outer := request(&http.Transport{TLSClientConfig: &tls.Config{RootCAs: x509.NewCertPool()}})
+	if f := OnlyFailure(outer); !f.RequiresAction() || f.Problem != Certificate || tunnels.Load() != 0 || strings.Contains(outer.Error(), "proxy-secret") {
+		t.Fatalf("proxy certificate rejection: %v, CONNECTs=%d", outer, tunnels.Load())
+	}
+	inner := request(proxy.Client().Transport.(*http.Transport).Clone())
+	if ConnectFailure(inner) != nil || tunnels.Load() != 1 {
+		t.Fatalf("target certificate rejection: %v, CONNECTs=%d", inner, tunnels.Load())
+	}
 }
 
 func TestProxyDiagnosisRequiresAgreementAcrossAttempts(t *testing.T) {

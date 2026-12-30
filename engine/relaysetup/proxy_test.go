@@ -192,6 +192,7 @@ func TestProxyFailureRetryPolicy(t *testing.T) {
 	}{
 		{"forbidden", proxyroute.Rejection(http.StatusForbidden), false},
 		{"unsupported CONNECT", proxyroute.Rejection(http.StatusNotImplemented), false},
+		{"certificate", &proxyroute.Failure{Problem: proxyroute.Certificate}, false},
 		{"timeout", proxyroute.Rejection(http.StatusRequestTimeout), true},
 		{"rate limited", proxyroute.Rejection(http.StatusTooManyRequests), true},
 		{"refused", proxyroute.ConnectFailure(&net.OpError{Op: "proxyconnect", Err: syscall.ECONNREFUSED}), true},

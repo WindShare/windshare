@@ -241,6 +241,7 @@ impl Desktop {
             BlockingReason::SelectedRelaysUnavailable => Text::SelectedRelaysUnavailable,
             BlockingReason::NoRelayCandidates => Text::NoRelayCandidates,
             BlockingReason::ProxyAuth => Text::ProxyAuth,
+            BlockingReason::ProxyCertificate => Text::ProxyCertificate,
             BlockingReason::ProxyConfig => Text::ProxyConfig,
             BlockingReason::ProxyUnavailable => Text::ProxyUnavailable,
             BlockingReason::DirectoryUnavailable => Text::DirectoryUnavailable,

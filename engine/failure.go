@@ -39,6 +39,7 @@ const (
 	FailureInvalidInput                  FailureCode = "invalid_input"
 	FailureNetworkUnavailable            FailureCode = "network_unavailable"
 	FailureProxyAuth                     FailureCode = FailureCode(networkruntime.ProxyAuth)
+	FailureProxyCertificate              FailureCode = FailureCode(networkruntime.ProxyCertificate)
 	FailureProxyConfig                   FailureCode = FailureCode(networkruntime.ProxyConfig)
 	FailureProxyUnavailable              FailureCode = FailureCode(networkruntime.ProxyUnavailable)
 	FailureCapabilityInvalid             FailureCode = "capability_invalid"

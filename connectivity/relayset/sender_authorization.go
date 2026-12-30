@@ -153,7 +153,8 @@ func (lifecycle *SenderLifecycle) waitForSource(ctx context.Context, source Sour
 		return err
 	}
 	if source.Failure != nil {
-		return lifecycle.config.Clock.Wait(ctx, max(senderRelayRetryInitial, source.RetryAfter), lifecycle.wake)
+		delay := lifecycle.retryDelay(senderRelayRetryInitial, proxy.waitingForRepair())
+		return lifecycle.config.Clock.Wait(ctx, max(delay, source.RetryAfter), lifecycle.wake)
 	}
 	if source.Changed == nil {
 		return ErrConfig
@@ -216,12 +217,9 @@ func (lifecycle *SenderLifecycle) acquireDial(ctx context.Context, resume bool, 
 
 func (lifecycle *SenderLifecycle) observeAuthorizationWait(attempt uint32, authorization Authorization, proxy proxyDisposition) {
 	if authorization.State != AuthorizationAnonymousDisallowed && proxy != stopProxyRoute {
-		state := RegistrationWaitingAuthorization
-		switch {
-		case authorization.State == AuthorizationUserActionRequired:
+		state := proxy.registrationWait(RegistrationWaitingAuthorization)
+		if authorization.State == AuthorizationUserActionRequired {
 			state = RegistrationNeedsUserAuthorization
-		case proxy == awaitProxyAuthentication:
-			state = RegistrationProxyAuth
 		}
 		lifecycle.reportRegistration(state)
 	}

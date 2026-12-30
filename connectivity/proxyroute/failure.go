@@ -2,6 +2,7 @@ package proxyroute
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"net"
 	"net/http"
@@ -15,6 +16,7 @@ type Problem string
 const (
 	Connection     Problem = "proxy"
 	Authentication Problem = "proxy_auth"
+	Certificate    Problem = "proxy_certificate"
 	Configuration  Problem = "proxy_config"
 )
 
@@ -29,6 +31,8 @@ func (failure *Failure) Error() string {
 	switch failure.Problem {
 	case Authentication:
 		return "the proxy requires authentication. Check your proxy authentication method and credentials"
+	case Certificate:
+		return "could not verify the HTTPS proxy certificate. Check the proxy certificate and system clock"
 	case Configuration:
 		return "could not use the configured proxy. Check its protocol, address and port"
 	default:
@@ -38,10 +42,18 @@ func (failure *Failure) Error() string {
 
 func (failure *Failure) Unwrap() error { return failure.cause }
 
-// RequiresAction distinguishes a rejected configuration or identity from a
-// proxy that can become reachable again without changing any settings.
+// RequiresAction identifies a specific repair to suggest. It does not decide
+// whether an established session can wait for the repair.
 func (failure *Failure) RequiresAction() bool {
-	return failure != nil && (failure.Problem == Configuration || failure.Problem == Authentication)
+	if failure == nil {
+		return false
+	}
+	switch failure.Problem {
+	case Configuration, Authentication, Certificate:
+		return true
+	default:
+		return false
+	}
 }
 
 func (failure *Failure) AddDiagnosticFields(fields diagnostics.Fields) {
@@ -88,6 +100,25 @@ func OnlyFailure(err error) *Failure {
 	return nil
 }
 
+// IsCertificateError recognizes verification failures on either TLS hop.
+// Only ConnectFailure can attribute one to the proxy.
+func IsCertificateError(err error) bool {
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.HostnameError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.CertificateInvalidError](err); ok {
+		return true
+	}
+	_, ok := errors.AsType[x509.SystemRootsError](err)
+	return ok
+}
+
 // ConnectFailure recognizes errors before the destination TLS handshake.
 func ConnectFailure(err error) *Failure {
 	if failure, ok := errors.AsType[*Failure](err); ok {
@@ -100,6 +131,11 @@ func ConnectFailure(err error) *Failure {
 	problem := Connection
 	switch op.Op {
 	case "proxyconnect":
+		// Only the outer TLS handshake carries proxyconnect. The same
+		// verification error after CONNECT belongs to the destination.
+		if IsCertificateError(op.Err) {
+			return &Failure{Problem: Certificate, cause: err}
+		}
 		_, header := errors.AsType[tls.RecordHeaderError](op.Err)
 		_, alert := errors.AsType[tls.AlertError](op.Err)
 		if header || alert || errors.Is(op.Err, http.ErrSchemeMismatch) {

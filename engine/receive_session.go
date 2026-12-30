@@ -302,7 +302,7 @@ func projectReceiveSessionSnapshot(state receive.SessionSnapshot) ReceiveSession
 		Connectivity:   state.Connectivity,
 		ContentPath:    path,
 		ScanProgress:   state.ScanProgress,
-		ReconnectCause: proxyAuthFailure(state.ReconnectCause),
+		ReconnectCause: proxyRepairFailure(state.ReconnectCause),
 		Stop:           state.Stop,
 		Failure:        failure,
 		Error:          state.Err,

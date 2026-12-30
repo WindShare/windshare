@@ -12,7 +12,7 @@ func classifyNetworkBlock(cause error) (Failure, bool) {
 	blocked, _ := errors.AsType[*NetworkUnavailableError](cause)
 	if blocked != nil {
 		switch blocked.Reason {
-		case NetworkProxyAuth, NetworkProxyConfig, NetworkProxyUnavailable:
+		case NetworkProxyAuth, NetworkProxyCertificate, NetworkProxyConfig, NetworkProxyUnavailable:
 			// A standalone decision can be projected without its diagnostic cause.
 			// Joined routes still need agreement across all independent failures.
 			type multiError interface {
@@ -49,6 +49,7 @@ const (
 	NetworkDirectoryUnavailable = networkdirectory.SnapshotUnavailable
 	NetworkNoRelayCandidates    = networkruntime.NoRelayCandidates
 	NetworkProxyAuth            = networkruntime.ProxyAuth
+	NetworkProxyCertificate     = networkruntime.ProxyCertificate
 	NetworkProxyConfig          = networkruntime.ProxyConfig
 	NetworkProxyUnavailable     = networkruntime.ProxyUnavailable
 )

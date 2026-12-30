@@ -70,6 +70,7 @@ func TestAutomaticRegistrationOnlyRetainsSharedProxyFailures(t *testing.T) {
 		reason CreationBlockingReason
 	}{
 		{"proxy authentication", auth, "proxy_auth"},
+		{"proxy certificate", &proxyroute.Failure{Problem: proxyroute.Certificate}, "proxy_certificate"},
 		{"proxy offline", &proxyroute.Failure{Problem: proxyroute.Connection}, "proxy_unavailable"},
 		{"relay offline", offline, ""},
 		{"independent outage", errors.Join(config, offline), ""},

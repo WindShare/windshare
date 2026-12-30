@@ -260,6 +260,7 @@ messages! {
     SelectedRelaysUnavailable => ("Selected relays are unavailable. Retry or change your relay selection.", "所选中转暂时无法连接。可以重试或调整中转选择。"),
     NoRelayCandidates => ("No relays are available right now. Your selection is kept.", "暂时没有可用中转，已保留所选文件。"),
     ProxyAuth => ("The proxy requires authentication. Check your credentials and authentication method.", "代理需要认证，请检查代理认证方式和账号密码。"),
+    ProxyCertificate => ("Couldn’t verify the HTTPS proxy certificate. Check the proxy certificate and your system clock.", "无法验证 HTTPS 代理的证书，请检查代理证书和系统时间。"),
     CheckProxySettings => ("Check proxy settings", "请检查代理设置"),
     ProxyConfig => ("Check the proxy address, port and protocol. If you change HTTP_PROXY, HTTPS_PROXY or ALL_PROXY, restart WindShare.", "请检查代理地址、端口和协议。若修改了 HTTP_PROXY、HTTPS_PROXY 或 ALL_PROXY，请重启 WindShare。"),
     ProxyUnavailable => ("Couldn’t connect through the proxy. Check the proxy service and retry.", "无法通过代理连接，请检查代理服务后重试。"),

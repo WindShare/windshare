@@ -51,7 +51,7 @@ func (service *Service) shouldPoll() bool {
 		switch service.issue.ConnectionIssue {
 		case ConnectionProxyConfig:
 			return false
-		case ConnectionProxyAuth:
+		case ConnectionProxyAuth, ConnectionProxyCertificate:
 			for share := range service.officialShares {
 				if share.attribution == attributionAccount && (share.credential == nil || share.credential.record.sameDevice(service.record)) {
 					return true

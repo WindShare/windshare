@@ -47,7 +47,7 @@ func (reason CreationBlockingReason) proxyRecovery() (RecoveryAction, bool) {
 		// Changing the process environment requires a restart. Fixing the
 		// protocol on the proxy itself still allows an explicit retry.
 		return CheckProxySettings, true
-	case engine.FailureProxyAuth, engine.FailureProxyUnavailable:
+	case engine.FailureProxyAuth, engine.FailureProxyCertificate, engine.FailureProxyUnavailable:
 		return RetryCreation, true
 	default:
 		return "", false

@@ -425,18 +425,24 @@ func (recovery *ReceiverRecovery) scheduleEndpointRetry(endpoint string, pace re
 		// failure to report or local retry interval to apply.
 		return max(0, remaining)
 	}
-	if proxyRecovery(backoff.cause, generation) == awaitProxyAuthentication {
+	observedCause := backoff.cause
+	if proxyRecovery(backoff.cause, generation).waitingForRepair() {
 		// A user who repaired the proxy can immediately retry. Keep this
 		// local wait out of the relay cooldown inherited by new attempts.
 		pace.phase = ReceiverRecoveryWaiting
 		pace.delay = max(remaining, recovery.jitteredDelay(receiverSlowRetryDelay))
+		// A per-route wait may ask the user for a repair only when the
+		// same diagnosis also explains the whole session's wait.
+		if recovery.ReconnectCause() == nil {
+			observedCause = nil
+		}
 	} else if _, busy := errors.AsType[*framechannel.BandwidthWaitError](backoff.cause); busy {
 		pace.phase = ReceiverRecoveryWaiting
 		pace.delay = max(0, remaining)
 	} else {
 		pace.delay = max(pace.delay, remaining)
 	}
-	recovery.observe(endpoint, ordinal, pace.phase, pace.delay, runtime, backoff.cause)
+	recovery.observe(endpoint, ordinal, pace.phase, pace.delay, runtime, observedCause)
 	return pace.delay
 }
 

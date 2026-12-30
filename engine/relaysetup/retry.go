@@ -174,7 +174,7 @@ func (run *Service) endPolling(plan pollPlan, failure error, attrs ...any) error
 // and enrollment creation do not poll, so polling relies on phase deadlines
 // rather than treating IsNotFound as permanent.
 func retryableConnectionFailure(cause error) bool {
-	return !isTLSCertificateError(cause) && !isTLSHandshakeError(cause) &&
+	return !proxyroute.IsCertificateError(cause) && !isTLSHandshakeError(cause) &&
 		!errors.Is(cause, http.ErrSchemeMismatch)
 }
 

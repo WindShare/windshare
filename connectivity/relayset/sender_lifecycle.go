@@ -129,6 +129,7 @@ const (
 	RegistrationRetrying
 	RegistrationRetryAfter
 	RegistrationProxyAuth
+	RegistrationProxyCertificate
 	RegistrationAvailable
 )
 

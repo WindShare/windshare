@@ -120,17 +120,17 @@ const (
 
 // RelayAvailability reports current relay admission counts for a live share.
 type RelayAvailability struct {
-	Available         uint32 `json:"available"`
-	Total             uint32 `json:"total"`
-	EverReady         bool   `json:"ever_ready"`
-	Terminal          uint32 `json:"terminal"`
-	ProxyAuthRequired bool   `json:"proxy_auth_required,omitempty"`
+	Available    uint32      `json:"available"`
+	Total        uint32      `json:"total"`
+	EverReady    bool        `json:"ever_ready"`
+	Terminal     uint32      `json:"terminal"`
+	ProxyProblem FailureCode `json:"proxy_problem,omitempty"`
 }
 
 func relayAvailability(value relayset.SenderAvailability) RelayAvailability {
 	return RelayAvailability{
 		Available: value.Available, Total: value.Total, EverReady: value.EverReady,
-		Terminal: value.Terminal, ProxyAuthRequired: value.ProxyAuthRequired,
+		Terminal: value.Terminal, ProxyProblem: FailureCode(value.ProxyProblem),
 	}
 }
 
@@ -143,8 +143,8 @@ func (a RelayAvailability) DiagnosticRecord() diagnostics.Record {
 		"ever_ready": diagnostics.Bool(a.EverReady),
 		"terminal":   diagnostics.Number(float64(a.Terminal)),
 	}
-	if a.ProxyAuthRequired {
-		fields["proxy_auth_required"] = diagnostics.Bool(true)
+	if a.ProxyProblem != "" {
+		fields["proxy_problem"] = diagnostics.Text(string(a.ProxyProblem))
 	}
 	return diagnostics.New("relay_availability", fields)
 }
@@ -521,10 +521,9 @@ func translateReceiveWarning(code receive.FailureCode, cause error) Failure {
 	return Failure{Code: FailureUnexpected}
 }
 
-// Ordinary retries need no action. A proxy challenge can be resolved while
-// the existing share or transfer keeps waiting.
-func proxyAuthFailure(cause error) *Failure {
-	if f, ok := DescribeFailure(cause); ok && f.Code == FailureProxyAuth {
+// Only surface problems that can be repaired while the session keeps waiting.
+func proxyRepairFailure(cause error) *Failure {
+	if f, ok := DescribeFailure(cause); ok && (f.Code == FailureProxyAuth || f.Code == FailureProxyCertificate) {
 		return &f
 	}
 	return nil
@@ -533,7 +532,7 @@ func proxyAuthFailure(cause error) *Failure {
 func registrationAuthorizationFailure(attempt relayset.Attempt) *Failure {
 	if !attempt.Terminal {
 		if attempt.Authorization == relayset.AuthorizationTemporaryFailure {
-			return proxyAuthFailure(attempt.Failure)
+			return proxyRepairFailure(attempt.Failure)
 		}
 		return nil
 	}
@@ -628,7 +627,7 @@ func translateReceiverRecovery(value relayset.ReceiverRecoveryObservation) (Rela
 		state = RelayRecoverySucceeded
 	case relayset.ReceiverRecoveryWaiting:
 		state = RelayRecoveryWaiting
-		failure = proxyAuthFailure(value.Err)
+		failure = proxyRepairFailure(value.Err)
 	case relayset.ReceiverRecoverySuperseded:
 		state = RelayRecoverySuperseded
 	case relayset.ReceiverRecoveryRetrying, relayset.ReceiverRecoveryTerminal:

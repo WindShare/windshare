@@ -454,6 +454,7 @@ pub enum AccountConnectionIssue {
     Dns,
     Proxy,
     ProxyAuth,
+    ProxyCertificate,
     ProxyConfig,
     TlsCertificate,
     Timeout,

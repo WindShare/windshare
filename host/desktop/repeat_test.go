@@ -83,6 +83,7 @@ func TestExplicitRelayOutageRetainsFilesAndRetriesTheOriginalSelection(t *testin
 	}{
 		{"relay offline", one, offline, "selected_relays_unavailable"},
 		{"proxy authentication", one, auth, "proxy_auth"},
+		{"proxy certificate", one, &proxyroute.Failure{Problem: proxyroute.Certificate}, "proxy_certificate"},
 		{"proxy offline", one, &proxyroute.Failure{Problem: proxyroute.Connection}, "proxy_unavailable"},
 		{"shared authentication failure", both, errors.Join(auth, auth), "proxy_auth"},
 		{"different proxy problems", both, errors.Join(auth, config), "selected_relays_unavailable"},

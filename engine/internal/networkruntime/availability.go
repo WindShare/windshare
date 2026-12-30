@@ -15,17 +15,16 @@ var (
 
 const (
 	NoRelayCandidates networkdirectory.BlockingReason = "no_relay_candidates"
-	ProxyAuth         networkdirectory.BlockingReason = "proxy_auth"
-	ProxyConfig       networkdirectory.BlockingReason = "proxy_config"
+	ProxyAuth         networkdirectory.BlockingReason = networkdirectory.BlockingReason(proxyroute.Authentication)
+	ProxyCertificate  networkdirectory.BlockingReason = networkdirectory.BlockingReason(proxyroute.Certificate)
+	ProxyConfig       networkdirectory.BlockingReason = networkdirectory.BlockingReason(proxyroute.Configuration)
 	ProxyUnavailable  networkdirectory.BlockingReason = "proxy_unavailable"
 )
 
 func ProxyReason(problem proxyroute.Problem) networkdirectory.BlockingReason {
 	switch problem {
-	case proxyroute.Authentication:
-		return ProxyAuth
-	case proxyroute.Configuration:
-		return ProxyConfig
+	case proxyroute.Authentication, proxyroute.Certificate, proxyroute.Configuration:
+		return networkdirectory.BlockingReason(problem)
 	default:
 		return ProxyUnavailable
 	}

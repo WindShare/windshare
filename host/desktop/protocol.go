@@ -317,20 +317,12 @@ type Share struct {
 	URL               string                     `json:"url,omitempty"`
 	BackupURL         string                     `json:"backup_url,omitempty"`
 	Selection         *Selection                 `json:"selection,omitempty"`
-	Relay             *RelayAvailability         `json:"relay,omitempty"`
+	Relay             *engine.RelayAvailability  `json:"relay,omitempty"`
 	Omissions         *SourceOmissions           `json:"omissions,omitempty"`
 	Result            *Completion                `json:"result,omitempty"`
 	Error             *Failure                   `json:"error,omitempty"`
 	Blocking          *CreationBlock             `json:"blocking,omitempty"`
 	Authorization     *engine.ShareAuthorization `json:"authorization,omitempty"`
-}
-
-type RelayAvailability struct {
-	Available         uint32 `json:"available"`
-	Total             uint32 `json:"total"`
-	EverReady         bool   `json:"ever_ready"`
-	Terminal          uint32 `json:"terminal"`
-	ProxyAuthRequired bool   `json:"proxy_auth_required,omitempty"`
 }
 
 type Selection struct {

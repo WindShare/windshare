@@ -250,6 +250,8 @@ func connectionMessage(issue account.ConnectionIssue) string {
 	switch issue {
 	case account.ConnectionProxyAuth:
 		return humanoutput.ProxyAuthRequired
+	case account.ConnectionProxyCertificate:
+		return humanoutput.ProxyCertificateInvalid
 	case account.ConnectionProxyConfig:
 		return humanoutput.InvalidProxySettings
 	case account.ConnectionProxy:

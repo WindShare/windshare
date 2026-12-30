@@ -323,6 +323,7 @@ impl Language {
                 Some("无法连接到中转服务器，请检查网络后重试。")
             }
             (_, "proxy_auth") => Some(self.text(Text::ProxyAuth)),
+            (_, "proxy_certificate") => Some(self.text(Text::ProxyCertificate)),
             (_, "proxy_config") => Some(self.text(Text::ProxyConfig)),
             (_, "proxy_unavailable") => Some(self.text(Text::ProxyUnavailable)),
             (Self::English, "network_unavailable") => {

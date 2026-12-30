@@ -98,7 +98,15 @@ func TestAccountProxyRejectionWaitsForIndependentAnonymousPolicy(t *testing.T) {
 	}
 }
 
-func TestAdmittedAccountRecoversAfterProxyReauthentication(t *testing.T) {
+func TestAdmittedAccountRecoversAfterProxyRepair(t *testing.T) {
+	for _, problem := range []proxyroute.Problem{proxyroute.Authentication, proxyroute.Certificate} {
+		t.Run(string(problem), func(t *testing.T) {
+			testAdmittedAccountProxyRepair(t, problem)
+		})
+	}
+}
+
+func testAdmittedAccountProxyRepair(t *testing.T, problem proxyroute.Problem) {
 	synctest.Test(t, func(t *testing.T) {
 		config, issued := accountFixture(t)
 		start, epoch := time.Now(), config.Now()
@@ -112,7 +120,7 @@ func TestAdmittedAccountRecoversAfterProxyReauthentication(t *testing.T) {
 				t.Errorf("unexpected route %s", req.URL.Path)
 			}
 			if attempts.Add(1) == 1 {
-				return nil, proxyroute.Rejection(http.StatusProxyAuthRequired)
+				return nil, &proxyroute.Failure{Problem: problem}
 			}
 			return accountReply(t, http.StatusOK, issued), nil
 		})
@@ -125,7 +133,7 @@ func TestAdmittedAccountRecoversAfterProxyReauthentication(t *testing.T) {
 		source := share.Source("https://node.example")
 		synctest.Wait()
 		wait := source.ReserveRecoveryAuthorization()
-		if wait.State != serviceauthority.AdmissionTemporaryFailure || !proxyroute.OnlyFailure(wait.Cause).RequiresAction() {
+		if f := proxyroute.OnlyFailure(wait.Cause); wait.State != serviceauthority.AdmissionTemporaryFailure || !f.RequiresAction() || f.Problem != problem {
 			t.Fatalf("missing proxy rejection: %s cause=%v", wait.State.Name(), wait.Cause)
 		}
 		time.Sleep(MinimumRetry)

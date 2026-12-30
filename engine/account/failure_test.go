@@ -145,6 +145,7 @@ func TestAccountConnectionIssue(t *testing.T) {
 		{context.DeadlineExceeded, ConnectionTimeout},
 		{&net.DNSError{IsTimeout: true}, ConnectionDNS},
 		{&net.OpError{Op: "proxyconnect", Err: syscall.ECONNREFUSED}, ConnectionProxy},
+		{&net.OpError{Op: "proxyconnect", Err: x509.HostnameError{}}, ConnectionProxyCertificate},
 		{proxyroute.Rejection(http.StatusProxyAuthRequired), ConnectionProxyAuth},
 		{&proxyroute.Failure{Problem: proxyroute.Configuration}, ConnectionProxyConfig},
 		{&net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}, ConnectionRefused},
