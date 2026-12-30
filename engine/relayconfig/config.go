@@ -126,22 +126,34 @@ func decodeSaved(path string, origin PathOrigin, data []byte) (Config, error) {
 }
 
 func Decode(reader io.Reader) (Config, error) {
+	decoded, err := DecodeWithReport(reader)
+	return decoded.Config, err
+}
+
+// DecodeResult keeps the original active_relays indices out of the saved
+// configuration. After filtering, those indices no longer identify the same entries.
+type DecodeResult struct {
+	Config                    Config
+	AmbiguousSelectionIndices []int
+}
+
+func DecodeWithReport(reader io.Reader) (DecodeResult, error) {
 	data, err := io.ReadAll(io.LimitReader(reader, maxConfigBytes+1))
 	if err != nil {
 		// A failed read (a directory, an I/O error) says nothing about the
 		// document, so keep it distinct from ErrConfig: callers report an
 		// unreadable source rather than asking the user to fix valid content.
-		return Config{}, fmt.Errorf("read configuration: %w", err)
+		return DecodeResult{}, fmt.Errorf("read configuration: %w", err)
 	}
 	if len(data) > maxConfigBytes {
-		return Config{}, configDiagnosticError{detail: maxConfigSizeDetail, reasonArg: strconv.Itoa(maxConfigKiB)}
+		return DecodeResult{}, configDiagnosticError{detail: maxConfigSizeDetail, reasonArg: strconv.Itoa(maxConfigKiB)}
 	}
 	var disk document
 	if err := configjson.Decode(data, &disk); err != nil {
 		if errors.Is(err, ErrRepeatedMember) {
-			return Config{}, configDiagnosticError{detail: err.Error(), separator: "; ", cause: err}
+			return DecodeResult{}, configDiagnosticError{detail: err.Error(), separator: "; ", cause: err}
 		}
-		return Config{}, ErrConfig
+		return DecodeResult{}, ErrConfig
 	}
 	result := Config{BootstrapNodes: disk.BootstrapNodes, TURNServices: disk.TURNServices, FrontURL: disk.FrontURL, ActiveRelays: disk.ActiveRelays, CommunityNodes: disk.CommunityNodes, ConfiguredOnly: disk.ConfiguredOnly}
 	if disk.Profiles != nil {
@@ -151,10 +163,10 @@ func Decode(reader io.Reader) (Config, error) {
 		result.Profiles = append(result.Profiles, relayprofile.Candidate{Role: profile.Role, Node: profile.Node, ManagedTurn: profile.ManagedTurn, PublicURL: profile.URL, AccessKey: profile.AccessKey, ConsoleURL: profile.ConsoleURL, OfferedFrontend: profile.OfferedFrontend})
 	}
 	if err := result.Validate(); err != nil {
-		return Config{}, err
+		return DecodeResult{}, err
 	}
-	result.disableUnboundRelays()
-	return result, nil
+	skipped := result.disableUnboundRelays()
+	return DecodeResult{Config: result, AmbiguousSelectionIndices: skipped}, nil
 }
 
 func (config Config) Validate() error {

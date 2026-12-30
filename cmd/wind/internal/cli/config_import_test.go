@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -69,6 +70,39 @@ func TestConfigImportFeedsOrdinaryShareWithoutStartingAnEngine(t *testing.T) {
 	after, err := os.ReadFile(path)
 	if err != nil || !bytes.Equal(before, after) {
 		t.Fatal("invalid import changed the saved selection:", err)
+	}
+}
+
+func TestConfigImportAuthorizesExplicitPathWithSameKey(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(relayconfig.ConfigFileEnvironment, filepath.Join(dir, "config.json"))
+	const document = `{"profiles":[{"url":%[1]q,"access_key":"same-key"}],"active_relays":[%[1]q],"configured_relays_only":true}`
+	const ambiguous = "https://relay.example/é%2Fx?route=private-route"
+	const explicit = "https://relay.example/%C3%A9%2Fx?route=private-route"
+	source := filepath.Join(dir, "import.json")
+	if err := os.WriteFile(source, []byte(fmt.Sprintf(document, ambiguous)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	app := &App{
+		Stdout: &stdout, Stderr: &stderr, Stdin: strings.NewReader(fmt.Sprintf(document, explicit)),
+		saveShareConfig: relayconfig.Replace, loadShareConfig: relayconfig.Load,
+	}
+	t.Cleanup(app.closeTerminalOutput)
+	if code := app.Run(t.Context(), []string{"config", "import", source}); code != ExitOK || !strings.Contains(stderr.String(), "active_relays[0]") {
+		t.Fatal("ambiguous file import did not report the skipped selection")
+	}
+	if strings.Contains(stderr.String(), "private-route") || strings.Contains(stderr.String(), "same-key") || stdout.Len() != 0 {
+		t.Fatal("import exposed private data or wrote to the capability stream")
+	}
+	stderr.Reset()
+	if code := app.Run(t.Context(), []string{"config", "import", "-"}); code != ExitOK || strings.Contains(stderr.String(), "relay list") {
+		t.Fatal("corrected import rejected or warned about the previous selection")
+	}
+	request, outcome := app.parseShareRequest([]string{"root"})
+	want := []relayprofile.Candidate{{PublicURL: explicit, AccessKey: "same-key"}}
+	if outcome != requestParseReady || !reflect.DeepEqual(request.relayIntent.Candidates(), want) {
+		t.Fatal("explicit re-import did not authorize the intended relay with the supplied key")
 	}
 }
 

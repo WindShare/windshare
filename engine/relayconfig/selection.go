@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
 
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/networkendpoint"
@@ -26,9 +25,9 @@ var (
 // An unescaped address in a saved file can name two different deployments.
 // Disable it like any other deselected relay. Keep the profile intact for
 // removal or fresh authorization, including across unrelated settings edits.
-func (c *Config) disableUnboundRelays() {
+func (c *Config) disableUnboundRelays() []int {
 	if len(c.ActiveRelays) == 0 {
-		return
+		return nil
 	}
 	blocked := make(map[string]bool)
 	for _, p := range c.Profiles {
@@ -37,18 +36,24 @@ func (c *Config) disableUnboundRelays() {
 			blocked[endpoint.DialURL] = true
 		}
 	}
-	c.ActiveRelays = slices.DeleteFunc(c.ActiveRelays, func(address string) bool {
+	var skipped []int
+	enabled := c.ActiveRelays[:0]
+	for index, address := range c.ActiveRelays {
 		ambiguous := ambiguousRelayPath(address)
 		if !ambiguous && len(blocked) != 0 {
 			endpoint, _ := networkendpoint.NormalizeRelay(address)
 			ambiguous = blocked[endpoint.DialURL]
 		}
 		if !ambiguous {
-			return false
+			enabled = append(enabled, address)
+			continue
 		}
-		slog.Debug("relay_disabled", "reason", "ambiguous_saved_path", "endpoint", networkendpoint.DisplayRelayAddress(address))
-		return true
-	})
+		skipped = append(skipped, index)
+		slog.Debug("relay_disabled", "reason", "ambiguous_saved_path", "selection_index", index)
+	}
+	clear(c.ActiveRelays[len(enabled):])
+	c.ActiveRelays = enabled
+	return skipped
 }
 
 func ambiguousRelayPath(address string) bool {
