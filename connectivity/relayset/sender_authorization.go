@@ -135,6 +135,9 @@ func (lifecycle *SenderLifecycle) acquireRegistrationAttempt(ctx context.Context
 		if err := lifecycle.waitForSource(ctx, source); err != nil {
 			return dialAdmission{}, err
 		}
+		if lifecycle.generation == 0 {
+			lifecycle.reportRegistration(RegistrationPending)
+		}
 	}
 }
 
@@ -144,8 +147,8 @@ func (lifecycle *SenderLifecycle) waitForSource(ctx context.Context, source Sour
 		lifecycle.setTerminalError(source.Failure)
 		return source.Failure
 	}
-	if source.Failure == nil && lifecycle.generation == 0 {
-		lifecycle.deferRegistration()
+	if lifecycle.generation == 0 {
+		lifecycle.reportRegistration(RegistrationWaitingSource)
 	} else if err := lifecycle.markRetrying(proxy); err != nil {
 		return err
 	}
@@ -163,7 +166,6 @@ func (lifecycle *SenderLifecycle) waitForSource(ctx context.Context, source Sour
 	case <-source.Changed:
 	case <-lifecycle.wake:
 	}
-	lifecycle.reportRegistration(RegistrationPending)
 	return nil
 }
 

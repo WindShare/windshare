@@ -4,13 +4,108 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/windshare/windshare/connectivity/relayplan"
+	"github.com/windshare/windshare/transport/relayv2"
 )
+
+func TestCommunityIPFallbackDuringRegistrationRetry(t *testing.T) {
+	const (
+		a  = "https://a.example"
+		b  = "https://b.example"
+		ip = "https://1.1.1.1"
+	)
+	for _, tc := range []struct {
+		name       string
+		sharedWait bool
+		bSucceeds  bool
+		wantRelay  string
+		wantReady  time.Duration
+	}{
+		{name: "retry in flight", wantRelay: ip, wantReady: 2 * time.Second},
+		{name: "other initial registration succeeds", bSucceeds: true, wantRelay: b, wantReady: 2 * time.Second},
+		{name: "first attempt after another share's deadline", sharedWait: true, wantRelay: a, wantReady: 3 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				input := relayplan.Input{Now: start}
+				for _, url := range []string{a, b, ip} {
+					input.Community = append(input.Community, relayplan.Candidate{URL: url, Source: relayplan.Community, Verified: true})
+				}
+				plan, err := relayplan.Build(input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				admissions := NewNetworkAdmissions(plan, nil, func(identity string) time.Time {
+					if tc.sharedWait && identity == plan.Network[0].Identity {
+						return start.Add(time.Second)
+					}
+					return time.Time{}
+				})
+				releaseRetry := make(chan struct{})
+				var attempts, ipDials atomic.Int32
+				set := startPlannedAdmissionSender(t, t.Context(), plan, admissions, func(ctx context.Context, url string) (SenderConnection, error) {
+					switch url {
+					case a:
+						if attempts.Add(1) == 1 && !tc.sharedWait {
+							return SenderConnection{}, &relayv2.RegistrationNotSentError{Cause: &relayv2.WebSocketDialError{
+								StatusCode: http.StatusTooManyRequests, RetryAfter: time.Second,
+							}}
+						}
+						if elapsed := time.Since(start); elapsed != time.Second {
+							t.Errorf("registration after %v, want 1s", elapsed)
+						}
+						if tc.sharedWait {
+							time.Sleep(2 * time.Second)
+							return blockingTestConnection(), nil
+						}
+						select {
+						case <-releaseRetry:
+						case <-ctx.Done():
+							return SenderConnection{}, &relayv2.RegistrationNotSentError{Cause: ctx.Err()}
+						}
+					case b:
+						time.Sleep(2 * time.Second)
+						if !tc.bSucceeds {
+							return SenderConnection{}, &relayv2.RegistrationNotSentError{Cause: relayv2.ErrProtocol}
+						}
+					case ip:
+						ipDials.Add(1)
+					}
+					return blockingTestConnection(), nil
+				}, nil)
+				if err := set.WaitReady(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				frozen := set.FreezeRegistrations(nil)
+				if set.ReadyRelayURL() != tc.wantRelay || time.Since(start) != tc.wantReady {
+					t.Fatalf("ready via %s after %v, want %s after %v", set.ReadyRelayURL(), time.Since(start), tc.wantRelay, tc.wantReady)
+				}
+				if tc.wantRelay != ip {
+					if ipDials.Load() != 0 || slices.Contains(frozen.Candidates, ip) {
+						t.Fatalf("unnecessary IP fallback: %+v", frozen)
+					}
+					return
+				}
+				if ipDials.Load() != 1 || !slices.Equal(frozen.Candidates, []string{ip, a}) {
+					t.Fatalf("expected one IP attempt alongside the retry: %+v", frozen)
+				}
+				close(releaseRetry)
+				synctest.Wait()
+				if got := set.Registrations().Admitted; !slices.Equal(got, frozen.Candidates) {
+					t.Fatalf("retry could not finish after publication: %v", got)
+				}
+			})
+		})
+	}
+}
 
 func TestCommunityFallbackReachesIPWithinOriginalProbeBudget(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

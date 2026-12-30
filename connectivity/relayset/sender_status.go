@@ -5,10 +5,21 @@ import "time"
 type routeRegistration struct {
 	state    RegistrationState
 	terminal bool
+	// A fresh pending notification ends a wait, but cannot erase a
+	// registration failure already observed for this share.
+	attemptFailed bool
+}
+
+func (state RegistrationState) reportsFailedAttempt() bool {
+	return state == RegistrationRetrying || state == RegistrationRetryAfter
 }
 
 func (r routeRegistration) canYield() bool {
-	return r.terminal || r.state == RegistrationRetrying || r.state == RegistrationDeferred
+	return r.terminal || r.state.reportsFailedAttempt() || r.state == RegistrationDeferred || r.state == RegistrationWaitingSource
+}
+
+func (r routeRegistration) retryInFlight() bool {
+	return r.state == RegistrationPending && r.attemptFailed
 }
 
 func (r routeRegistration) waitingAuthorization() bool {
@@ -106,6 +117,7 @@ func (s *Sender) setRegistrationLocked(url string, registration routeRegistratio
 
 func (s *Sender) transitionRegistrationLocked(url string, registration routeRegistration, shareIncompatible bool) (func(), bool) {
 	current, exists := s.routes[url]
+	registration.attemptFailed = current.attemptFailed || registration.state.reportsFailedAttempt()
 	if !exists || current == registration || current.terminal {
 		return nil, false
 	}

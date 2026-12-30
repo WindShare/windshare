@@ -122,8 +122,12 @@ const (
 	RegistrationPending RegistrationState = iota
 	RegistrationNeedsUserAuthorization
 	RegistrationWaitingAuthorization
+	// A shared deadline or source reservation can delay even the first dial.
 	RegistrationDeferred
+	RegistrationWaitingSource
+	// Keep a new server deadline observable during a sequence of retries.
 	RegistrationRetrying
+	RegistrationRetryAfter
 	RegistrationProxyAuth
 	RegistrationAvailable
 )

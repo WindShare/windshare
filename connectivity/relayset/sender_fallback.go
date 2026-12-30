@@ -205,7 +205,9 @@ func (f *startupFallback) fallbackSlots(failed, next string, registrations map[s
 		if reg.canYield() {
 			continue
 		}
-		if !canRaceFallback(f.routes[failed], f.routes[url], f.routes[next]) {
+		// A retry keeps its own slot but cannot regain first-attempt
+		// priority over a standby that fits alongside it.
+		if !reg.retryInFlight() && !canRaceFallback(f.routes[failed], f.routes[url], f.routes[next]) {
 			return 0
 		}
 		parallel = true
