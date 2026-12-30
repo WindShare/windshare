@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import clientReleases from '../../../../testdata/release/client-downloads.json' with { type: 'json' };
 import macosRelease from '../../../../testdata/release/macos-dmg.json' with { type: 'json' };
 import { buildDownloadsManifest, parseCliArgs, writeCloudflareDownloadsMetadata } from './downloads.mjs';
 
@@ -49,6 +50,14 @@ test('release downloads metadata generator filters client packages from SHA256SU
     assert.deepEqual(JSON.parse(readFileSync(join(outDir, 'manifest.json'), 'utf8')), manifest);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('mirrors all and only client assets across the CLI rename', () => {
+  for (const { version, cli, desktop, excluded } of clientReleases) {
+    const files = [...desktop, ...cli];
+    const sums = [...files, ...excluded].map(name => `${'a'.repeat(64)}  ${name}`).join('\n');
+    assert.deepEqual(buildDownloadsManifest(version, sums), { version, files: files.toSorted() });
   }
 });
 

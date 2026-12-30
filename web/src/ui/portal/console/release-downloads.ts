@@ -156,19 +156,13 @@ export function parseReleaseDownloadAsset(
     return undefined
   }
   const desktopPrefix = `windshare-desktop-${version}-`
-  const cliPrefix = `windshare-cli-${version}-`
-  let kind: ReleaseDownloadKind
-  let remainder: string
-  if (filename.startsWith(desktopPrefix)) {
-    kind = 'desktop'
-    remainder = filename.slice(desktopPrefix.length)
-  } else if (filename.startsWith(cliPrefix)) {
-    kind = 'cli'
-    remainder = filename.slice(cliPrefix.length)
-  } else {
-    return undefined
-  }
-  const target = parseTargetAndExtension(remainder, kind)
+  // Regional mirrors can lag or roll back independently. Keep the published name in the URL.
+  const kind = filename.startsWith(desktopPrefix) ? 'desktop' : 'cli'
+  const prefix = kind === 'desktop'
+    ? desktopPrefix
+    : [`windshare-cli-${version}-`, `windshare-${version}-`].find(candidate => filename.startsWith(candidate))
+  if (prefix === undefined) return undefined
+  const target = parseTargetAndExtension(filename.slice(prefix.length), kind)
   if (target === undefined) return undefined
   return {
     ...target,

@@ -1,0 +1,52 @@
+[
+  {
+    "version": "v0.3.2",
+    "cli": [
+      "windshare-v0.3.2-darwin-amd64.tar.gz",
+      "windshare-v0.3.2-darwin-arm64.tar.gz",
+      "windshare-v0.3.2-linux-amd64.tar.gz",
+      "windshare-v0.3.2-linux-arm64.tar.gz",
+      "windshare-v0.3.2-windows-amd64.zip",
+      "windshare-v0.3.2-windows-arm64.zip"
+    ],
+    "desktop": [
+      "windshare-desktop-v0.3.2-darwin-amd64.dmg",
+      "windshare-desktop-v0.3.2-darwin-arm64.dmg",
+      "windshare-desktop-v0.3.2-linux-amd64.deb",
+      "windshare-desktop-v0.3.2-linux-amd64.tar.gz",
+      "windshare-desktop-v0.3.2-linux-arm64.deb",
+      "windshare-desktop-v0.3.2-linux-arm64.tar.gz",
+      "windshare-desktop-v0.3.2-windows-amd64.exe"
+    ],
+    "excluded": [
+      "windshare-v0.3.2-source.zip",
+      "wsrelay-v0.3.2-linux-amd64.tar.gz",
+      "windshare-cloudflare-v0.3.2.tar.gz"
+    ]
+  },
+  {
+    "version": "v1.2.3",
+    "cli": [
+      "windshare-cli-v1.2.3-darwin-x64.tar.gz",
+      "windshare-cli-v1.2.3-darwin-arm64.tar.gz",
+      "windshare-cli-v1.2.3-linux-x64.tar.gz",
+      "windshare-cli-v1.2.3-linux-arm64.tar.gz",
+      "windshare-cli-v1.2.3-windows-x64.zip",
+      "windshare-cli-v1.2.3-windows-arm64.zip"
+    ],
+    "desktop": [
+      "windshare-desktop-v1.2.3-darwin-x64.dmg",
+      "windshare-desktop-v1.2.3-darwin-arm64.dmg",
+      "windshare-desktop-v1.2.3-linux-x64.deb",
+      "windshare-desktop-v1.2.3-linux-x64.tar.gz",
+      "windshare-desktop-v1.2.3-linux-arm64.deb",
+      "windshare-desktop-v1.2.3-linux-arm64.tar.gz",
+      "windshare-desktop-v1.2.3-windows-x64.exe"
+    ],
+    "excluded": [
+      "windshare-v1.2.3-source.zip",
+      "wsrelay-v1.2.3-linux-x64.tar.gz",
+      "windshare-cloudflare-v1.2.3.tar.gz"
+    ]
+  }
+]

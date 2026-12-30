@@ -351,6 +351,8 @@ def parse_client_checksums(version: str, text: str) -> dict[str, str]:
     client_entries: dict[str, str] = {}
     seen: set[str] = set()
     client_prefixes = (f"windshare-cli-{version}-", f"windshare-desktop-{version}-")
+    # Reinstall and activate must preserve retained CLI archives without mirroring source bundles.
+    legacy_cli = re.compile(rf"windshare-{re.escape(version)}-(?:darwin|linux|windows)-(?:amd64|arm64)\.(?:tar\.gz|zip)")
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:
@@ -365,7 +367,7 @@ def parse_client_checksums(version: str, text: str) -> dict[str, str]:
         if filename in seen:
             fail(f"Duplicate SHA256SUMS entry: {filename}")
         seen.add(filename)
-        if filename.startswith(client_prefixes):
+        if filename.startswith(client_prefixes) or legacy_cli.fullmatch(filename):
             if len(client_entries) >= MAX_RELEASE_ASSETS:
                 fail(f"Too many client download entries in SHA256SUMS (max {MAX_RELEASE_ASSETS})")
             client_entries[filename] = digest

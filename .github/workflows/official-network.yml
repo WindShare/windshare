@@ -180,6 +180,9 @@ jobs:
         with:
           ref: ${{ inputs.commit_sha }}
           persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
       - uses: actions/download-artifact@v8
         with:
           name: official-network
@@ -307,8 +310,8 @@ jobs:
           }
           probe "/.well-known/windshare-network" "application/json" "$probe_dir/network.json"
 
-          # Regional downloads sync independently from web deploys; verify the node's active
-          # mirror pointers and checksums are internally consistent with zero 404 risk.
+          # Rebuild the expected list from the active mirror's checksums. A subset check
+          # would pass even if an outdated host installer silently omitted every CLI.
           probe "/downloads/latest" "text/plain" "$probe_dir/latest"
           mirrored_version="$(tr -d '\r\n' < "$probe_dir/latest")"
           if [[ ! $mirrored_version =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
@@ -317,26 +320,16 @@ jobs:
           fi
           probe "/downloads/manifest.json" "application/json" "$probe_dir/manifest.json"
           probe "/downloads/${mirrored_version}/SHA256SUMS" "" "$probe_dir/SHA256SUMS"
-          python3 - "$mirrored_version" "$probe_dir/manifest.json" "$probe_dir/SHA256SUMS" <<'PY'
-          import json, pathlib, sys
-          expected_version, manifest_path, sums_path = sys.argv[1:4]
-          manifest = json.loads(pathlib.Path(manifest_path).read_text(encoding="utf-8"))
-          if manifest.get("version") != expected_version:
-              raise SystemExit(
-                  f"mainland downloads drift: manifest version {manifest.get('version')!r} != latest {expected_version!r}"
-              )
-          files = manifest.get("files")
-          if not isinstance(files, list) or not files or not all(isinstance(f, str) and f for f in files):
-              raise SystemExit("mainland downloads drift: manifest.files must be a non-empty string array")
-          sums_entries = set()
-          for raw_line in pathlib.Path(sums_path).read_text(encoding="utf-8").splitlines():
-              parts = raw_line.strip().split(None, 1)
-              if len(parts) == 2:
-                  sums_entries.add(parts[1].lstrip("*").strip())
-          missing = [name for name in files if name not in sums_entries]
-          if missing:
-              raise SystemExit(f"mainland downloads drift: manifest entries missing from SHA256SUMS: {missing}")
-          PY
+          node --input-type=module - "$mirrored_version" "$probe_dir" <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          import { buildDownloadsManifest } from './scripts/deploy/cloudflare/release/downloads.mjs';
+          const [version, dir] = process.argv.slice(2);
+          const actual = JSON.parse(readFileSync(dir + '/manifest.json', 'utf8'));
+          const expected = buildDownloadsManifest(version, readFileSync(dir + '/SHA256SUMS', 'utf8'));
+          assert.equal(actual.version, version, 'mainland manifest version differs from latest');
+          assert.deepEqual(actual.files.sort(), expected.files, 'mainland client assets differ from SHA256SUMS');
+          JS
           printf 'event=mainland_ingress_verified node=%s release_version=%s mirrored_downloads_version=%s\n' \
             "$NODE_ALIAS" "$RELEASE_VERSION" "$mirrored_version"
           if [[ "$mirrored_version" != "$RELEASE_VERSION" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then

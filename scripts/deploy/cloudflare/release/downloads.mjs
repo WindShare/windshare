@@ -7,6 +7,7 @@ import { RELEASE_VERSION_PATTERN } from '../configuration.mjs';
 
 const SAFE_ASSET_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,179}$/;
 const CHECKSUM_LINE_PATTERN = /^([0-9a-fA-F]{64})\s+\*?(.+)$/;
+const LEGACY_CLI_TARGET = /^(?:darwin|linux|windows)-(?:amd64|arm64)\.(?:tar\.gz|zip)$/;
 
 export function parseChecksumsFile(text) {
   const entries = [];
@@ -35,7 +36,10 @@ export function parseChecksumsFile(text) {
 export function isClientDownloadAsset(version, filename) {
   if (!RELEASE_VERSION_PATTERN.test(version)) return false;
   if (!SAFE_ASSET_NAME_PATTERN.test(filename) || filename === '.' || filename === '..') return false;
-  return filename.startsWith(`windshare-cli-${version}-`) || filename.startsWith(`windshare-desktop-${version}-`);
+  if (filename.startsWith(`windshare-cli-${version}-`) || filename.startsWith(`windshare-desktop-${version}-`)) return true;
+  // The old CLI prefix also names source bundles. Only mirror actual platform archives.
+  const legacyPrefix = `windshare-${version}-`;
+  return filename.startsWith(legacyPrefix) && LEGACY_CLI_TARGET.test(filename.slice(legacyPrefix.length));
 }
 
 export function buildDownloadsManifest(version, checksumsText) {

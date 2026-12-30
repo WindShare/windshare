@@ -75,6 +75,39 @@ def build_stage_bundle(
 
 @unittest.skipUnless(os.name == "posix", "Host installer targets Linux/POSIX fd APIs")
 class InstallDownloadsTests(unittest.TestCase):
+    def test_reinstall_and_rollback_preserve_all_client_archives_across_rename(self):
+        fixture = INSTALL_SCRIPT.parents[3] / "testdata/release/client-downloads.json"
+        releases = json.loads(fixture.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            downloads = root / "downloads"
+            downloads.mkdir()
+            for release in releases:
+                version = release["version"]
+                assets = {name: name.encode() for name in release["desktop"] + release["cli"]}
+                incoming = root / version
+                digest = build_stage_bundle(
+                    incoming, version, assets,
+                    extra_checksum_entries={name: b"not mirrored" for name in release["excluded"]},
+                )
+                # A re-stage must not prune any archives already served at immutable URLs.
+                build_stage_bundle(downloads / version, version, assets)
+                stage = root / f"stage-{version}"
+                stage.mkdir()
+                result = run_engine("install", downloads, stage, 3, version, str(incoming), digest)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual({p.name for p in (downloads / version).iterdir()}, {*assets, "SHA256SUMS"})
+                self.assertEqual(json.loads((downloads / "manifest.json").read_text())["files"], sorted(assets))
+
+            retained = releases[0]
+            rollback = root / "rollback"
+            rollback.mkdir()
+            result = run_engine("activate", downloads, rollback, 3, retained["version"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads((downloads / "manifest.json").read_text()), {
+                "version": retained["version"], "files": sorted(retained["cli"] + retained["desktop"]),
+            })
+
     def test_installs_verifies_retains_prunes_and_activates_rollback(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

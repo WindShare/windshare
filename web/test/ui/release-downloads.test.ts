@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
+import clientReleases from '../../../testdata/release/client-downloads.json'
 import macosRelease from '../../../testdata/release/macos-dmg.json'
 import {
   renderHostedInstallerScript,
@@ -65,6 +66,15 @@ describe('build hosted installer configuration', () => {
 })
 
 describe('runtime release downloads manifest parsing', () => {
+  it.each(clientReleases)('preserves published filenames and normalizes CPU labels for $version', ({ version, cli, desktop }) => {
+    const manifest = collectReleaseDownloads(version, [...desktop, ...cli])
+    for (const [kind, names] of Object.entries({ cli, desktop })) {
+      const assets = manifest.assets.filter(asset => asset.kind === kind)
+      expect(assets.map(asset => asset.href).sort()).toEqual(names.map(name => `/downloads/${version}/${name}`).sort())
+      expect(new Set(assets.map(asset => asset.arch))).toEqual(new Set(['x64', 'arm64']))
+    }
+  })
+
   it('collects only published client binaries with immutable versioned /downloads/ routes', () => {
     const manifest = collectReleaseDownloads('v0.1.3', RELEASE_ASSETS_V013)
     expect(manifest).toEqual({

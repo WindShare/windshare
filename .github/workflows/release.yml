@@ -81,6 +81,18 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           WORKFLOW_REF: ${{ github.ref }}
         run: bash scripts/ci/release-ref.sh resolve
+      - name: Check candidate archive layout before platform builds
+        env:
+          RELEASE_SHA: ${{ steps.release.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          # Packaging runs at the candidate SHA, but this workflow consumes its archives.
+          # Inspect the candidate's published names without running its code on the authority runner.
+          cli_archive='windshare-cli-$RELEASE_VERSION-linux-x64.tar.gz'
+          if ! git grep -Fq "\"$cli_archive\"" "$RELEASE_SHA" -- .github/workflows/release.yml; then
+            echo "::error::Commit $RELEASE_SHA does not declare the windshare-cli x64 archive layout. Choose a revision with the release asset rename."
+            exit 1
+          fi
 
   console-bundle:
     name: Embedded console bundle consistency

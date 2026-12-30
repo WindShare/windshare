@@ -294,11 +294,50 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 		wantUrls := strings.Join([]string{
 			"https://mirror.example/downloads/latest",
 			"https://github.com/WindShare/windshare/releases/latest",
-			"https://github.com/WindShare/windshare/releases/download/" + version + "/" + archiveFilename,
 			"https://github.com/WindShare/windshare/releases/download/" + version + "/SHA256SUMS",
+			"https://github.com/WindShare/windshare/releases/download/" + version + "/" + archiveFilename,
 		}, "\n") + "\n"
 		if string(logged) != wantUrls {
 			t.Fatalf("fallback URLs =\n%s\nwant:\n%s", string(logged), wantUrls)
+		}
+	})
+
+	t.Run("selects the published CLI from a retained mirror release", func(t *testing.T) {
+		const linux = "windshare-v0.2.1-linux-amd64.tar.gz"
+		const mac = "windshare-v0.2.1-darwin-arm64.tar.gz"
+		sum := hex.EncodeToString(digest[:])
+		sums := sum + "  " + linux + "\n" + sum + " *" + mac + "\r\n" +
+			strings.Repeat("0", 64) + "  windshare-desktop-v0.2.1-linux-amd64.tar.gz\n"
+		mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/latest":
+				_, _ = w.Write([]byte(version))
+			case "/" + version + "/SHA256SUMS":
+				_, _ = w.Write([]byte(sums))
+			case "/" + version + "/" + linux, "/" + version + "/" + mac:
+				_, _ = w.Write(archiveBytes)
+			default:
+				t.Errorf("unexpected request to %s", r.URL.Path)
+				http.NotFound(w, r)
+			}
+		}))
+		defer mirror.Close()
+
+		for _, tc := range []struct {
+			os, arch, name string
+			args           []string
+		}{
+			{"linux", "x86_64", linux, nil},
+			{"darwin", "arm64", mac, []string{"--version", version}},
+		} {
+			dest := t.TempDir()
+			env := baseEnv(t.TempDir(), "WINDSHARE_OS="+tc.os, "WINDSHARE_ARCH="+tc.arch)
+			args := []string{"--dir", filepath.ToSlash(dest), "--base-url", mirror.URL, "--no-modify-path"}
+			out, err := runScript(script, env, append(args, tc.args...)...)
+			if err != nil || !strings.Contains(out, mirror.URL+"/"+version+"/"+tc.name) {
+				t.Fatalf("select %s: %v\n%s", tc.name, err, out)
+			}
+			assertInstallerFile(t, filepath.Join(dest, "wind"), wantBinary)
 		}
 	})
 
@@ -619,17 +658,18 @@ func TestRemoteReleaseInstallerVerifiesChecksumAndInstalls(t *testing.T) {
 		assertInstallerFile(t, existing, "PREVIOUS")
 	})
 
-	t.Run("fails closed when checksum entry is missing", func(t *testing.T) {
-		dest := t.TempDir()
-		currentSums = strings.Repeat("a", 64) + "  windshare-cli-v0.2.1-linux-x64.tar.gz\n"
+	t.Run("requires exactly one matching CLI across both naming schemes", func(t *testing.T) {
 		defer func() { currentSums = validSums }()
-
-		out, err := runInstaller(t, dest, nil, "--version", version)
-		if err == nil {
-			t.Fatalf("expected missing checksum failure, got success:\n%s", out)
-		}
-		if !strings.Contains(out, "does not contain a unique entry") {
-			t.Fatalf("unexpected error output:\n%s", out)
+		for _, sums := range []string{
+			strings.Repeat("a", 64) + "  windshare-cli-v0.2.1-linux-x64.tar.gz\n",
+			validSums + validSums,
+			validSums + strings.Replace(validSums, "windshare-cli-", "windshare-", 1),
+		} {
+			currentSums = sums
+			out, err := runInstaller(t, t.TempDir(), nil, "--version", version)
+			if err == nil || !strings.Contains(out, "does not contain a unique entry") {
+				t.Fatalf("expected selection failure for %q, got %v:\n%s", sums, err, out)
+			}
 		}
 	})
 

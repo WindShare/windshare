@@ -204,27 +204,35 @@ compute_sha256() {
   fi
 }
 
-lookup_checksum() {
+select_cli_archive() {
   sums_file="$1"
-  target_name="$2"
-  matched=""
+  # The frontend, mirror and pinned release can be on different sides of the rename.
+  # Only exact target names from the same checksum snapshot may become download paths.
+  current="windshare-cli-${VERSION}-${OS}-${ARCH}.tar.gz"
+  legacy_arch="$ARCH"
+  if [ "$ARCH" = x64 ]; then legacy_arch=amd64; fi
+  legacy="windshare-${VERSION}-${OS}-${legacy_arch}.tar.gz"
+  ARCHIVE=""
+  EXPECTED_SHA=""
   count=0
   cr="$(printf '\r')"
   while read -r digest filename extra || [ -n "${digest:-}" ]; do
     filename="${filename%"$cr"}"
-    [ -n "$digest" ] || continue
-    [ -z "$extra" ] || continue
-    if [ "$filename" = "$target_name" ]; then
-      matched="$digest"
-      count=$((count + 1))
-    fi
+    filename="${filename#\*}"
+    case "$filename" in
+      "$current"|"$legacy") ;;
+      *) continue ;;
+    esac
+    [ -z "$extra" ] || fail "malformed SHA256SUMS entry for $filename"
+    ARCHIVE="$filename"
+    EXPECTED_SHA="$digest"
+    count=$((count + 1))
   done < "$sums_file"
-  [ "$count" -eq 1 ] || fail "SHA256SUMS does not contain a unique entry for $target_name"
-  case "$matched" in
-    *[!0-9a-f]*) fail "invalid SHA-256 digest in SHA256SUMS for $target_name" ;;
+  [ "$count" -eq 1 ] || fail "SHA256SUMS does not contain a unique entry for wind $VERSION ($OS/$ARCH, matches=$count)"
+  case "$EXPECTED_SHA" in
+    *[!0-9a-f]*) fail "invalid SHA-256 digest in SHA256SUMS for $ARCHIVE" ;;
   esac
-  [ "${#matched}" -eq 64 ] || fail "invalid SHA-256 length in SHA256SUMS for $target_name"
-  printf '%s\n' "$matched"
+  [ "${#EXPECTED_SHA}" -eq 64 ] || fail "invalid SHA-256 length in SHA256SUMS for $ARCHIVE"
 }
 
 OS="$(detect_os)"
@@ -257,8 +265,6 @@ if [ -z "$DOWNLOAD_BASE" ]; then
 fi
 DOWNLOAD_BASE="${DOWNLOAD_BASE%/}"
 
-ARCHIVE="windshare-cli-${VERSION}-${OS}-${ARCH}.tar.gz"
-ARCHIVE_URL="${DOWNLOAD_BASE}/${VERSION}/${ARCHIVE}"
 CHECKSUMS_URL="${DOWNLOAD_BASE}/${VERSION}/SHA256SUMS"
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/windshare-install.XXXXXXXX")"
@@ -271,6 +277,9 @@ trap cleanup EXIT
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 
+curl -fsSL --connect-timeout "$CONNECT_TIMEOUT_SECS" --max-time "$CHECKSUMS_MAX_TIME_SECS" "$CHECKSUMS_URL" -o "$TMP_DIR/SHA256SUMS" || fail "failed to download $CHECKSUMS_URL"
+select_cli_archive "$TMP_DIR/SHA256SUMS"
+ARCHIVE_URL="${DOWNLOAD_BASE}/${VERSION}/${ARCHIVE}"
 printf 'Downloading %s...\n' "$ARCHIVE_URL" >&2
 if [ -t 2 ]; then
   # Interactive curl|sh keeps stderr attached to the user's TTY; show a compact
@@ -279,9 +288,7 @@ if [ -t 2 ]; then
 else
   curl -fsSL --connect-timeout "$CONNECT_TIMEOUT_SECS" --speed-time "$ARCHIVE_SPEED_TIME_SECS" --speed-limit "$ARCHIVE_SPEED_LIMIT_BPS" "$ARCHIVE_URL" -o "$TMP_DIR/$ARCHIVE" || fail "failed to download $ARCHIVE_URL"
 fi
-curl -fsSL --connect-timeout "$CONNECT_TIMEOUT_SECS" --max-time "$CHECKSUMS_MAX_TIME_SECS" "$CHECKSUMS_URL" -o "$TMP_DIR/SHA256SUMS" || fail "failed to download $CHECKSUMS_URL"
 
-EXPECTED_SHA="$(lookup_checksum "$TMP_DIR/SHA256SUMS" "$ARCHIVE")"
 ACTUAL_SHA="$(compute_sha256 "$TMP_DIR/$ARCHIVE")"
 if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
   fail "SHA-256 mismatch for $ARCHIVE (expected $EXPECTED_SHA, got $ACTUAL_SHA)"
