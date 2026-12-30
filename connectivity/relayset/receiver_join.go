@@ -11,7 +11,7 @@ import (
 type joinWindow struct {
 	started  time.Time
 	deadline time.Time
-	expiry   error
+	mode     receiverOpenMode
 }
 
 func (w *joinWindow) expired(now time.Time) bool {
@@ -28,7 +28,7 @@ func (receiver *Receiver) waitInitial(delay time.Duration, wake <-chan struct{})
 		return err
 	}
 	if w.expired(clock.Now()) {
-		return w.expiry
+		return w.mode.expiry()
 	}
 	return receiver.initialCtx.Err()
 }
@@ -90,15 +90,34 @@ type joinRoute struct {
 	err   error
 }
 
-// A route can enter standby only when it joins this race. A fresh refusal
-// ends its worker for the whole join, including subsequent retry waves.
+// Standby admission belongs to the join. Once admitted, its worker owns
+// retry timing just like a preferred route.
 type receiverJoin struct {
 	routes       map[string]joinRoute
 	discovering  bool
 	discoveryErr error
 }
 
-func (join *receiverJoin) failureLocked(candidates receiverCandidates, recovery *ReceiverRecovery) *ReceiverJoinFailure {
+// Ordinary retries can follow the winner into demand-driven lane attachment.
+// A blocked standby can only wait for repair until the replacement publishes.
+// A nil lifetime ends the worker without scheduling another dial.
+func (receiver *Receiver) retryLifetimeLocked(endpoint string, err error) context.Context {
+	recovery := receiver.config.recovery
+	if !receiverEndpointRetryable(err) {
+		return nil
+	}
+	if !recovery.routeLocked(endpoint).standby() {
+		return receiver.ctx
+	}
+	if receiver.window != nil && receiver.window.mode == replaceGeneration &&
+		recovery.connectedWave != 0 && receiver.waveID > recovery.connectedWave {
+		return receiver.initialCtx
+	}
+	return nil
+}
+
+func (receiver *Receiver) joinFailureLocked() *ReceiverJoinFailure {
+	join, candidates := &receiver.joining, receiver.candidates
 	if join.discovering {
 		return nil
 	}
@@ -113,7 +132,7 @@ func (join *receiverJoin) failureLocked(candidates receiverCandidates, recovery 
 		}
 		err := route.err
 		failure.causes = append(failure.causes, err)
-		if receiverEndpointRetryable(err, recovery.routeLocked(endpoint).generation) {
+		if receiver.retryLifetimeLocked(endpoint, err) != nil {
 			failure.retryable = append(failure.retryable, retryableRoute{endpoint: endpoint, cause: err})
 		}
 	}
@@ -159,7 +178,7 @@ func (receiver *Receiver) finishInitial(url string, err error) {
 		receiver.joining.routes[url] = joinRoute{phase: joinFinished, err: err}
 	}
 	receiver.startStandbyLocked()
-	failure := receiver.joining.failureLocked(receiver.candidates, recovery)
+	failure := receiver.joinFailureLocked()
 	if failure == nil {
 		return
 	}
@@ -217,8 +236,6 @@ func (receiver *Receiver) startStandbyLocked() {
 		if receiver.joining.routes[endpoint].phase != joinStandby {
 			continue
 		}
-		// A pending dial cannot corroborate a sibling's repair advice.
-		recovery.routeLocked(endpoint).refusal = nil
 		recovery.traceProxyFailoverLocked(endpoint, receiver.waveID)
 		receiver.startRoute(endpoint)
 	}
@@ -312,7 +329,7 @@ func (receiver *Receiver) joinFailure(ctx, waitCtx context.Context, err error, i
 		err = receiver.failure
 	}
 	if !isShareWideJoinTerminal(err) && (waitCtx.Err() != nil || receiver.window.expired(receiver.config.Clock.Now())) {
-		return errors.Join(receiver.window.expiry, err)
+		return errors.Join(receiver.window.mode.expiry(), err)
 	}
 	return err
 }

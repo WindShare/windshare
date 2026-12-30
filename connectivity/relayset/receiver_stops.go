@@ -70,7 +70,7 @@ type receiverStopReport struct {
 
 func (recovery *ReceiverRecovery) rejectionLocked(endpoint string, now time.Time) error {
 	route := recovery.routeLocked(endpoint)
-	if route.refusal != nil && !route.standby() {
+	if route.refusal != nil {
 		return route.refusal
 	}
 	if route.stop != nil {
@@ -168,7 +168,7 @@ func (recovery *ReceiverRecovery) recheckStopsLocked(candidates []string, waveID
 	var skipped []string
 	for _, endpoint := range candidates {
 		route := recovery.routeLocked(endpoint)
-		if route.refusal != nil {
+		if route.refusal != nil || route.standby() {
 			continue
 		}
 		if route.stop == nil {

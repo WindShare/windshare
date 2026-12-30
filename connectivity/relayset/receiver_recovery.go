@@ -94,10 +94,10 @@ type endpointRecovery struct {
 	backoff     endpointBackoff
 }
 
-// Only a proxy repair can make an otherwise refused endpoint useful again
-// within this receive operation. Keep the cause until failover starts.
+// An unused route waiting for proxy repair is a fallback. An admitted
+// route with the same problem keeps its ordinary lane recovery policy.
 func (route *endpointRecovery) standby() bool {
-	return route.refusal != nil && proxyProblem(route.refusal).waitingForRepair()
+	return route.generation == 0 && proxyProblem(route.backoff.cause).waitingForRepair()
 }
 
 type endpointBackoff struct {
@@ -142,8 +142,14 @@ const (
 
 type receiverOpenSpec struct {
 	window time.Duration
-	expiry error
 	mode   receiverOpenMode
+}
+
+func (mode receiverOpenMode) expiry() error {
+	if mode == replaceGeneration {
+		return ErrReceiverWaitExpired
+	}
+	return ErrReceiverUnavailable
 }
 
 // Join has a finite default window. An explicit caller wait limit also selects
@@ -151,7 +157,6 @@ type receiverOpenSpec struct {
 func (recovery *ReceiverRecovery) Join(ctx context.Context, config ReceiverConfig) (*Receiver, error) {
 	return recovery.open(ctx, config, receiverOpenSpec{
 		window: recovery.joinWindow(),
-		expiry: ErrReceiverUnavailable,
 		mode:   initialJoin,
 	})
 }
@@ -163,7 +168,6 @@ func (recovery *ReceiverRecovery) Join(ctx context.Context, config ReceiverConfi
 func (recovery *ReceiverRecovery) Rejoin(ctx context.Context, config ReceiverConfig) (*Receiver, error) {
 	return recovery.open(ctx, config, receiverOpenSpec{
 		window: recovery.joinWindow(),
-		expiry: ErrReceiverUnavailable,
 		mode:   resumedJoin,
 	})
 }
@@ -184,7 +188,6 @@ func (recovery *ReceiverRecovery) joinWindow() time.Duration {
 func (recovery *ReceiverRecovery) Replace(ctx context.Context, config ReceiverConfig) (*Receiver, error) {
 	return recovery.open(ctx, config, receiverOpenSpec{
 		window: recovery.options.WaitTimeout,
-		expiry: ErrReceiverWaitExpired,
 		mode:   replaceGeneration,
 	})
 }
@@ -201,7 +204,7 @@ func (recovery *ReceiverRecovery) open(ctx context.Context, config ReceiverConfi
 	if err != nil {
 		return nil, err
 	}
-	window := &joinWindow{started: started, expiry: spec.expiry}
+	window := &joinWindow{started: started, mode: spec.mode}
 	if spec.window > 0 {
 		window.deadline = started.Add(spec.window)
 	}
@@ -209,7 +212,7 @@ func (recovery *ReceiverRecovery) open(ctx context.Context, config ReceiverConfi
 		return nil, err
 	}
 	if waitCtx.Err() != nil || window.expired(config.Clock.Now()) {
-		return nil, spec.expiry
+		return nil, spec.mode.expiry()
 	}
 	// Only the wait is bounded. A published session inherits the caller's lifetime.
 	set, err := newReceiver(ctx, config, candidates, window)
@@ -343,18 +346,11 @@ func (recovery *ReceiverRecovery) recordFailure(endpoint string, err error) {
 	recovery.recordDialFailure(endpoint, err, 0)
 }
 
-func (recovery *ReceiverRecovery) endpointRetryable(endpoint string, err error) bool {
-	recovery.mu.Lock()
-	generation := recovery.routeLocked(endpoint).generation
-	recovery.mu.Unlock()
-	return receiverEndpointRetryable(err, generation)
-}
-
 func (recovery *ReceiverRecovery) recordDialFailure(endpoint string, err error, waveID uint64) {
 	if err == nil || session.PeerStopped(err) {
 		return
 	}
-	retryable := recovery.endpointRetryable(endpoint, err)
+	retryable := receiverEndpointRetryable(err)
 	var backoff endpointBackoff
 	var delay time.Duration
 	if retryable {
@@ -393,25 +389,37 @@ func (recovery *ReceiverRecovery) failureBackoff(err error) (endpointBackoff, ti
 	return endpointBackoff{until: recovery.options.Clock.Now().Add(delay), cause: err}, delay
 }
 
-func (recovery *ReceiverRecovery) begin(endpoint string) (uint32, error) {
+type receiverDial struct {
+	attempt uint32
+	standby error
+}
+
+func (recovery *ReceiverRecovery) begin(endpoint string) (receiverDial, error) {
 	recovery.mu.Lock()
 	defer recovery.mu.Unlock()
 	if recovery.terminal != nil {
-		return 0, recovery.terminal
+		return receiverDial{}, recovery.terminal
 	}
 	rejection := recovery.rejectionLocked(endpoint, recovery.options.Clock.Now())
 	route := recovery.routes[endpoint]
+	dial := receiverDial{attempt: route.attempts}
 	if rejection != nil {
-		return route.attempts, rejection
+		return dial, rejection
 	}
 	if route.backoff.cause != nil {
 		if route.backoff.until.After(recovery.options.Clock.Now()) {
-			return route.attempts, route.backoff.cause
+			return dial, route.backoff.cause
+		}
+		// An in-flight dial cannot corroborate a sibling's proxy diagnosis.
+		// Keep the previous cause with the attempt in case another route wins.
+		if route.standby() {
+			dial.standby = route.backoff.cause
 		}
 		route.backoff = endpointBackoff{}
 	}
 	route.attempts++
-	return route.attempts, nil
+	dial.attempt = route.attempts
+	return dial, nil
 }
 
 type receiverRetryPace struct {
@@ -422,7 +430,7 @@ type receiverRetryPace struct {
 func (recovery *ReceiverRecovery) scheduleEndpointRetry(endpoint string, pace receiverRetryPace, runtime *receiversession.Runtime) time.Duration {
 	recovery.mu.Lock()
 	route := recovery.routeLocked(endpoint)
-	ordinal, backoff, generation := route.attempts, route.backoff, route.generation
+	ordinal, backoff := route.attempts, route.backoff
 	inherited := backoff.cause != nil && !route.failed
 	recovery.mu.Unlock()
 
@@ -433,7 +441,7 @@ func (recovery *ReceiverRecovery) scheduleEndpointRetry(endpoint string, pace re
 		return max(0, remaining)
 	}
 	observedCause := backoff.cause
-	if proxyRecovery(backoff.cause, generation).waitingForRepair() {
+	if proxyProblem(backoff.cause).waitingForRepair() {
 		// A user who repaired the proxy can immediately retry. Keep this
 		// local wait out of the relay cooldown inherited by new attempts.
 		pace.phase = ReceiverRecoveryWaiting

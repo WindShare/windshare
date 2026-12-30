@@ -156,7 +156,7 @@ func TestRetiredLaneErrorRetryabilityAndBackoffPhase(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cause := retiredLaneError(test.connection)
-			if got := receiverEndpointRetryable(cause, 1); got != test.retryable {
+			if got := receiverEndpointRetryable(cause); got != test.retryable {
 				t.Fatalf("receiverEndpointRetryable(%v) = %v, want %v", cause, got, test.retryable)
 			}
 			if !test.retryable {

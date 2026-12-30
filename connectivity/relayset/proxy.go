@@ -12,8 +12,8 @@ const (
 	awaitProxyCertificate
 )
 
-// The proxy can renew its certificate or restore credentials while a share is
-// live. Keep admitted routes recoverable without holding up a new share or join.
+// A sender can wait for a proxy repair after registration. Receiver failover
+// instead depends on the lifetime of the whole receive operation.
 func proxyRecovery(err error, generation uint64) proxyDisposition {
 	problem := proxyProblem(err)
 	if generation == 0 && problem.waitingForRepair() {
@@ -22,8 +22,7 @@ func proxyRecovery(err error, generation uint64) proxyDisposition {
 	return problem
 }
 
-// A rejected first dial ends this attempt. Whether it also rules out
-// failover depends on the proxy problem, independently of admission history.
+// Proxy failures have the same meaning before and after admission.
 func proxyProblem(err error) proxyDisposition {
 	failure := proxyroute.OnlyFailure(err)
 	if failure == nil {
@@ -64,16 +63,10 @@ func (recovery *ReceiverRecovery) ReconnectCause() error {
 	var cause error
 	var shared proxyDisposition
 	for _, route := range recovery.routes {
-		if route.stop != nil {
+		if route.stop != nil || route.refusal != nil {
 			continue
 		}
 		problem := route.backoff.cause
-		if route.refusal != nil {
-			if !route.standby() {
-				continue
-			}
-			problem = route.refusal
-		}
 		wait := proxyProblem(problem)
 		if !wait.waitingForRepair() || cause != nil && wait != shared {
 			return nil
