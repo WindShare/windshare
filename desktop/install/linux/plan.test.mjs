@@ -18,19 +18,19 @@ function planWithDeb(options) {
 }
 
 test('Linux packaging plan normalizes stamped releases, local channels, and artifact filenames', () => {
-  const stampedAmd64 = planWithDeb({
+  const stampedX64 = planWithDeb({
     channel: 'release',
     profile: 'release',
     releaseVersion: 'v0.4.1',
     architecture: 'x64',
   });
-  assert.equal(stampedAmd64.releaseVersion, 'v0.4.1');
-  assert.equal(stampedAmd64.identity.version, '0.4.1');
-  assert.equal(stampedAmd64.identity.debArchitecture, 'amd64');
-  assert.equal(stampedAmd64.archiveName, 'windshare-desktop-v0.4.1-linux-amd64.tar.gz');
-  assert.equal(stampedAmd64.deb.filename, 'windshare-desktop-v0.4.1-linux-amd64.deb');
-  assert.equal(stampedAmd64.deb.requireShlibDeps, true);
-  assert.equal(stampedAmd64.deb.compressionLevel, null);
+  assert.equal(stampedX64.releaseVersion, 'v0.4.1');
+  assert.equal(stampedX64.identity.version, '0.4.1');
+  assert.equal(stampedX64.identity.debArchitecture, 'amd64');
+  assert.equal(stampedX64.archiveName, 'windshare-desktop-v0.4.1-linux-x64.tar.gz');
+  assert.equal(stampedX64.deb.filename, 'windshare-desktop-v0.4.1-linux-x64.deb');
+  assert.equal(stampedX64.deb.requireShlibDeps, true);
+  assert.equal(stampedX64.deb.compressionLevel, null);
 
   const matchingBothVersions = planWithDeb({
     channel: 'release',
@@ -49,8 +49,8 @@ test('Linux packaging plan normalizes stamped releases, local channels, and arti
   });
   assert.equal(devDebug.releaseVersion, null);
   assert.equal(devDebug.explicitVersion, false);
-  assert.equal(devDebug.archiveName, 'windshare-desktop-dev-linux-amd64-debug.tar.gz');
-  assert.equal(devDebug.deb.filename, 'windshare-desktop-dev-linux-amd64-debug.deb');
+  assert.equal(devDebug.archiveName, 'windshare-desktop-dev-linux-x64-debug.tar.gz');
+  assert.equal(devDebug.deb.filename, 'windshare-desktop-dev-linux-x64-debug.deb');
   assert.equal(devDebug.deb.requireShlibDeps, false);
   assert.equal(devDebug.deb.compressionLevel, 6);
   assert.equal(planWithDeb({ channel: 'development', profile: 'release' }).deb.compressionLevel, null);
@@ -61,8 +61,8 @@ test('Linux packaging plan normalizes stamped releases, local channels, and arti
     packageVersion: '1.2.3',
     architecture: 'x64',
   });
-  assert.equal(localRelease.archiveName, 'windshare-desktop-v1.2.3-linux-amd64.tar.gz');
-  assert.equal(localRelease.deb.filename, 'windshare-desktop-v1.2.3-linux-amd64.deb');
+  assert.equal(localRelease.archiveName, 'windshare-desktop-v1.2.3-linux-x64.tar.gz');
+  assert.equal(localRelease.deb.filename, 'windshare-desktop-v1.2.3-linux-x64.deb');
   assert.equal(localRelease.deb.requireShlibDeps, false);
 
   const localReleaseDebug = planWithDeb({
@@ -71,8 +71,8 @@ test('Linux packaging plan normalizes stamped releases, local channels, and arti
     packageVersion: '1.2.3~rc1',
     architecture: 'x64',
   });
-  assert.equal(localReleaseDebug.archiveName, 'windshare-desktop-v1.2.3~rc1-linux-amd64-debug.tar.gz');
-  assert.equal(localReleaseDebug.deb.filename, 'windshare-desktop-v1.2.3~rc1-linux-amd64-debug.deb');
+  assert.equal(localReleaseDebug.archiveName, 'windshare-desktop-v1.2.3~rc1-linux-x64-debug.tar.gz');
+  assert.equal(localReleaseDebug.deb.filename, 'windshare-desktop-v1.2.3~rc1-linux-x64-debug.deb');
   assert.equal(localReleaseDebug.deb.requireShlibDeps, false);
   assert.equal(localReleaseDebug.deb.compressionLevel, null);
 
@@ -187,7 +187,7 @@ test('buildDebPackage validates custom filenames, enforces shlibdeps for stamped
     plan,
     runShlibDeps: () => ({ status: 0, stdout: 'shlibs:Depends=libc6 (>= 2.35), libxcb1\n', stderr: '' }),
   });
-  assert.equal(debPath, join(outDir, 'windshare-desktop-v0.4.1-linux-amd64.deb'));
+  assert.equal(debPath, join(outDir, 'windshare-desktop-v0.4.1-linux-x64.deb'));
   assert.equal(execFileSync('dpkg-deb', ['-f', debPath, 'Package'], { encoding: 'utf8' }).trim(), 'windshare-desktop');
   assert.equal(execFileSync('dpkg-deb', ['-f', debPath, 'Version'], { encoding: 'utf8' }).trim(), '0.4.1');
   assert.equal(execFileSync('dpkg-deb', ['-f', debPath, 'Architecture'], { encoding: 'utf8' }).trim(), 'amd64');
@@ -204,6 +204,6 @@ test('buildDebPackage validates custom filenames, enforces shlibdeps for stamped
     plan: preReleasePlan,
     runShlibDeps: () => ({ status: 0, stdout: 'shlibs:Depends=libc6 (>= 2.35)\n', stderr: '' }),
   });
-  assert.equal(preReleaseDeb, join(outDir, 'windshare-desktop-v1.2.3~rc1-linux-amd64-debug.deb'));
+  assert.equal(preReleaseDeb, join(outDir, 'windshare-desktop-v1.2.3~rc1-linux-x64-debug.deb'));
   assert.equal(execFileSync('dpkg-deb', ['-f', preReleaseDeb, 'Version'], { encoding: 'utf8' }).trim(), '1.2.3~rc1');
 });

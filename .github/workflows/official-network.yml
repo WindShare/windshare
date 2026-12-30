@@ -103,6 +103,10 @@ jobs:
           test ! -e web/dist/downloads
           mkdir -p official/web
           cp -a web/dist/. official/web/
+          # Older tags have no layout declaration. Keep it absent on rollback.
+          if [[ -f scripts/ci/_releaseassets/layout ]]; then
+            cp scripts/ci/_releaseassets/layout official/web/release-layout
+          fi
           tar -czf official-web.tar.gz -C official web
           sha256sum official-web.tar.gz > official-web.sha256
           node scripts/deploy/cloudflare/release/downloads.mjs \
@@ -176,10 +180,15 @@ jobs:
         node: ${{ fromJSON(vars.OFFICIAL_FRONTEND_NODES || '["cn-a"]') }}
     environment: official-${{ matrix.node }}
     steps:
+      # The artifact is pinned to the release. Host checks belong to this workflow,
+      # including when rolling back to a tag that predates the ingress probe.
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.commit_sha }}
+          ref: ${{ github.workflow_sha }}
           persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
       - uses: actions/download-artifact@v8
         with:
           name: official-network
@@ -266,9 +275,24 @@ jobs:
               "$NODE_ALIAS" "$scp_max_attempts" "$upload_status" >&2
             exit "$upload_status"
           fi
-          # Redirect the staged archive from the unprivileged remote shell so root never opens caller paths.
-          ssh "${ssh_opts[@]}" "$NODE_USER@$NODE_HOST" \
-            "sudo /usr/local/sbin/windshare-install-web '$RELEASE_SHA' '$digest' < '$remote'"
+          # Check both helpers on entry to the renamed layout, without pinning
+          # subsequent web deploys or adding a cross-border SSH round trip.
+          installer_sums=''
+          preflight=''
+          if tar -tzf official-web.tar.gz | grep -Fx 'web/release-layout' >/dev/null; then
+            installer_sums=$(sha256sum scripts/deploy/network/install-{web,downloads}.sh |
+              sed -E 's@scripts/deploy/network/(install-[a-z]+)\.sh$@windshare-\1@')
+            preflight="if [ ! -f /srv/windshare/current/web/release-layout ]; then
+              (cd /usr/local/sbin && sha256sum --check --strict -) || {
+                echo 'event=mainland_installer_check_failed revision=$RELEASE_SHA' >&2
+                echo 'Update both host installers before deploying the renamed CLI layout.' >&2
+                exit 1
+              }
+            fi;"
+          fi
+          # Only the unprivileged remote shell opens the staged archive. SSH stdin carries the checksums.
+          ssh "${ssh_opts[@]}" "$NODE_USER@$NODE_HOST" "$preflight" \
+            "sudo /usr/local/sbin/windshare-install-web '$RELEASE_SHA' '$digest' < '$remote'" <<< "$installer_sums"
       - name: Verify mainland frontend ingress
         env:
           NODE_ALIAS: ${{ matrix.node }}
@@ -276,70 +300,11 @@ jobs:
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          [[ $NODE_HOST =~ ^[a-zA-Z0-9.-]+$ && $RELEASE_VERSION =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
-          probe_dir=$(mktemp -d)
-          trap 'rm -rf -- "$probe_dir"' EXIT
-          probe() {
-            local path="$1"
-            local expected_ct="$2"
-            local out_body="$3"
-            local headers="$probe_dir/headers"
-            local status
-            status="$(curl -sS --connect-timeout 15 --max-time 30 --retry 2 --retry-delay 2 \
-              --connect-to "ws.ourworld.top:443:${NODE_HOST}:443" \
-              -D "$headers" -o "$out_body" -w '%{http_code}' "https://ws.ourworld.top${path}")"
-            if [[ "$status" != "200" ]]; then
-              echo "mainland ingress drift on ${path}: expected HTTP 200, got ${status}" >&2
-              cat "$headers" >&2
-              exit 1
-            fi
-            if [[ -n "$expected_ct" ]] && ! grep -qiE "^content-type:[[:space:]]*${expected_ct}" "$headers"; then
-              echo "mainland ingress drift on ${path}: unexpected Content-Type" >&2
-              cat "$headers" >&2
-              exit 1
-            fi
-          }
-          # Detect host-side Caddy/Nginx or installer drift immediately instead of silently serving 404 or SPA HTML.
-          probe "/get-wind.sh" "text/plain" "$probe_dir/get-wind.sh"
-          grep -Fq 'DEFAULT_DOWNLOAD_BASE="https://ws.ourworld.top/downloads"' "$probe_dir/get-wind.sh" || {
-            echo "mainland ingress drift on /get-wind.sh: missing stamped download base" >&2
-            exit 1
-          }
-          probe "/.well-known/windshare-network" "application/json" "$probe_dir/network.json"
-
-          # Regional downloads sync independently from web deploys; verify the node's active
-          # mirror pointers and checksums are internally consistent with zero 404 risk.
-          probe "/downloads/latest" "text/plain" "$probe_dir/latest"
-          mirrored_version="$(tr -d '\r\n' < "$probe_dir/latest")"
-          if [[ ! $mirrored_version =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "mainland ingress drift on /downloads/latest: invalid version '${mirrored_version}'" >&2
-            exit 1
-          fi
-          probe "/downloads/manifest.json" "application/json" "$probe_dir/manifest.json"
-          probe "/downloads/${mirrored_version}/SHA256SUMS" "" "$probe_dir/SHA256SUMS"
-          python3 - "$mirrored_version" "$probe_dir/manifest.json" "$probe_dir/SHA256SUMS" <<'PY'
-          import json, pathlib, sys
-          expected_version, manifest_path, sums_path = sys.argv[1:4]
-          manifest = json.loads(pathlib.Path(manifest_path).read_text(encoding="utf-8"))
-          if manifest.get("version") != expected_version:
-              raise SystemExit(
-                  f"mainland downloads drift: manifest version {manifest.get('version')!r} != latest {expected_version!r}"
-              )
-          files = manifest.get("files")
-          if not isinstance(files, list) or not files or not all(isinstance(f, str) and f for f in files):
-              raise SystemExit("mainland downloads drift: manifest.files must be a non-empty string array")
-          sums_entries = set()
-          for raw_line in pathlib.Path(sums_path).read_text(encoding="utf-8").splitlines():
-              parts = raw_line.strip().split(None, 1)
-              if len(parts) == 2:
-                  sums_entries.add(parts[1].lstrip("*").strip())
-          missing = [name for name in files if name not in sums_entries]
-          if missing:
-              raise SystemExit(f"mainland downloads drift: manifest entries missing from SHA256SUMS: {missing}")
-          PY
+          [[ $RELEASE_VERSION =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          mirrored_version=$(bash scripts/deploy/network/verify-mainland.sh frontend "$NODE_HOST")
           printf 'event=mainland_ingress_verified node=%s release_version=%s mirrored_downloads_version=%s\n' \
             "$NODE_ALIAS" "$RELEASE_VERSION" "$mirrored_version"
           if [[ "$mirrored_version" != "$RELEASE_VERSION" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
-            printf -- '- **%s**: frontend updated to `%s`; regional downloads currently mirror `%s` (stage release assets on the host and run `sudo /usr/local/sbin/windshare-install-downloads install %s <stage_dir> <sums_sha256>`).\n' \
-              "$NODE_ALIAS" "$RELEASE_VERSION" "$mirrored_version" "$RELEASE_VERSION" >> "$GITHUB_STEP_SUMMARY"
+            printf -- '- **%s**: frontend updated to `%s`; regional downloads currently mirror `%s` (stage release assets on the host and run `sudo /usr/local/sbin/windshare-install-downloads install %s <stage_dir> <sums_sha256>`, then verify with `bash scripts/deploy/network/verify-mainland.sh downloads "<node-host>" %s`).\n' \
+              "$NODE_ALIAS" "$RELEASE_VERSION" "$mirrored_version" "$RELEASE_VERSION" "$RELEASE_VERSION" >> "$GITHUB_STEP_SUMMARY"
           fi

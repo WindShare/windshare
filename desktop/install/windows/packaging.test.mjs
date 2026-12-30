@@ -104,12 +104,12 @@ test('explicit versions match the Windows resource compiler inputs', async () =>
 test('the filename follows the validated channel, tag, profile and payload architecture', () => {
   const localRelease = { channel: 'release', registrationMode: 'classic', packageVersion: '1.2.3.0' };
   for (const [options, arch, name] of [
-    [official, 'x64', 'windshare-desktop-v0.3.2-windows-amd64.exe'],
+    [official, 'x64', 'windshare-desktop-v0.3.2-windows-x64.exe'],
     [{ ...official, ...sparse, ...signed }, 'arm64', 'windshare-desktop-v0.3.2-windows-arm64.exe'],
-    [localRelease, 'x64', 'windshare-desktop-release-windows-amd64-release-classic.exe'],
-    [{ ...localRelease, profile: 'debug' }, 'x64', 'windshare-desktop-release-windows-amd64-debug-classic.exe'],
-    [{ profile: 'debug' }, 'x64', 'windshare-desktop-windows-amd64-debug.exe'],
-    [{ ...sparse, profile: 'debug' }, 'x64', 'windshare-desktop-windows-amd64-debug-sparse-msix.exe'],
+    [localRelease, 'x64', 'windshare-desktop-release-windows-x64-release-classic.exe'],
+    [{ ...localRelease, profile: 'debug' }, 'x64', 'windshare-desktop-release-windows-x64-debug-classic.exe'],
+    [{ profile: 'debug' }, 'x64', 'windshare-desktop-windows-x64-debug.exe'],
+    [{ ...sparse, profile: 'debug' }, 'x64', 'windshare-desktop-windows-x64-debug-sparse-msix.exe'],
   ]) {
     const plan = resolveWindowsPackagingPlan(options);
     assert.equal(plan.forTarget(arch).filename, name);

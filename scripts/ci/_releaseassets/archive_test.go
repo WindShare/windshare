@@ -13,6 +13,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/windshare/windshare/scripts/ci/_releaseassets/assetname"
 )
 
 func TestPackagedZipAndTarGzPermissions(t *testing.T) {
@@ -112,6 +114,18 @@ func TestParseCLITargetsAndArchiveNames(t *testing.T) {
 	if len(defaults) != len(defaultCLITargets) {
 		t.Fatalf("default target count = %d, want %d", len(defaults), len(defaultCLITargets))
 	}
+	layout, err := os.ReadFile("layout")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const version = "v1.2.3"
+	prefix := strings.TrimSuffix(string(layout), "\n") + "-" + version + "-"
+	for _, target := range defaults {
+		name := assetname.CLI(version, target.goos, target.goarch)
+		if !strings.HasPrefix(name, prefix) {
+			t.Fatalf("declared layout %q does not match %s", layout, name)
+		}
+	}
 
 	subset, err := parseCLITargets("darwin/arm64, windows/amd64")
 	if err != nil {
@@ -121,22 +135,22 @@ func TestParseCLITargetsAndArchiveNames(t *testing.T) {
 		t.Fatalf("unexpected parsed targets: %+v", subset)
 	}
 
-	if got := archiveName("windshare", "v0.1.8", releaseTarget{"darwin", "arm64"}); got != "windshare-v0.1.8-darwin-arm64.tar.gz" {
+	if got := assetname.CLI("v0.1.8", "darwin", "arm64"); got != "windshare-cli-v0.1.8-darwin-arm64.tar.gz" {
 		t.Fatalf("darwin archive name = %q", got)
 	}
-	if got := archiveName("windshare", "v0.1.8", releaseTarget{"windows", "amd64"}); got != "windshare-v0.1.8-windows-amd64.zip" {
+	if got := assetname.CLI("v0.1.8", "windows", "amd64"); got != "windshare-cli-v0.1.8-windows-x64.zip" {
 		t.Fatalf("windows archive name = %q", got)
 	}
-	if got := archiveName("wsrelay", "v0.1.8", releaseTarget{"linux", "amd64"}); got != "wsrelay-v0.1.8-linux-amd64.tar.gz" {
+	if got := assetname.Relay("v0.1.8", "linux", "amd64"); got != "wsrelay-v0.1.8-linux-amd64.tar.gz" {
 		t.Fatalf("relay archive name = %q", got)
 	}
 	if got := checksumFilename(kindCLI); got != "SHA256SUMS-cli" {
 		t.Fatalf("cli checksum filename = %q", got)
 	}
-	if got := checksumFilename(kindRelay); !strings.HasPrefix(got, "SHA256SUMS-relay-") {
+	if got := checksumFilename(kindRelay); got != "SHA256SUMS-relay-"+runtime.GOOS+"-"+runtime.GOARCH {
 		t.Fatalf("relay checksum filename = %q", got)
 	}
-	if got := checksumFilename(kindAll); !strings.HasPrefix(got, "SHA256SUMS-all-") {
+	if got := checksumFilename(kindAll); got != "SHA256SUMS-all-"+runtime.GOOS+"-"+runtime.GOARCH {
 		t.Fatalf("all checksum filename = %q", got)
 	}
 
@@ -281,7 +295,7 @@ func main() {
 		t.Fatal(err)
 	}
 
-	tarEntries := readTarGzEntries(t, filepath.Join(out, "windshare-v0.2.0-darwin-arm64.tar.gz"))
+	tarEntries := readTarGzEntries(t, filepath.Join(out, "windshare-cli-v0.2.0-darwin-arm64.tar.gz"))
 	for _, want := range []string{
 		"windshare-v0.2.0/wind",
 		"windshare-v0.2.0/scripts/install/install.sh",
@@ -299,7 +313,7 @@ func main() {
 		t.Fatalf("unexpected unix executable modes: %+v", tarEntries)
 	}
 
-	zipReader, err := zip.OpenReader(filepath.Join(out, "windshare-v0.2.0-windows-amd64.zip"))
+	zipReader, err := zip.OpenReader(filepath.Join(out, "windshare-cli-v0.2.0-windows-x64.zip"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,8 +342,8 @@ func main() {
 	}
 	parsed := parseChecksumLinesForTest(t, string(sumsBytes))
 	for _, name := range []string{
-		"windshare-v0.2.0-darwin-arm64.tar.gz",
-		"windshare-v0.2.0-windows-amd64.zip",
+		"windshare-cli-v0.2.0-darwin-arm64.tar.gz",
+		"windshare-cli-v0.2.0-windows-x64.zip",
 		"windshare-v0.2.0-source.zip",
 	} {
 		if digest, ok := parsed[name]; !ok || len(digest) != 64 {

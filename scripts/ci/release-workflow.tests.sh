@@ -65,11 +65,9 @@ windows_web=scripts/ci/windows/web.ps1
 assert_contains "$workflow" 'workflow_dispatch:'
 assert_contains "$workflow" 'commit_sha:'
 assert_contains "$workflow" 'version:'
-assert_contains "$workflow" 'ref: ${{ github.event.repository.default_branch }}'
+node --test scripts/ci/workflows/*.test.mjs
 assert_contains "$workflow" 'run: bash scripts/ci/release-ref.sh resolve'
 assert_contains "$workflow" 'run: bash scripts/ci/release-ref.sh publish'
-[ "$(grep -Fc 'WORKFLOW_REF: ${{ github.ref }}' "$workflow")" -eq 2 ] ||
-  fail "$workflow must pass WORKFLOW_REF to both resolve and publish"
 assert_contains "$official_network" 'WORKFLOW_REF: ${{ github.ref }}'
 assert_contains "$official_network" 'DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}'
 assert_precedes "$official_network" 'Verify default-branch workflow authority' \
@@ -148,27 +146,27 @@ assert_contains "$workflow" 'runner: ubuntu-24.04-arm'
 assert_contains "$workflow" 'musl_target: aarch64-unknown-linux-musl'
 assert_contains "$workflow" 'test "$packaged_sha" = "$LINUX_VERIFY_SHA"'
 assert_contains "$workflow" 'test "$packaged_sha" = "$WINDOWS_VERIFY_SHA"'
-assert_contains "$workflow" 'windshare-$RELEASE_VERSION-darwin-arm64.tar.gz'
-assert_contains "$workflow" 'windshare-$RELEASE_VERSION-darwin-amd64.tar.gz'
-assert_contains "$workflow" 'windshare-$RELEASE_VERSION-linux-amd64.tar.gz'
-assert_contains "$workflow" 'windshare-$RELEASE_VERSION-linux-arm64.tar.gz'
-assert_contains "$workflow" 'windshare-$RELEASE_VERSION-windows-amd64.zip'
-assert_contains "$workflow" 'windshare-$RELEASE_VERSION-windows-arm64.zip'
+assert_contains "$workflow" 'windshare-cli-$RELEASE_VERSION-darwin-arm64.tar.gz'
+assert_contains "$workflow" 'windshare-cli-$RELEASE_VERSION-darwin-x64.tar.gz'
+assert_contains "$workflow" 'windshare-cli-$RELEASE_VERSION-linux-x64.tar.gz'
+assert_contains "$workflow" 'windshare-cli-$RELEASE_VERSION-linux-arm64.tar.gz'
+assert_contains "$workflow" 'windshare-cli-$RELEASE_VERSION-windows-x64.zip'
+assert_contains "$workflow" 'windshare-cli-$RELEASE_VERSION-windows-arm64.zip'
 assert_contains "$workflow" 'wsrelay-$RELEASE_VERSION-linux-amd64.tar.gz'
 assert_contains "$workflow" 'wsrelay-$RELEASE_VERSION-linux-arm64.tar.gz'
 assert_contains "$workflow" 'windshare-cloudflare-$RELEASE_VERSION.tar.gz'
 assert_contains "$workflow" 'SHA256SUMS-cloudflare'
-assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-windows-amd64.exe'
-assert_contains "$workflow" 'SHA256SUMS-desktop-windows-amd64'
-assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-linux-amd64.deb'
-assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-linux-amd64.tar.gz'
+assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-windows-x64.exe'
+assert_contains "$workflow" 'SHA256SUMS-desktop-windows-x64'
+assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-linux-x64.deb'
+assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-linux-x64.tar.gz'
 assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-linux-arm64.deb'
 assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-linux-arm64.tar.gz'
-assert_contains "$workflow" 'SHA256SUMS-desktop-linux-amd64'
+assert_contains "$workflow" 'SHA256SUMS-desktop-linux-x64'
 assert_contains "$workflow" 'SHA256SUMS-desktop-linux-arm64'
 assert_contains "$workflow" "WINDSHARE_WINDOWS_REGISTRATION_MODE = 'classic'"
 assert_not_contains "$workflow" "WINDSHARE_DESKTOP_ARCHIVE"
-assert_contains "$workflow" "WINDSHARE_DESKTOP_CHECKSUM_MANIFEST = 'SHA256SUMS-desktop-windows-amd64'"
+assert_contains "$workflow" "WINDSHARE_DESKTOP_CHECKSUM_MANIFEST = 'SHA256SUMS-desktop-windows-x64'"
 assert_contains "$workflow" 'WINDSHARE_DESKTOP_CHECKSUM_MANIFEST="SHA256SUMS-desktop-linux-$LINUX_ARCH"'
 assert_contains "$workflow" 'node desktop/package.mjs release rustup run stable cargo'
 assert_contains "$workflow" './scripts/ci/windows/smoke-desktop-installer.ps1'
@@ -192,7 +190,7 @@ assert_job_precedes "$ci" desktop-windows-package \
   'WINDSHARE_INSTALL_CHANNEL: release' \
   './scripts/ci/windows/desktop/smoke-channels.ps1'
 assert_job_precedes "$ci" desktop-windows-package \
-  '-DevelopmentInstaller dist/desktop/windshare-desktop-windows-amd64-debug.exe' \
+  '-DevelopmentInstaller dist/desktop/windshare-desktop-windows-x64-debug.exe' \
   'name: windshare-desktop-windows'
 assert_contains "$ci" 'linux-desktop-build-image-v1-'
 assert_contains "$ci" "if: always() && steps.linux-desktop-image-cache.outcome == 'success' && steps.linux-desktop-image-cache.outputs.cache-hit != 'true'"
@@ -236,8 +234,6 @@ awk '
 assert_contains "$ci" 'workflow_dispatch:'
 cloudflare_relay=.github/workflows/cloudflare-relay.yml
 cloudflare_relay_main=.github/workflows/cloudflare-relay-main.yml
-
-node --test scripts/ci/workflows/cloudflare-relay.test.mjs
 
 assert_contains "$cloudflare_relay" 'name: Deploy private relay'
 assert_contains "$cloudflare_relay_main" 'name: Deploy private relay (main source)'
@@ -291,6 +287,9 @@ for cf_test_runner in \
   scripts/ci/windows/hygiene.ps1; do
   assert_contains "$cf_test_runner" "node --test 'scripts/deploy/cloudflare/**/*.test.mjs'"
 done
+assert_contains "$workflow" 'windshare-${{ needs.release.outputs.version }}-source.zip'
+assert_contains "$workflow" 'windshare-cli-${{ needs.release.outputs.version }}-*.tar.gz'
+assert_contains "$workflow" 'windshare-cli-${{ needs.release.outputs.version }}-*.zip'
 assert_contains "$workflow" 'windshare-desktop-${{ needs.release.outputs.version }}-*.exe'
 assert_contains "$workflow" 'windshare-desktop-${{ needs.release.outputs.version }}-*.deb'
 assert_contains "$workflow" 'windshare-desktop-${{ needs.release.outputs.version }}-*.dmg'
@@ -313,6 +312,7 @@ assert_contains "$official_network" 'WINDSHARE_RELEASE_VERSION: ${{ inputs.versi
   fail "$official_network must pass WIND_BUILD_REVISION to both build and cloudflare jobs"
 assert_contains "$official_network" 'test -f web/dist/get-wind.sh'
 assert_contains "$official_network" 'test ! -e web/dist/downloads'
+assert_precedes "$official_network" 'official/web/release-layout' 'tar -czf official-web.tar.gz'
 assert_contains "$official_network" 'node scripts/deploy/cloudflare/release/downloads.mjs'
 assert_contains "$official_network" 'cloudflare-downloads/manifest.json'
 assert_not_contains "$official_network" 'WIND_RELEASE_DOWNLOADS_DIR'
@@ -326,15 +326,13 @@ assert_contains "$official_network" '-o "ConnectTimeout=$ssh_connect_timeout_sec
 assert_contains "$official_network" '-o "ServerAliveInterval=$ssh_alive_interval_secs"'
 assert_contains "$official_network" '-o "ServerAliveCountMax=$ssh_alive_count_max"'
 assert_contains "$official_network" 'if scp "${ssh_opts[@]}" official-web.tar.gz "$NODE_USER@$NODE_HOST:$candidate"; then'
-assert_contains "$official_network" 'ssh "${ssh_opts[@]}" "$NODE_USER@$NODE_HOST" \'
+assert_contains "$official_network" 'ssh "${ssh_opts[@]}" "$NODE_USER@$NODE_HOST" "$preflight"'
+assert_precedes "$official_network" 'sha256sum --check --strict -' 'sudo /usr/local/sbin/windshare-install-web'
 assert_contains "$official_network" '"sudo /usr/local/sbin/windshare-install-web '\''$RELEASE_SHA'\'' '\''$digest'\'' < '\''$remote'\''"'
 assert_precedes "$official_network" 'Install the verified frontend artifact' \
   'Verify mainland frontend ingress'
-assert_contains "$official_network" 'probe "/get-wind.sh" "text/plain"'
-assert_contains "$official_network" 'probe "/downloads/latest" "text/plain"'
-assert_contains "$official_network" 'probe "/downloads/manifest.json" "application/json"'
-assert_contains "$official_network" 'probe "/downloads/${mirrored_version}/SHA256SUMS" ""'
-assert_contains "$official_network" 'probe "/.well-known/windshare-network" "application/json"'
+assert_contains "$official_network" 'bash scripts/deploy/network/verify-mainland.sh frontend "$NODE_HOST"'
+bash scripts/deploy/network/verify-mainland.tests.sh
 assert_contains "$official_network" 'sudo /usr/local/sbin/windshare-install-downloads install %s <stage_dir> <sums_sha256>'
 assert_not_contains "$official_network" 'sync-downloads'
 assert_contains "$linux_gate" 'package|package-relay)'

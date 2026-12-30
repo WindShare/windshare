@@ -27,9 +27,9 @@ test('development archives replace local builds while releases distinguish versi
   assert.equal(archive('darwin', 'arm64', 'release', 'release', 'v1.2.3.4'),
     'windshare-desktop-v1.2.3.4-darwin-arm64.tar.gz');
   assert.equal(archive('linux', 'x64', 'release', 'release', '1.2.3'),
-    'windshare-desktop-v1.2.3-linux-amd64.tar.gz');
+    'windshare-desktop-v1.2.3-linux-x64.tar.gz');
   assert.equal(archive('linux', 'x64', 'release', 'debug', '1.2.3'),
-    'windshare-desktop-v1.2.3-linux-amd64-debug.tar.gz');
+    'windshare-desktop-v1.2.3-linux-x64-debug.tar.gz');
   assert.equal(archive('linux', 'arm64', 'release', 'release', '1.2.3'),
     'windshare-desktop-v1.2.3-linux-arm64.tar.gz');
 });
@@ -92,7 +92,7 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     argv: ['release', 'cargo'],
     env: {
       WINDSHARE_DESKTOP_ARCHIVE: '   ',
-      WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: 'SHA256SUMS-desktop-windows-amd64',
+      WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: 'SHA256SUMS-desktop-windows-x64',
     },
     rootDir: 'C:\\repo',
     findInnoCompilerFn: () => iscc,
@@ -100,7 +100,7 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
   });
   assert.equal(winWithManifest.macosConfig, null);
   assert.deepEqual(winWithManifest.cargo, ['cargo']);
-  assert.equal(winWithManifest.checksumManifestName, 'SHA256SUMS-desktop-windows-amd64');
+  assert.equal(winWithManifest.checksumManifestName, 'SHA256SUMS-desktop-windows-x64');
 
   assert.throws(() => resolveDesktopPackagingPlan({
     platform: 'win32',
@@ -153,7 +153,7 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
       return false;
     },
   });
-  assert.equal(linuxDefault.linux.archiveName, 'windshare-desktop-dev-linux-amd64-release.tar.gz');
+  assert.equal(linuxDefault.linux.archiveName, 'windshare-desktop-dev-linux-x64-release.tar.gz');
   assert.equal(linuxDefault.linux.deb, null);
   assert.equal(shlibDepsProbed, 0);
 
@@ -166,7 +166,7 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     hasDpkgDebFn: () => true,
   });
   assert.equal(linuxDebOnly.linux.archiveName, null);
-  assert.equal(linuxDebOnly.linux.deb.filename, 'windshare-desktop-dev-linux-amd64-release.deb');
+  assert.equal(linuxDebOnly.linux.deb.filename, 'windshare-desktop-dev-linux-x64-release.deb');
 
   const linuxStampedRelease = resolveDesktopPackagingPlan({
     platform: 'linux',
@@ -287,13 +287,13 @@ test('Linux desktop archives stage under one windshare-desktop root while macOS 
   const baseEnv = { PATH: '/usr/bin' };
   const linuxCmd = await buildDesktopArchiveCommand({
     platform: 'linux',
-    archive: '/out/windshare-desktop-v0.4.1-linux-amd64.tar.gz',
+    archive: '/out/windshare-desktop-v0.4.1-linux-x64.tar.gz',
     ...linuxPaths,
     env: baseEnv,
   });
   assert.deepEqual(linuxCmd.args, [
     '--owner=0', '--group=0', '--numeric-owner',
-    '-czf', '/out/windshare-desktop-v0.4.1-linux-amd64.tar.gz',
+    '-czf', '/out/windshare-desktop-v0.4.1-linux-x64.tar.gz',
     '-C', root, '--', LINUX_ARCHIVE_ROOT_DIR,
   ]);
   assert.equal(linuxCmd.env, baseEnv);

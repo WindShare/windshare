@@ -5,7 +5,7 @@ param(
     [ValidateSet('release', 'development')][string]$Channel = 'release',
     [ValidateSet('classic', 'sparse-msix')][string]$RegistrationMode = 'classic',
     [ValidateSet('debug', 'release')][string]$Profile = 'release',
-    [ValidateSet('amd64', 'arm64')][string]$Arch = 'amd64'
+    [ValidateSet('x64', 'arm64')][string]$Arch = 'x64'
 )
 
 Set-StrictMode -Version Latest
