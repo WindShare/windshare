@@ -148,12 +148,14 @@ func splitXMLDeclaration(data []byte) (payload, encoding []byte, err error) {
 	}
 	version, rest := cutXMLAttribute(attrs, "version")
 	encoding, rest = cutXMLAttribute(rest, "encoding")
-	standalone, rest := cutXMLAttribute(rest, "standalone")
+	// We reject DTDs, so a nonstandard standalone value cannot affect
+	// the fields we read. Its position and quoting still matter.
+	_, rest = cutXMLAttribute(rest, "standalone")
 	// Preserve encoding-only declarations from older gateways.
 	if (len(version) == 0 && len(encoding) == 0) || (len(version) != 0 && string(version) != "1.0") {
 		return nil, nil, errXMLDeclaration
 	}
-	if (len(standalone) != 0 && string(standalone) != "yes" && string(standalone) != "no") || len(bytes.Trim(rest, xmlSpace)) != 0 {
+	if len(bytes.Trim(rest, xmlSpace)) != 0 {
 		return nil, nil, errXMLDeclaration
 	}
 	return payload, encoding, nil

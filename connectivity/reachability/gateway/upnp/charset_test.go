@@ -7,11 +7,14 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 
 	r "github.com/windshare/windshare/connectivity/reachability"
 )
+
+const nonstandardStandalone = "<?xml version='1.0' standalone='true'?>"
 
 func xmlDeclaration(encoding string) string {
 	return "<?xml version=\"1.0\" encoding=\"" + encoding + "\"?>"
@@ -90,7 +93,10 @@ func TestUPnPRejectsInvalidXMLDeclarations(t *testing.T) {
 		{"unquoted encoding", "<?xml version='1.0' encoding = latin1?>", "", ""},
 		{"missing separator", "<?xml version='1.0'encoding='latin1'?>", "", ""},
 		{"unsupported version", "<?xml version = '1.1'?>", "", ""},
-		{"invalid standalone", "<?xml version='1.0' standalone='true'?>", "", ""},
+		{"unquoted standalone", "<?xml version='1.0' standalone=true?>", "", ""},
+		{"empty standalone", "<?xml version='1.0' standalone=''?>", "", ""},
+		{"duplicate standalone", "<?xml version='1.0' standalone='true' standalone='no'?>", "", ""},
+		{"encoding after standalone", "<?xml version='1.0' standalone='true' encoding='latin1'?>", "", ""},
 		{"inside root", "", latin, ""},
 		{"inside UTF-8 document", utf, latin, ""},
 		{"after root", "", "", utf},
@@ -146,6 +152,7 @@ func TestUPnPSOAPResponseXMLCharsets(t *testing.T) {
 	}{
 		{"Latin-1", xmlDeclaration("ISO-8859-1"), "Caf\xe9", "Café"},
 		{"encoding only", "<?xml encoding = 'latin1'?>", "Caf\xe9", "Café"},
+		{"numeric standalone", "<?xml version='1.0' encoding='latin1' standalone='1'?>", "Caf\xe9", "Café"},
 		{"padded legacy declaration", "\r\n<!-- gateway -->\t<!-- v1 -->\n<?xml version = '1.0' encoding \t=\n'latin1' standalone = \"yes\"?>", "Caf\xe9", "Café"},
 		{"UTF-8 with leading space", " \r\n" + xmlDeclaration("UTF-8"), "Café", "Café"},
 		{"comment before declaration", "<!-- <?xml version='1.0' encoding='latin1'?> --><?xml version='1.0'?>", "Café", "Café"},
@@ -184,11 +191,48 @@ func TestUPnPCreateWithXMLDeclarations(t *testing.T) {
 		{"padded description", "\n<!-- router -->\r\n<?xml version='1.0' encoding = 'latin1'?>", "Caf\xe9", utf, utf},
 		{"padded probe", utf, "Café", " \n" + utf, utf},
 		{"padded readback", utf, "Café", utf, "\r\n" + utf},
+		{"nonstandard standalone in description", nonstandardStandalone, "Café", utf, utf},
+		{"nonstandard standalone in readback", utf, "Café", utf, nonstandardStandalone},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			desc := tc.description + "<root><device><friendlyName>Routeur " + tc.label + "</friendlyName>" +
 				serviceXML(WANIPv1, "/ctl/IPConn") + "</device></root>"
 			verifyXMLMapping(t, desc, tc.reply, tc.readback)
+		})
+	}
+}
+
+func TestUPnPConflictingAndUnreadableXMLReadback(t *testing.T) {
+	const unknown = "<?xml version='1.0' encoding='unknown' standalone='true'?>"
+	for _, tc := range []struct {
+		name        string
+		readback    *http.Response
+		wantDispute bool
+	}{
+		{"another listener", withXMLProlog(nonstandardStandalone, foreignMapping()), true},
+		{"conflicting BOM", withXMLProlog(utf8BOM+xmlDeclaration("latin1"), installedMapping("120")), false},
+		{"unknown encoding", withXMLProlog(unknown, installedMapping("120")), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var actions []string
+			client := Client{Service: service(WANIPv1), HTTP: func(req *http.Request) (*http.Response, error) {
+				action, _ := readSOAPRequest(t, req)
+				actions = append(actions, action)
+				if action == "GetSpecificPortMappingEntry" {
+					return tc.readback, nil
+				}
+				return successfulMapping(req), nil
+			}}
+			result := client.Create(t.Context(), request())
+			want := []string{"GetExternalIPAddress", "AddPortMapping", "GetSpecificPortMappingEntry"}
+			// Evidence of another listener rules out rollback even after a successful write.
+			if !tc.wantDispute {
+				want = append(want, "DeletePortMapping")
+			}
+			if result.Status != r.LeaseLost || !errors.Is(result.Err, r.ErrInvalidResponse) ||
+				(result.DisputedPort != nil) != tc.wantDispute || !slices.Equal(actions, want) {
+				t.Fatalf("Create status=%v disputed=%v actions=%v err=%v", result.Status, result.DisputedPort, actions, result.Err)
+			}
 		})
 	}
 }
