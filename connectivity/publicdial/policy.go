@@ -225,8 +225,8 @@ func (p Routes) dialCandidates(ctx context.Context, host string) ([]netip.Addr, 
 	if len(public) != 0 || p.Snapshot == nil || !slices.ContainsFunc(ips, networkstate.BenchmarkAddress) {
 		return public, nil
 	}
-	// Only a DNS result may represent a tunnel mapping. Never retry a
-	// failed public connection through a less restrictive route.
+	// Only a DNS result may represent a local TUN or router Fake-IP mapping.
+	// Never retry a failed public connection through a less restrictive route.
 	snapshot, err := p.Snapshot(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -234,7 +234,7 @@ func (p Routes) dialCandidates(ctx context.Context, host string) ([]netip.Addr, 
 		}
 		return nil, ErrAddress
 	}
-	return selectDialCandidates(ips, snapshot.TunnelDNSAddress), nil
+	return selectDialCandidates(ips, snapshot.SyntheticDNSAddress), nil
 }
 
 // selectDialCandidates filters permitted addresses, bounds per-family fanout,

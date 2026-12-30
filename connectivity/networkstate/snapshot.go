@@ -103,26 +103,24 @@ func (a Address) BenchmarkTunnel() bool {
 	return a.Class == ClassVPN && BenchmarkAddress(a.IP)
 }
 
-// TunnelDNSAddress recognizes the common dual-stack Fake-IP convention.
-// The interface may have only a /30 while its DNS pool spans a larger block.
-func (s Snapshot) TunnelDNSAddress(ip netip.Addr) bool {
-	if !BenchmarkAddress(ip) {
+// SyntheticDNSAddress reports whether ip is a DNS-returned RFC 2544 or RFC 5180
+// benchmark address that can represent a local TUN or upstream router/gateway
+// Fake-IP mapping rather than a host interface or a non-VPN lab network.
+func (s Snapshot) SyntheticDNSAddress(ip netip.Addr) bool {
+	if !BenchmarkAddress(ip) || len(s.state.Addresses) == 0 {
 		return false
 	}
 	ip = ip.Unmap()
-	tunnel := false
 	for _, a := range s.state.Addresses {
 		if a.IP == ip {
 			return false
 		}
-		if a.BenchmarkTunnel() {
-			tunnel = true
-		} else if a.OnLinkPrefix.Contains(ip) {
-			// A separate on-link lab takes precedence over a VPN heuristic.
+		if !a.BenchmarkTunnel() && (a.OnLinkPrefix.Contains(ip) || (a.IP.Is4() == ip.Is4() && BenchmarkAddress(a.IP))) {
+			// A non-VPN interface on the same benchmark family identifies a lab network.
 			return false
 		}
 	}
-	return tunnel
+	return true
 }
 
 // IsGlobalIPv6 excludes unique-local addresses, which can serve private

@@ -67,12 +67,15 @@ func TestSOCKSResolvesCommunityHostname(t *testing.T) {
 	}
 }
 
-func TestTunnelDNSNeedsLocalEvidenceAndNoPublicAnswer(t *testing.T) {
+func TestSyntheticDNSAllowsLocalAndGatewayFakeIPWithoutPublicAnswer(t *testing.T) {
+	lan := networkstate.Address{IP: netip.MustParseAddr("192.168.1.100"), InterfaceIndex: 1,
+		OnLinkPrefix: netip.MustParsePrefix("192.168.1.0/24"), Class: networkstate.ClassEthernet}
 	vpn := networkstate.Address{IP: netip.MustParseAddr("198.18.0.1"), InterfaceIndex: 2,
 		OnLinkPrefix: netip.MustParsePrefix("198.18.0.0/30"), Class: networkstate.ClassVPN}
 	lab := networkstate.Address{IP: netip.MustParseAddr("198.18.0.5"), InterfaceIndex: 3,
 		OnLinkPrefix: netip.MustParsePrefix("198.18.0.0/24"), Class: networkstate.ClassEthernet}
 	fake := netip.MustParseAddr("198.18.0.57")
+	fakeOtherSubnet := netip.MustParseAddr("198.18.2.57")
 	fake6 := netip.MustParseAddr("2001:2::39")
 	public := netip.MustParseAddr("1.1.1.1")
 	for _, tc := range []struct {
@@ -80,12 +83,15 @@ func TestTunnelDNSNeedsLocalEvidenceAndNoPublicAnswer(t *testing.T) {
 		interfaces    []networkstate.Address
 		answers, want []netip.Addr
 	}{
+		{"empty snapshot", nil, []netip.Addr{fake}, nil},
+		{"gateway fake ip dual stack", []networkstate.Address{lan}, []netip.Addr{fake, fake6}, []netip.Addr{fake, fake6}},
 		{"lab only", []networkstate.Address{lab}, []netip.Addr{fake}, nil},
+		{"routed lab subnet", []networkstate.Address{lab}, []netip.Addr{fakeOtherSubnet}, nil},
 		{"on link lab with VPN", []networkstate.Address{vpn, lab}, []netip.Addr{fake}, nil},
 		{"interface itself", []networkstate.Address{vpn}, []netip.Addr{vpn.IP}, nil},
-		{"dual stack", []networkstate.Address{vpn}, []netip.Addr{fake, fake6}, []netip.Addr{fake, fake6}},
-		{"public wins", []networkstate.Address{vpn}, []netip.Addr{fake6, public, fake}, []netip.Addr{public}},
-		{"ordinary internal addresses", []networkstate.Address{vpn}, []netip.Addr{
+		{"local VPN dual stack", []networkstate.Address{vpn}, []netip.Addr{fake, fake6}, []netip.Addr{fake, fake6}},
+		{"public wins", []networkstate.Address{lan, vpn}, []netip.Addr{fake6, public, fake}, []netip.Addr{public}},
+		{"ordinary internal addresses", []networkstate.Address{lan, vpn}, []netip.Addr{
 			netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("10.1.0.1"), netip.MustParseAddr("192.168.1.1"),
 			netip.MustParseAddr("169.254.169.254"), netip.MustParseAddr("100.64.0.1"), netip.MustParseAddr("fd00::1"),
 		}, nil},
@@ -95,7 +101,7 @@ func TestTunnelDNSNeedsLocalEvidenceAndNoPublicAnswer(t *testing.T) {
 				Policy: Policy{Lookup: func(context.Context, string, string) ([]netip.Addr, error) { return tc.answers, nil }},
 				Snapshot: func(context.Context) (networkstate.Snapshot, error) {
 					if slices.Contains(tc.answers, public) {
-						t.Fatal("public fast path queried the TUN")
+						t.Fatal("public fast path queried local interfaces")
 					}
 					s, _ := (&networkstate.Observer{}).Observe(networkstate.State{Addresses: tc.interfaces}, time.Now())
 					return s, nil
@@ -105,8 +111,10 @@ func TestTunnelDNSNeedsLocalEvidenceAndNoPublicAnswer(t *testing.T) {
 			if err != nil || !slices.Equal(ips, tc.want) {
 				t.Fatalf("got %v %v, want %v", ips, err, tc.want)
 			}
-			if _, err := routes.dialCandidates(t.Context(), fake.String()); !errors.Is(err, ErrAddress) {
-				t.Fatalf("literal accepted: %v", err)
+			for _, literal := range []netip.Addr{fake, fake6} {
+				if _, err := routes.dialCandidates(t.Context(), literal.String()); !errors.Is(err, ErrAddress) {
+					t.Fatalf("literal %s accepted: %v", literal, err)
+				}
 			}
 		})
 	}

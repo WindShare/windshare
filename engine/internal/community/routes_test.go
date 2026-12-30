@@ -31,14 +31,28 @@ func (c mappedConn) RemoteAddr() net.Addr { return c.remote }
 
 func TestDelegatedCommunityRelay(t *testing.T) {
 	const front = "https://share.example"
-	for _, route := range []publicdial.Route{publicdial.Proxy, publicdial.Tunnel} {
-		t.Run(string(route), func(t *testing.T) {
+	cases := []struct {
+		name  string
+		route publicdial.Route
+		addr  networkstate.Address
+	}{
+		{name: "proxy", route: publicdial.Proxy},
+		{name: "local_tunnel", route: publicdial.Tunnel, addr: networkstate.Address{
+			InterfaceIndex: 2, Class: networkstate.ClassVPN, IP: netip.MustParseAddr("198.18.0.1"),
+		}},
+		{name: "gateway_fake_ip", route: publicdial.Tunnel, addr: networkstate.Address{
+			InterfaceIndex: 1, Class: networkstate.ClassEthernet,
+			IP: netip.MustParseAddr("192.168.1.100"), OnLinkPrefix: netip.MustParsePrefix("192.168.1.0/24"),
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			now := time.Now()
 			node := newFakeCommunityNode(t, "example.com", 1, front, now, true)
 			policy := testPolicy(node.server)
 			routes := publicdial.Routes{Policy: policy}
 			var sockets atomic.Int32
-			switch route {
+			switch tc.route {
 			case publicdial.Proxy:
 				// The policy treats loopback as public in this fixture. A check
 				// of RemoteAddr alone would therefore admit the proxy as STUN.
@@ -57,9 +71,7 @@ func TestDelegatedCommunityRelay(t *testing.T) {
 				routes.Lookup = func(context.Context, string, string) ([]netip.Addr, error) {
 					return []netip.Addr{netip.MustParseAddr("198.18.0.57")}, nil
 				}
-				snapshot, _ := (&networkstate.Observer{}).Observe(networkstate.State{Addresses: []networkstate.Address{
-					{InterfaceIndex: 2, Class: networkstate.ClassVPN, IP: netip.MustParseAddr("198.18.0.1")},
-				}}, now)
+				snapshot, _ := (&networkstate.Observer{}).Observe(networkstate.State{Addresses: []networkstate.Address{tc.addr}}, now)
 				routes.Snapshot = func(context.Context) (networkstate.Snapshot, error) { return snapshot, nil }
 				routes.Dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
 					remote, err := netip.ParseAddrPort(addr)
