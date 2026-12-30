@@ -39,9 +39,7 @@ func (service *Service) Recovery() (Recovery, error) {
 		if index, ok := rows[endpoint.DialURL]; ok {
 			return &view.Relays[index]
 		}
-		if number := saved.ProfileNumber(address); number != 0 {
-			address = saved.Profiles[number-1].PublicURL
-		}
+		address = saved.SavedAddress(address)
 		index := len(view.Relays)
 		rows[endpoint.DialURL] = index
 		view.Relays = append(view.Relays, RelayRecovery{RelayURL: address})

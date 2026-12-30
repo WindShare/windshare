@@ -1,0 +1,159 @@
+package relayconfig
+
+import (
+	"log/slog"
+	"slices"
+	"strings"
+
+	"github.com/windshare/windshare/core/networkendpoint"
+)
+
+// Reference binds the confirmation to the record the user reviewed, not
+// its position in a settings file another process can edit concurrently.
+type MountRepair struct {
+	Reference     string `json:"reference"`
+	Address       string `json:"address"`
+	Previous      string `json:"previous,omitempty"`
+	Selected      bool   `json:"selected"`
+	SelectionOnly bool   `json:"selection_only"`
+}
+
+const repairPrefix = "mount-"
+
+func (p pendingMount) address() string {
+	if p.profile.URL != "" {
+		return p.profile.URL
+	}
+	return p.selection
+}
+
+func (p pendingMount) reference(c Config) string {
+	const referenceLength = 22
+	var binding string
+	if p.profile.URL == "" {
+		binding = c.RelayRevision(networkendpoint.RelayBasePaths(p.selection).Legacy)
+	}
+	digest := revisionDigest(struct {
+		Profile   savedRelay
+		Selection string
+		Binding   string
+	}{p.profile, p.selection, binding})
+	return repairPrefix + digest[:referenceLength]
+}
+
+func (p pendingMount) previous(c Config) string {
+	previous := networkendpoint.RelayBasePaths(p.address()).Legacy
+	ep, err := validateRelayAddress(previous)
+	if err != nil {
+		return ""
+	}
+	if p.profile.URL == "" {
+		if c.profileIndexByDialURL(ep.DialURL) < 0 || c.enabledIndexByDialURL(ep.DialURL) >= 0 {
+			return ""
+		}
+		return previous
+	}
+	if c.profileIndexByDialURL(ep.DialURL) >= 0 {
+		return ""
+	}
+	if p.selection != "" && !matchesDialURL(networkendpoint.RelayBasePaths(p.selection).Legacy, ep.DialURL) {
+		return ""
+	}
+	return previous
+}
+
+func (c Config) MountRepairs() []MountRepair {
+	if len(c.pending) == 0 {
+		return nil
+	}
+	repairs := make([]MountRepair, 0, len(c.pending))
+	for _, p := range c.pending {
+		address, _, _ := strings.Cut(p.address(), "?")
+		previous, _, _ := strings.Cut(p.previous(c), "?")
+		repairs = append(repairs, MountRepair{Reference: p.reference(c), Address: address, Previous: previous,
+			Selected: p.selection != "", SelectionOnly: p.profile.URL == ""})
+	}
+	return repairs
+}
+
+func (c *Config) confirmPrevious(ref string) error {
+	for _, p := range c.pending {
+		if ref != p.reference(*c) {
+			continue
+		}
+		previous := p.previous(*c)
+		if previous == "" {
+			break
+		}
+		disk := c.document()
+		if p.profile.URL != "" {
+			disk.Profiles[p.profileIndex].URL = previous
+		}
+		if p.selection != "" {
+			disk.ActiveRelays[p.selectionIndex] = previous
+		}
+		return c.applyRepair(disk, "confirm_previous", p)
+	}
+	return preferenceError{message: "relay has changed or the previous address cannot be confirmed. Review the saved relays again"}
+}
+
+func (c *Config) applyRepair(disk document, action string, p pendingMount) error {
+	next, err := configFromDocument(disk)
+	if err != nil {
+		return err
+	}
+	slog.Debug("relay_mount_repair_staged", "action", action, "profile_index", p.profileIndex, "selected", p.selection != "", "remaining", len(next.pending))
+	*c = next
+	return nil
+}
+
+func (c *Config) removeWithPending(address string) error {
+	disk := c.document()
+	for _, p := range c.pending {
+		if address != p.reference(*c) && address != p.address() {
+			continue
+		}
+		if p.profile.URL != "" {
+			disk.Profiles = slices.Delete(disk.Profiles, p.profileIndex, p.profileIndex+1)
+		}
+		if p.selection != "" {
+			disk.ActiveRelays = slices.Delete(disk.ActiveRelays, p.selectionIndex, p.selectionIndex+1)
+		}
+		return c.applyRepair(disk, "remove", p)
+	}
+	if strings.HasPrefix(address, repairPrefix) {
+		return preferenceError{message: "relay has changed. Review the saved relays again"}
+	}
+	_, dial, err := c.savedProfileIndex(address)
+	if err != nil {
+		return err
+	}
+	i := c.ProfileNumber(address) - 1
+	disk.Profiles = slices.Delete(disk.Profiles, i, i+1)
+	disk.ActiveRelays = slices.DeleteFunc(disk.ActiveRelays, func(raw string) bool {
+		forms := networkendpoint.RelayBasePaths(raw)
+		if !forms.Ambiguous() {
+			return matchesDialURL(raw, dial)
+		}
+		for _, p := range c.pending {
+			if p.selection == raw && p.profile.URL == "" {
+				return matchesDialURL(forms.Legacy, dial) || matchesDialURL(forms.Stored, dial)
+			}
+		}
+		return false
+	})
+	next, err := configFromDocument(disk)
+	if err == nil {
+		*c = next
+	}
+	return err
+}
+
+func (c Config) pendingProfile(dial string) *pendingMount {
+	for i := range c.pending {
+		if c.pending[i].matchesProfile(dial) {
+			return &c.pending[i]
+		}
+	}
+	return nil
+}

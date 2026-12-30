@@ -11,7 +11,7 @@ use gpui::{
 use windshare_host::{PreferenceEdit, RelayMode, RelayPreferences, SavedRelay};
 use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, icon, row};
 
-const CONFIRM_RELAY_ACTION: usize = 1;
+pub(super) const CONFIRM_RELAY_ACTION: usize = 1;
 
 pub(super) fn prompt_reauthorize_relay(
     relay_url: &str,
@@ -309,6 +309,7 @@ impl Desktop {
         let prefs = &mut preview.preferences;
         let mut toast = None;
         match edit {
+            PreferenceEdit::ConfirmPrevious(_) => return,
             PreferenceEdit::CommunityNodes(enabled) => prefs.community_nodes = enabled,
             PreferenceEdit::Mode(mode) => prefs.mode = mode,
             PreferenceEdit::Enable(url) => {

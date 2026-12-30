@@ -26,7 +26,7 @@ import (
 const (
 	relayAddSynopsis        = command.Name + " relay add <url> [--access-key <key> | --anonymous] [--name <device>] [--no-browser] [--trust-console <origin>]"
 	relayOnboardSynopsis    = command.Name + " relay onboard <url> [--name <device>] [--no-browser] [--trust-console <origin>]"
-	relayPreferenceSynopsis = command.Name + " relay list | mode <automatic|selected> | enable|disable|remove <url> | community <on|off> | frontend <url|default>"
+	relayPreferenceSynopsis = command.Name + " relay list | mode <automatic|selected> | enable|disable <url> | remove <url|ref> | confirm-previous <ref> | community <on|off> | frontend <url|default>"
 	relayCancelSynopsis     = command.Name + " relay cancel <url> | cleanup <url>"
 )
 
@@ -103,6 +103,7 @@ func (app *App) relayCommand() command.Node {
 			preferenceAction("enable"),
 			preferenceAction("disable"),
 			preferenceAction("remove"),
+			preferenceAction("confirm-previous"),
 			preferenceAction("frontend"),
 			preferenceAction("community"),
 			cleanupAction("cancel", (*relaysetup.Service).Cancel, "Pending relay setup cancelled."),

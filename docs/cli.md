@@ -36,7 +36,8 @@ wind s <path...> [options]
 ```text
 wind relay add <url> [--access-key <key> | --anonymous] [--name <device>] [--no-browser] [--trust-console <origin>]
 wind relay onboard <url> [--name <device>] [--no-browser] [--trust-console <origin>]
-wind relay list | mode <automatic|selected> | enable <url> | disable <url> | remove <url>
+wind relay list | mode <automatic|selected> | enable <url> | disable <url>
+wind relay remove <url|ref> | confirm-previous <ref>
 wind relay community <on|off> | frontend <url|default>
 wind relay cancel <url> | cleanup <url>
 wind config import <file|-> [--front-url <url>] [-v|--verbose]
@@ -53,7 +54,7 @@ wind config import <file|-> [--front-url <url>] [-v|--verbose]
 - Ctrl+C abandons active pairing. SIGHUP and SIGTERM preserve a claimed key for the next attempt. `relay cleanup <url>` retries revocations without cancelling a newer installation. If records are unreadable, check the relay consoles for unused credentials.
 - `config import` validates and replaces the saved sharing configuration from a JSON file or stdin (`-`). This invalidates unfinished pairings. If local records still need updating, the import reports success with a warning. If the result is uncertain, check `wind relay list` before retrying.
 - Settings live in `windshare/config.json` under the user configuration directory (or `WINDSHARE_CONFIG_FILE`). `bootstrap_nodes` accepts independent HTTPS gossip seeds. `config.json.state/` holds enrollment, network rollback protection and the signed peer cache.
-- If settings report an ambiguous path, specify the authorized mount in both `profiles[].url` and `active_relays`. For `/é%2Fx`, older native clients dialed `/%C3%A9/x`. Keep that path for an existing key. Authorize `/%C3%A9%2Fx` separately to preserve the encoded slash.
+- Ambiguous saved relay paths are paused. Run `wind relay list` to review the previous address. If it matches the original authorization, use `wind relay confirm-previous <ref>`. Otherwise use `wind relay remove <ref>` and add the intended relay separately. Paused selections keep their slots.
 
 ```json
 {

@@ -1,6 +1,7 @@
 mod dialog;
 mod dialog_host;
 mod dialog_view;
+mod mount_repair;
 mod recovery;
 mod relay_form;
 mod relay_preferences;

@@ -242,6 +242,12 @@ impl Desktop {
     ) -> Div {
         let locale = language(cx);
         let enabled_count = prefs.relays.iter().filter(|relay| relay.enabled).count();
+        let occupied = enabled_count
+            + prefs
+                .repairs
+                .iter()
+                .filter(|repair| repair.selected)
+                .count();
         let needs_relay = prefs.mode == RelayMode::Selected && enabled_count == 0;
         let slot_tone = if needs_relay || prefs.at_capacity {
             Tone::Peach
@@ -266,7 +272,7 @@ impl Desktop {
                             .child(theme.icon_tile(Icon::Sliders, Tone::Blue, CARD_ICON_SIZE))
                             .child(theme.heading(locale.text(Text::CustomRelays), 18.))
                             .child(theme.badge(
-                                locale.relay_slot_usage(enabled_count, MAX_ACTIVE_RELAYS),
+                                locale.relay_slot_usage(occupied, MAX_ACTIVE_RELAYS),
                                 slot_tone,
                             )),
                     )
@@ -305,7 +311,7 @@ impl Desktop {
         }
         card = self.append_relay_recovery(card, theme, prefs, cx);
         if prefs.relays.is_empty() {
-            if !self.network_ui.recovery.has_pending() {
+            if prefs.repairs.is_empty() && !self.network_ui.recovery.has_pending() {
                 card = card.child(
                     row()
                         .px(px(14.))
@@ -333,6 +339,9 @@ impl Desktop {
                 },
             )));
         }
+        card = card.children(prefs.repairs.iter().enumerate().map(|(index, repair)| {
+            super::mount_repair::repair_row(theme, repair, index, busy, Self::apply_preference, cx)
+        }));
         if let Some(feedback) = self.network_inline_feedback(theme, cx) {
             card = card.child(feedback);
         }

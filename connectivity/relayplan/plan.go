@@ -187,8 +187,9 @@ type Policy struct {
 }
 
 type Input struct {
-	Configured []string
-	Community  []Candidate
+	Configured    []string
+	ReservedSlots int
+	Community     []Candidate
 	// Discovery origins can advertise other relays without providing one.
 	CommunitySeeds []string
 	Directory      nodedirectory.Payload
@@ -234,7 +235,7 @@ func (p Plan) NetworkCandidates() []Candidate { return slices.Concat(p.Network, 
 func Build(input Input) (Plan, error) {
 	plan := Plan{Policy: input.Policy, Decision: Decision{DirectoryGeneration: input.Directory.Generation,
 		DirectorySerial: input.Directory.Serial, NetworkGeneration: input.NetworkGeneration, ShareSequence: input.ShareSequence, ConfiguredOnly: input.Policy.ConfiguredOnly}}
-	if len(input.Configured) > MaximumEndpoints {
+	if input.ReservedSlots < 0 || input.ReservedSlots > MaximumEndpoints-len(input.Configured) {
 		return Plan{}, ErrConfiguration
 	}
 	seen := map[string]bool{}
@@ -249,7 +250,7 @@ func Build(input Input) (Plan, error) {
 		seen[endpoint.IdentityURL] = true
 		plan.Configured = append(plan.Configured, Candidate{URL: raw, Identity: endpoint.IdentityURL, Source: Configured})
 	}
-	available := min(MaximumNetworkCandidates, MaximumEndpoints-len(plan.Configured))
+	available := min(MaximumNetworkCandidates, MaximumEndpoints-len(plan.Configured)-input.ReservedSlots)
 	if input.Policy.ConfiguredOnly || available == 0 {
 		return finish(plan), nil
 	}

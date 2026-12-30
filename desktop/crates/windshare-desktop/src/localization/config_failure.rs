@@ -571,10 +571,10 @@ impl Language {
                 Some("多个已保存的中转地址指向同一个中转。".into())
             }
             (Self::English, ConfigFailureReason::AmbiguousRelayMount) => Some(
-                "Use the percent-encoded path you authorized in both profiles and active_relays. Authorize a different path separately.".into(),
+                "Confirm the previous address in relay settings or choose another relay.".into(),
             ),
             (Self::SimplifiedChinese, ConfigFailureReason::AmbiguousRelayMount) => Some(
-                "请在 profiles 和 active_relays 中填写原授权路径的百分号编码。更换路径需单独授权。".into(),
+                "请在中转设置中确认原授权地址，或选择其他中转。".into(),
             ),
             (Self::English, ConfigFailureReason::ActiveRelaySelection) => Some(
                 "Use the same URL as the saved relay, including its path and query. Select each relay only once.".into(),

@@ -109,13 +109,32 @@ func (app *App) relayPreferences(ctx context.Context, args []string) int {
 	for _, relay := range view.Relays {
 		app.writeCompleteLine("%s (%s)", relay.URL, relayEnabledLabel(relay.Enabled))
 	}
+	for _, repair := range view.Repairs {
+		kind := "relay"
+		if repair.SelectionOnly {
+			kind = "selection"
+		}
+		state := "disabled"
+		if repair.Selected {
+			state = "paused"
+		}
+		app.writeCompleteLine("%s (%s %s, check address)", repair.Address, kind, state)
+		if repair.Previous != "" {
+			app.writeCompleteLine("  Only if you authorized %s, run %s relay confirm-previous %s", repair.Previous, command.Name, repair.Reference)
+		}
+		app.writeCompleteLine("  Remove this %s with %s relay remove %s", kind, command.Name, repair.Reference)
+	}
 	if view.AtCapacity && view.Mode == relayconfig.Automatic {
 		app.writeCompleteLine("All eight relay slots are selected. Disable a relay to make room for the built-in network.")
 	}
 	// Selected mode excludes the built-in network, so without an enabled relay
 	// every later share would stop before publishing a link.
 	if view.Mode == relayconfig.Selected && !view.HasEnabledRelay() {
-		app.writeCompleteLine("%s", selectedModeNoEnabledRelayWarning(view.Relays, hostShellIsWindows()))
+		if len(view.Repairs) > 0 {
+			app.writeCompleteLine("No selected relay is ready. Review the addresses above or enable another saved relay.")
+		} else {
+			app.writeCompleteLine("%s", selectedModeNoEnabledRelayWarning(view.Relays, hostShellIsWindows()))
+		}
 	}
 	return ExitOK
 }

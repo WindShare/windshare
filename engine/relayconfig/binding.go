@@ -30,6 +30,9 @@ func (config Config) RelayRevision(address string) string {
 	}
 	i := config.profileIndexByDialURL(endpoint.DialURL)
 	if i < 0 {
+		if p := config.pendingProfile(endpoint.DialURL); p != nil {
+			return pairingRevisionPrefix + "pending:" + revisionDigest(p.profile)
+		}
 		// A first installation has no prior authority. The claim already
 		// binds its mount, so the only precondition here is still absent.
 		return pairingRevisionPrefix + "absent"
@@ -50,6 +53,8 @@ func (config Config) RestoreRelayRevision(address, recorded string) string {
 	var original Config
 	if i := config.profileIndex(address); i >= 0 {
 		original.Profiles = config.Profiles[i : i+1]
+	} else if ep, err := networkendpoint.NormalizeRelay(address); err == nil && config.pendingProfile(ep.DialURL) != nil {
+		return recorded
 	}
 	if recorded != original.SettingsRevision() {
 		return recorded
@@ -60,7 +65,7 @@ func (config Config) RestoreRelayRevision(address, recorded string) string {
 func ambiguousMountError(field string) error {
 	return configDiagnosticError{
 		field: field, reason: ReasonAmbiguousRelayMount,
-		detail: fmt.Sprintf("%s has an ambiguous relay path. Use the percent-encoded path authorized for this relay in profiles and active_relays. Authorize a different path separately", field),
+		detail: fmt.Sprintf("%s needs confirmation. Review the previous address in relay settings or remove it and authorize a new address", field),
 	}
 }
 

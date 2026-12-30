@@ -18,13 +18,14 @@ type RelayView struct {
 }
 
 type Preferences struct {
-	CommunityNotice uint64      `json:"community_notice,omitempty"`
-	CommunityNodes  bool        `json:"community_nodes"`
-	Mode            string      `json:"mode"`
-	Frontend        string      `json:"frontend"`
-	CustomFrontend  bool        `json:"custom_frontend"`
-	Relays          []RelayView `json:"relays"`
-	AtCapacity      bool        `json:"at_capacity"`
+	Repairs         []MountRepair `json:"repairs,omitempty"`
+	CommunityNotice uint64        `json:"community_notice,omitempty"`
+	CommunityNodes  bool          `json:"community_nodes"`
+	Mode            string        `json:"mode"`
+	Frontend        string        `json:"frontend"`
+	CustomFrontend  bool          `json:"custom_frontend"`
+	Relays          []RelayView   `json:"relays"`
+	AtCapacity      bool          `json:"at_capacity"`
 }
 
 // HasEnabledRelay reports whether at least one saved relay in the view is
@@ -77,7 +78,27 @@ func (c Config) enabledIndex(address string) int {
 // ProfileNumber identifies a saved mount in relay list order without exposing
 // its path or query. Zero means the address is not saved.
 func (c Config) ProfileNumber(address string) int {
-	return c.profileIndex(address) + 1
+	index := c.profileIndex(address)
+	if index < 0 {
+		return 0
+	}
+	return c.profilePosition(index) + 1
+}
+
+func (c Config) profilePosition(index int) int {
+	for _, p := range c.pending {
+		if p.profile.URL != "" && p.profileIndex <= index {
+			index++
+		}
+	}
+	return index
+}
+
+func (c Config) SavedAddress(address string) string {
+	if i := c.profileIndex(address); i >= 0 {
+		return c.Profiles[i].PublicURL
+	}
+	return address
 }
 
 func (c Config) profileIndex(address string) int {
@@ -96,7 +117,8 @@ func (c Config) Preferences(defaultFrontend string) Preferences {
 	if view.Frontend == "" {
 		view.Frontend = defaultFrontend
 	}
-	view.AtCapacity = len(c.ActiveRelays) == relayprofile.MaximumEndpoints
+	view.AtCapacity = c.selectedCount() == relayprofile.MaximumEndpoints
+	view.Repairs = c.MountRepairs()
 	for _, p := range c.Profiles {
 		view.Relays = append(view.Relays, RelayView{URL: p.PublicURL, Enabled: c.enabledIndex(p.PublicURL) >= 0,
 			ConsoleURL: p.ConsoleURL, OfferedFrontend: p.OfferedFrontend})
@@ -144,13 +166,13 @@ func (c Config) ReplaceIdentity(p relayprofile.Candidate) (Config, error) {
 	index := c.profileIndexByDialURL(endpoint.DialURL)
 	c.Profiles = slices.Clone(c.Profiles)
 	if index < 0 {
-		if len(c.Profiles) >= MaximumProfiles {
+		if c.ProfileCount() >= MaximumProfiles {
 			return Config{}, ErrProfileLimitReached
 		}
 		c.Profiles = append(c.Profiles, p)
 		// Newly added profiles start enabled whenever a slot is available,
 		// independently of whether automatic built-in relays are used.
-		if len(c.ActiveRelays) < relayprofile.MaximumEndpoints {
+		if c.selectedCount() < relayprofile.MaximumEndpoints {
 			c.ActiveRelays = append(slices.Clone(c.ActiveRelays), p.PublicURL)
 		}
 	} else {
@@ -201,17 +223,20 @@ func (c *Config) SetEnabled(address string, enabled bool) error {
 	active := c.enabledIndexByDialURL(dialURL)
 	switch {
 	case enabled && active < 0:
-		if len(c.ActiveRelays) >= relayprofile.MaximumEndpoints {
+		if c.selectedCount() >= relayprofile.MaximumEndpoints {
 			return preferenceError{message: fmt.Sprintf("select at most %d relays", relayprofile.MaximumEndpoints)}
 		}
 		c.ActiveRelays = append(slices.Clone(c.ActiveRelays), c.Profiles[index].PublicURL)
 	case !enabled && active >= 0:
-		c.ActiveRelays = slices.Delete(slices.Clone(c.ActiveRelays), active, active+1)
+		c.dropEnabled(active)
 	}
 	return nil
 }
 
 func (c *Config) RemoveRelay(address string) error {
+	if len(c.pending) > 0 {
+		return c.removeWithPending(address)
+	}
 	index, dialURL, err := c.savedProfileIndex(address)
 	if err != nil {
 		return err
@@ -248,6 +273,8 @@ func (e PreferenceEdit) Apply(c *Config) error {
 		return c.SetEnabled(e.Value, e.Action == "enable")
 	case "remove":
 		return c.RemoveRelay(e.Value)
+	case "confirm-previous":
+		return c.confirmPrevious(e.Value)
 	case "frontend":
 		if e.Value != "" {
 			if err := ValidateFrontURL(e.Value); err != nil {

@@ -12,7 +12,7 @@ import (
 	"github.com/windshare/windshare/engine/relayprofile"
 )
 
-func TestEverySettingsSourceRequiresTheSameExplicitMount(t *testing.T) {
+func TestEverySettingsSourceSuspendsUnconfirmedMounts(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	t.Setenv(ConfigFileEnvironment, path)
 	store := FileStore{Path: path}
@@ -31,10 +31,17 @@ func TestEverySettingsSourceRequiresTheSameExplicitMount(t *testing.T) {
 			func() (Config, error) { return Decode(bytes.NewReader(data)) }, Load, Inspect, store.Load,
 		} {
 			config, err := load()
-			failure, ok := DescribeError(err)
-			if !errors.Is(err, ErrConfig) || !ok || failure.Detail().Field != tc.field ||
-				failure.Detail().Reason != ReasonAmbiguousRelayMount || strings.Contains(err.Error(), "canary") || len(config.Profiles) != 0 {
-				t.Fatalf("ambiguous settings must identify only %s: %v", tc.field, err)
+			repairs := config.MountRepairs()
+			if err != nil || len(repairs) != 1 || !repairs[0].Selected || repairs[0].SelectionOnly != (tc.profile == previous) ||
+				strings.Contains(repairs[0].Address+repairs[0].Previous, "canary") || len(config.ActiveRelays) != 0 {
+				t.Fatalf("did not isolate %s: %v", tc.field, err)
+			}
+			if err := (PreferenceEdit{Action: "confirm-previous", Value: repairs[0].Reference}).Apply(&config); err != nil {
+				t.Fatal(err)
+			}
+			selected, err := SelectRelays(config, nil)
+			if err != nil || len(selected) != 1 || selected[0].PublicURL != previous || selected[0].AccessKey != tc.key {
+				t.Fatalf("failed to restore the original authorized mount for %s: %v", tc.field, err)
 			}
 		}
 		if after, err := os.ReadFile(path); err != nil || !bytes.Equal(data, after) {
@@ -151,9 +158,8 @@ func TestPairingRevisionTracksAuthorityIndependentlyOfSettingsSpelling(t *testin
 	}
 }
 
-func TestAmbiguousImportAndBrokenSelectionsNameOnlyTheField(t *testing.T) {
+func TestBrokenSelectionsNameOnlyTheField(t *testing.T) {
 	for _, tc := range []struct{ document, field string }{
-		{`{"profiles":[{"url":"https://relay.example/é%2Fx?token=canary","access_key":"canary"}]}`, "profiles[0].url"},
 		{`{"profiles":[],"active_relays":["https://relay.example/?token=canary"]}`, "active_relays[0]"},
 		{`{"profiles":[{"url":"https://relay.example/é %2Fx?token=canary"}]}`, "profiles[0].url"},
 	} {

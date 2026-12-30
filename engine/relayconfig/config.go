@@ -12,7 +12,6 @@ import (
 
 	"github.com/windshare/windshare/connectivity/publicdial"
 	"github.com/windshare/windshare/connectivity/relayset"
-	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/engine/internal/configjson"
 	"github.com/windshare/windshare/engine/internal/statefile"
 	"github.com/windshare/windshare/engine/relayprofile"
@@ -37,8 +36,11 @@ type Config struct {
 	BootstrapNodes []string
 	TURNServices   []TURNService
 	FrontURL       string
+	// Only resolved mounts can supply credentials or become dial targets.
+	// Pending records participate in persistence, consent and capacity only.
 	Profiles       []relayprofile.Candidate
 	ActiveRelays   []string
+	pending        []pendingMount
 	CommunityNodes *bool
 	ConfiguredOnly bool
 }
@@ -148,26 +150,13 @@ func decodeDocument(data []byte) (Config, error) {
 		}
 		return Config{}, ErrConfig
 	}
-	result := Config{BootstrapNodes: disk.BootstrapNodes, TURNServices: disk.TURNServices, FrontURL: disk.FrontURL, ActiveRelays: disk.ActiveRelays, CommunityNodes: disk.CommunityNodes, ConfiguredOnly: disk.ConfiguredOnly}
-	if disk.Profiles != nil {
-		result.Profiles = make([]relayprofile.Candidate, 0, len(disk.Profiles))
-	}
-	for i, profile := range disk.Profiles {
-		// A settings path is not evidence of which mount issued a key. Both
-		// local files and imports can be written by hand or copied from elsewhere.
-		if networkendpoint.RelayBasePaths(profile.URL).Ambiguous() {
-			return Config{}, ambiguousMountError(fmt.Sprintf("profiles[%d].url", i))
-		}
-		result.Profiles = append(result.Profiles, relayprofile.Candidate{
-			Role: profile.Role, Node: profile.Node, ManagedTurn: profile.ManagedTurn,
-			PublicURL: profile.URL, AccessKey: profile.AccessKey,
-			ConsoleURL: profile.ConsoleURL, OfferedFrontend: profile.OfferedFrontend,
-		})
-	}
-	for i, raw := range result.ActiveRelays {
-		if networkendpoint.RelayBasePaths(raw).Ambiguous() {
-			return Config{}, ambiguousMountError(fmt.Sprintf("active_relays[%d]", i))
-		}
+	return configFromDocument(disk)
+}
+
+func configFromDocument(disk document) (Config, error) {
+	result := Config{BootstrapNodes: disk.BootstrapNodes, TURNServices: disk.TURNServices, FrontURL: disk.FrontURL, CommunityNodes: disk.CommunityNodes, ConfiguredOnly: disk.ConfiguredOnly}
+	if err := result.resolveMounts(disk); err != nil {
+		return Config{}, err
 	}
 	if err := result.Validate(); err != nil {
 		return Config{}, err
@@ -212,37 +201,45 @@ func (config Config) validateFields() error {
 			return configDiagnosticError{detail: err.Error(), cause: err}
 		}
 	}
-	if config.Profiles == nil || len(config.Profiles) > MaximumProfiles {
+	if config.Profiles == nil || config.ProfileCount() > MaximumProfiles {
 		return ErrConfig
 	}
-	if len(config.ActiveRelays) > relayset.MaximumEndpoints {
+	if config.selectedCount() > relayset.MaximumEndpoints {
 		return tooManyActiveRelaysError()
 	}
 	saved := map[string]bool{}
 	for index, profile := range config.Profiles {
+		position := config.profilePosition(index)
 		endpoint, err := validateRelayAddress(profile.PublicURL)
 		if err != nil {
-			return invalidRelayFieldError(fmt.Sprintf("profiles[%d].url", index), err)
+			return invalidRelayFieldError(fmt.Sprintf("profiles[%d].url", position), err)
 		}
-		if err := validateRelayMetadata(index, profile); err != nil {
+		if err := validateRelayMetadata(position, profile); err != nil {
 			return err
 		}
 		saved[endpoint.DialURL] = true
 	}
 	if _, err := relayprofile.PublicURLs(config.Profiles); err != nil {
 		if conflict, ok := errors.AsType[*relayset.DuplicateRelayError](err); ok {
-			return duplicateProfileError(conflict.First, conflict.Second)
+			return duplicateProfileError(config.profilePosition(conflict.First), config.profilePosition(conflict.Second))
 		}
 		return ErrConfig
+	}
+	return config.validateSelection(saved)
+}
+
+func (config Config) validateSelection(saved map[string]bool) error {
+	if err := config.validatePendingReferences(saved); err != nil {
+		return err
 	}
 	seen := map[string]bool{}
 	for index, address := range config.ActiveRelays {
 		endpoint, err := validateRelayAddress(address)
 		if err != nil {
-			return invalidRelayFieldError(fmt.Sprintf("active_relays[%d]", index), err)
+			return invalidRelayFieldError(fmt.Sprintf("active_relays[%d]", config.selectionPosition(index)), err)
 		}
 		if !saved[endpoint.DialURL] || seen[endpoint.DialURL] {
-			return activeRelayError(index)
+			return activeRelayError(config.selectionPosition(index))
 		}
 		seen[endpoint.DialURL] = true
 	}

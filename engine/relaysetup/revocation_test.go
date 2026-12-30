@@ -1,9 +1,11 @@
 package relaysetup
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,6 +19,46 @@ func queueRevocation(t *testing.T, store FileStore, pending *installationRecord)
 		return s.retire(pending)
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRevocationWaitsForPendingMountDecision(t *testing.T) {
+	p := pendingCredential(time.Now()).onlyInstallation()
+	p.RelayURL = "https://private.example/%C3%A9/x"
+	store := setupFile(t, p)
+	queueRevocation(t, store, p)
+	c, err := relayconfig.Decode(strings.NewReader(`{"profiles":[{"url":"https://private.example/é%2Fx","access_key":"claimed-key"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Settings.Replace(c); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	work, ok := saved.revocations[p.OperationID]
+	if !ok {
+		t.Fatal("revocation receipt lost")
+	}
+	service := New(Dependencies{Store: store})
+	calls := 0
+	notify := func(_ context.Context, w revocation) error {
+		calls++
+		if w.RelayURL != p.RelayURL {
+			t.Fatal("revocation changed target")
+		}
+		return nil
+	}
+	if err := service.revoke(t.Context(), work, notify); !errors.Is(err, ErrRevocationPending) || calls != 0 {
+		t.Fatal("revoked an unresolved credential", err)
+	}
+	if _, err := store.Update(t.Context(), func(s *Snapshot) error { return s.RemoveRelay(s.MountRepairs()[0].Reference) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.revoke(t.Context(), work, notify); err != nil || calls != 1 {
+		t.Fatal("revocation did not resume after removal", err)
 	}
 }
 

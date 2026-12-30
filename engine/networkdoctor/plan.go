@@ -68,7 +68,7 @@ func (d Doctor) plan(ctx context.Context) probePlan {
 	// link. An empty selection is itself a useful result here.
 	now := time.Now()
 	plan, err := relayplan.Build(relayplan.Input{
-		Directory: directory, Configured: settings.ActiveRelays, Now: now,
+		Directory: directory, Configured: settings.ActiveRelays, ReservedSlots: settings.ReservedSlots(), Now: now,
 		SelectionSeed: strconv.FormatInt(now.UnixNano(), 10),
 		Policy:        relayplan.Policy{ConfiguredOnly: settings.ConfiguredOnly, GlobalPairCoversMainland: globalPair},
 	})

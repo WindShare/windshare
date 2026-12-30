@@ -268,6 +268,8 @@ pub struct RelayPreferences {
     #[serde(default)]
     pub custom_frontend: bool,
     pub relays: Vec<SavedRelay>,
+    #[serde(default)]
+    pub repairs: Vec<MountRepair>,
     pub at_capacity: bool,
 }
 
@@ -280,6 +282,7 @@ impl Default for RelayPreferences {
             frontend: String::new(),
             custom_frontend: false,
             relays: Vec::new(),
+            repairs: Vec::new(),
             at_capacity: false,
         }
     }
@@ -287,6 +290,15 @@ impl Default for RelayPreferences {
 
 const fn enabled_by_default() -> bool {
     true
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct MountRepair {
+    pub reference: String,
+    pub address: String,
+    pub previous: Option<String>,
+    pub selected: bool,
+    pub selection_only: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -314,6 +326,8 @@ pub enum PreferenceEdit {
     Enable(String),
     Disable(String),
     Remove(String),
+    #[serde(rename = "confirm-previous")]
+    ConfirmPrevious(String),
     Frontend(String),
 }
 
@@ -334,6 +348,7 @@ impl PreferenceEdit {
             Self::Enable(_) => "enable",
             Self::Disable(_) => "disable",
             Self::Remove(_) => "remove",
+            Self::ConfirmPrevious(_) => "confirm-previous",
             Self::Frontend(_) => "frontend",
         }
     }

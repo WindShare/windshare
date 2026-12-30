@@ -174,7 +174,9 @@ impl SetupDialog {
                         })),
                 ),
         );
-        if prefs.relays.is_empty() && (switch_share.is_some() || prefs.mode == RelayMode::Automatic)
+        if prefs.relays.is_empty()
+            && (switch_share.is_some()
+                || (prefs.repairs.is_empty() && prefs.mode == RelayMode::Automatic))
         {
             list = list.child(theme.caption(locale.text(Text::NoCustomRelays)));
         }
@@ -194,6 +196,9 @@ impl SetupDialog {
         if switch_share.is_some() {
             return list;
         }
+        list = list.children(prefs.repairs.iter().enumerate().map(|(index, repair)| {
+            super::mount_repair::repair_row(theme, repair, index, busy, Self::apply_preference, cx)
+        }));
         column()
             .gap(px(20.))
             .child(

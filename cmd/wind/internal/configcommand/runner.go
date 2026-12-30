@@ -119,6 +119,9 @@ func (runner Runner) runImport(ctx context.Context, args []string) command.ExitC
 	}
 	log.Info("committed", "candidate_count", len(config.Profiles), "frontend_configured", config.FrontURL != "")
 	runner.writeLine("Saved sharing configuration with %d relay candidate(s).", len(config.Profiles))
+	if len(config.MountRepairs()) > 0 {
+		runner.writeLine("Some relay addresses need confirmation and were paused. Review them with %s relay list.", command.Name)
+	}
 	if config.FrontURL == "" {
 		runner.writeLine("Sharing uses the built-in receiver website.")
 	} else {

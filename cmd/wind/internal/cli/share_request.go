@@ -165,6 +165,9 @@ func (a *App) parseShareRequest(args []string) (shareRequest, requestParseOutcom
 }
 
 func shareRelaySelectionFailure(err error, saved relayconfig.Config, configuredOnlyFlag bool) string {
+	if failure, ok := relayconfig.DescribeError(err); ok && failure.Detail().Reason == relayconfig.ReasonAmbiguousRelayMount {
+		return "A selected relay needs confirmation. Run " + command.Name + " relay list to review it or choose another relay with --relay."
+	}
 	switch {
 	case errors.Is(err, relayconfig.ErrRelayURL):
 		return relayconfig.SafeValidationMessage(err)
@@ -196,6 +199,9 @@ func missingRelayCandidatesGuidance(saved relayconfig.Config, configuredOnlyFlag
 		alternatives = ", or pass --relay for this share"
 	default:
 		return humanoutput.ConfigureRelaysGuidance
+	}
+	if len(saved.MountRepairs()) > 0 {
+		return policy + ", but no selected relay is ready. Run " + command.Name + " relay list to review saved addresses"
 	}
 	if len(saved.Profiles) == 0 {
 		return policy + ", but no relay is saved; add one with " + command.Name + " relay add <url>" + alternatives

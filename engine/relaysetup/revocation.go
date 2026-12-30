@@ -139,6 +139,9 @@ func (run *Service) revoke(ctx context.Context, work revocation, notify cancella
 			if current.revocations[work.OperationID] != work {
 				return nil
 			}
+			if current.PendingCredential(work.RelayURL, work.KeyDigest) {
+				return relayconfig.ErrCredentialRevoking
+			}
 			if work.inUse(*current) {
 				delete(current.revocations, work.OperationID)
 				run.dependencies.Log.Info("relay_revocation_skipped", "operation_id", work.OperationID, "reason", "credential_in_use")

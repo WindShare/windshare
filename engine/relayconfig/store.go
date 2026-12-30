@@ -31,6 +31,7 @@ func (config Config) document() document {
 			ConsoleURL: candidate.ConsoleURL, OfferedFrontend: candidate.OfferedFrontend,
 		})
 	}
+	config.restorePending(&disk)
 	return disk
 }
 

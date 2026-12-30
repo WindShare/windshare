@@ -22,6 +22,10 @@ var (
 )
 
 func ShareIntent(config Config, override []string) (relayprofile.Intent, error) {
+	reserved := config.ReservedSlots()
+	if len(override) == 0 && len(config.ActiveRelays) == 0 && reserved > 0 && (config.ConfiguredOnly || reserved == relayprofile.MaximumEndpoints) {
+		return relayprofile.Intent{}, errors.Join(ambiguousMountError("active_relays"), relayprofile.ErrCandidatesRequired)
+	}
 	var candidates []relayprofile.Candidate
 	if len(override) > 0 || len(config.ActiveRelays) > 0 {
 		var err error
@@ -37,7 +41,7 @@ func ShareIntent(config Config, override []string) (relayprofile.Intent, error) 
 	case config.ConfiguredOnly:
 		intent = relayprofile.OnlyConfigured(candidates)
 	default:
-		intent = relayprofile.Plan(candidates)
+		intent = relayprofile.PlanWithReservations(candidates, reserved)
 	}
 	if !config.CommunityEnabled() {
 		intent = intent.WithoutCommunity()
@@ -79,7 +83,12 @@ func SelectRelays(config Config, override []string) ([]relayprofile.Candidate, e
 		seen[endpoint.DialURL] = true
 		// Identity excludes queries for protocol proofs. Credential matching must
 		// retain those queries so another routing target cannot inherit authority.
-		profile := profiles[endpoint.DialURL]
+		profile, found := profiles[endpoint.DialURL]
+		if !found {
+			if p := config.pendingProfile(endpoint.DialURL); p != nil {
+				return nil, ambiguousMountError(fmt.Sprintf("profiles[%d].url", p.profileIndex))
+			}
+		}
 		profile.PublicURL = address
 		candidates = append(candidates, profile)
 	}
