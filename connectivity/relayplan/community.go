@@ -40,7 +40,7 @@ func (p *Plan) addCommunity(peers []Candidate, limit int, seen map[string]bool, 
 		}
 		return
 	}
-	p.filterCooledCommunity(cooled)
+	p.filterCooledCommunity(cooled...)
 	order.rankCommunity(named)
 	order.rankCommunity(literal)
 	// A server-requested backoff cannot report an initial handshake failure
@@ -138,17 +138,21 @@ func normalizeCommunityCandidate(c Candidate, identity string, order selectionOr
 }
 
 func (p *Plan) addCooledCommunityFallback(cooled []Candidate, limit int, order selectionOrder) {
-	// Only fall back to cooled community peers when no configured, official,
-	// or uncooled community route exists—avoiding a NoRelayCandidates lockout
-	// on a transient hiccup when retrying the sole cached community peer.
-	if len(cooled) == 0 || len(p.Configured) > 0 || len(p.Network) > 0 || len(p.Standby) > 0 {
-		p.filterCooledCommunity(cooled)
+	// A local cooldown can yield in fallback. A server deadline cannot, so
+	// sleeping directory routes alone are no reason to exclude a peer.
+	if len(cooled) == 0 || len(p.Configured) > 0 || slices.ContainsFunc(p.Network, func(c Candidate) bool {
+		return c.ServerRetryAt.IsZero()
+	}) {
+		p.filterCooledCommunity(cooled...)
 		return
 	}
 	p.Decision.CooldownFallback = true
 	var softNamed, softLiteral, deferred []Candidate
 	for _, c := range cooled {
 		switch {
+		case len(p.Network) > 0 && !c.Verified:
+			// Supplementing a directory retry must not consume a cold probe.
+			p.filterCooledCommunity(c)
 		case !c.ServerRetryAt.IsZero():
 			deferred = append(deferred, c)
 		case c.IPLiteral:
@@ -160,12 +164,38 @@ func (p *Plan) addCooledCommunityFallback(cooled []Candidate, limit int, order s
 	order.rankCooledCommunity(softNamed)
 	order.rankCooledCommunity(softLiteral)
 	order.rankCooledCommunity(deferred)
+	if len(p.Network) > 0 {
+		p.Network = retryWave(p.Network, slices.Concat(softNamed, softLiteral, deferred), limit)
+		return
+	}
 	// Keep server-requested backoffs behind immediately dialable soft-cooled
 	// waves so a sleeping Retry-After cannot stall an active fallback wave.
 	p.appendCommunityWaves(limit, softNamed, softLiteral, deferred)
 }
 
-func (p *Plan) filterCooledCommunity(cooled []Candidate) {
+// Deferred routes yield immediately to standby waves. Give independent retry
+// timers a single bounded wave so a later batch cannot retire the earliest one.
+func retryWave(directory, peers []Candidate, limit int) []Candidate {
+	if len(peers) == 0 {
+		return directory
+	}
+	peers = peers[:min(len(peers), TargetNetworkRegistrations)]
+	width := min(limit, len(directory)+len(peers))
+	wave := make([]Candidate, 0, width)
+	for range width {
+		// Preserve each source's ranking, including directory diversity on near ties.
+		if len(directory) == 0 || len(peers) > 0 && peers[0].ServerRetryAt.Before(directory[0].ServerRetryAt) {
+			wave = append(wave, peers[0])
+			peers = peers[1:]
+		} else {
+			wave = append(wave, directory[0])
+			directory = directory[1:]
+		}
+	}
+	return wave
+}
+
+func (p *Plan) filterCooledCommunity(cooled ...Candidate) {
 	for _, c := range cooled {
 		p.Decision.Filters = append(p.Decision.Filters, Filter{c.URL, "community_cooldown"})
 	}

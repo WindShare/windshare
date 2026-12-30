@@ -365,7 +365,7 @@ func TestCommunityProbeCooldownDemotionAndSingleNodeFallback(t *testing.T) {
 		t.Fatalf("sole cooled community fallback = %+v", plan)
 	}
 
-	// When an official or configured route exists, cooled community peers stay filtered.
+	// Configured routes keep their own registration lifetimes.
 	plan = selected(t, Input{Now: now, NetworkGeneration: "1", Configured: []string{"https://own.example"}, Community: []Candidate{sybil1}})
 	if plan.Decision.CooldownFallback || len(plan.Network) != 0 || len(plan.Decision.Filters) != 1 || plan.Decision.Filters[0].Reason != "community_cooldown" {
 		t.Fatalf("configured plan unexpectedly fell back to cooled community peer: %+v", plan)
@@ -464,7 +464,7 @@ func TestCommunityObservationCooldownFallbackPrioritizesDialableAndServerDeadlin
 		t.Fatalf("equal server deadline DNS tie-break = %+v", plan)
 	}
 
-	// Presence of any official relay still keeps cooled community peers filtered.
+	// A dialable official relay still keeps cooled community peers filtered.
 	in = Input{
 		Now:               now,
 		NetworkGeneration: "1",
@@ -476,5 +476,41 @@ func TestCommunityObservationCooldownFallbackPrioritizesDialableAndServerDeadlin
 	if plan.Decision.CooldownFallback || len(plan.Network) != 1 || plan.Network[0].Source != Official ||
 		len(plan.Decision.Filters) != 1 || plan.Decision.Filters[0].Reason != "community_cooldown" {
 		t.Fatalf("official plan unexpectedly included cooled community peer = %+v", plan)
+	}
+}
+
+func TestMixedRetryWavePreservesIndependentDeadlinesAndBudgets(t *testing.T) {
+	in := Input{Now: time.Now(), NetworkGeneration: "wifi"}
+	for i, delay := range []time.Duration{time.Minute, 10 * time.Second, time.Hour, 30 * time.Second} {
+		node := planNode(i, "global")
+		in.Directory.Nodes = append(in.Directory.Nodes, node)
+		fact := observed(t, in, node)
+		fact.ServerRetryAt = in.Now.Add(delay)
+		in.Observations = append(in.Observations, fact)
+	}
+	for i, delay := range []time.Duration{time.Second, 30 * time.Second, 20 * time.Second, 25 * time.Second} {
+		c := Candidate{URL: fmt.Sprintf("https://peer%d.example", i), Source: Community, Verified: i != 0}
+		in.Community = append(in.Community, c)
+		fact := communityObservation(t, in, c.URL)
+		fact.ServerRetryAt = in.Now.Add(delay)
+		in.Observations = append(in.Observations, fact)
+	}
+	plan := selected(t, in)
+	// The cold peer cannot consume a new probe. Two verified peers can use
+	// the community wave, leaving room for the two earliest directory routes.
+	nodes := in.Directory.Nodes
+	want := []string{nodes[1].Relay, in.Community[2].URL, in.Community[3].URL, nodes[3].Relay}
+	if !plan.Decision.CooldownFallback || !slices.Equal(plan.Decision.Candidates, want) || len(plan.Standby) != 0 {
+		t.Fatalf("mixed retries = %+v, want %v", plan, want)
+	}
+	if len(plan.UncooledCommunityCandidates()) != 0 || !slices.Contains(plan.Decision.Filters, Filter{in.Community[0].URL, "community_cooldown"}) {
+		t.Fatalf("sleeping peers leaked into discovery or cold probe budget: %+v", plan)
+	}
+	// Even in fallback a locally cooled official can dial before any server deadline.
+	in.Observations[0].ServerRetryAt = time.Time{}
+	in.Observations[0].CooldownUntil = in.Now.Add(time.Minute)
+	plan = selected(t, in)
+	if plan.Network[0].URL != nodes[0].Relay || len(plan.DirectoryCandidates()) != len(plan.NetworkCandidates()) {
+		t.Fatalf("dialable official displaced by a server retry: %+v", plan)
 	}
 }
