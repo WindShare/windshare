@@ -472,21 +472,21 @@ func (r *Runtime) scope(frontend string) community.Scope {
 	return community.Scope{Origin: frontendOrigin(frontend), Generation: r.generation()}
 }
 
-func (r *Runtime) registration(c relayplan.Candidate, s Selection, scope community.Scope) relayprofile.Registration {
+func (r *Runtime) registration(c relayplan.Candidate, s Selection, origin string) relayprofile.Registration {
 	reg := relayprofile.Registration{PublicURL: c.URL}
 	switch c.Source {
 	case relayplan.Community:
-		return r.communityRegistration(c, scope)
+		return r.communityRegistration(c, origin)
 	case relayplan.Official:
 		reg.Authorization = s.authorization.Source(c.URL)
 	}
 	return reg
 }
 
-func (r *Runtime) communityRegistration(c relayplan.Candidate, scope community.Scope) relayprofile.Registration {
-	route := &relayprofile.CommunityRoute{Client: r.community.Transport(), Origin: scope.Origin,
+func (r *Runtime) communityRegistration(c relayplan.Candidate, origin string) relayprofile.Registration {
+	route := &relayprofile.CommunityRoute{Client: r.community.Transport(), Origin: origin,
 		Check: func(ctx context.Context) (relayprofile.ReserveSource, error) {
-			return r.community.Registration(ctx, scope, c.Identity)
+			return r.community.Registration(ctx, origin, c.Identity, r.generation)
 		}}
 	route.Ready.Store(c.Verified)
 	return relayprofile.Registration{PublicURL: c.URL, Community: route}

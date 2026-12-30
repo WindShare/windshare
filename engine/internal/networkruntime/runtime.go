@@ -177,8 +177,8 @@ func (r *Runtime) Plan(ctx context.Context, intent relayprofile.Intent, frontend
 	}
 	var facts relayplan.Input
 	build := func() (relayplan.Plan, error) {
-		// Bootstrap may cross a network change. Freeze community verification,
-		// relay health and subsequent registration checks to the same observation.
+		// Bootstrap may cross a network change. Rank candidates against one
+		// observation, but let registration use the egress at dial time.
 		scope.Generation = r.generation()
 		facts = r.planInput(input, scope, allowed, settings.BootstrapNodes)
 		return relayplan.Build(facts)
@@ -221,11 +221,11 @@ func (r *Runtime) Plan(ctx context.Context, intent relayprofile.Intent, frontend
 	}
 	result.authorization = r.shareAuthorization(ctx, result)
 	for _, candidate := range plan.Network {
-		result.Relays = append(result.Relays, r.registration(candidate, result, scope))
+		result.Relays = append(result.Relays, r.registration(candidate, result, scope.Origin))
 		result.Decision.Candidates = append(result.Decision.Candidates, decisionCandidate(candidate))
 	}
 	for _, candidate := range plan.Standby {
-		result.Standby = append(result.Standby, r.registration(candidate, result, scope))
+		result.Standby = append(result.Standby, r.registration(candidate, result, scope.Origin))
 	}
 	for _, filter := range plan.Decision.Filters {
 		result.Decision.Filters = append(result.Decision.Filters, networkconfig.Filter{Endpoint: filter.Endpoint, Reason: filter.Reason})

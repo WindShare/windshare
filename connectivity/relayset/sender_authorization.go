@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/windshare/windshare/core/serviceauthority"
 )
@@ -101,15 +102,25 @@ type dialAdmission struct {
 	releaseSource  func()
 }
 
+// A source is either held through connection retirement, waiting for capacity
+// or a shared check, or backing off after a failed check. Only a dial can
+// change registration delivery or consume a handshake attempt.
+type SourceReservation struct {
+	Release    func()
+	Changed    <-chan struct{}
+	Failure    error
+	RetryAfter time.Duration
+}
+
 func (lifecycle *SenderLifecycle) acquireRegistrationAttempt(ctx context.Context, resume bool, attempt uint32) (dialAdmission, error) {
 	for {
 		admission, err := lifecycle.acquireDial(ctx, resume, attempt)
 		if err != nil || lifecycle.config.ReserveSource == nil {
 			return admission, err
 		}
-		release, changed := lifecycle.config.ReserveSource()
-		if changed == nil {
-			admission.releaseSource = release
+		source := lifecycle.config.ReserveSource()
+		if source.Release != nil {
+			admission.releaseSource = source.Release
 			return admission, nil
 		}
 		// Local contention must let a standby run without reporting a failed
@@ -121,15 +132,36 @@ func (lifecycle *SenderLifecycle) acquireRegistrationAttempt(ctx context.Context
 		if admission.permit != nil {
 			admission.permit.Release()
 		}
-		if err := lifecycle.markRetrying(normalRecovery); err != nil {
+		if err := lifecycle.waitForSource(ctx, source); err != nil {
 			return dialAdmission{}, err
 		}
-		select {
-		case <-ctx.Done():
-			return dialAdmission{}, ctx.Err()
-		case <-changed:
-		}
 	}
+}
+
+func (lifecycle *SenderLifecycle) waitForSource(ctx context.Context, source SourceReservation) error {
+	proxy := proxyRecovery(source.Failure, lifecycle.generation)
+	if proxy == stopProxyRoute {
+		lifecycle.setTerminalError(source.Failure)
+		return source.Failure
+	}
+	if err := lifecycle.markRetrying(proxy); err != nil {
+		return err
+	}
+	if source.Failure != nil {
+		return lifecycle.config.Clock.Wait(ctx, max(senderRelayRetryInitial, source.RetryAfter), lifecycle.wake)
+	}
+	if source.Changed == nil {
+		return ErrConfig
+	}
+	// Another egress may have capacity even if no connection on the previous
+	// one has closed. Reacquire the dial permit to recheck shared deadlines.
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-source.Changed:
+	case <-lifecycle.wake:
+	}
+	return nil
 }
 
 func (lifecycle *SenderLifecycle) acquireDial(ctx context.Context, resume bool, attempt uint32) (dialAdmission, error) {

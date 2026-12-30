@@ -93,7 +93,7 @@ type Pool struct {
 	// queue behind background probes.
 	warmProbes   chan struct{}
 	verifyProbes chan struct{}
-	inflight     map[probeKey]*probe
+	inflight     map[probeKey]*verification
 	seedChecks   map[string]*probe
 }
 
@@ -110,7 +110,7 @@ func New(path string, client Client, now func() time.Time, sink diagnostics.Sink
 		peers:          make(map[string]peer),
 		warmProbes:     make(chan struct{}, fanout),
 		verifyProbes:   make(chan struct{}, fanout),
-		inflight:       make(map[probeKey]*probe),
+		inflight:       make(map[probeKey]*verification),
 		seedChecks:     make(map[string]*probe),
 	}
 	if path != "" {

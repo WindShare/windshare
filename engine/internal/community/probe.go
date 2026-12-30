@@ -18,53 +18,52 @@ import (
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 )
 
-func (p *Pool) verify(ctx context.Context, scope Scope, entry peer) error {
+func (p *Pool) verify(ctx context.Context, scope Scope, d serviceauthority.GossipDescriptor) (hostObservation, error) {
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
-	d := entry.d
 	base, err := p.client.RelayOrigin(d.RelayBaseURL())
 	if err != nil {
-		return &probeError{kind: probeFailureRejected, reason: "invalid_origin", cause: err}
+		return hostObservation{}, &probeError{kind: probeFailureRejected, reason: "invalid_origin", cause: err}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base.JoinPath("/.well-known/windshare").String(), nil)
 	if err != nil {
-		return &probeError{kind: probeFailureRejected, reason: "invalid_request", cause: err}
+		return hostObservation{}, &probeError{kind: probeFailureRejected, reason: "invalid_request", cause: err}
 	}
 	resp, remote, err := p.client.DoObserved(req)
 	if err != nil {
-		return &probeError{kind: probeFailureTransient, reason: "descriptor_fetch_failed", cause: err}
+		return hostObservation{}, &probeError{kind: probeFailureTransient, reason: "descriptor_fetch_failed", cause: err}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError {
-			return &probeError{kind: probeFailureTransient, reason: "descriptor_http_transient", cause: errors.New(resp.Status)}
+			return hostObservation{}, &probeError{kind: probeFailureTransient, reason: "descriptor_http_transient", cause: errors.New(resp.Status)}
 		}
-		return &probeError{kind: probeFailureRejected, reason: "descriptor_http_rejected", cause: errors.New(resp.Status)}
+		return hostObservation{}, &probeError{kind: probeFailureRejected, reason: "descriptor_http_rejected", cause: errors.New(resp.Status)}
 	}
 	raw, err := readBounded(resp.Body, serviceauthority.MaximumDescriptorBytes)
 	if err != nil {
 		if errors.Is(err, serviceauthority.ErrFormat) {
-			return &probeError{kind: probeFailureRejected, reason: "descriptor_oversized", cause: err}
+			return hostObservation{}, &probeError{kind: probeFailureRejected, reason: "descriptor_oversized", cause: err}
 		}
-		return &probeError{kind: probeFailureTransient, reason: "descriptor_read_failed", cause: err}
+		return hostObservation{}, &probeError{kind: probeFailureTransient, reason: "descriptor_read_failed", cause: err}
 	}
 	key, err := serviceauthority.PublicKey(d.NodeKey)
 	if err != nil {
-		return &probeError{kind: probeFailureRejected, reason: "descriptor_key_invalid", cause: err}
+		return hostObservation{}, &probeError{kind: probeFailureRejected, reason: "descriptor_key_invalid", cause: err}
 	}
 	live, err := serviceauthority.VerifyDescriptor(raw, key, p.now())
 	if err != nil {
-		return &probeError{kind: probeFailureRejected, reason: "descriptor_invalid", cause: err}
+		return hostObservation{}, &probeError{kind: probeFailureRejected, reason: "descriptor_invalid", cause: err}
 	}
 	if live.RelayEndpoint != d.RelayEndpoint || remote.Route == "" {
-		return &probeError{kind: probeFailureRejected, reason: "descriptor_endpoint_or_policy", cause: serviceauthority.ErrFormat}
+		return hostObservation{}, &probeError{kind: probeFailureRejected, reason: "descriptor_endpoint_or_policy", cause: serviceauthority.ErrFormat}
 	}
 	if live.Authority != nil || live.PublicRelay == serviceauthority.RelayDisabled {
 		reason := "live_disabled"
 		if live.Authority != nil {
 			reason = "live_authority"
 		}
-		return &probeError{kind: probeFailureEvict, reason: reason, issuedAt: live.IssuedAt, cause: serviceauthority.ErrFormat}
+		return hostObservation{}, &probeError{kind: probeFailureEvict, reason: reason, issuedAt: live.IssuedAt, cause: serviceauthority.ErrFormat}
 	}
 	until := time.Unix(int64(live.ExpiresAt), 0)
 	host := hostObservation{
@@ -90,7 +89,7 @@ func (p *Pool) verify(ctx context.Context, scope Scope, entry peer) error {
 			// Admit origin-independent STUN from the freshly signed live descriptor
 			// even while anonymous relaying is temporarily exhausted or unavailable.
 			p.rememberHost(d, host)
-			return &probeError{
+			return hostObservation{}, &probeError{
 				kind:         probeFailureRelayUnavailable,
 				reason:       liveRelayReason(live),
 				until:        until,
@@ -103,14 +102,14 @@ func (p *Pool) verify(ctx context.Context, scope Scope, entry peer) error {
 			p.rememberHost(d, host)
 			pe := classifyProbeError(err)
 			pe.hostVerified = true
-			return pe
+			return hostObservation{}, pe
 		}
-		return p.remember(d, scope, host)
+		return host, nil
 	}
 	if !host.publicIP.IsValid() {
-		return &probeError{kind: probeFailureRejected, reason: "stun_requires_public_peer", cause: publicdial.ErrAddress}
+		return hostObservation{}, &probeError{kind: probeFailureRejected, reason: "stun_requires_public_peer", cause: publicdial.ErrAddress}
 	}
-	return p.remember(d, scope, host)
+	return host, nil
 }
 
 func (p *Pool) verifyRelayOrigin(ctx context.Context, endpoint, origin string) error {
@@ -214,12 +213,10 @@ func (p *Pool) observeHostLocked(d serviceauthority.GossipDescriptor, host hostO
 	return latest, true
 }
 
-func (p *Pool) remember(d serviceauthority.GossipDescriptor, scope Scope, host hostObservation) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+func (p *Pool) rememberLocked(d serviceauthority.GossipDescriptor, scope Scope, host hostObservation) bool {
 	latest, ok := p.observeHostLocked(d, host)
 	if !ok {
-		return serviceauthority.ErrExpired
+		return false
 	}
 	if d.Services.Relay && d.PublicRelay == serviceauthority.RelayAnonymous {
 		latest.verifyOrigin(scope.Origin, host.until, p.now())
@@ -230,5 +227,5 @@ func (p *Pool) remember(d serviceauthority.GossipDescriptor, scope Scope, host h
 	}
 	latest.clearFailure(scope)
 	p.peers[d.RelayEndpoint] = latest
-	return nil
+	return true
 }

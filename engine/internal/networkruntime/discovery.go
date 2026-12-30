@@ -74,6 +74,6 @@ func (r *Runtime) startupDiscovery(input relayplan.Input, scope community.Scope,
 		if !ok {
 			return relayplan.Candidate{}, relayprofile.Registration{}
 		}
-		return c, r.communityRegistration(c, scope)
+		return c, r.communityRegistration(c, scope.Origin)
 	}}
 }

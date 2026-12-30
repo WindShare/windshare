@@ -15,7 +15,6 @@ import (
 	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/internal/statefile"
-	"github.com/windshare/windshare/engine/relayprofile"
 )
 
 // Seeds groups untrusted bootstrap origins into ordered fallback tiers.
@@ -259,41 +258,45 @@ const (
 type probeKey struct {
 	scope    Scope
 	identity string
+	nodeKey  string
+	relay    bool
 }
+
+// A published relay can outlive its discovery entry. A different key or a
+// STUN-only probe at the same endpoint cannot establish its binding.
+func verificationKey(scope Scope, d serviceauthority.GossipDescriptor) probeKey {
+	return probeKey{scope, d.RelayEndpoint, d.NodeKey, d.Services.Relay && d.PublicRelay == serviceauthority.RelayAnonymous}
+}
+
 type probe struct {
 	done chan struct{}
 	err  error
 }
 
+type verification struct {
+	probe
+	key    probeKey
+	host   hostObservation
+	cached bool
+}
+
 func (p *Pool) Verify(ctx context.Context, scope Scope, identity string) error {
-	_, err := p.Registration(ctx, scope, identity)
+	_, err := p.verifiedRelay(ctx, scope, identity)
 	return err
 }
 
-// Registration binds reconnects to the route actually verified. A cached proof
-// doesn't consume an admission slot, even if many frontends share the pool.
-func (p *Pool) Registration(ctx context.Context, scope Scope, identity string) (relayprofile.ReserveSource, error) {
-	if p == nil {
-		return nil, serviceauthority.ErrExpired
-	}
+func (p *Pool) verifiedRelay(ctx context.Context, scope Scope, identity string) (peer, error) {
 	if err := p.check(ctx, scope, identity, 0, probeLaneForeground); err != nil {
-		return nil, err
+		return peer{}, err
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()
 	entry := p.peers[identity]
 	if entry.d.Authority != nil || entry.d.PublicRelay != serviceauthority.RelayAnonymous || !entry.d.Services.Relay || !entry.verified(scope, now) || int64(entry.d.ExpiresAt) <= now.Unix() {
-		return nil, errors.New("anonymous relay unavailable")
+		return peer{}, errors.New("anonymous relay unavailable")
 	}
-	key := entry.quotaKey()
-	return func() (func(), <-chan struct{}) {
-		release, changed := p.registrations.tryReserve(key)
-		if changed != nil {
-			p.trace("community_admission_deferred", identity, "source_quota")
-		}
-		return release, changed
-	}, nil
+	return entry, nil
 }
 
 func (p *Pool) check(ctx context.Context, scope Scope, identity string, minValidity time.Duration, lane probeLane) error {
@@ -306,7 +309,6 @@ func (p *Pool) check(ctx context.Context, scope Scope, identity string, minValid
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	job := probeKey{scope, identity}
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -339,24 +341,30 @@ func (p *Pool) check(ctx context.Context, scope Scope, identity string, minValid
 		p.mu.Unlock()
 		return errors.New("community verification backed off")
 	}
-	running := p.inflight[job]
-	if running == nil {
-		running = &probe{done: make(chan struct{})}
-		p.inflight[job] = running
-		p.workers.Add(1)
-		p.mu.Unlock()
-		go p.runProbe(job, entry, running, lane)
-	} else {
-		p.mu.Unlock()
-	}
+	running := p.startProbeLocked(scope, entry.d, lane)
+	p.mu.Unlock()
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-p.ctx.Done():
 		return p.ctx.Err()
 	case <-running.done:
+		if running.err == nil && !running.cached {
+			return serviceauthority.ErrExpired
+		}
 		return running.err
 	}
+}
+
+func (p *Pool) startProbeLocked(scope Scope, d serviceauthority.GossipDescriptor, lane probeLane) *verification {
+	key := verificationKey(scope, d)
+	if running := p.inflight[key]; running != nil {
+		return running
+	}
+	running := &verification{probe: probe{done: make(chan struct{})}, key: key}
+	p.inflight[key] = running
+	p.workers.Go(func() { p.runProbe(running, d, lane) })
+	return running
 }
 
 func (p *Pool) probeSlots(lane probeLane) chan struct{} {
@@ -366,19 +374,21 @@ func (p *Pool) probeSlots(lane probeLane) chan struct{} {
 	return p.warmProbes
 }
 
-func (p *Pool) runProbe(job probeKey, entry peer, running *probe, lane probeLane) {
-	defer p.workers.Done()
+func (p *Pool) runProbe(running *verification, d serviceauthority.GossipDescriptor, lane probeLane) {
+	job := running.key
 	slots := p.probeSlots(lane)
 	select {
 	case slots <- struct{}{}:
-		running.err = p.verify(p.ctx, job.scope, entry)
+		running.host, running.err = p.verify(p.ctx, job.scope, d)
 		<-slots
 	case <-p.ctx.Done():
 		running.err = p.ctx.Err()
 	}
 	p.mu.Lock()
-	if running.err != nil && p.ctx.Err() == nil {
-		p.recordProbeFailureLocked(job.identity, job.scope, entry.d, running.err, p.now())
+	if running.err == nil {
+		running.cached = p.rememberLocked(d, job.scope, running.host)
+	} else if p.ctx.Err() == nil {
+		p.recordProbeFailureLocked(job.identity, job.scope, d, running.err, p.now())
 	}
 	delete(p.inflight, job)
 	close(running.done)

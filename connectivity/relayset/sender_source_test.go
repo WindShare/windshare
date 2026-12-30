@@ -2,6 +2,7 @@ package relayset
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"slices"
 	"sync/atomic"
@@ -83,12 +84,12 @@ func TestCommunityStandbyRunsInOriginalShare(t *testing.T) {
 						}
 					}
 					l.config.Attempts = admissions.Control(url)
-					l.config.ReserveSource = func() (func(), <-chan struct{}) {
+					l.config.ReserveSource = func() SourceReservation {
 						if tc.busy {
-							return nil, blocked
+							return SourceReservation{Changed: blocked}
 						}
 						held.Add(1)
-						return func() { held.Add(-1) }, nil
+						return SourceReservation{Release: func() { held.Add(-1) }}
 					}
 					return l, nil
 				}, nil)
@@ -146,12 +147,12 @@ func TestSourceSlotSurvivesHandshakeUntilRetirement(t *testing.T) {
 		l := newSenderRelayTestLifecycle(t, nil, dialer, nil)
 		defer l.StopRecovery()
 		var reserved, released int
-		l.config.ReserveSource = func() (func(), <-chan struct{}) {
+		l.config.ReserveSource = func() SourceReservation {
 			reserved++
 			if reserved == 1 {
-				return nil, changed
+				return SourceReservation{Changed: changed}
 			}
-			return func() { released++ }, nil
+			return SourceReservation{Release: func() { released++ }}
 		}
 		done := make(chan error, 1)
 		go func() { done <- l.WaitReady(t.Context()) }()
@@ -170,6 +171,63 @@ func TestSourceSlotSurvivesHandshakeUntilRetirement(t *testing.T) {
 		l.retireConnection(old)
 		if released != 1 {
 			t.Fatalf("release count: %d", released)
+		}
+	})
+}
+
+func TestNetworkWakeRechecksSourceWithoutSpendingResume(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dialer := &senderRelayTestDialer{dial: func(context.Context, relayv2.SenderConfig) (SenderConnection, error) {
+			return NewSenderConnection(&senderRelayTestEndpoint{}), nil
+		}}
+		l := newSenderRelayTestLifecycle(t, &senderRelayTestEndpoint{}, dialer, nil)
+		defer l.StopRecovery()
+		l.config.Controls = &SenderControls{}
+		blocked := make(chan struct{})
+		const backoff = 15 * time.Second
+		var checks atomic.Int32
+		controlIdle := func() bool {
+			controls := l.config.Controls
+			controls.mu.Lock()
+			defer controls.mu.Unlock()
+			return len(controls.windows) == 0
+		}
+		l.config.ReserveSource = func() SourceReservation {
+			switch checks.Add(1) {
+			case 1:
+				return SourceReservation{Changed: blocked}
+			case 2:
+				return SourceReservation{Failure: errors.New("offline"), RetryAfter: backoff}
+			default:
+				return SourceReservation{Release: func() {}}
+			}
+		}
+		l.config.ObserveAttempt = func(a Attempt) {
+			if a.State == AttemptFailed || !a.Resume {
+				t.Errorf("source wait changed registration state: %+v", a)
+			}
+		}
+		done := make(chan error, 1)
+		go func() { done <- l.recover(t.Context()) }()
+		synctest.Wait()
+		if checks.Load() != 1 || !controlIdle() {
+			t.Fatal("quota wait kept a resume reservation")
+		}
+		l.Wake()
+		synctest.Wait()
+		if checks.Load() != 2 || !controlIdle() {
+			t.Fatal("network wake failed to retry or probe backoff kept a resume reservation")
+		}
+		time.Sleep(backoff - time.Nanosecond)
+		if calls, _ := dialer.Snapshot(); len(calls) != 0 {
+			t.Fatal("unverified source reached the dialer")
+		}
+		time.Sleep(time.Nanosecond)
+		if err := <-done; err != nil || checks.Load() != 3 {
+			t.Fatalf("recovery failed after source refresh: %v, checks=%d", err, checks.Load())
+		}
+		if calls, _ := dialer.Snapshot(); len(calls) != 1 || calls[0].Init != l.resume {
+			t.Fatal("recovery did not resume the original registration")
 		}
 	})
 }

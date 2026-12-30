@@ -513,7 +513,7 @@ func TestCancelledCallerDoesNotAbortSharedVerifyOrQueuedProbe(t *testing.T) {
 	go func() { qErr1 <- queuedPool.Verify(qCtx1, scope, idC) }()
 	for {
 		queuedPool.mu.Lock()
-		queued := queuedPool.inflight[probeKey{scope, idC}] != nil
+		queued := queuedPool.inflight[verificationKey(scope, queuedPool.peers[idC].d)] != nil
 		queuedPool.mu.Unlock()
 		if queued {
 			break

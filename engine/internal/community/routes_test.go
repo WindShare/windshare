@@ -81,15 +81,8 @@ func TestPublicCommunityRegistrationReusesVerification(t *testing.T) {
 	if dns > maxProbeDials || dials > maxProbeDials || node.probes.Load() != 1 {
 		t.Fatalf("verification: lookups=%d dials=%d descriptors=%d", dns, dials, node.probes.Load())
 	}
-	reserve, err := pool.Registration(t.Context(), scope, node.identity)
-	if err != nil {
-		t.Fatal(err)
-	}
-	release, _ := reserve()
-	if release == nil {
-		t.Fatal("verified public node could not register immediately")
-	}
-	release()
+	reserve := prepareSource(t, pool, &scope, node)
+	holdSource(t, reserve)()
 	if lookups.Load() != dns || sockets.Load() != dials || node.probes.Load() != 1 {
 		t.Fatalf("registration repeated verification: extra lookups=%d dials=%d descriptors=%d", lookups.Load()-dns, sockets.Load()-dials, node.probes.Load()-1)
 	}

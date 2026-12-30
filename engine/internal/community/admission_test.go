@@ -72,11 +72,9 @@ func TestRegistrationQuotaPreservesStandbyProof(t *testing.T) {
 			}
 			reserve := func(node *fakeCommunityNode) (func(), <-chan struct{}) {
 				t.Helper()
-				acquire, err := p.Registration(t.Context(), scope, node.identity)
-				if err != nil {
-					t.Fatal(err)
-				}
-				return acquire()
+				acquire := prepareSource(t, p, &scope, node)
+				slot := acquire()
+				return slot.Release, slot.Changed
 			}
 			first, _ := reserve(a)
 			sibling, _ := reserve(a)
@@ -131,15 +129,8 @@ func TestOldOriginCannotBlockVerifiedStandby(t *testing.T) {
 	if !p.accept(c.gossip, "seed") {
 		t.Fatal(c.identity)
 	}
-	reserve, err := p.Registration(t.Context(), second, c.identity)
-	if err != nil {
-		t.Fatal(err)
-	}
-	release, _ := reserve()
-	if release == nil {
-		t.Fatal("old proof consumed a registration slot")
-	}
-	defer release()
+	reserve := prepareSource(t, p, &second, c)
+	defer holdSource(t, reserve)()
 	if got := p.Candidates(second); len(got) != 1 || got[0].Identity != c.identity || !got[0].Verified || got[0].ProbeFailed {
 		t.Fatalf("second Origin: %+v", got)
 	}

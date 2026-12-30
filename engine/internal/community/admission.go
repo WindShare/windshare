@@ -48,7 +48,11 @@ type quotaKey struct {
 }
 
 func (p peer) quotaKey() quotaKey {
-	return quotaKey{generation: p.host.generation, identity: p.d.RelayEndpoint, site: p.host.delegatedSite, ip: p.host.publicIP}
+	return p.host.quotaKey(p.d.RelayEndpoint)
+}
+
+func (h hostObservation) quotaKey(identity string) quotaKey {
+	return quotaKey{generation: h.generation, identity: identity, site: h.delegatedSite, ip: h.publicIP}
 }
 
 // Quotas count distinct endpoints, not the number of shares or Origins using

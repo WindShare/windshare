@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/networkstate"
 	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/connectivity/publicdial"
 	"github.com/windshare/windshare/connectivity/relayset"
@@ -41,7 +42,8 @@ func TestCommunityQuotaPromotesVerifiedBackupOnServerBackoff(t *testing.T) {
 	})
 }
 
-func checkCommunityBackup(t *testing.T, status int, delay time.Duration) {
+func sameSiteRuntime(t *testing.T) (*Runtime, []string) {
+	t.Helper()
 	r := fixtureRuntime(t)
 	r.directory.Close()
 	r.directory = nil
@@ -67,6 +69,88 @@ func checkCommunityBackup(t *testing.T, status int, delay time.Duration) {
 		t.Fatal(err)
 	}
 	r.community = community.New(path, delegatedClient{policy.CommunityClient()}, r.now, diagnostics.Sink{})
+	return r, ids
+}
+
+func TestPublishedRouteSharesQuotaWithNewEgress(t *testing.T) {
+	r, ids := sameSiteRuntime(t)
+	now := r.now()
+	source := &monitorSource{}
+	watcher := networkstate.NewWatcher(networkstate.WatcherConfig{
+		Source: source, Debounce: time.Millisecond, Interval: time.Hour, Now: func() time.Time { return now },
+	})
+	defer watcher.Close()
+	r.watcher = watcher
+	step := func() {
+		t.Helper()
+		now = now.Add(time.Second)
+		if _, _, err := watcher.Step(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plan := func() Selection {
+		t.Helper()
+		s, err := r.Plan(t.Context(), relayprofile.Plan(nil), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(s.ReleaseAuthorization)
+		return s
+	}
+	prepare := func(route relayprofile.Registration) relayprofile.ReserveSource {
+		t.Helper()
+		reserve, err := route.Community.Check(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reserve
+	}
+	occupy := func(reserve relayprofile.ReserveSource) func() {
+		t.Helper()
+		slot := reserve()
+		if slot.Release == nil {
+			t.Fatal("expected a free source slot")
+		}
+		return slot.Release
+	}
+	step()
+	if err := r.community.Verify(t.Context(), r.scope(r.config.LinkHost), ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	first := plan()
+	resume := prepare(first.Relays[0])
+	occupy(resume)()
+
+	source.state.ResumeSequence++
+	step()
+	step()
+	if r.generation() != 2 {
+		t.Fatal("egress did not advance")
+	}
+	for _, id := range ids[1:] {
+		if err := r.community.Verify(t.Context(), r.scope(r.config.LinkHost), id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	second := plan()
+	if len(second.Relays) != 2 || len(second.Standby) != 1 || second.Standby[0].PublicURL != first.Relays[0].PublicURL {
+		t.Fatal(second.Plan)
+	}
+	releaseB := occupy(prepare(second.Relays[0]))
+	defer occupy(prepare(second.Relays[1]))()
+	fresh := prepare(second.Standby[0])
+	newWait, oldWait := fresh(), resume()
+	if newWait.Release != nil || oldWait.Release != nil || newWait.Changed == nil || oldWait.Changed != newWait.Changed {
+		t.Fatal("old and new routes did not share current egress capacity")
+	}
+	releaseB()
+	defer occupy(resume)()
+	defer occupy(fresh)()
+}
+
+func checkCommunityBackup(t *testing.T, status int, delay time.Duration) {
+	r, ids := sameSiteRuntime(t)
+	now := r.now()
 	scope := r.scope(r.config.LinkHost)
 	for _, id := range ids {
 		if err := r.community.Verify(t.Context(), scope, id); err != nil {

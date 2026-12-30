@@ -57,7 +57,7 @@ type SenderLifecycleConfig struct {
 	ObserveAttempt               func(Attempt)
 	Diagnostics                  diagnostics.Sink
 	Attempts                     AttemptControl
-	ReserveSource                func() (release func(), changed <-chan struct{})
+	ReserveSource                func() SourceReservation
 	// Shared by all shares of an engine. Standalone lifecycles may omit it.
 	Controls *SenderControls
 	// Jitter is applied only in the slow phase, keeping short outages responsive.

@@ -16,9 +16,8 @@ type AuthorizationSource interface {
 	EligibleForShare() bool
 }
 
-// ReserveSource returns either a release for the handshake and its connection,
-// or a notification to retry when another route relinquishes capacity.
-type ReserveSource func() (release func(), changed <-chan struct{})
+// ReserveSource is nonblocking even when a network change needs a fresh proof.
+type ReserveSource func() relayset.SourceReservation
 
 type CommunityRoute struct {
 	Client *http.Client
