@@ -21,6 +21,34 @@ import (
 	"github.com/windshare/windshare/transport/relayv2"
 )
 
+func TestNativeSourceReservationFollowsEachAttempt(t *testing.T) {
+	if nativeReserveSource(nil) != nil {
+		t.Fatal("a route without source limits acquired a reservation callback")
+	}
+	changed := make(chan struct{})
+	next := relayprofile.SourceReservation{Changed: changed}
+	reserve := nativeReserveSource(func() relayprofile.SourceReservation { return next })
+	if wait := reserve(); wait.Changed != changed || wait.Release != nil {
+		t.Fatal("waiting for capacity lost the original wake signal")
+	}
+	close(changed)
+	failure := errors.New("verification failed")
+	next = relayprofile.SourceReservation{Failure: failure, RetryAfter: time.Minute}
+	if retry := reserve(); retry.Failure != failure || retry.RetryAfter != time.Minute {
+		t.Fatal("recovery lost the verification failure or its backoff")
+	}
+	released := false
+	next = relayprofile.SourceReservation{Release: func() { released = true }}
+	slot := reserve()
+	if slot.Release == nil || released {
+		t.Fatal("the sender did not receive ownership of the source slot")
+	}
+	slot.Release()
+	if !released {
+		t.Fatal("retiring the connection did not release its source slot")
+	}
+}
+
 func TestEveryRelayReceivesOnlyItsOwnRegistrationCredential(t *testing.T) {
 	candidates := []relayprofile.Registration{
 		{PublicURL: "https://one.example", Authorization: relayset.StaticKey("private-one")},

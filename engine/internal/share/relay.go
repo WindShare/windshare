@@ -38,6 +38,17 @@ func (r startupRegistrations) lookup(url string) (relayprofile.Registration, boo
 	return candidate, ok
 }
 
+func nativeReserveSource(reserve relayprofile.ReserveSource) func() relayset.SourceReservation {
+	if reserve == nil {
+		return nil
+	}
+	// Convert at dial time so a published route can follow egress changes
+	// without exposing the native sender's result type through relayprofile.
+	return func() relayset.SourceReservation {
+		return relayset.SourceReservation(reserve())
+	}
+}
+
 func prepareRelay(ctx context.Context, prepared Prepared, candidate relayprofile.Registration, d Dependencies, o *observations) (Relay, error) {
 	var reserve relayprofile.ReserveSource
 	if route := candidate.Community; route != nil {
@@ -84,7 +95,7 @@ func prepareRelay(ctx context.Context, prepared Prepared, candidate relayprofile
 		ObserveConnection:            o.attachRelay,
 		Diagnostics:                  d.Control.Diagnostics,
 		Attempts:                     attempts,
-		ReserveSource:                reserve,
+		ReserveSource:                nativeReserveSource(reserve),
 		Controls:                     d.RelayControls,
 		Clock:                        d.Clock,
 		ObserveAttempt: func(attempt relayset.Attempt) {

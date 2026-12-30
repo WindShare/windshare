@@ -5,7 +5,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/relayprofile"
@@ -35,12 +34,12 @@ func (p *Pool) Registration(ctx context.Context, origin, identity string, genera
 	return source.reserve, nil
 }
 
-func (s *registrationSource) reserve() relayset.SourceReservation {
+func (s *registrationSource) reserve() relayprofile.SourceReservation {
 	p := s.pool
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
-		return relayset.SourceReservation{Failure: p.ctx.Err(), RetryAfter: maxProbeBackoff}
+		return relayprofile.SourceReservation{Failure: p.ctx.Err(), RetryAfter: maxProbeBackoff}
 	}
 	generation := s.generation()
 	if s.key.generation != generation {
@@ -63,10 +62,10 @@ func (s *registrationSource) reserve() relayset.SourceReservation {
 	if changed != nil {
 		p.trace("community_admission_deferred", s.key.identity, "source_quota")
 	}
-	return relayset.SourceReservation{Release: release, Changed: changed}
+	return relayprofile.SourceReservation{Release: release, Changed: changed}
 }
 
-func (s *registrationSource) observeLocked(scope Scope) (hostObservation, relayset.SourceReservation) {
+func (s *registrationSource) observeLocked(scope Scope) (hostObservation, relayprofile.SourceReservation) {
 	p := s.pool
 	now := p.now()
 	entry := p.peers[s.binding.RelayEndpoint]
@@ -80,11 +79,11 @@ func (s *registrationSource) observeLocked(scope Scope) (hostObservation, relays
 	}
 	if entry.verified(scope, now) {
 		s.pending = nil
-		return entry.host, relayset.SourceReservation{}
+		return entry.host, relayprofile.SourceReservation{}
 	}
 	if s.pending == nil {
 		if delay := sourceBackoff(entry, scope, now); delay > 0 {
-			return hostObservation{}, relayset.SourceReservation{Failure: errors.New("community verification backed off"), RetryAfter: delay}
+			return hostObservation{}, relayprofile.SourceReservation{Failure: errors.New("community verification backed off"), RetryAfter: delay}
 		}
 		s.pending = p.startProbeLocked(scope, s.binding, probeLaneForeground)
 	}
@@ -97,13 +96,13 @@ func (s *registrationSource) observeLocked(scope Scope) (hostObservation, relays
 			if delay <= 0 {
 				delay = transientProbeBackoff[0]
 			}
-			return hostObservation{}, relayset.SourceReservation{Failure: check.err, RetryAfter: delay}
+			return hostObservation{}, relayprofile.SourceReservation{Failure: check.err, RetryAfter: delay}
 		}
 		// Discovery may have evicted this route. Its fresh signed proof still
 		// authorizes the original binding without repopulating the catalog.
-		return check.host, relayset.SourceReservation{}
+		return check.host, relayprofile.SourceReservation{}
 	default:
-		return hostObservation{}, relayset.SourceReservation{Changed: check.done}
+		return hostObservation{}, relayprofile.SourceReservation{Changed: check.done}
 	}
 }
 

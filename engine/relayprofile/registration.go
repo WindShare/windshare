@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"sync/atomic"
+	"time"
 
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/serviceauthority"
@@ -17,7 +18,16 @@ type AuthorizationSource interface {
 }
 
 // ReserveSource is nonblocking even when a network change needs a fresh proof.
-type ReserveSource func() relayset.SourceReservation
+type ReserveSource func() SourceReservation
+
+// A held source stays reserved until the connection retires. Otherwise the
+// caller waits for Changed or retries a failed check after RetryAfter.
+type SourceReservation struct {
+	Release    func()
+	Changed    <-chan struct{}
+	Failure    error
+	RetryAfter time.Duration
+}
 
 type CommunityRoute struct {
 	Client *http.Client
