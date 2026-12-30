@@ -62,6 +62,10 @@ func recoveryOutputDirectoryArg(path string, windows bool) shellArgument {
 }
 
 func relayURLCommandArg(raw string, windows bool) shellArgument {
+	// Setup and cleanup can target unsaved addresses with private routing data.
+	if strings.Contains(raw, "?") {
+		return shellArgument(relayURLPlaceholder)
+	}
 	if formatted, ok := formatShellArgument(raw, windows); ok {
 		return formatted
 	}

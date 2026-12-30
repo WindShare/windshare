@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/engine/relayconfig"
 )
 
 type Operation string
@@ -86,6 +87,7 @@ type Result struct {
 	activationAttempt                string
 	RelayURL, CredentialID, FrontURL string
 	ActiveRelays                     []string
+	ReservedSlots                    int
 	Revocations                      RevocationStatus
 	Enabled, ConfiguredOnly          bool
 	ConsoleURL, OfferedFrontend      string
@@ -208,7 +210,8 @@ func (service *Service) Commit(ctx context.Context, request Request, progress fu
 	result, resultErr = service.execute(ctx, request, progress)
 	if resultErr != nil {
 		logFailure(service.dependencies.Log, "relay_setup_failed", resultErr,
-			"operation", request.Operation, "relay_url", request.URL, "suggest_access_key", SuggestAccessKey(resultErr), "reason", resultErr)
+			"operation", request.Operation, "relay_url", relayconfig.DisplayRelayAddress(request.URL),
+			"suggest_access_key", SuggestAccessKey(resultErr), "reason", resultErr)
 	}
 	return result, resultErr
 }

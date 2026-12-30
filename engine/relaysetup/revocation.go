@@ -112,7 +112,7 @@ func (run *Service) notifyCancellation(ctx context.Context, work revocation) err
 	if err != nil {
 		logFailure(run.dependencies.Log, "relay_cancel_failed", err,
 			"operation_id", work.OperationID, "enrollment_id", work.EnrollmentID,
-			"relay_url", work.RelayURL, "reason", err)
+			"relay_url", relayconfig.DisplayRelayAddress(work.RelayURL), "reason", err)
 		return err
 	}
 	return nil

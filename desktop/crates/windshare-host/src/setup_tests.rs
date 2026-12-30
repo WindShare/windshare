@@ -9,7 +9,7 @@ fn pairing(owner: &str) -> SetupContext {
         relay_url: "https://relay.example".into(),
         relay_operation: Some(RelayOperation::AddProfile),
         relay_saved: false,
-        relay_removed: false,
+        removal: None,
     }
 }
 

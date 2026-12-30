@@ -442,7 +442,7 @@ func (a *Application) logSetupResult(event string) {
 		"relay_origin": endpointOrigin(setup.RelayURL), "state": setup.State,
 		"last_step":      a.setupDiagnostics.lastStep,
 		"frontend_saved": setup.FrontendSaved, "relay_saved": setup.RelaySaved,
-		"relay_removed":      setup.RelayRemoved,
+		"removal":            setup.Removal,
 		"revocation_pending": setup.RevocationPending,
 		"relay_operation":    setup.RelayOperation,
 	}

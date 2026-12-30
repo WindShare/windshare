@@ -60,7 +60,7 @@ func TestDesktopReplacesInterruptedAuthorizationAfterRelayRemoval(t *testing.T) 
 		t.Fatal("expected interrupted reauthorization")
 	}
 	removed := run(SetupInput{ID: "remove", Preference: &relayconfig.PreferenceEdit{Action: "remove", Value: relay.URL}})
-	if !removed.RelayRemoved {
+	if removed.Removal != relayconfig.RemovedProfile {
 		t.Fatal("failed to remove the saved relay")
 	}
 

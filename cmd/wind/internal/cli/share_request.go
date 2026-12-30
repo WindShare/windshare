@@ -45,7 +45,7 @@ func newShareFlagSet() (*command.FlagSet, *shareFlagValues, error) {
 	flags := command.NewFlagSet("share")
 	values := &shareFlagValues{}
 	flags.Func(command.Option{
-		Name: "relay", Placeholder: "url", Usage: "override saved relay selection; repeat to use multiple relays",
+		Name: "relay", Placeholder: "url|ref", Usage: "override saved relay selection; repeat to use multiple relays",
 	}, func(value string) error {
 		if value == "" {
 			return command.OptionError("--relay URL must not be empty")
@@ -165,10 +165,12 @@ func (a *App) parseShareRequest(args []string) (shareRequest, requestParseOutcom
 }
 
 func shareRelaySelectionFailure(err error, saved relayconfig.Config, configuredOnlyFlag bool) string {
-	if failure, ok := relayconfig.DescribeError(err); ok && failure.Detail().Reason == relayconfig.ReasonAmbiguousRelayMount {
-		return "A selected relay needs confirmation. Run " + command.Name + " relay list to review it or choose another relay with --relay."
+	if relayconfig.NeedsMountReview(err) {
+		return "A selected relay is paused. Run " + command.Name + " relay list to review its address or choose another relay with --relay."
 	}
 	switch {
+	case errors.Is(err, relayconfig.ErrInvalidPreference):
+		return "Saved relay reference is no longer valid. Run " + command.Name + " relay list to review it."
 	case errors.Is(err, relayconfig.ErrRelayURL):
 		return relayconfig.SafeValidationMessage(err)
 	case errors.Is(err, relayconfig.ErrDuplicateRelayIdentity):
@@ -200,8 +202,8 @@ func missingRelayCandidatesGuidance(saved relayconfig.Config, configuredOnlyFlag
 	default:
 		return humanoutput.ConfigureRelaysGuidance
 	}
-	if len(saved.MountRepairs()) > 0 {
-		return policy + ", but no selected relay is ready. Run " + command.Name + " relay list to review saved addresses"
+	if len(saved.Profiles) == 0 && saved.ProfileCount() > 0 {
+		return policy + ", but no saved relay is ready. Run " + command.Name + " relay list to review saved addresses"
 	}
 	if len(saved.Profiles) == 0 {
 		return policy + ", but no relay is saved; add one with " + command.Name + " relay add <url>" + alternatives

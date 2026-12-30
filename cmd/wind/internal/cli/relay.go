@@ -18,6 +18,7 @@ import (
 	"github.com/windshare/windshare/cmd/wind/internal/commandinput"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
+	"github.com/windshare/windshare/engine/relayprofile"
 	"github.com/windshare/windshare/engine/relaysetup"
 )
 
@@ -26,7 +27,7 @@ import (
 const (
 	relayAddSynopsis        = command.Name + " relay add <url> [--access-key <key> | --anonymous] [--name <device>] [--no-browser] [--trust-console <origin>]"
 	relayOnboardSynopsis    = command.Name + " relay onboard <url> [--name <device>] [--no-browser] [--trust-console <origin>]"
-	relayPreferenceSynopsis = command.Name + " relay list | mode <automatic|selected> | enable|disable <url> | remove <url|ref> | confirm-previous <ref> | community <on|off> | frontend <url|default>"
+	relayPreferenceSynopsis = command.Name + " relay list | mode <automatic|selected> | enable|disable|remove <url|ref> | confirm-previous <ref> | community <on|off> | frontend <url|default>"
 	relayCancelSynopsis     = command.Name + " relay cancel <url> | cleanup <url>"
 )
 
@@ -293,7 +294,7 @@ func (app *App) writeRelaySetupReceipt(receipt relaysetup.Result) int {
 	if receipt.ConfiguredOnly {
 		mode = relayconfig.Selected
 	}
-	app.writeCompleteLine("Relay saved: %s (%s)", receipt.RelayURL, relayEnabledLabel(receipt.Enabled))
+	app.writeCompleteLine("Relay saved: %s", savedRelayLabel(receipt.RelayURL, receipt.Enabled))
 	if receipt.Revocations != relaysetup.RevocationClear {
 		app.writeCleanupHint(receipt.RelayURL)
 	}
@@ -306,9 +307,11 @@ func (app *App) writeRelaySetupReceipt(receipt relaysetup.Result) int {
 		}
 	}
 	app.writeCompleteLine("Relay mode: %s. Share website: %s", mode, front)
-	if receipt.ConfiguredOnly && len(receipt.ActiveRelays) == 0 {
+	if receipt.ReservedSlots == relayprofile.MaximumEndpoints {
+		app.writeCompleteLine("All relay slots are paused. Run %s relay list to review saved addresses before enabling this relay.", command.Name)
+	} else if receipt.ConfiguredOnly && len(receipt.ActiveRelays) == 0 {
 		app.writeCompleteLine("No saved relay is enabled, so shares cannot start in selected mode. Run %s or %s relay mode automatic.",
-			relayActionCommand("enable", relayURLCommandArg(receipt.RelayURL, hostShellIsWindows())), command.Name)
+			relayActionCommand("enable", relayURLCommandArg(relayconfig.SavedRelayTarget(receipt.RelayURL), hostShellIsWindows())), command.Name)
 	}
 	if receipt.OfferedFrontend != "" && receipt.OfferedFrontend != front {
 		if hint, ok := offeredFrontendHint(receipt.OfferedFrontend, hostShellIsWindows()); ok {

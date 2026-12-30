@@ -331,7 +331,7 @@ impl Desktop {
         let toast = if enabled {
             Text::RelayConnected
         } else {
-            Text::RelaySavedInactive
+            Text::RelaySavedAtCapacity
         };
         if let Some(Overlay::SharingSetup(_, dialog)) =
             self.overlays.last().map(|frame| &frame.content)

@@ -200,7 +200,7 @@ func TestSelectedModeNoEnabledRelayWarningQuotesWithoutGluedPunctuation(t *testi
 		{name: "plain windows", relayURL: "https://own.example", windows: true, wantToken: "https://own.example"},
 		{name: "ipv6 posix", relayURL: "https://[::1]:8443", wantToken: "'https://[::1]:8443'"},
 		{name: "ipv6 windows", relayURL: "https://[::1]:8443", windows: true, wantToken: `"https://[::1]:8443"`},
-		{name: "percent query windows fallback", relayURL: "https://own.example?k=%20", windows: true, wantToken: "<url>"},
+		{name: "percent path windows fallback", relayURL: "https://own.example/a%20b", windows: true, wantToken: "<url>"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := selectedModeNoEnabledRelayWarning([]relayconfig.RelayView{{URL: tc.relayURL}}, tc.windows)
@@ -214,6 +214,69 @@ func TestSelectedModeNoEnabledRelayWarningQuotesWithoutGluedPunctuation(t *testi
 				}
 			}
 		})
+	}
+}
+
+func TestSavedRelayQueryStaysPrivateAcrossRepairAndUse(t *testing.T) {
+	const saved = "https://own.example/é%2Fx?route=private%20token"
+	const previous = "https://own.example/%C3%A9/x?route=private%20token"
+	const key = "private-access-key"
+	config, err := relayconfig.Decode(strings.NewReader(`{"profiles":[{"url":"` + saved + `","access_key":"` + key + `"}],
+		"active_relays":["` + saved + `"],"configured_relays_only":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, stdout, stderr := newRelayTestApp(t, nil)
+	store := app.engineConfig.RelaySetup.Store
+	if _, err := store.Update(t.Context(), func(s *relaysetup.Snapshot) error {
+		s.Config = config
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	app.loadShareConfig = func() (relayconfig.Config, error) {
+		s, err := store.Load()
+		return s.Config, err
+	}
+	run := func(args ...string) string {
+		t.Helper()
+		stderr.Reset()
+		if code := app.Run(t.Context(), append([]string{"relay"}, args...)); code != ExitOK {
+			t.Fatalf("relay %s failed with %d", args[0], code)
+		}
+		if stdout.Len() != 0 || strings.Contains(stderr.String(), "route=") || strings.Contains(stderr.String(), "private") {
+			t.Fatalf("relay %s exposed routing or authentication data", args[0])
+		}
+		return stderr.String()
+	}
+	repair := config.MountRepairs()[0].Reference
+	if !strings.Contains(run("list"), repair) {
+		t.Fatal("missing repair reference")
+	}
+	target := relayconfig.SavedRelayTarget(previous)
+	if !strings.Contains(run("confirm-previous", repair), target) || !strings.Contains(run("list"), target) {
+		t.Fatal("missing saved relay reference after confirmation")
+	}
+	if !strings.Contains(run("disable", target), "wind relay enable "+target) {
+		t.Fatal("disabled relay has no usable enable command")
+	}
+	request, outcome := app.parseShareRequest([]string{"sample", "--relay", target})
+	got := request.relayIntent.Candidates()
+	if outcome != requestParseReady || len(got) != 1 || got[0].PublicURL != previous || got[0].AccessKey != key {
+		t.Fatal("explicit selection lost the confirmed target or its credential")
+	}
+	run("enable", target)
+	run("remove", target)
+	run("add", "https://own.example/%C3%A9/x?route=replacement", "--access-key", key)
+	if _, outcome := app.parseShareRequest([]string{"sample", "--relay", target}); outcome != requestParseUsageFailure {
+		t.Fatal("stale reference selected a different route")
+	}
+	if code := app.Run(t.Context(), []string{"relay", "remove", target}); code != ExitUsage {
+		t.Fatal("stale reference accepted for removal")
+	}
+	after, err := store.Load()
+	if err != nil || len(after.Profiles) != 1 || !strings.HasSuffix(after.Profiles[0].PublicURL, "?route=replacement") {
+		t.Fatal("stale reference affected replacement relay", err)
 	}
 }
 

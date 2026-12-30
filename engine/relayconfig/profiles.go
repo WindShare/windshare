@@ -4,11 +4,40 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/windshare/windshare/engine/internal/relaymount"
 	"github.com/windshare/windshare/engine/relayprofile"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 )
+
+// DisplayRelayAddress is for validated relay addresses only. Routing queries
+// can contain secrets and must not reach diagnostics or terminal output.
+func DisplayRelayAddress(address string) string {
+	base, _, _ := strings.Cut(address, "?")
+	return base
+}
+
+// SavedRelayTarget keeps routing queries out of commands and terminal history.
+// An address without its query is a different target, never a usable shortcut.
+func SavedRelayTarget(address string) string {
+	if !strings.Contains(address, "?") {
+		return address
+	}
+	return savedRelayPrefix + revisionDigest(address)[:referenceLength]
+}
+
+func (c Config) resolveSavedTarget(target string) (string, error) {
+	if !strings.HasPrefix(target, savedRelayPrefix) {
+		return target, nil
+	}
+	for _, profile := range c.Profiles {
+		if SavedRelayTarget(profile.PublicURL) == target {
+			return profile.PublicURL, nil
+		}
+	}
+	return "", preferenceError{message: "relay has changed. Review the saved relays again"}
+}
 
 type RelayView struct {
 	URL             string `json:"url"`
@@ -215,7 +244,11 @@ func (c Config) savedProfileIndex(address string) (int, string, error) {
 	return index, endpoint.DialURL, nil
 }
 
-func (c *Config) SetEnabled(address string, enabled bool) error {
+func (c *Config) SetEnabled(target string, enabled bool) error {
+	address, err := c.resolveSavedTarget(target)
+	if err != nil {
+		return err
+	}
 	index, dialURL, err := c.savedProfileIndex(address)
 	if err != nil {
 		return err
@@ -233,19 +266,35 @@ func (c *Config) SetEnabled(address string, enabled bool) error {
 	return nil
 }
 
-func (c *Config) RemoveRelay(address string) error {
+type RelayRemoval string
+
+const (
+	RemovedProfile   RelayRemoval = "profile"
+	RemovedSelection RelayRemoval = "selection"
+)
+
+func (c *Config) RemoveRelay(target string) error {
+	_, err := c.removeTarget(target)
+	return err
+}
+
+func (c *Config) removeTarget(target string) (RelayRemoval, error) {
+	address, err := c.resolveSavedTarget(target)
+	if err != nil {
+		return "", err
+	}
 	if len(c.pending) > 0 {
 		return c.removeWithPending(address)
 	}
 	index, dialURL, err := c.savedProfileIndex(address)
 	if err != nil {
-		return err
+		return "", err
 	}
 	c.Profiles = slices.Delete(slices.Clone(c.Profiles), index, index+1)
 	if active := c.enabledIndexByDialURL(dialURL); active >= 0 {
 		c.ActiveRelays = slices.Delete(slices.Clone(c.ActiveRelays), active, active+1)
 	}
-	return nil
+	return RemovedProfile, nil
 }
 
 type PreferenceEdit struct {
@@ -257,33 +306,48 @@ type PreferenceEdit struct {
 // return ErrRelayURL or ErrFrontURL directly; preference state and option
 // rejections return ErrInvalidPreference.
 func (e PreferenceEdit) Apply(c *Config) error {
+	_, err := e.ApplyWithResult(c)
+	return err
+}
+
+type PreferenceResult struct {
+	FrontendSaved bool
+	Removal       RelayRemoval
+}
+
+// ApplyWithResult identifies the record actually changed under the settings
+// lock. Removing a selection leaves its saved relay and credential intact.
+func (e PreferenceEdit) ApplyWithResult(c *Config) (PreferenceResult, error) {
+	var result PreferenceResult
 	switch e.Action {
+	case "enable", "disable":
+		return result, c.SetEnabled(e.Value, e.Action == "enable")
+	case "remove":
+		removed, err := c.removeTarget(e.Value)
+		return PreferenceResult{Removal: removed}, err
 	case "community_nodes":
 		switch e.Value {
 		case "on", "off":
 			enabled := e.Value == "on"
 			c.CommunityNodes = &enabled
-			return nil
+			return result, nil
 		default:
-			return preferenceError{message: "choose on or off for community nodes"}
+			return result, preferenceError{message: "choose on or off for community nodes"}
 		}
 	case "mode":
-		return c.SetMode(e.Value)
-	case "enable", "disable":
-		return c.SetEnabled(e.Value, e.Action == "enable")
-	case "remove":
-		return c.RemoveRelay(e.Value)
+		return result, c.SetMode(e.Value)
 	case "confirm-previous":
-		return c.confirmPrevious(e.Value)
+		return result, c.confirmPrevious(e.Value)
 	case "frontend":
 		if e.Value != "" {
 			if err := ValidateFrontURL(e.Value); err != nil {
-				return err
+				return result, err
 			}
 		}
 		c.FrontURL = e.Value
-		return nil
+		result.FrontendSaved = true
+		return result, nil
 	default:
-		return preferenceError{message: "unknown sharing preference"}
+		return result, preferenceError{message: "unknown sharing preference"}
 	}
 }

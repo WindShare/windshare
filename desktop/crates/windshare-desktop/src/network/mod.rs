@@ -14,7 +14,8 @@ pub use settings::setting_row;
 
 use crate::localization::Text;
 use windshare_host::{
-    Model, RelayOperation, RelayPreferences, Setup, SetupContext, SetupRequest, SetupSettlement,
+    Model, RelayOperation, RelayPreferences, RelayRemoval, Setup, SetupContext, SetupRequest,
+    SetupSettlement,
 };
 
 use windshare_ui::Tone;
@@ -89,6 +90,8 @@ fn setup_finished_feedback(model: &Model) -> Option<Text> {
                 Text::RelaySaved
             } else if enabled {
                 Text::RelayConnected
+            } else if model.preferences.at_capacity {
+                Text::RelaySavedAtCapacity
             } else {
                 Text::RelaySavedInactive
             },
@@ -122,14 +125,15 @@ pub fn relay_removed_toast(previous: &Model, current: &Model) -> Option<Text> {
     let Setup::Finished { context, .. } = &current.setup else {
         return None;
     };
-    if !context.relay_removed {
-        return None;
-    }
+    let message = match context.removal? {
+        RelayRemoval::Profile => Text::RelayRemoved,
+        RelayRemoval::Selection => Text::RelaySelectionRemoved,
+    };
     let already_shown = matches!(
         &previous.setup,
-        Setup::Finished { context: prev, .. } if prev.id == context.id && prev.relay_removed
+        Setup::Finished { context: prev, .. } if prev.id == context.id && prev.removal == context.removal
     );
-    (!already_shown).then_some(Text::RelayRemoved)
+    (!already_shown).then_some(message)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

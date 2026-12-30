@@ -251,7 +251,7 @@ impl Desktop {
         if !saved {
             panel = panel.child(
                 theme
-                    .label(item.relay_url.clone(), 15.)
+                    .label(super::relay_preferences::relay_label(&item.relay_url), 15.)
                     .min_w_0()
                     .line_clamp(2),
             );

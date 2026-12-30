@@ -19,7 +19,7 @@ See [installation](installation.md).
 ## Share
 
 ```text
-wind share <path...> [--relay <url>]... [--configured-relays-only] [--front-url <url>] [--idle-timeout <duration>] [--block-size <bytes>] [--split-key] [--browser-trace]
+wind share <path...> [--relay <url|ref>]... [--configured-relays-only] [--front-url <url>] [--idle-timeout <duration>] [--block-size <bytes>] [--split-key] [--browser-trace]
 wind s <path...> [options]
 ```
 
@@ -36,7 +36,7 @@ wind s <path...> [options]
 ```text
 wind relay add <url> [--access-key <key> | --anonymous] [--name <device>] [--no-browser] [--trust-console <origin>]
 wind relay onboard <url> [--name <device>] [--no-browser] [--trust-console <origin>]
-wind relay list | mode <automatic|selected> | enable <url> | disable <url>
+wind relay list | mode <automatic|selected> | enable <url|ref> | disable <url|ref>
 wind relay remove <url|ref> | confirm-previous <ref>
 wind relay community <on|off> | frontend <url|default>
 wind relay cancel <url> | cleanup <url>
@@ -54,7 +54,8 @@ wind config import <file|-> [--front-url <url>] [-v|--verbose]
 - Ctrl+C abandons active pairing. SIGHUP and SIGTERM preserve a claimed key for the next attempt. `relay cleanup <url>` retries revocations without cancelling a newer installation. If records are unreadable, check the relay consoles for unused credentials.
 - `config import` validates and replaces the saved sharing configuration from a JSON file or stdin (`-`). This invalidates unfinished pairings. If local records still need updating, the import reports success with a warning. If the result is uncertain, check `wind relay list` before retrying.
 - Settings live in `windshare/config.json` under the user configuration directory (or `WINDSHARE_CONFIG_FILE`). `bootstrap_nodes` accepts independent HTTPS gossip seeds. `config.json.state/` holds enrollment, network rollback protection and the signed peer cache.
-- Add addresses as usual. If a saved path is ambiguous, `wind relay list` shows the prior target. Use `wind relay confirm-previous <ref>` to keep it only if any saved credential belongs there. Add a different target separately. A paused selection keeps its slot until confirmed or removed with `wind relay remove <ref>`.
+- `wind relay list` hides routing queries. Use the displayed `relay-…` reference with `--relay`, `enable`, `disable` or `remove`.
+- A paused selection keeps its slot. Use its `mount-…` reference with `confirm-previous` only if the credential belongs to the prior address, or with `remove` to discard the listed selection or relay.
 
 ```json
 {

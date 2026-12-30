@@ -32,7 +32,7 @@ type SetupResult struct {
 	FrontendSaved      bool
 	RelayURL           string
 	RelaySaved         bool
-	RelayRemoved       bool
+	Removal            relayconfig.RelayRemoval
 }
 
 func (result SetupResult) affectsAdmission(explicitRelays []string) bool {
@@ -132,7 +132,7 @@ type SetupView struct {
 	RelayOperation          relaysetup.Operation         `json:"relay_operation,omitempty"`
 	FrontendSaved           bool                         `json:"frontend_saved"`
 	RelaySaved              bool                         `json:"relay_saved"`
-	RelayRemoved            bool                         `json:"relay_removed"`
+	Removal                 relayconfig.RelayRemoval     `json:"removal,omitempty"`
 	InterruptedInstallation relaysetup.InstallationOffer `json:"interrupted_installation,omitzero"`
 	RevocationPending       bool                         `json:"revocation_pending,omitempty"`
 	SuggestAccessKey        bool                         `json:"suggest_access_key,omitempty"`
@@ -335,7 +335,7 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 
 func (a *Application) publishSetupResultLocked(input SetupInput, result SetupResult, err, cause error) {
 	discard := input.Action == relaysetup.AbandonInstallation
-	a.setup.FrontendSaved, a.setup.RelaySaved, a.setup.RelayRemoved = a.setup.FrontendSaved || result.FrontendSaved, result.RelaySaved, result.RelayRemoved
+	a.setup.FrontendSaved, a.setup.RelaySaved, a.setup.Removal = a.setup.FrontendSaved || result.FrontendSaved, result.RelaySaved, result.Removal
 	a.setup.RelayURL = result.RelayURL
 	a.setup.RevocationPending = result.Revocations != relaysetup.RevocationClear
 	// A late cancellation cannot roll back a committed local change.

@@ -163,8 +163,14 @@ pub struct SetupContext {
     pub relay_operation: Option<RelayOperation>,
     #[serde(default)]
     pub relay_saved: bool,
-    #[serde(default)]
-    pub relay_removed: bool,
+    pub removal: Option<RelayRemoval>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayRemoval {
+    Profile,
+    Selection,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]

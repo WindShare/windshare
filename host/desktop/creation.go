@@ -131,6 +131,9 @@ func (a *Application) prepareAdmission(ctx context.Context, op *operation, trace
 	}
 	intent, err := relayconfig.ShareIntent(config, op.explicitRelays)
 	if err != nil {
+		if relayconfig.NeedsMountReview(err) {
+			return configurationBlocked(blockingRelayReviewRequired, err)
+		}
 		return configurationBlocked(blockingConfigurationRequired, err)
 	}
 	if blocked := a.validateFrontendAdmission(op.id, config.FrontURL, intent); blocked != nil {

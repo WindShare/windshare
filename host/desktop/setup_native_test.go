@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -216,19 +217,43 @@ func TestNativeRemoveRelayPreferencePersistsCleanConfig(t *testing.T) {
 	result, err := newTestNativeSetup(t, store).run(t.Context(), SetupInput{
 		Preference: &relayconfig.PreferenceEdit{Action: "remove", Value: "https://one.example"},
 	}, nil)
-	if err != nil || result.FrontendSaved || result.RelaySaved || !result.RelayRemoved {
+	if err != nil || result.FrontendSaved || result.RelaySaved || result.Removal != relayconfig.RemovedProfile {
 		t.Fatalf("unexpected result=%+v err=%v", result, err)
 	}
 	missing, err := newTestNativeSetup(t, store).run(t.Context(), SetupInput{
 		Preference: &relayconfig.PreferenceEdit{Action: "remove", Value: "https://one.example"},
 	}, nil)
-	if err == nil || missing.RelayRemoved {
+	if err == nil || missing.Removal != "" {
 		t.Fatalf("unexpected missing remove result=%+v err=%v", missing, err)
 	}
 	saved, err := store.Load()
 	if err != nil || len(saved.Profiles) != 1 || saved.Profiles[0].PublicURL != "https://two.example" ||
 		len(saved.ActiveRelays) != 1 {
 		t.Fatalf("unexpected saved config: %+v err=%v", saved, err)
+	}
+}
+
+func TestNativeRemovePausedSelectionKeepsProfileAndReportsSelection(t *testing.T) {
+	config, err := relayconfig.Decode(strings.NewReader(`{
+		"profiles":[{"url":"https://own.example/%C3%A9/x","access_key":"keep"}],
+		"active_relays":["https://own.example/é%2Fx"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "settings.json")}
+	if err := store.Replace(config); err != nil {
+		t.Fatal(err)
+	}
+	result, err := newTestNativeSetup(t, store).run(t.Context(), SetupInput{
+		Preference: &relayconfig.PreferenceEdit{Action: "remove", Value: config.MountRepairs()[0].Reference},
+	}, nil)
+	if err != nil || result.Removal != relayconfig.RemovedSelection {
+		t.Fatal("selection removal reported as a relay removal", err)
+	}
+	saved, err := store.Load()
+	if err != nil || saved.ReservedSlots() != 0 || len(saved.ActiveRelays) != 0 ||
+		len(saved.Profiles) != 1 || saved.Profiles[0].AccessKey != "keep" {
+		t.Fatal("removing a selection must preserve the credential and release its slot", err)
 	}
 }
 

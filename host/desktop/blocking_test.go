@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -180,6 +181,41 @@ func TestMissingDefaultSettingsStillAdmitDefaultShare(t *testing.T) {
 	config, err := relayconfig.Load()
 	if !errors.Is(err, os.ErrNotExist) || config.FrontURL != "" {
 		t.Fatal("explicit missing settings were ignored", err)
+	}
+}
+
+func TestRelayReviewRetainsShareUntilSavedSelectionIsConfirmed(t *testing.T) {
+	const raw = "https://own.example/é%2Fx?route=private-route"
+	config, err := relayconfig.Decode(strings.NewReader(`{"profiles":[{"url":"` + raw + `","access_key":"private-key"}],
+		"active_relays":["` + raw + `"],"configured_relays_only":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "settings.json")}
+	if err := store.Replace(config); err != nil {
+		t.Fatal(err)
+	}
+	setup := newTestNativeSetup(t, store)
+	app, _, starts := fixture(t)
+	app.deps.load, app.deps.setup = store.Load, setup.run
+	app.execute(createRequest())
+	blocked := awaitShare(t, app, "operation", func(s Share) bool { return s.State == AwaitingConfiguration })
+	if starts.Load() != 0 || blocked.Blocking == nil || blocked.Blocking.Reason != blockingRelayReviewRequired ||
+		blocked.Blocking.Recovery != ConfigureCreation || blocked.Error == nil || strings.Contains(blocked.Error.Message, "private-") {
+		t.Fatal("expected an actionable relay review before starting the engine")
+	}
+	reply := app.execute(Request{
+		Command: "configure", OperationID: "operation",
+		Setup: &SetupInput{ID: "confirm", Preference: &relayconfig.PreferenceEdit{
+			Action: "confirm-previous", Value: config.MountRepairs()[0].Reference,
+		}},
+	})
+	if reply.Error != nil {
+		t.Fatal(reply.Error)
+	}
+	admitted(t, app)
+	if starts.Load() != 1 {
+		t.Fatal("confirming the original address should resume the same share once")
 	}
 }
 

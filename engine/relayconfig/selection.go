@@ -21,6 +21,13 @@ var (
 	ErrTooManyRelays = fmt.Errorf("select at most %d relays", relayset.MaximumEndpoints)
 )
 
+// NeedsMountReview distinguishes a blocked selection from an unrelated
+// suspended entry, which must not change ordinary missing-relay guidance.
+func NeedsMountReview(err error) bool {
+	failure, ok := DescribeError(err)
+	return ok && failure.Detail().Reason == ReasonAmbiguousRelayMount
+}
+
 func ShareIntent(config Config, override []string) (relayprofile.Intent, error) {
 	reserved := config.ReservedSlots()
 	if len(override) == 0 && len(config.ActiveRelays) == 0 && reserved > 0 && (config.ConfiguredOnly || reserved == relayprofile.MaximumEndpoints) {
@@ -72,7 +79,11 @@ func SelectRelays(config Config, override []string) ([]relayprofile.Candidate, e
 	}
 	candidates := make([]relayprofile.Candidate, 0, len(override))
 	seen := make(map[string]bool, len(override))
-	for _, address := range override {
+	for _, target := range override {
+		address, err := config.resolveSavedTarget(target)
+		if err != nil {
+			return nil, err
+		}
 		endpoint, err := validateRelayAddress(address)
 		if err != nil {
 			return nil, err

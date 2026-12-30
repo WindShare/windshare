@@ -26,7 +26,11 @@ type MountRepair struct {
 	Kind      MountRepairKind `json:"kind"`
 }
 
-const repairPrefix = "mount-"
+const (
+	repairPrefix     = "mount-"
+	savedRelayPrefix = "relay-"
+	referenceLength  = 22
+)
 
 func (p pendingMount) repairKind() MountRepairKind {
 	switch {
@@ -47,7 +51,6 @@ func (p pendingMount) address() string {
 }
 
 func (p pendingMount) reference(c Config) string {
-	const referenceLength = 22
 	var binding string
 	if p.profile.URL == "" {
 		binding = c.RelayRevision(p.targets.Previous)
@@ -87,9 +90,8 @@ func (c Config) MountRepairs() []MountRepair {
 	}
 	repairs := make([]MountRepair, 0, len(c.pending))
 	for _, p := range c.pending {
-		address, _, _ := strings.Cut(p.address(), "?")
-		previous, _, _ := strings.Cut(p.previous(c), "?")
-		repairs = append(repairs, MountRepair{Reference: p.reference(c), Address: address, Previous: previous,
+		repairs = append(repairs, MountRepair{Reference: p.reference(c),
+			Address: DisplayRelayAddress(p.address()), Previous: DisplayRelayAddress(p.previous(c)),
 			Selected: p.selection != "", Kind: p.repairKind()})
 	}
 	return repairs
@@ -126,26 +128,31 @@ func (c *Config) applyRepair(disk document, action string, p pendingMount) error
 	return nil
 }
 
-func (c *Config) removeWithPending(address string) error {
+func (c *Config) removeWithPending(address string) (RelayRemoval, error) {
 	disk := c.document()
 	for _, p := range c.pending {
 		if address != p.reference(*c) && address != p.address() {
 			continue
 		}
+		removed := RemovedSelection
 		if p.profile.URL != "" {
 			disk.Profiles = slices.Delete(disk.Profiles, p.profileIndex, p.profileIndex+1)
+			removed = RemovedProfile
 		}
 		if p.selection != "" {
 			disk.ActiveRelays = slices.Delete(disk.ActiveRelays, p.selectionIndex, p.selectionIndex+1)
 		}
-		return c.applyRepair(disk, "remove", p)
+		if err := c.applyRepair(disk, "remove", p); err != nil {
+			return "", err
+		}
+		return removed, nil
 	}
 	if strings.HasPrefix(address, repairPrefix) {
-		return preferenceError{message: "relay has changed. Review the saved relays again"}
+		return "", preferenceError{message: "relay has changed. Review the saved relays again"}
 	}
 	_, dial, err := c.savedProfileIndex(address)
 	if err != nil {
-		return err
+		return "", err
 	}
 	i := c.ProfileNumber(address) - 1
 	disk.Profiles = slices.Delete(disk.Profiles, i, i+1)
@@ -162,10 +169,11 @@ func (c *Config) removeWithPending(address string) error {
 		return false
 	})
 	next, err := configFromDocument(disk)
-	if err == nil {
-		*c = next
+	if err != nil {
+		return "", err
 	}
-	return err
+	*c = next
+	return RemovedProfile, nil
 }
 
 func (c Config) pendingProfile(dial string) *pendingMount {
