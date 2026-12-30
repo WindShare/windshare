@@ -56,6 +56,7 @@ messages! {
     RelaySlotsPaused => ("All eight selected relays are paused. Review their addresses or remove an entry to free a slot.", "所选的 8 个中转均已暂停。请核对地址，或移除一项以腾出名额。"),
     CustomRelays => ("Custom relays", "自定义中转"),
     RelayAddressPaused => ("Paused · Check address", "已暂停 · 地址待确认"),
+    RelayAddressInUse => ("Another saved relay uses the previous address. This entry can’t be restored yet.", "原地址已有中转记录，暂时无法恢复。"),
     RelayAddressConflict => ("Check the saved address. Remove and add this relay again to change it.", "请核对地址。如需更换，请移除后重新添加。"),
     RelayAddressInactive => ("Disabled · Check address", "已停用 · 地址待确认"),
     RelaySelectionPaused => ("Selection paused", "此项选择已暂停"),

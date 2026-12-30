@@ -1,4 +1,6 @@
-use super::{ApprovalLimit, RelayOperation, Setup, SetupContext, SetupStep};
+use super::{
+    ApprovalLimit, MountConfirmation, MountRepair, RelayOperation, Setup, SetupContext, SetupStep,
+};
 use crate::Model;
 
 fn pairing(owner: &str) -> SetupContext {
@@ -11,6 +13,28 @@ fn pairing(owner: &str) -> SetupContext {
         relay_saved: false,
         removal: None,
     }
+}
+
+#[test]
+fn only_an_available_confirmation_supplies_a_previous_address() {
+    let mut repair = serde_json::json!({
+        "reference": "mount-a", "address": "https://relay.example/é%2Fx",
+        "kind": "credential", "selected": true, "confirmation": "identity_conflict"
+    });
+    let blocked: MountRepair = serde_json::from_value(repair.clone()).unwrap();
+    assert_eq!(blocked.confirmation, MountConfirmation::IdentityConflict);
+
+    repair["confirmation"] = "available".into();
+    assert!(serde_json::from_value::<MountRepair>(repair.clone()).is_err());
+    let address = "https://relay.example/%C3%A9/x";
+    repair["previous"] = address.into();
+    let available: MountRepair = serde_json::from_value(repair).unwrap();
+    assert_eq!(
+        available.confirmation,
+        MountConfirmation::Available {
+            previous: address.into()
+        }
+    );
 }
 
 #[test]

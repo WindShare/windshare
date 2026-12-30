@@ -138,7 +138,10 @@ func (app *App) writeRelayRepair(repair relayconfig.MountRepair) {
 		state = "paused"
 	}
 	app.writeCompleteLine("%s (%s %s, check address)", repair.Address, kind, state)
-	if repair.Previous != "" {
+	switch repair.Confirmation {
+	case relayconfig.ConfirmationIdentityConflict:
+		app.writeCompleteLine("  This entry cannot be restored while another saved relay uses the previous address.")
+	case relayconfig.ConfirmationAvailable:
 		if repair.Kind == relayconfig.RepairCredential {
 			app.writeCompleteLine("  Only if you authorized %s, run %s relay confirm-previous %s", repair.Previous, command.Name, repair.Reference)
 		} else {

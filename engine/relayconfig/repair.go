@@ -1,6 +1,7 @@
 package relayconfig
 
 import (
+	"errors"
 	"log/slog"
 	"slices"
 	"strings"
@@ -16,14 +17,23 @@ const (
 	RepairSelection  MountRepairKind = "selection"
 )
 
+type MountConfirmation string
+
+const (
+	ConfirmationAvailable        MountConfirmation = "available"
+	ConfirmationIdentityConflict MountConfirmation = "identity_conflict"
+	ConfirmationUnavailable      MountConfirmation = "unavailable"
+)
+
 // Reference binds the confirmation to the record the user reviewed, not
 // its position in a settings file another process can edit concurrently.
 type MountRepair struct {
-	Reference string          `json:"reference"`
-	Address   string          `json:"address"`
-	Previous  string          `json:"previous,omitempty"`
-	Selected  bool            `json:"selected"`
-	Kind      MountRepairKind `json:"kind"`
+	Reference    string            `json:"reference"`
+	Address      string            `json:"address"`
+	Confirmation MountConfirmation `json:"confirmation"`
+	Previous     string            `json:"previous,omitempty"`
+	Selected     bool              `json:"selected"`
+	Kind         MountRepairKind   `json:"kind"`
 }
 
 const (
@@ -63,21 +73,46 @@ func (p pendingMount) reference(c Config) string {
 	return repairPrefix + digest[:referenceLength]
 }
 
-func (p pendingMount) previous(c Config) string {
+func (p pendingMount) confirmationTarget(c Config) string {
 	if p.profile.URL == "" {
+		// A selection restores an existing credential binding. Matching just
+		// the protocol identity could select a different routing query.
 		dial := p.selectionTarget.previousDial
 		if dial == "" || c.profileIndexByDialURL(dial) < 0 || c.enabledIndexByDialURL(dial) >= 0 {
 			return ""
 		}
 		return p.selectionTarget.previousBase
 	}
-	if p.profileTarget.previousDial == "" || c.profileIndexByDialURL(p.profileTarget.previousDial) >= 0 {
-		return ""
-	}
 	if p.selection != "" && !p.profileTarget.samePrevious(p.selectionTarget) {
 		return ""
 	}
 	return p.profileTarget.previousBase
+}
+
+type confirmationPlan struct {
+	previous string
+	next     Config
+}
+
+// Preview and commit must validate the same edit. In particular, two dial
+// targets with distinct routing queries can still claim one protocol identity.
+func (p pendingMount) planConfirmation(c Config) (confirmationPlan, error) {
+	previous := p.confirmationTarget(c)
+	if previous == "" {
+		return confirmationPlan{}, preferenceError{message: "the previous address cannot be confirmed. Review the saved relays again"}
+	}
+	disk := c.document()
+	if p.profile.URL != "" {
+		disk.Profiles[p.profileIndex].URL = previous
+	}
+	if p.selection != "" {
+		disk.ActiveRelays[p.selectionIndex] = previous
+	}
+	next, err := configFromDocument(disk)
+	if err != nil {
+		return confirmationPlan{}, err
+	}
+	return confirmationPlan{previous: previous, next: next}, nil
 }
 
 func (c Config) MountRepairs() []MountRepair {
@@ -86,9 +121,19 @@ func (c Config) MountRepairs() []MountRepair {
 	}
 	repairs := make([]MountRepair, 0, len(c.pending))
 	for _, p := range c.pending {
-		repairs = append(repairs, MountRepair{Reference: p.reference(c),
-			Address: DisplayRelayAddress(p.address()), Previous: DisplayRelayAddress(p.previous(c)),
-			Selected: p.selection != "", Kind: p.repairKind()})
+		repair := MountRepair{Reference: p.reference(c), Address: DisplayRelayAddress(p.address()),
+			Selected: p.selection != "", Kind: p.repairKind()}
+		plan, err := p.planConfirmation(c)
+		switch {
+		case err == nil:
+			repair.Confirmation = ConfirmationAvailable
+			repair.Previous = DisplayRelayAddress(plan.previous)
+		case errors.Is(err, ErrDuplicateRelayIdentity):
+			repair.Confirmation = ConfirmationIdentityConflict
+		default:
+			repair.Confirmation = ConfirmationUnavailable
+		}
+		repairs = append(repairs, repair)
 	}
 	return repairs
 }
@@ -107,28 +152,17 @@ func (c *Config) confirmPrevious(ref string) error {
 	if err != nil {
 		return err
 	}
-	previous := p.previous(*c)
-	if previous == "" {
-		return preferenceError{message: "the previous address cannot be confirmed. Review the saved relays again"}
-	}
-	disk := c.document()
-	if p.profile.URL != "" {
-		disk.Profiles[p.profileIndex].URL = previous
-	}
-	if p.selection != "" {
-		disk.ActiveRelays[p.selectionIndex] = previous
-	}
-	return c.applyRepair(disk, "confirm_previous", p)
-}
-
-func (c *Config) applyRepair(disk document, action string, p pendingMount) error {
-	next, err := configFromDocument(disk)
+	plan, err := p.planConfirmation(*c)
 	if err != nil {
 		return err
 	}
+	c.applyRepair(plan.next, "confirm_previous", p)
+	return nil
+}
+
+func (c *Config) applyRepair(next Config, action string, p pendingMount) {
 	slog.Debug("relay_mount_repair_staged", "action", action, "profile_index", p.profileIndex, "selected", p.selection != "", "remaining", len(next.pending))
 	*c = next
-	return nil
 }
 
 func (c Config) pausedAddressConflict(address string) *pendingMount {
@@ -162,9 +196,11 @@ func (c *Config) removeRepair(ref string) (RelayRemoval, error) {
 	if p.selection != "" {
 		disk.ActiveRelays = slices.Delete(disk.ActiveRelays, p.selectionIndex, p.selectionIndex+1)
 	}
-	if err := c.applyRepair(disk, "remove", p); err != nil {
+	next, err := configFromDocument(disk)
+	if err != nil {
 		return "", err
 	}
+	c.applyRepair(next, "remove", p)
 	return removed, nil
 }
 

@@ -248,6 +248,68 @@ func TestUnrelatedEditPreservesPendingRecordAndSelection(t *testing.T) {
 	}
 }
 
+func TestConfirmationRespectsSavedIdentityUntilConflictIsRemoved(t *testing.T) {
+	for _, address := range []string{originalMount, "wss://PRIVATE.example:443/%C3%A9/x?route=other"} {
+		d := mixedDocument(normalB, uncertain, normalA)
+		c := readMixed(t, d)
+		repair := c.MountRepairs()[0]
+		edit := PreferenceEdit{Action: "confirm-previous", Value: repair.Reference}
+		next, err := c.ReplaceIdentity(c.CredentialProfile(address, "fresh"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c = readMixed(t, next.document())
+		for _, enabled := range []bool{true, false} {
+			if err := c.SetEnabled(address, enabled); err != nil {
+				t.Fatal(err)
+			}
+			before := c.document()
+			repairs := c.Preferences("").Repairs
+			if len(repairs) != 1 || repairs[0].Reference != repair.Reference ||
+				repairs[0].Confirmation != ConfirmationIdentityConflict || repairs[0].Previous != "" {
+				t.Fatalf("offered a duplicate identity or lost the paused record (enabled=%t)", enabled)
+			}
+			if err := edit.Apply(&c); !errors.Is(err, ErrDuplicateRelayIdentity) {
+				t.Fatal("expected the same identity conflict when applying the stale confirmation", err)
+			}
+			if !reflect.DeepEqual(c.document(), before) || c.ReservedSlots() != 1 {
+				t.Fatal("a stale confirmation changed the saved profiles or selection")
+			}
+		}
+		if err := c.RemoveRelay(SavedRelayTarget(address)); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(c.MountRepairs(), []MountRepair{repair}) || repair.Confirmation != ConfirmationAvailable || repair.Previous == "" {
+			t.Fatal("confirmation did not return after removing the conflicting profile")
+		}
+		if err := edit.Apply(&c); err != nil {
+			t.Fatal(err)
+		}
+		d.Profiles[1].URL, d.ActiveRelays[1] = originalMount, originalMount
+		if !reflect.DeepEqual(c.document(), d) {
+			t.Fatal("confirmation failed to restore the original credential and order")
+		}
+	}
+}
+
+func TestConfirmationMustFitSavedConfiguration(t *testing.T) {
+	// Restoring the previous URL expands raw UTF-8 into percent escapes.
+	const prefix = `{"profiles":[{"url":"https://relay.example/é%2Fx`
+	const suffix = `"}]}`
+	input := prefix + strings.Repeat("a", maxConfigBytes-len(prefix)-len(suffix)) + suffix
+	c, err := Decode(strings.NewReader(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repairs := c.MountRepairs()
+	if len(repairs) != 1 || repairs[0].Confirmation != ConfirmationUnavailable || repairs[0].Previous != "" {
+		t.Fatal("offered a confirmation that exceeds the saved configuration limit")
+	}
+	if err := c.confirmPrevious(repairs[0].Reference); !errors.Is(err, ErrConfig) {
+		t.Fatal("expected final configuration validation to reject the same edit", err)
+	}
+}
+
 func TestPendingMountRepairRequiresCurrentRecord(t *testing.T) {
 	d := mixedDocument(normalA)
 	ref := readMixed(t, d).MountRepairs()[0].Reference

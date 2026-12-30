@@ -309,10 +309,19 @@ pub enum MountRepairKind {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "confirmation", rename_all = "snake_case")]
+pub enum MountConfirmation {
+    Available { previous: String },
+    IdentityConflict,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct MountRepair {
     pub reference: String,
     pub address: String,
-    pub previous: Option<String>,
+    #[serde(flatten)]
+    pub confirmation: MountConfirmation,
     pub selected: bool,
     pub kind: MountRepairKind,
 }

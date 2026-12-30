@@ -299,7 +299,7 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 		})
 	}
 	result, err := a.deps.setup(ctx, input, a.reportSetupProgress)
-	preferences, preferencesErr := a.deps.load()
+	preferences, preferencesErr := a.loadPreferences()
 	a.mu.Lock()
 	// Serialize the final intent check with cancelSetupRequest. The engine
 	// may have returned before Cancel arrived, even during the load above.
@@ -318,7 +318,7 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 		a.mu.Lock()
 	}
 	if preferencesErr == nil {
-		a.preferences = preferences.Preferences(a.deps.defaultFrontend)
+		a.preferences = *preferences
 	}
 	// Fast responses can already be reflected in the first settled snapshot.
 	select {

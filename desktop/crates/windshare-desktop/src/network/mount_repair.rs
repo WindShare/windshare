@@ -1,6 +1,6 @@
 use crate::localization::{Text, language};
 use gpui::{Context, Div, PromptButton, PromptLevel, Window, prelude::*, px};
-use windshare_host::{MountRepair, MountRepairKind, PreferenceEdit};
+use windshare_host::{MountConfirmation, MountRepair, MountRepairKind, PreferenceEdit};
 use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, row};
 
 type Apply<V> = fn(&mut V, PreferenceEdit, &mut Context<V>);
@@ -15,17 +15,16 @@ pub(super) fn repair_row<V: 'static>(
 ) -> Div {
     let locale = language(cx);
     let selection_only = repair.kind == MountRepairKind::Selection;
-    let label = if selection_only {
-        Text::RelaySelectionPaused
-    } else if repair.previous.is_none() {
-        Text::RelayAddressConflict
-    } else if repair.selected {
-        Text::RelayAddressPaused
-    } else {
-        Text::RelayAddressInactive
+    let label = match repair.confirmation {
+        MountConfirmation::IdentityConflict => Text::RelayAddressInUse,
+        _ if selection_only => Text::RelaySelectionPaused,
+        MountConfirmation::Unavailable => Text::RelayAddressConflict,
+        MountConfirmation::Available { .. } if repair.selected => Text::RelayAddressPaused,
+        MountConfirmation::Available { .. } => Text::RelayAddressInactive,
     };
     let mut actions = row().gap(px(8.)).flex_wrap();
-    if let Some(previous) = repair.previous.clone() {
+    if let MountConfirmation::Available { previous } = &repair.confirmation {
+        let previous = previous.clone();
         let detail = match repair.kind {
             MountRepairKind::Credential => Text::RelayCredentialDetail,
             MountRepairKind::Address => Text::RelayAddressDetail,

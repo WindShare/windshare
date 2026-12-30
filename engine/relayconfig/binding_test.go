@@ -36,6 +36,7 @@ func TestEverySettingsSourceSuspendsUnconfirmedMounts(t *testing.T) {
 			config, err := load()
 			repairs := config.MountRepairs()
 			if err != nil || len(repairs) != 1 || !repairs[0].Selected || repairs[0].Kind != tc.kind ||
+				repairs[0].Confirmation != ConfirmationAvailable || repairs[0].Previous == "" ||
 				strings.Contains(repairs[0].Address+repairs[0].Previous, "canary") || len(config.ActiveRelays) != 0 {
 				t.Fatalf("did not isolate %s: %v", tc.kind, err)
 			}
