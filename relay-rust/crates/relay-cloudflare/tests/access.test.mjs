@@ -10,6 +10,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Miniflare, Log, LogLevel, convertV4MiniflareOptions } from 'miniflare';
 import { unstable_readConfig } from 'wrangler';
+import { withRateLimitWindow } from '../../../tests/rate-limit-window.mjs';
 
 const execFileAsync = promisify(execFile);
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -53,15 +54,17 @@ const claimant = () => {
   const secret = randomBytes(32);
   return { claim_secret: encode(secret), claim_digest: digest(secret) };
 };
-function options(ownerPassword = password, consoleOrigin = origin, relayOrigin = 'https://127.0.0.1', faults = false, turn = undefined, burst = relayBursts.simple.limit) {
+function options(ownerPassword = password, consoleOrigin = origin, relayOrigin = 'https://127.0.0.1', faults = false, turn = undefined, windowBudgets) {
   const shared = { compatibilityDate: '2026-10-17',
     compatibilityFlags: ['web_socket_auto_reply_to_close'], modulesRoot: root };
   const module = (path, type = 'ESModule') => ({ type, path: root + path });
   return convertV4MiniflareOptions({ log: new Log(LogLevel.ERROR), workers: [
-    { ...shared, name: 'relay', modules: [...(faults ? [module('tests/access-host.mjs')] : []), module('entry.mjs'), module('build/index.js'), module('build/index_bg.wasm', 'CompiledWasm')],
-      ratelimits: { RELAY_BURSTS: {
-        namespace_id: relayBursts.namespace_id, simple: { ...relayBursts.simple, limit: burst },
-      } },
+    { ...shared, name: 'relay',
+      modules: withRateLimitWindow([
+        ...(faults ? [module('tests/access-host.mjs')] : []),
+        module('entry.mjs'), module('build/index.js'), module('build/index_bg.wasm', 'CompiledWasm'),
+      ], windowBudgets),
+      ratelimits: { RELAY_BURSTS: { namespace_id: relayBursts.namespace_id, simple: relayBursts.simple } },
       bindings: { OWNER_PASSWORD: ownerPassword, CONSOLE_ORIGIN: consoleOrigin, RELAY_URL: relayOrigin, FRONTEND_URL: relayOrigin,
         ...(turn ? { TURN_KEY: JSON.stringify({key_id:'fixture',api_token:'test-token'}) } : {}),
         ...(turn && faults ? { TURN_TEST_TIME: Date.UTC(2035, 0, 1, 12, 30) } : {}) },
@@ -115,7 +118,7 @@ test('console static assets and non-API routes bypass AccessObject and cache onl
 test('edge rejects malformed credentials and isolates TURN, console and logout bursts', async t => {
   const messages = [];
   const mf = new Miniflare({
-    ...options(password, origin, 'https://127.0.0.1', true, () => Response.error(), 1),
+    ...options(password, origin, 'https://127.0.0.1', true, () => Response.error(), { RELAY_BURSTS: 1 }),
     handleStructuredLogs: ({ message }) => messages.push(message),
   });
   t.after(() => mf.dispose());

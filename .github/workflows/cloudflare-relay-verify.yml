@@ -35,6 +35,7 @@ on:
       - relay-rust/crates/relay-access/**
       - relay-rust/crates/relay-cloudflare/**
       - relay-rust/tests/_goclient/**
+      - relay-rust/tests/rate-limit-window.mjs
       # _goclient exercises these Go wire contracts against the local Worker.
       - core/networkendpoint/**
       - core/session/protocolsession/turn_control.go

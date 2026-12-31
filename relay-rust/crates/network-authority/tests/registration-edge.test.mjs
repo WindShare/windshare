@@ -6,7 +6,7 @@ import { edgeLimits, fixture } from './local-worker.mjs';
 test('registration spends only its own source budget and preserves retry advice', async t => {
   const messages = [];
   const { worker } = await fixture(t, {}, {
-    limits: { AUTHORITY_BURSTS: 1, REGISTRATION_REQUESTS: 2 },
+    windowBudgets: { AUTHORITY_BURSTS: 1, REGISTRATION_REQUESTS: 2 },
     handleStructuredLogs: ({ message }) => messages.push(message),
   });
   const secret = randomBytes(32).toString('base64url');
@@ -47,8 +47,11 @@ test('registration spends only its own source budget and preserves retry advice'
 });
 
 test('an unavailable edge limiter still permits idempotent registration at the authority', async t => {
+  const messages = [];
   const { worker } = await fixture(t, {}, {
-    limits: { AUTHORITY_BURSTS: 1, REGISTRATION_REQUESTS: null },
+    windowBudgets: { AUTHORITY_BURSTS: 1 },
+    missingLimits: ['REGISTRATION_REQUESTS'],
+    handleStructuredLogs: ({ message }) => messages.push(message),
   });
   const body = JSON.stringify({ intent: 'apply', client_secret: randomBytes(32).toString('base64url') });
   const register = async () => {
@@ -60,4 +63,12 @@ test('an unavailable edge limiter still permits idempotent registration at the a
   };
   const created = await register();
   assert.deepEqual((await register()).account, created.account);
+  // Both requests also succeed with a healthy binding. Verify the fallback ran.
+  t.after(() => {
+    const failures = messages.filter(line => line.includes('"authority_limit_unavailable"')).map(line => JSON.parse(line).fields);
+    assert.deepEqual(failures.map(({ operation, decision }) => [operation, decision]), [
+      ['account_register', 'defer_to_authority'],
+      ['account_register', 'defer_to_authority'],
+    ]);
+  });
 });

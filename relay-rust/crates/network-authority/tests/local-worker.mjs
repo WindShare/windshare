@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { withRateLimitWindow } from '../../../tests/rate-limit-window.mjs';
 
 const crate = fileURLToPath(new URL('../', import.meta.url));
 export const DEFAULT_TEST_BUILD = 'build/test-release';
@@ -88,12 +89,10 @@ function directoryRelease(nodes) {
     DIRECTORY_CERTIFICATE: JSON.stringify(certificate), DIRECTORY_SIGNING_SEED: online.privateKey.export({ format: 'jwk' }).d } };
 }
 
-export function edgeLimits(overrides = {}) {
+export function edgeLimits(omitted = []) {
   return Object.fromEntries(ratelimits
-    .filter(({ name }) => overrides[name] !== null)
-    .map(({ name, namespace_id, simple }) => [
-      name, { namespace_id, simple: { ...simple, limit: overrides[name] ?? simple.limit } },
-    ]));
+    .filter(({ name }) => !omitted.includes(name))
+    .map(({ name, namespace_id, simple }) => [name, { namespace_id, simple }]));
 }
 
 export async function fixture(
@@ -101,7 +100,7 @@ export async function fixture(
   extra = {},
   {
     activeNode = false, outbound = null, testControl = false, manualAlarm = false,
-    limits, handleStructuredLogs,
+    windowBudgets, missingLimits, handleStructuredLogs,
   } = {},
 ) {
   const keys = await mkdtemp(join(tmpdir(), 'windshare-password-edge-test-'));
@@ -369,8 +368,11 @@ export async function fixture(
     handleStructuredLogs,
     workers: [{
       name: 'authority', compatibilityDate: '2026-09-28', compatibilityFlags: ['global_fetch_strictly_public'], modulesRoot: build,
-      modules: [...bootstrap, { type: 'ESModule', path: join(build, 'index.js') },
-        { type: 'CompiledWasm', path: join(build, 'index_bg.wasm') }],
+      modules: withRateLimitWindow([
+        ...bootstrap,
+        { type: 'ESModule', path: join(build, 'index.js') },
+        { type: 'CompiledWasm', path: join(build, 'index_bg.wasm') },
+      ], windowBudgets),
       outboundService: async request => {
         requests.push(request.url);
         assert.equal(request.headers.get('Cookie'), null);
@@ -399,7 +401,7 @@ export async function fixture(
         ...bindings,
         ...extra,
       },
-      ratelimits: edgeLimits(limits),
+      ratelimits: edgeLimits(missingLimits),
       durableObjects: { AUTHORITY: { className: useWrapper ? 'AuthorityFixture' : 'NetworkAuthority', useSQLite: true } },
     }],
   }));

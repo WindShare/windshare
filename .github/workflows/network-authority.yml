@@ -18,6 +18,7 @@ on:
       - relay-rust/.cargo/**
       - relay-rust/crates/relay-access/**
       - relay-rust/crates/network-authority/**
+      - relay-rust/tests/rate-limit-window.mjs
       - relay-rust/crates/relay-cloudflare/package-lock.json
       - deploy/network/history/**
       - deploy/network/release.json
@@ -43,6 +44,7 @@ on:
       - consoles/package.json
       - consoles/pnpm-lock.yaml
       - relay-rust/crates/network-authority/**
+      - relay-rust/tests/rate-limit-window.mjs
       - relay-rust/crates/relay-cloudflare/package-lock.json
       - deploy/network/history/**
       - deploy/network/release.json
