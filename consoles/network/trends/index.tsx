@@ -1,24 +1,26 @@
-import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react'
+import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Icon } from '../../ui/Icon'
 import { DateStamp, ReadError } from '../../ui/layout'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import type { AuthorityClient } from '../api'
 import { SECONDS_PER_MINUTE } from '../duration'
 import { Breakdown } from '../fleet/breakdown'
+import { StaleSnapshot } from '../fleet/status'
+import type { Fleet } from '../fleet/use-fleet'
 import { networkCopy } from '../locales'
 import type { NodeDetails } from '../model'
 import { nodeHref } from '../navigation/routes'
 import { SampleDetails } from './SampleDetails'
-import type { ApiIssue } from './api-summary'
 import { TrendChart, TrendTotals } from './chart'
-import { NodeComparison, type ComparisonState } from './comparison'
+import { NodeComparison } from './comparison'
+import type { ComparisonState } from './comparison/ranking'
 import { partialGroup } from './sampling'
 import { activityDuration, trendFormat, type TrendFormat } from './format'
 import type { Activity, HistoryRange, HistoryTarget } from './model'
-import { useTrendRange, useTrendSelection, type FleetTrendNavigation, type TrendSelection } from './selection'
+import { useTrendRange, type TrendSelection } from './use-trends'
 import { metrics, summarize, type Group, type Point, type Series, type Summary } from './series'
-import { ListenerCounts, RequestSummary, ServiceTable } from './services'
-import { HistoryHighlights, LiveIncidents, SummaryStrip } from './summary'
+import { ListenerCounts, RequestSummary, ServiceIncident, ServiceTable } from './services'
+import { HistoryPeaks, LiveIncidents, SummaryStrip } from './summary'
 import { useHistory, type HistoryResource } from './use-history'
 import './trends.css'
 
@@ -79,28 +81,20 @@ interface BoardProps {
   series: Series
   summary: Summary
   board: TrendSelection
+  children?: ReactNode
 }
 
-function ServiceDetails({ view, point, issue, ref, format, resume }: {
-  view: BoardProps['view']; point: Point; issue?: ApiIssue; ref: Ref<HTMLTableRowElement>; format: TrendFormat
-  resume?: () => void
-}) {
-  if (view.kind === 'live' && !resume) return <ServiceTable report={view.activity} time={view.duration} />
-  if (point.api === undefined) return null
-  const time = format.time(point) + (view.kind === 'live' ? '' : ' UTC')
-  return <ServiceTable report={point.api} ref={ref} selected={issue} time={time} resume={resume} />
-}
-
-function Board({ series, summary, board, view }: BoardProps) {
+function Board({ series, summary, board, view, children }: BoardProps) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
   const format = useMemo(() => trendFormat(locale, series.range), [locale, series.range])
   const { group: selected, choose, inspectService } = board
-  const { index, point, issue, comparison, compare, pin, resume, emphasis } = board.resolve(series)
-  const details = useRef<HTMLDivElement>(null)
-  const sourceRow = useRef<HTMLTableRowElement>(null)
-  useLayoutEffect(() => { board.reveal(sourceRow.current ?? details.current) }, [board, point])
+  const { index, point, focus, comparison, compare, pin, resume, emphasis } = board.resolve(series)
   const service = selected === 'service'
+  const totals = view.kind === 'live' && !resume
+  const report = totals ? view.activity : point?.api
+  const zone = view.kind === 'live' ? '' : ' UTC'
+  const time = totals ? view.duration : point && format.time(point) + zone
   const title = service && series.scope === 'node' ? t.relayIncidents : t.trendGroups[selected]
   const gaps = series.points.some(row => row && partialGroup(row, selected))
   const hasData = (view.kind !== 'live' && gaps)
@@ -110,18 +104,22 @@ function Board({ series, summary, board, view }: BoardProps) {
   const relayOnly = selected === 'load' || (selected === 'bandwidth' && summary.values.recorded === undefined)
   const empty = relayOnly && summary.values.sessions === undefined ? t.noRelaySamples : t.historyEmpty
   return <>
-    {view.kind === 'live' &&
-      <LiveIncidents summary={summary} series={series} range={view.duration} format={format} inspect={inspectService} />}
     <SummaryStrip series={series} summary={summary} format={format} selected={selected} choose={choose} />
-    {hasData && point && <TrendTotals series={series} summary={summary} group={selected} format={format} />}
-    {!hasData || !point ? <small role="status">{empty}</small> : <div className="trend-detail" ref={details} tabIndex={-1}
-      role="group" aria-label={emphasis ? format.labels[emphasis] : title}>
+    <div className="trend-meta">
+      {hasData && point && <TrendTotals series={series} summary={summary} group={selected} format={format} />}
       {service && summary.api && <RequestSummary api={summary.api} range={series.range} format={format} inspect={inspectService} />}
+      {view.kind === 'live'
+        ? <LiveIncidents summary={summary} series={series} format={format} inspect={inspectService} inspectRefusal={board.inspectRefusal} />
+        : children}
+    </div>
+    {!hasData || !point ? <small role="status">{empty}</small> : <div className="trend-detail"
+      role="group" aria-label={emphasis ? format.labels[emphasis] : title}>
+      {focus && time && <ServiceIncident focus={focus} time={time} />}
       <TrendChart series={series} group={selected} format={format} index={index} pin={pin} resume={resume} emphasis={emphasis}
         title={title} />
       {view.kind !== 'live' && selected !== 'growth' && <PeriodDetails view={view} point={point} format={format}
         group={selected} comparison={comparison} change={compare} points={series.points} />}
-      {service && <ServiceDetails view={view} point={point} issue={issue} ref={sourceRow} format={format} resume={resume} />}
+      {service && report !== undefined && time && <ServiceTable report={report} time={time} selected={focus} />}
       <ScopeNote series={series} group={selected} gaps={gaps} />
     </div>}
   </>
@@ -130,32 +128,32 @@ function Board({ series, summary, board, view }: BoardProps) {
 function HistoryBoard({ view, board, history }: { view: HistoryView; board: TrendSelection; history: HistoryResource }) {
   const t = useCopy(networkCopy)
   const { data, error } = history
-  if (!data) return error ? null : <span className="resource-loading" role="status"><Icon name="loader" />{t.historyLoading}</span>
+  if (!data) return error ? <ReadError error={error} retry={history.refresh} /> :
+    <span className="resource-loading" role="status"><Icon name="loader" />{t.historyLoading}</span>
   const { series, summary, empty, usageUnavailable } = data
+  const drops = data.reportedBatchDrops
   return <>
+    <ReadError error={error} retry={history.refresh} />
+    {error && <small className="trend-coverage" data-gap="true">{t.lastHistory} <DateStamp millis={data.receivedAt} /></small>}
+    {!!drops && <SampleDetails label={t.collectionLoss}>{t.droppedBatches(drops)}</SampleDetails>}
     {empty ? <small role="status">{t.historyEmpty}</small> :
-      <Board series={series} summary={summary} board={board} view={view} />}
+      <Board series={series} summary={summary} board={board} view={view}>
+        <HistoryPeaks data={data} jump={board.jump} />
+      </Board>}
     {usageUnavailable && <small>{t.usageUnavailable}</small>}
   </>
 }
 
 function Historical({ view, board }: { view: HistoryView; board: TrendSelection }) {
-  const t = useCopy(networkCopy)
   const history = useHistory(view)
-  const drops = history.data?.reportedBatchDrops
-  return <>
-    <ReadError error={history.error} retry={history.refresh} />
-    {!!drops && <SampleDetails label={t.collectionLoss}>{t.droppedBatches(drops)}</SampleDetails>}
-    {history.data && <HistoryHighlights data={history.data} jump={board.jump} />}
-    <HistoryBoard view={view} board={board} history={history} />
-  </>
+  return <HistoryBoard view={view} board={board} history={history} />
 }
 
 export function NodeHistoryDialog({ api, range, relay, initialGroup, close, children }: {
   api: AuthorityClient; range: HistoryRange; relay: HistoryTarget; initialGroup: Group
   close: () => void; children?: ReactNode
 }) {
-  const board = useTrendSelection(initialGroup, relay.start)
+  const { board } = useTrendRange(range, initialGroup, relay.start)
   const dialog = useRef<HTMLDialogElement>(null)
   const title = useId()
   const t = useCopy(networkCopy)
@@ -181,10 +179,10 @@ export function NodeHistoryDialog({ api, range, relay, initialGroup, close, chil
   </dialog>
 }
 
-export function FleetTrends({ api, nodes, trends, hourly }: {
-  api: AuthorityClient; nodes: NodeDetails[]
-  trends: FleetTrendNavigation
-  hourly: HistoryResource
+export function FleetTrends({ fleet, nodes, trends, history }: {
+  fleet: Fleet; nodes: NodeDetails[]
+  trends: { range: Range; setRange: (range: Range) => void; board: TrendSelection; series: Series; activity: Activity; back: () => void }
+  history: Record<HistoryRange, HistoryResource>
 }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
@@ -194,23 +192,26 @@ export function FleetTrends({ api, nodes, trends, hourly }: {
   const starting = activity.minutes.includes(null)
   const duration = activityDuration(activity, locale)
 
-  const view = { kind: 'fleet' as const, api, nodes }
-  return <section className="panel fleet-breakdown trends" aria-label={t.networkTrends}>
-    <div className="trend-toolbar">
-      <h2>{t.networkTrends}</h2>
-      {range === 'live' && starting && <small>{duration}</small>}
+  const view = { kind: 'fleet' as const, api: fleet.api, nodes }
+  useLayoutEffect(() => { window.scrollTo(0, 0) }, [range])
+  return <div className="view fleet-trends">
+    <header className="trend-toolbar">
+      <button type="button" className="quiet" onClick={trends.back}>
+        <Icon name="back" size={16} />{t.backToOverview}
+      </button>
+      <h1>{t.networkTrends}</h1>
       <Ranges options={['live', 'hours', 'days']} range={range} select={setRange}
         liveLabel={t.activityWindow(window_seconds / SECONDS_PER_MINUTE)} />
+    </header>
+    <div className="panel fleet-breakdown trends">
+      {range === 'live' && <>
+        {fleet.error && <StaleSnapshot />}
+        {starting && <small>{duration}</small>}
+        <Board series={series} summary={summary} board={board} view={{ kind: 'live', activity, duration }} />
+      </>}
+      {range !== 'live' && <HistoryBoard key={range} board={board} view={{ ...view, range }} history={history[range]} />}
     </div>
-    {range === 'live' && <Board series={series} summary={summary} board={board} view={{ kind: 'live', activity, duration }} />}
-    {range === 'hours' && <>
-      {hourly.error && <small className="trend-coverage" data-gap="true">
-        {hourly.data ? <>{t.lastHistory} <DateStamp millis={hourly.data.receivedAt} /></> : t.historyUnavailable}
-      </small>}
-      <HistoryBoard board={board} view={{ ...view, range }} history={hourly} />
-    </>}
-    {range === 'days' && <Historical board={board} view={{ ...view, range }} />}
-  </section>
+  </div>
 }
 
 export function NodeTrends({ api, node }: { api: AuthorityClient; node: string }) {

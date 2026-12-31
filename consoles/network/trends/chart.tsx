@@ -122,7 +122,9 @@ export function TrendChart({ series, group, format, title, index: selected, pin,
     <div className="trend-chart" data-group={group} data-rows={point.bars.length}>
       <div className="trend-heading">
         <span className="minute-selection">{format.interval}
-          {!liveService && resume && <button type="button" className="quiet" onClick={resume}>{t.resumeFollowing}</button>}
+          {resume && <button type="button" className="quiet" onClick={resume}>
+            {liveService ? t.liveSummary : t.resumeFollowing}
+          </button>}
         </span>
         {point.sources && <span className="trend-sources" data-gap={point.partial}>{point.sources}</span>}
         <strong>{pinVisible && preview >= 0 && current !== checked && t.preview + ' · '}{point.time}</strong>

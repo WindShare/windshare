@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { Icon } from '../../ui/Icon'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
@@ -55,20 +55,42 @@ export function HighlightTotal({ highlight, data, format, display }: {
   </span>
 }
 
-export function LiveIncidents({ summary, series, range, format, inspect }: {
-  summary: Summary; series: Series; range: string; format: TrendFormat; inspect: (start: number, issue?: ApiIssue) => void
+function useIncidentPeaks(count: number) {
+  const t = useCopy(networkCopy)
+  const toggle = useRef<HTMLButtonElement>(null)
+  const [open, setOpen] = useState(false)
+  function close() {
+    setOpen(false)
+    toggle.current?.focus({ preventScroll: true })
+  }
+  const trigger = count > 0 && <button type="button" className="quiet incident-peaks" ref={toggle}
+    aria-expanded={open} onClick={() => setOpen(!open)}>
+    {t.incidentPeaks(count)} <Icon name="down" size={14} />
+  </button>
+  return { trigger, open: open && count > 0, close }
+}
+
+export function HistoryPeaks({ data, jump }: { data: HistoryData; jump: (highlight: Highlight) => void }) {
+  const { trigger, open, close } = useIncidentPeaks(data.highlights.length)
+  if (data.series.scope === 'node') return <HistoryHighlights data={data} jump={jump} />
+  return <>{trigger}{open && <HistoryHighlights data={data} jump={highlight => { close(); jump(highlight) }} />}</>
+}
+
+export function LiveIncidents({ summary, series, format, inspect, inspectRefusal }: {
+  summary: Summary; series: Series; format: TrendFormat
+  inspect: (start: number, issue: ApiIssue) => void; inspectRefusal: (start: number) => void
 }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
   const { values, api } = summary
   const refusal = peakPeriod(series.points, 'refusals')
-  if (!api?.errors.length && !refusal) return null
-  return <div className="trend-alert">
-    <span>{range}</span>
+  const count = (api?.errors.length ?? 0) + Number(!!refusal)
+  const { trigger, open, close } = useIncidentPeaks(count)
+  return <>{trigger}{open && <div className="trend-alert">
     {api?.errors.map(({ source, peak }) => {
       const service = source === 'client' && api.clientErrorOrigin
       return <button type="button" key={source} data-error="true"
-        onClick={() => inspect(peak.start, { source, counter: 'server_errors' })}>
+        onClick={() => { close(); inspect(peak.start, { source, counter: 'server_errors' }) }}>
         <span title={t.serverErrorScope}>
           {t.apiSources[source]} · {t.serverErrors}
           {' '}<strong>{errorCount(api.totals[source], locale, 'fraction')}</strong>
@@ -77,11 +99,11 @@ export function LiveIncidents({ summary, series, range, format, inspect }: {
         <span>{t.peakPeriod} {format.peak(peak)}</span><Icon name="right" size={14} />
       </button>
     })}
-    {refusal && <button type="button" onClick={() => inspect(refusal.start)}>
+    {refusal && <button type="button" onClick={() => { close(); inspectRefusal(refusal.start) }}>
       <IncidentTotal metric="refusals" values={values} />
       <span>{t.peakPeriod} {format.peak(refusal)}</span><Icon name="right" size={14} />
     </button>}
-  </div>
+  </div>}</>
 }
 
 export function HistoryHighlights({ data, jump }: {

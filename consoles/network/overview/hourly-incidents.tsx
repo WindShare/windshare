@@ -5,13 +5,13 @@ import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import { SampleDetails } from '../trends/SampleDetails'
 import { trendFormat, type TrendFormat } from '../trends/format'
-import type { Inspection } from '../trends/selection'
+import type { Highlight } from '../trends/highlights'
 import { incidentCoverage } from '../trends/sampling'
 import { HighlightTotal, HistoryHighlights } from '../trends/summary'
 import type { HistoryData, HistoryResource } from '../trends/use-history'
 
 const SHORTCUT_LIMIT = 2
-type Inspect = (target: Inspection) => void
+type Inspect = (target: Highlight) => void
 
 function Coverage({ data, stale }: { data: HistoryData; stale: boolean }) {
   const t = useCopy(networkCopy)
@@ -36,7 +36,7 @@ function Coverage({ data, stale }: { data: HistoryData; stale: boolean }) {
   </>
 }
 
-function shortcuts(highlights: Inspection[]) {
+function shortcuts(highlights: Highlight[]) {
   // Keep relay outages visible even when both API sources report errors.
   const priority = highlights.filter(item => item.metric === 'timeout' || (item.metric === 'errors' && item.source === 'client'))
   return [...priority, ...highlights.filter(item => !priority.includes(item))].slice(0, SHORTCUT_LIMIT)

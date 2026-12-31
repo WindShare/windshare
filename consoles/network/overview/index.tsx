@@ -1,9 +1,8 @@
-import { useMemo } from 'react'
+import { Activity, useMemo } from 'react'
+import { Icon } from '../../ui/Icon'
 import { useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import { FleetTrends } from '../trends'
-import { useFleetTrends } from '../trends/selection'
-import type { HistoryResource } from '../trends/use-history'
 import { directoryHead, visibleFleet } from '../fleet/cache'
 import { summarizeNodes } from '../fleet/health'
 import { DirectoryActivity, PublicationStatus } from '../fleet/service'
@@ -14,13 +13,14 @@ import { CurrentMetrics } from './current-metrics'
 import { currentHealth } from './health'
 import { HealthSummary, SnapshotActivity } from './health-summary'
 import { HourlyIncidents } from './hourly-incidents'
+import { useFleetTrends, type Monitoring } from './navigation'
 import { RelayUsage } from './relay-usage'
 import { AccountQuota } from './quota'
 import { Today } from './today'
 import { ZoneCoverage } from './zone-coverage'
 import './overview.css'
 
-export function FleetOverview({ fleet, hourly }: { fleet: Fleet; hourly: HistoryResource }) {
+export function FleetOverview({ fleet, monitoring }: { fleet: Fleet; monitoring: Monitoring }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
   const { snapshot, summary } = useMemo(() => {
@@ -30,27 +30,32 @@ export function FleetOverview({ fleet, hourly }: { fleet: Fleet; hourly: History
   const head = directoryHead(fleet.cache)
   const { directory, activity, node_page } = snapshot
   const complete = node_page.next_cursor === null
-  const trends = useFleetTrends(activity, complete ? summary.relays : null)
+  const { analyzing, history } = monitoring
+  const hourly = history.hours
+  const { trends, shortcuts, visitedList } = useFleetTrends(monitoring, activity, complete ? summary.relays : null)
   const health = currentHealth({ summary, complete, activity, directory, head, stale: !!fleet.error || fleet.cache.invalidated })
 
-  return <div className="view overview">
-    <FleetTitle title={t.networkOverview} fleet={fleet} />
+  const overview = <div className="view overview">
+    <FleetTitle title={t.networkOverview} fleet={fleet}>
+      <button type="button" className="secondary open-trends" onClick={shortcuts.details}>
+        {t.networkTrends}<Icon name="right" size={16} />
+      </button>
+    </FleetTitle>
     <div className="panel overview-snapshot">
-      <HealthSummary health={health} inspectError={trends.inspectError}>
+      <HealthSummary health={health} inspectError={shortcuts.inspectError}>
         {health.publicationIssue && <div className="actions"><PublicationStatus directory={directory} head={head} /></div>}
       </HealthSummary>
-      {summary.rows.length ? <CurrentMetrics summary={summary} trends={trends} />
+      {summary.rows.length ? <CurrentMetrics summary={summary} trends={shortcuts} />
         : <div className="overview-empty">
           <div><h2>{t.noNodes}</h2><p>{t.registerHint}</p></div><EnrollLink />
         </div>}
-      <SnapshotActivity health={health} trends={trends} />
+      <SnapshotActivity health={health} trends={shortcuts} />
     </div>
     <div className="panel overview-history" data-capacity={!!hourly.data?.capacity}>
-      <HourlyIncidents history={hourly} inspect={trends.inspectHour} />
-      <Today snapshot={snapshot} />
+      <HourlyIncidents history={hourly} inspect={shortcuts.inspectHour} />
+      <Today snapshot={snapshot} inspect={shortcuts.inspectDay} />
       {hourly.data && <NodeCapacity data={hourly.data} nodes={node_page.entries} api={fleet.api} />}
     </div>
-    <FleetTrends trends={trends} hourly={hourly} api={fleet.api} nodes={node_page.entries} />
     <div className="panel overview-details">
       {summary.relays > 0 && <ZoneCoverage summary={summary} complete={complete} />}
       <RelayUsage snapshot={snapshot} />
@@ -58,4 +63,8 @@ export function FleetOverview({ fleet, hourly }: { fleet: Fleet; hourly: History
     </div>
     <DirectoryActivity directory={directory} head={head} />
   </div>
+  return <>
+    {analyzing && <FleetTrends trends={trends} history={history} fleet={fleet} nodes={node_page.entries} />}
+    {visitedList && <Activity mode={analyzing ? 'hidden' : 'visible'}>{overview}</Activity>}
+  </>
 }

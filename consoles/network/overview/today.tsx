@@ -1,13 +1,16 @@
-import { useMemo } from 'react'
+import { useMemo, type ReactNode } from 'react'
+import { Icon } from '../../ui/Icon'
 import { Bytes } from '../../ui/layout'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { dailyUsageAt, utcDate } from '../accounting-day'
+import { SECONDS_PER_DAY } from '../duration'
 import { FleetEgress, MissingMetric } from '../fleet/metrics'
 import { networkCopy } from '../locales'
 import type { Overview } from '../model'
 import { SampleDetails } from '../trends/SampleDetails'
 import { trendFormat, type TrendFormat } from '../trends/format'
 import { historyPoint, type Point } from '../trends/series'
+import type { DailyMetric, FleetTrendNavigation } from './navigation'
 
 function Coverage({ point, format }: { point: Point | null; format: TrendFormat }) {
   const t = useCopy(networkCopy)
@@ -19,7 +22,9 @@ function Coverage({ point, format }: { point: Point | null; format: TrendFormat 
   return null
 }
 
-export function Today({ snapshot }: { snapshot: Overview }) {
+type InspectDay = FleetTrendNavigation['inspectDay']
+
+export function Today({ snapshot, inspect }: { snapshot: Overview; inspect: InspectDay }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
   const { today, activity, daily_relay_usage: days } = snapshot
@@ -28,6 +33,14 @@ export function Today({ snapshot }: { snapshot: Overview }) {
   const point = today && historyPoint(today, 'fleet')
   const values = point?.values
   const missing = <MissingMetric label={today ? t.noSample : t.todayUnavailable} />
+  function reading(key: DailyMetric, label: string, value: ReactNode, fallback = missing, scope?: string) {
+    return <div title={scope}>
+      <dt>{value === undefined ? label : <button type="button" onClick={() => inspect(day * SECONDS_PER_DAY, key)}>
+        {label}<Icon name="right" size={13} /><span className="sr-only">{t.days}</span>
+      </button>}</dt>
+      <dd>{value ?? fallback}</dd>
+    </div>
+  }
   return <section className="today" aria-label={t.today}>
     <div className="today-heading">
       <h2>{t.today}</h2>
@@ -35,14 +48,12 @@ export function Today({ snapshot }: { snapshot: Overview }) {
       <Coverage point={point} format={format} />
     </div>
     <dl>
-      <div title={t.peakScope}><dt>{t.egressBytes}</dt>
-        <dd>{values?.volume === undefined ? missing : <Bytes value={String(values.volume)} />}</dd></div>
-      <div title={t.peakScope}><dt>{t.peakEgress}</dt>
-        <dd>{values?.egress === undefined ? missing : <FleetEgress bps={values.egress} />}</dd></div>
-      <div><dt>{t.accountsCreated}</dt>
-        <dd>{values?.created?.toLocaleString(locale) ?? <MissingMetric label={today ? t.noApiSample : t.todayUnavailable} />}</dd></div>
-      <div title={t.relayUsageScope}><dt>{t.activeAccounts}</dt>
-        <dd>{usage?.accounts.toLocaleString(locale) ?? <MissingMetric label={days?.length === 0 ? t.usagePending : t.usageUnavailable} />}</dd></div>
+      {reading('volume', t.egressBytes, values?.volume === undefined ? undefined : <Bytes value={String(values.volume)} />, missing, t.peakScope)}
+      {reading('egress', t.peakEgress, values?.egress === undefined ? undefined : <FleetEgress bps={values.egress} />, missing, t.peakScope)}
+      {reading('created', t.accountsCreated, values?.created?.toLocaleString(locale),
+        <MissingMetric label={today ? t.noApiSample : t.todayUnavailable} />)}
+      {reading('active', t.activeAccounts, usage?.accounts.toLocaleString(locale),
+        <MissingMetric label={days?.length === 0 ? t.usagePending : t.usageUnavailable} />, t.relayUsageScope)}
     </dl>
   </section>
 }

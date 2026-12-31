@@ -4,6 +4,9 @@ import type { Point } from '../series'
 export const columns = ['timeoutSeconds', 'utilization', 'high', 'volume', 'sessions', ...relayIncidents] as const
 export type Column = typeof columns[number]
 export type Sort = { column: Column; direction: 'ascending' | 'descending' }
+export type ComparisonState =
+  | { kind: 'collapsed' | 'expanded'; sort?: Sort }
+  | { kind: 'highlight'; sort: Sort }
 
 export function hasIncident(column: Column, point: Point) {
   if (column === 'timeoutSeconds') return !!point.values.timeoutSeconds

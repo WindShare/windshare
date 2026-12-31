@@ -52,6 +52,7 @@
   padding: .2rem var(--pad); gap: .15rem 1rem; font-size: .83rem; border-top: 1px solid var(--line);
 }
 .snapshot-activity > :is(.sample-details, span) { margin-inline-end: auto; }
+.snapshot-activity button.recent-refusals { margin-inline: -.65rem; color: var(--warning-ink); }
 .overview-snapshot button.quiet {
   min-height: 2.45rem; padding: .45rem .65rem; font-size: inherit; font-weight: 480; text-align: start;
 }

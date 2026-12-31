@@ -1,9 +1,8 @@
-import type { Ref } from 'react'
 import { Icon } from '../../ui/Icon'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { RefusalBreakdown } from '../fleet/metrics'
 import { networkCopy } from '../locales'
-import { clientOrigin, type ApiIssue, type ApiSummary } from './api-summary'
+import type { AffectedService, ApiIssue, ApiSummary } from './api-summary'
 import { apiTraffic, clientServices, apiSources, type ApiSource, type ApiTraffic, type TrafficCounts } from './api-traffic'
 import { errorCount, type TrendFormat } from './format'
 import type { Activity, ActivityMinute, ApiPeriod, HistoryRange, Service } from './model'
@@ -54,25 +53,32 @@ export function ListenerCounts({ point, time }: { point: Point; time: string }) 
   </div>
 }
 
-export function ServiceTable({ report, time, ref, selected, resume }: {
-  report: Activity | ActivityMinute | ApiPeriod | null; time: string; ref?: Ref<HTMLTableRowElement>; selected?: ApiIssue
-  resume?: () => void
+export function ServiceIncident({ focus, time }: { focus: AffectedService; time: string }) {
+  const { locale } = useLocale()
+  const t = networkCopy[locale]
+  const { issue, origin, counts } = focus
+  const label = origin ? t.apiGroups[origin] : t.apiSources[issue.source]
+  return <div className="service-incident" role="status">
+    {'operation' in issue && <strong>{t.selectedError} · {t.apiOperations[issue.operation]}</strong>}
+    <span>{label} · {issue.counter === 'server_errors'
+      ? t.serverErrors + ' ' + errorCount(counts, locale, 'fraction')
+      : t.limited + ' (429) ' + counts.rate_limited.toLocaleString(locale)}</span>
+    <span>{time}</span>
+  </div>
+}
+
+export function ServiceTable({ report, time, selected }: {
+  report: Activity | ActivityMinute | ApiPeriod | null; time: string; selected?: AffectedService
 }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
   if (!report) return <small>{t.noApiSample}</small>
   const live = 'total' in report || 'challenges' in report
-  const title = resume ? <span className="minute-selection">
-    <strong>{t.serviceActivity} · {t.pinnedMinute} · {time}</strong>
-    {selected && 'operation' in selected && <span>{t.selectedError} · {t.apiOperations[selected.operation]}</span>}
-    <button type="button" className="quiet" onClick={resume}>{t.liveSummary}</button>
-  </span> : t.serviceActivity + ' · ' + time
+  const title = t.serviceActivity + ' · ' + (live && !('total' in report) ? t.pinnedMinute + ' · ' : '') + time
   const total = 'total' in report ? report.total : report
   if (live && !total.requests) return <>{title}<small role="status">{t.noRequests}</small></>
   const traffic = apiTraffic([report])
   const clients = clientServices(report)
-  const origin = selected?.source === 'client' &&
-    ('service' in selected ? selected.service : clientOrigin([report], selected.counter))
   const labels = {
     requests: t.requests, server_errors: t.serverErrors, rate_limited: t.limited + ' (429)',
     challenges: t.challenges + ' (428)', other_4xx: t.other4xx,
@@ -85,9 +91,8 @@ export function ServiceTable({ report, time, ref, selected, resume }: {
   function row(counts: TrafficCounts & ({ service: Service } | { source: ApiSource })) {
     const detail = 'service' in counts
     const label = detail ? t.apiGroups[counts.service] : t.apiSources[counts.source]
-    const focused = detail ? counts.service === origin : !origin && counts.source === selected?.source
-    return <tr key={label} data-detail={detail} data-selected={focused}
-      ref={focused ? ref : undefined} tabIndex={focused ? -1 : undefined}>
+    const focused = detail ? counts.service === selected?.origin : !selected?.origin && counts.source === selected?.issue.source
+    return <tr key={label} data-detail={detail} data-selected={focused}>
       <th scope="row">{label}</th>
       {cell('requests', counts.requests)}
       {cell('server_errors', counts.server_errors, errorCount(counts, locale))}

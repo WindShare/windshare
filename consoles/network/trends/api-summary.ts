@@ -23,6 +23,23 @@ export function clientOrigin(reports: ApiReport[], counter: ApiIssue['counter'])
   return affected.size === 1 ? [...affected][0] : undefined
 }
 
+export function affectedService(report: ApiReport, issue: ApiIssue) {
+  if (issue.source === 'nodes') {
+    const counts = apiTraffic([report]).nodes
+    if (counts[issue.counter]) return { issue, counts }
+    return
+  }
+  const origin = 'service' in issue ? issue.service : clientOrigin([report], issue.counter)
+  const row = clientServices(report).find(row => row.service === origin)
+  // A revised sample may no longer substantiate the shortcut. Never use a
+  // different service's failures as evidence for the selected operation.
+  if (origin && !row) return
+  const counts = row ?? apiTraffic([report]).client
+  if (counts[issue.counter]) return { issue, origin, counts }
+}
+
+export type AffectedService = NonNullable<ReturnType<typeof affectedService>>
+
 export function apiSummary(points: Point[]) {
   const periods = points.flatMap(peak => peak.api ? [{ peak, report: peak.api, traffic: apiTraffic([peak.api]) }] : [])
   if (!periods.length) return

@@ -6,7 +6,7 @@ import { FleetEgress, MissingMetric } from '../fleet/metrics'
 import { networkCopy } from '../locales'
 import { Sparkline } from '../trends/Sparkline'
 import { previewSamples } from '../trends/sampling'
-import type { FleetTrendNavigation } from '../trends/selection'
+import type { FleetTrendNavigation } from './navigation'
 import type { LiveRelayMetric } from '../trends/series'
 import './current-metrics.css'
 

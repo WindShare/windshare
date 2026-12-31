@@ -5,7 +5,8 @@ import { NodeIssueLink } from '../fleet/issues'
 import { networkCopy } from '../locales'
 import { SampleDetails } from '../trends/SampleDetails'
 import { activityDuration } from '../trends/format'
-import type { FleetTrendNavigation } from '../trends/selection'
+import { peakPeriod } from '../trends/highlights'
+import type { FleetTrendNavigation } from './navigation'
 import { ApiRequests } from '../trends/services'
 import type { CurrentHealth, OperationError } from './health'
 import { AdmissionRatio } from './zone-coverage'
@@ -117,15 +118,20 @@ function PastErrors({ errors, inspect }: { errors: OperationError[]; inspect: In
 }
 
 export function SnapshotActivity({ health, trends }: {
-  health: CurrentHealth; trends: Pick<FleetTrendNavigation, 'activity' | 'inspectLive' | 'inspectError'>
+  health: CurrentHealth; trends: FleetTrendNavigation
 }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
   const { api, coverage, observation, pastErrors } = health
-  const { activity, inspectLive, inspectError } = trends
+  const { activity, series, inspectLive, inspectError, inspectRefusal } = trends
+  const refusal = observation !== 'stale' && peakPeriod(series.points, 'refusals')
   const traffic = activity.total.requests ? <ApiRequests traffic={api} /> : t.noSample
   return <div className="snapshot-activity">
     {observation !== 'stale' && <MetricCoverage coverage={coverage} />}
+    {refusal && <button type="button" className="quiet recent-refusals" onClick={() => inspectRefusal(refusal.start)}>
+      {t.admissionRefusals} · {activityDuration(activity, locale)} · {t.peakPeriod} {refusal.values.refusals?.toLocaleString(locale)}
+      <Icon name="right" size={15} />
+    </button>}
     <button type="button" className="quiet health-api" onClick={() => inspectLive('service')}>
       <span>{t.apiRequests} · {activityDuration(activity, locale)}</span>
       {observation === 'stale' ? <strong>{t.apiStale}</strong> : traffic}

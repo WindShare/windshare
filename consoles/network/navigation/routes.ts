@@ -1,5 +1,7 @@
 import { nodeIssues, type NodeIssue } from '../fleet/health'
 
+export const trendsFragment = 'overview/trends'
+
 function nodeFilter(value?: string) {
   return nodeIssues.find(issue => issue === value) ?? null
 }
@@ -21,6 +23,6 @@ export function workspaceRoute(fragment: string) {
     case 'enroll': return { section: 'nodes', enroll: true } as const
     case 'account': return { section: 'accounts', id } as const
     case 'accounts': case 'restrictions': case 'policy': case 'community': return { section: page } as const
-    default: return { section: 'overview', fleetView: 'list' } as const
+    default: return { section: 'overview', fleetView: 'list', monitor: fragment === trendsFragment ? 'trends' : 'overview' } as const
   }
 }

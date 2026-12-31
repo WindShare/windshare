@@ -11,7 +11,7 @@ import type { NodeDetails } from '../../model'
 import type { TrendFormat } from '../format'
 import { primaryIncident } from '../incidents'
 import type { Comparison, HistoryRange, HistoryTarget } from '../model'
-import { columns as allColumns, hasIncident, rank, type Column, type Sort } from './ranking'
+import { columns as allColumns, hasIncident, rank, type Column, type ComparisonState, type Sort } from './ranking'
 import { comparisonRefresh } from './refresh'
 import { relayGap } from '../sampling'
 import { historyPoint, type Group, type Point, type Series } from '../series'
@@ -117,10 +117,6 @@ function preferredColumn(group: Group, point: Point): Column {
   if (group === 'service') return primaryIncident(point.values)
   return 'utilization'
 }
-
-export type ComparisonState =
-  | { kind: 'collapsed' | 'expanded'; sort?: Sort }
-  | { kind: 'highlight'; sort: Sort }
 
 export function NodeComparison({ point, points, format, group, nodes, state, change, inspect, ...query }: Query & {
   point: Point; points: Series['points']; format: TrendFormat; group: Group; nodes: NodeDetails[]
