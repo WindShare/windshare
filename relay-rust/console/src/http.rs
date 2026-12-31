@@ -124,7 +124,12 @@ pub fn check_mutation_headers(
     sec_fetch_site: Option<&str>,
     content_type: Option<&str>,
 ) -> Result<(), ConsoleError> {
-    if origin.is_some_and(|value| value != expected_origin) || sec_fetch_site == Some("cross-site")
+    if origin.is_some_and(|value| value != expected_origin)
+        || sec_fetch_site.is_some_and(|value| {
+            value
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("cross-site"))
+        })
     {
         return Err(ConsoleError::forbidden("cross_site_request"));
     }
@@ -133,7 +138,7 @@ pub fn check_mutation_headers(
     }
     let is_json = content_type
         .and_then(|value| value.split(';').next())
-        .is_some_and(|media_type| media_type.trim() == "application/json");
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("application/json"));
     if !is_json {
         return Err(ConsoleError::new(
             STATUS_UNSUPPORTED_MEDIA_TYPE,

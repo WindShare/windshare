@@ -8,7 +8,7 @@ use hyper::{
 use serde_json::{Value, json};
 use windshare_relay_console::{
     MAX_BODY_BYTES, NO_STORE_CACHE_CONTROL, POLICY, asset, asset_cache_control,
-    http::{check_mutation_headers, extract_cookie, format_session_cookie},
+    http::{ConsoleError, check_mutation_headers, extract_cookie, format_session_cookie},
 };
 
 #[cfg(test)]
@@ -16,6 +16,20 @@ use windshare_relay_console::{
 mod tests;
 
 const COOKIE: &str = "windshare_node_admin";
+
+fn single_header(
+    headers: &hyper::HeaderMap,
+    name: impl hyper::header::AsHeaderName,
+) -> std::result::Result<Option<&str>, ()> {
+    let mut values = headers.get_all(name).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(());
+    }
+    value.to_str().map(Some).map_err(|_| ())
+}
 type HttpResponse = Response<Full<Bytes>>;
 
 fn response(status: StatusCode, kind: &str, cache_control: &str, body: Bytes) -> HttpResponse {
@@ -107,12 +121,15 @@ impl Console {
         }
         let h = &parts.headers;
         let value = if parts.method == Method::POST {
-            let origin = h.get(header::ORIGIN).and_then(|v| v.to_str().ok());
-            let sec_fetch_site = h.get("sec-fetch-site").and_then(|v| v.to_str().ok());
-            let content_type = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
-            if let Err(error) =
+            let headers = (|| -> std::result::Result<(), ConsoleError> {
+                let origin = single_header(h, header::ORIGIN)
+                    .map_err(|()| ConsoleError::forbidden("cross_site_request"))?;
+                let sec_fetch_site = single_header(h, "sec-fetch-site")
+                    .map_err(|()| ConsoleError::forbidden("cross_site_request"))?;
+                let content_type = single_header(h, header::CONTENT_TYPE).ok().flatten();
                 check_mutation_headers(path, self.origin(), origin, sec_fetch_site, content_type)
-            {
+            })();
+            if let Err(error) = headers {
                 return self.render(Reply::from_console_error(error));
             }
             let Ok(data) = Limited::new(body, MAX_BODY_BYTES).collect().await else {
@@ -134,9 +151,10 @@ impl Console {
             ));
         };
         let session = h
-            .get(header::COOKIE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| extract_cookie(v, COOKIE))
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find_map(|v| extract_cookie(v, COOKIE))
             .unwrap_or("")
             .to_owned();
         let route = Route::new(parts.method, parts.uri);

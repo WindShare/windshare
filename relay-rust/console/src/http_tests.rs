@@ -144,3 +144,48 @@ fn cookies_and_field_parsers_handle_edge_cases() {
         Err(ConsoleError::bad_request("invalid_request"))
     );
 }
+
+#[test]
+fn mutation_guards_handle_case_insensitive_json_and_combined_fetch_site() {
+    let origin = "https://console.example";
+    assert_eq!(
+        check_mutation_headers(
+            "/api/credentials",
+            origin,
+            Some(origin),
+            Some("same-origin"),
+            Some("Application/JSON"),
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check_mutation_headers(
+            "/api/enrollments",
+            origin,
+            None,
+            None,
+            Some("APPLICATION/JSON; charset=utf-8"),
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check_mutation_headers(
+            "/api/enrollments",
+            origin,
+            None,
+            Some("Cross-Site"),
+            Some("application/json"),
+        ),
+        Err(ConsoleError::forbidden("cross_site_request"))
+    );
+    assert_eq!(
+        check_mutation_headers(
+            "/api/enrollments",
+            origin,
+            None,
+            Some("same-origin, cross-site"),
+            Some("application/json"),
+        ),
+        Err(ConsoleError::forbidden("cross_site_request"))
+    );
+}
