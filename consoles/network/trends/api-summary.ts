@@ -1,9 +1,11 @@
 import { apiTraffic, clientServices, observedSources, type ApiSource } from './api-traffic.ts'
-import type { ApiCounts, ApiReport } from './model'
+import type { ApiCounts, ApiReport, Service } from './model'
 import type { Point } from './series'
 
 type Sample = { peak: Point; counts: ApiCounts }
-export type ApiIssue = { source: ApiSource; counter: 'server_errors' | 'rate_limited' }
+export type ApiIssue =
+  | { source: ApiSource; counter: 'server_errors' | 'rate_limited' }
+  | { source: 'client'; counter: 'server_errors'; service: Exclude<Service, 'nodes'> }
 
 function busiest(previous: Sample | undefined, sample: Sample, field: ApiIssue['counter']) {
   const value = sample.counts[field]

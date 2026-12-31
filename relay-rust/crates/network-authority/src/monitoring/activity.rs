@@ -3,7 +3,7 @@ mod relay_history;
 
 use super::{
     FleetMinute, Outcome,
-    api::{Breakdown, Counts, SERVICES, ServiceReport},
+    api::{Breakdown, Counts, SERVICES, Service, ServiceReport},
 };
 use relay_history::RelayHistory;
 use serde::Serialize;
@@ -35,6 +35,13 @@ struct Minute {
 }
 
 #[derive(Serialize)]
+struct LastError {
+    service: Service,
+    at: u64,
+    subsequent_successes: u32,
+}
+
+#[derive(Serialize)]
 pub struct Report {
     sampled_at: u64,
     window_seconds: usize,
@@ -42,6 +49,7 @@ pub struct Report {
     accounts_created: u32,
     total: Counts,
     services: [ServiceReport<Counts>; SERVICES.len()],
+    last_errors: Vec<LastError>,
     // Oldest first. None is outside this instance's lifetime, distinct from an idle minute.
     minutes: [Option<Minute>; WINDOW_MINUTES],
 }
@@ -77,6 +85,40 @@ impl Activity {
         }
     }
 
+    fn samples(&self, first: u64, last: u64) -> impl DoubleEndedIterator<Item = &Bucket> {
+        (first..=last).filter_map(|second| {
+            let bucket = &self.buckets[bucket_index(second)];
+            (bucket.second == second).then_some(bucket)
+        })
+    }
+
+    fn last_error(&self, service: Service, minutes: &[Option<Minute>]) -> Option<LastError> {
+        let mut later = Counts::default();
+        for minute in minutes.iter().rev().flatten() {
+            let Some(row) = minute.services.iter().find(|row| row.service == service) else {
+                continue;
+            };
+            if row.counts.server_errors == 0 {
+                later.add(row.counts);
+                continue;
+            }
+            // Only the last failing minute needs a second look. Its boundaries
+            // shift on every poll and ties within a second are unordered.
+            for bucket in self.samples(minute.first_second, minute.last_second).rev() {
+                let counts = bucket.api.counts(service);
+                if counts.server_errors > 0 {
+                    return Some(LastError {
+                        service,
+                        at: bucket.second,
+                        subsequent_successes: later.successes(),
+                    });
+                }
+                later.add(counts);
+            }
+        }
+        None
+    }
+
     pub fn report(&self, now: u64) -> Report {
         let covered_seconds = now
             .saturating_sub(self.started_at)
@@ -92,11 +134,8 @@ impl Activity {
                 .saturating_sub(SECONDS_PER_MINUTE as u64 - 1)
                 .max(now - covered_seconds);
             let mut minute = Breakdown::default();
-            for second in first_second..=last_second {
-                let bucket = &self.buckets[bucket_index(second)];
-                if bucket.second == second {
-                    minute.add(&bucket.api);
-                }
+            for bucket in self.samples(first_second, last_second) {
+                minute.add(&bucket.api);
             }
             window.add(&minute);
             *slot = Some(Minute {
@@ -114,13 +153,20 @@ impl Activity {
             });
         }
         self.relays.summarize(&mut minutes);
+        let services = window.rows();
+        let last_errors = services
+            .iter()
+            .filter(|row| row.counts.server_errors > 0)
+            .filter_map(|row| self.last_error(row.service, &minutes))
+            .collect();
         Report {
             sampled_at: now,
             window_seconds: WINDOW_SECONDS,
             covered_seconds,
             accounts_created: window.accounts_created,
             total: window.total(),
-            services: window.rows(),
+            services,
+            last_errors,
             minutes,
         }
     }

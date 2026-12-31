@@ -39,6 +39,20 @@
 .health-api > span:first-child { white-space: nowrap; }
 .health-api strong { font-weight: 610; }
 .health-api .api-sources:has(.api-errors) { display: grid; }
+.health-api .api-requests .api-errors { color: inherit; }
+.health-incidents {
+  display: flex; flex-wrap: wrap; gap: .25rem .75rem; width: 100%;
+  padding-top: .45rem; border-top: 1px solid var(--line);
+}
+.health-incidents button.quiet {
+  display: flex; align-items: center; gap: .4rem; min-height: 2.1rem; max-width: 100%;
+  font: inherit; padding: .35rem .55rem; background: var(--surface-muted); text-align: start;
+}
+.health-incidents button.quiet:hover { background: var(--surface-hover); border-color: var(--line); }
+.health-incidents button > span { display: flex; flex-wrap: wrap; align-items: baseline; gap: .2rem .6rem; }
+.health-incidents strong { font-weight: 600; }
+.health-incidents [data-state="recent"] strong { color: var(--error-ink); }
+.health-incidents [data-state="unconfirmed"] strong { color: var(--warning-ink); }
 .overview-empty, .current-issues, .daily-accounts { display: flex; align-items: center; flex-wrap: wrap; }
 .overview-empty { padding: var(--pad); gap: 1rem; justify-content: space-between; }
 .overview-empty p { font-size: .86rem; margin-top: .25rem; }
@@ -150,6 +164,7 @@
   }
   .health-api .api-sources { grid-row: 2; grid-column: 1/-1; justify-content: space-between; }
   .health-api .icon { grid-area: 1 / 2; }
+  .health-incidents button.quiet { width: 100%; justify-content: space-between; min-height: 2.75rem; }
   .zone-body .zone-table :is(th, td) { padding: .35rem .1rem; }
   .current-issues > span { flex-basis: 100%; }
   .current-issues a { min-height: 2.65rem; }

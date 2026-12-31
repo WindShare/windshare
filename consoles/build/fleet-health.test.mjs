@@ -25,14 +25,17 @@ const idleRelay = {
   bps: 0, load: { connections }, breakdown: { senders: 0, receivers: 0, controls: 0, attempt_rate: 0 },
 }
 
-function overview({ relays = [node(idleRelay)], listed = ['relay'], api = {}, coverage = 900, ...changes } = {}) {
+const sampledAt = 10_000
+function overview({ relays = [node(idleRelay)], listed = ['relay'], api = {}, coverage = 900, lastError, ...changes } = {}) {
   const directory = { validity: 'current', expiring_certificates: { directory: null, ticket: null } }
   const { service = 'login', ...counts } = api
   const total = { requests: 100, server_errors: 0, rate_limited: 0, challenges: 0, other_4xx: 0, ...counts }
+  const last_errors = total.server_errors ? [{ service, at: sampledAt, subsequent_successes: 0, ...lastError }] : []
   return currentHealth({
     summary: summarizeNodes(relays, listed), complete: true, stale: false, directory,
     head: { kv_delivery: { state: 'delivered' } },
-    activity: { total, services: [{ service, ...total }], covered_seconds: coverage, window_seconds: 900 }, ...changes,
+    activity: { total, services: [{ service, ...total }], covered_seconds: coverage, window_seconds: 900,
+      sampled_at: sampledAt, last_errors }, ...changes,
   })
 }
 
@@ -65,13 +68,51 @@ test('restrictions never certify a fault or mask a known failure, even during st
     assert.equal(result.status, service === 'nodes' ? 'idle' : 'normal')
     assert.equal(result.api[service === 'nodes' ? 'nodes' : 'client'].rate_limited, 1)
     assert.equal(overview({ api, coverage: 10, complete: false }).status, 'incomplete')
-    assert.equal(overview({ api: { ...api, server_errors: 1 }, coverage: 10, complete: false }).status,
-      service === 'nodes' ? 'reportErrors' : 'clientErrors')
+    const failed = overview({ api: { ...api, server_errors: 1 }, coverage: 10, complete: false })
+    assert.equal(failed.status, 'apiErrors')
+    assert.equal(failed.incidents[0].service, service)
   }
+})
+
+test('identical totals distinguish recent errors, unconfirmed recovery and subsequent successes', () => {
+  const api = { requests: 15, server_errors: 1 }
+  const sample = (age, successes, changes) => overview({
+    api, lastError: { at: sampledAt - age, subsequent_successes: successes }, ...changes,
+  })
+  const past = sample(840, 14)
+  assert.equal(past.status, 'normal')
+  assert.equal(past.incidents[0].minutesAgo, 14)
+  assert.equal(past.api.client.server_errors, 1)
+  assert.equal(sample(0, 0).status, 'apiErrors')
+  assert.equal(sample(59, 14).status, 'apiErrors')
+  assert.equal(sample(60, 0).status, 'apiUnconfirmed')
+  assert.equal(sample(60, 1).status, 'apiUnconfirmed')
+  assert.equal(sample(60, 2).status, 'normal')
+  assert.equal(sample(60, 2, { coverage: 90 }).status, 'incomplete')
+  assert.deepEqual(sample(0, 0, { stale: true }).incidents, [])
+
+  const busy = { relays: [node({ ...idleRelay, bps: 180_000_000 })] }
+  assert.equal(sample(0, 0, busy).status, 'apiErrors')
+  assert.equal(sample(60, 0, busy).status, 'highEgress')
+  assert.equal(sample(840, 14, busy).status, 'highEgress')
+})
+
+test('each affected service keeps its own evidence when several share a traffic source', () => {
   const counts = { requests: 3, server_errors: 1, rate_limited: 0, challenges: 0, other_4xx: 0 }
-  const services = ['login', 'nodes'].map(service => ({ service, ...counts }))
-  const activity = { total: { ...counts, requests: 6, server_errors: 2 }, services, covered_seconds: 900, window_seconds: 900 }
-  assert.equal(overview({ activity }).status, 'apiErrors')
+  const services = ['login', 'tickets', 'nodes'].map(service => ({ service, ...counts }))
+  const last_errors = [
+    { service: 'login', at: sampledAt - 60, subsequent_successes: 2 },
+    { service: 'tickets', at: sampledAt - 180, subsequent_successes: 0 },
+    { service: 'nodes', at: sampledAt - 10, subsequent_successes: 0 },
+  ]
+  const activity = { total: { ...counts, requests: 9, server_errors: 3 }, services, covered_seconds: 900,
+    window_seconds: 900, sampled_at: sampledAt, last_errors }
+  const health = overview({ activity })
+  assert.equal(health.status, 'apiErrors')
+  assert.deepEqual(health.incidents.map(({ service, state }) => [service, state]), [
+    ['nodes', 'recent'], ['tickets', 'unconfirmed'], ['login', 'past'],
+  ])
+  assert.equal(overview({ activity: { ...activity, sampled_at: sampledAt + 60 } }).status, 'apiUnconfirmed')
 })
 
 test('only a complete roster can establish a regional admission gap', () => {

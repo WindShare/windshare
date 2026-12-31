@@ -50,12 +50,6 @@ export function observedSources(traffic: ApiTraffic) {
     (source !== 'unclassified' && !traffic.unclassified.requests))
 }
 
-// Only handler failures and 5xx responses are service incidents. A 429
-// can be an expected business restriction such as a nickname cooldown.
-export function failedSources(traffic: ApiTraffic) {
-  return apiSources.filter(source => traffic[source].server_errors > 0)
-}
-
 export function serverErrorRatio({ server_errors, requests }: ApiCounts) {
   return requests ? server_errors / requests : undefined
 }

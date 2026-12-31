@@ -55,7 +55,6 @@ function CurrentMetrics({ summary, complete, missingCounters }: {
 export function FleetOverview({ fleet, hourly }: { fleet: Fleet; hourly: HistoryResource }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
-  const trends = useFleetTrends()
   const { snapshot, summary } = useMemo(() => {
     const { snapshot, listed } = visibleFleet(fleet.cache)
     return { snapshot, summary: summarizeNodes(snapshot.node_page.entries, listed) }
@@ -63,12 +62,13 @@ export function FleetOverview({ fleet, hourly }: { fleet: Fleet; hourly: History
   const head = directoryHead(fleet.cache)
   const { directory, activity, node_page } = snapshot
   const complete = node_page.next_cursor === null
+  const trends = useFleetTrends(activity, complete ? summary.relays : null)
   const health = currentHealth({ summary, complete, activity, directory, head, stale: !!fleet.error || fleet.cache.invalidated })
 
   return <div className="view overview">
     <FleetTitle title={t.networkOverview} fleet={fleet} />
     <div className="panel overview-snapshot">
-      <HealthSummary health={health} activity={activity} inspectApi={trends.inspectApi} />
+      <HealthSummary health={health} activity={activity} inspectApi={trends.inspectApi} inspectError={trends.inspectError} />
       {health.publicationIssue && <div className="actions fleet-meta"><PublicationStatus directory={directory} head={head} /></div>}
       {summary.rows.length ? <CurrentMetrics summary={summary} complete={complete} missingCounters={health.missingCounters} />
         : <div className="overview-empty">
@@ -79,8 +79,7 @@ export function FleetOverview({ fleet, hourly }: { fleet: Fleet; hourly: History
       <HourlyIncidents history={hourly} inspect={trends.inspectHour} />
       <Today snapshot={snapshot} />
     </div>
-    <FleetTrends trends={trends} hourly={hourly} api={fleet.api} activity={activity} nodes={node_page.entries}
-      currentRelays={complete ? summary.relays : null} />
+    <FleetTrends trends={trends} hourly={hourly} api={fleet.api} nodes={node_page.entries} />
     <div className="overview-details">
       {summary.relays > 0 && <ZoneCoverage summary={summary} complete={complete} />}
       <RelayUsage snapshot={snapshot} />

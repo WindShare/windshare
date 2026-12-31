@@ -14,7 +14,7 @@ import { NodeComparison, type ComparisonState } from './comparison'
 import { activityDuration, trendFormat, type TrendFormat } from './format'
 import type { Activity, HistoryRange } from './model'
 import { useTrendRange, useTrendSelection, type FleetTrendNavigation, type TrendSelection } from './selection'
-import { liveSeries, metrics, partialGroup, summarize,
+import { metrics, partialGroup, summarize,
   type Group, type Point, type Series, type Summary } from './series'
 import { ListenerCounts, RequestSummary, ServiceTable } from './services'
 import { HistoryHighlights, LiveIncidents, SummaryStrip } from './summary'
@@ -153,15 +153,14 @@ function NodeHistory({ api, range, node, start, initialGroup }: {
   return <Historical board={board} view={{ kind: 'node', api, range, node }} />
 }
 
-export function FleetTrends({ api, activity, nodes, currentRelays, trends, hourly }: {
-  api: AuthorityClient; activity: Activity; nodes: NodeDetails[]; currentRelays: number | null
+export function FleetTrends({ api, nodes, trends, hourly }: {
+  api: AuthorityClient; nodes: NodeDetails[]
   trends: FleetTrendNavigation
   hourly: HistoryResource
 }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
-  const { range, setRange, board } = trends
-  const series = useMemo(() => liveSeries(activity, currentRelays), [activity, currentRelays])
+  const { range, setRange, board, activity, series } = trends
   const summary = useMemo(() => summarize(series), [series])
   const { covered_seconds, window_seconds } = activity
   const starting = covered_seconds < window_seconds

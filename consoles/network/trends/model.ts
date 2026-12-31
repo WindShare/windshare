@@ -27,8 +27,14 @@ export interface ActivityMinute extends LiveApi, RequestCounts {
   first_second: number
   last_second: number
 }
+export interface LastServiceError {
+  service: Service
+  at: number
+  subsequent_successes: number
+}
 export interface Activity extends LiveApi {
   sampled_at: number
+  last_errors: LastServiceError[]
   minutes: (ActivityMinute | null)[]
   window_seconds: number
   covered_seconds: number

@@ -1,10 +1,10 @@
-import { useRef, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import type { ApiIssue } from './api-summary'
 import type { ComparisonState } from './comparison'
 import type { Highlight } from './highlights'
 import type { ObservationGap } from './collection/observation'
-import type { GapKind } from './model'
-import { selectedIndex, type Group, type Series } from './series'
+import type { Activity, GapKind, LastServiceError } from './model'
+import { liveSeries, selectedIndex, type Group, type Series } from './series'
 
 export type Inspection = Highlight | ObservationGap
 
@@ -46,6 +46,10 @@ export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
     focus({ kind: 'source', group: 'service', start, comparison: { kind: 'collapsed' }, issue })
   }
 
+  function inspectMinute(snapshot: Series, start: number, issue?: ApiIssue) {
+    focus(minute(snapshot, start, issue))
+  }
+
   function jump(target: Inspection) {
     if ('span' in target) {
       return focus({ kind: 'gap', group: 'load', start: target.startPeriod, reason: target.kind, since: target.span.start,
@@ -82,9 +86,9 @@ export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
       const followLatest = series.points.at(-1)?.start === start
       select({ kind: 'metric', group, start: followLatest ? undefined : start, comparison })
     }
-    const inspectMinute = (start: number, issue?: ApiIssue) => focus(minute(latest, start, issue))
+    const inspectLive = (start: number, issue?: ApiIssue) => inspectMinute(latest, start, issue)
     return { series, pinned, checked, point, issue, gap, comparison, compare, pin,
-      inspectMinute, inspectSource: liveService ? inspectMinute : inspectSource,
+      inspectMinute: inspectLive, inspectSource: liveService ? inspectLive : inspectSource,
     }
   }
 
@@ -104,7 +108,7 @@ export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
     select(initial(selection.group))
   }
 
-  return { group: selection.group, resolve, reveal, choose, jump, reset,
+  return { group: selection.group, resolve, reveal, choose, jump, reset, inspectMinute,
     inspectLatest: (group: Group) => focus(initial(group)),
     selectGapPeriod: (start: number) => {
       if (selection.kind === 'gap') select({ ...selection, start })
@@ -127,8 +131,9 @@ export function useTrendRange<R extends Series['range']>(initial: R) {
   return { range, setRange, board }
 }
 
-export function useFleetTrends() {
+export function useFleetTrends(activity: Activity, currentRelays: number | null) {
   const trends = useTrendRange<Series['range']>('live')
+  const series = useMemo(() => liveSeries(activity, currentRelays), [activity, currentRelays])
 
   function inspectHour(target: Inspection) {
     trends.setRange('hours')
@@ -140,7 +145,16 @@ export function useFleetTrends() {
     trends.board.inspectLatest('service')
   }
 
-  return { ...trends, inspectHour, inspectApi }
+  function inspectError({ service, at }: LastServiceError) {
+    const sample = activity.minutes.find(row => row && row.first_second <= at && at <= row.last_second)
+    if (!sample) return inspectApi()
+    trends.setRange('live')
+    trends.board.inspectMinute(series, sample.first_second, service === 'nodes'
+      ? { source: 'nodes', counter: 'server_errors' }
+      : { source: 'client', counter: 'server_errors', service })
+  }
+
+  return { ...trends, activity, series, inspectHour, inspectApi, inspectError }
 }
 
 export type FleetTrendNavigation = ReturnType<typeof useFleetTrends>

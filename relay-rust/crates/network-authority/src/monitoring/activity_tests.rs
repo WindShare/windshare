@@ -40,6 +40,37 @@ fn completed_requests_are_separated_by_service_and_outcome() {
 }
 
 #[test]
+fn only_later_successes_for_the_same_service_survive_a_moving_minute_boundary() {
+    let mut activity = Activity::new(1_000);
+    activity.record(1_000, Outcome::HandlerError(Service::Login));
+    activity.record(1_001, Outcome::Response(Service::Login, 200));
+    activity.record(1_002, Outcome::Response(Service::Login, 503));
+    activity.record(1_002, Outcome::Response(Service::Login, 200));
+    activity.record(1_003, Outcome::AccountCreated);
+    activity.record(1_003, Outcome::HandlerError(Service::Nodes));
+    for status in [429, 428, 401, 200, 200] {
+        activity.record(1_004, Outcome::Response(Service::Login, status));
+    }
+
+    for now in [1_004, 1_062, 1_064, 1_901] {
+        let report = activity.report(now);
+        let errors: Vec<_> = report
+            .last_errors
+            .iter()
+            .map(|e| (e.service, e.at, e.subsequent_successes))
+            .collect();
+        assert_eq!(
+            errors,
+            [(Service::Login, 1_002, 2), (Service::Nodes, 1_003, 0)]
+        );
+    }
+    let report = activity.report(1_902);
+    assert_eq!(report.last_errors.len(), 1);
+    assert_eq!(report.last_errors[0].service, Service::Nodes);
+    assert!(activity.report(1_903).last_errors.is_empty());
+}
+
+#[test]
 fn rolling_window_expires_idle_slots_and_resets_on_reuse_and_restart() {
     let mut activity = Activity::new(1_000);
     let window = WINDOW_SECONDS as u64;

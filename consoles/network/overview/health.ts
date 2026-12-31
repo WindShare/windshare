@@ -1,6 +1,7 @@
+import { SECONDS_PER_MINUTE } from '../duration.ts'
 import type { FleetSummary } from '../fleet/health'
 import type { DirectoryRevision, Publication } from '../model'
-import { apiTraffic, failedSources } from '../trends/api-traffic.ts'
+import { apiTraffic } from '../trends/api-traffic.ts'
 import type { Activity } from '../trends/model'
 
 type Observation = {
@@ -21,11 +22,28 @@ function publicationHealth(directory: Publication, head: DirectoryRevision) {
   if (delivery.state === 'pending') return 'publishing'
 }
 
+// Busy services can interleave successes and failures. Keep the last minute
+// visible even on a busy route, and don't let a lone retry clear a quiet one.
+const MIN_FOLLOW_UP_SUCCESSES = 2
+const priority = { recent: 0, unconfirmed: 1, past: 2 }
+
+function incidentState(minutesAgo: number, successes: number) {
+  if (minutesAgo === 0) return 'recent'
+  return successes < MIN_FOLLOW_UP_SUCCESSES ? 'unconfirmed' : 'past'
+}
+
+function serviceIncidents({ sampled_at, last_errors }: Activity) {
+  return last_errors.map(error => {
+    const minutesAgo = Math.floor((sampled_at - error.at) / SECONDS_PER_MINUTE)
+    return { ...error, state: incidentState(minutesAgo, error.subsequent_successes), minutesAgo } as const
+  }).sort((a, b) => priority[a.state] - priority[b.state] || b.at - a.at)
+}
+
 export function currentHealth({ summary, complete, stale, activity, directory, head }: Observation) {
   const { counts, intervals, relays, zones, rows } = summary
   const publicationIssue = publicationHealth(directory, head)
   const api = apiTraffic([activity])
-  const failures = failedSources(api)
+  const incidents = stale ? [] : serviceIncidents(activity)
   // A page boundary can hide the only accepting relay in a region.
   const regions = complete && !stale ? zones.filter(zone => zone.relays > 0) : []
   const missingCounters = rows.some(row => row.interval && !row.connectionRefusals)
@@ -35,9 +53,7 @@ export function currentHealth({ summary, complete, stale, activity, directory, h
   function serviceIssue() {
     if (publicationIssue === 'expired') return publicationIssue
     if (regions.some(({ primary }) => !primary.confirmed && !primary.missing)) return 'noPrimary'
-    if (failures.length === 1 && failures[0] === 'client') return 'clientErrors'
-    if (failures.length === 1 && failures[0] === 'nodes') return 'reportErrors'
-    if (failures.length) return 'apiErrors'
+    if (incidents.some(incident => incident.state === 'recent')) return 'apiErrors'
   }
 
   function operationalSignal() {
@@ -47,6 +63,7 @@ export function currentHealth({ summary, complete, stale, activity, directory, h
     // A single interval cannot prove sustained load or the cause of a refusal.
     if (counts.highEgress) return 'highEgress'
     if (publicationIssue === 'expiring') return publicationIssue
+    if (incidents.some(incident => incident.state === 'unconfirmed')) return 'apiUnconfirmed'
     if (counts.recentRefusals) return 'refusals'
     if (publicationIssue) return publicationIssue
     if (counts.policySyncPending) return 'syncing'
@@ -62,7 +79,7 @@ export function currentHealth({ summary, complete, stale, activity, directory, h
   // Partial coverage can still prove failures. An outdated snapshot cannot
   // establish the current state of any service.
   const status = stale ? 'stale' : serviceIssue() ?? operationalSignal() ?? observationStatus()
-  return { status, api, regions, publicationIssue, missingCounters } as const
+  return { status, api, incidents, regions, publicationIssue, missingCounters } as const
 }
 
 export type CurrentHealth = ReturnType<typeof currentHealth>

@@ -46,6 +46,14 @@ pub(super) struct Counts {
 }
 
 impl Counts {
+    pub fn successes(self) -> u32 {
+        self.requests
+            .saturating_sub(self.server_errors)
+            .saturating_sub(self.rate_limited)
+            .saturating_sub(self.challenges)
+            .saturating_sub(self.other_4xx)
+    }
+
     pub fn add(&mut self, other: Self) {
         self.requests = self.requests.saturating_add(other.requests);
         self.server_errors = self.server_errors.saturating_add(other.server_errors);

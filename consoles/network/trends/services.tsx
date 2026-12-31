@@ -70,7 +70,8 @@ export function ServiceTable({ report, time, ref, selected, resume }: {
   if (live && !total.requests) return <>{title}<small role="status">{t.noRequests}</small></>
   const traffic = apiTraffic([report])
   const clients = clientServices(report)
-  const origin = selected?.source === 'client' && clientOrigin([report], selected.counter)
+  const origin = selected?.source === 'client' &&
+    ('service' in selected ? selected.service : clientOrigin([report], selected.counter))
   const labels = {
     requests: t.requests, server_errors: t.serverErrors, rate_limited: t.limited + ' (429)',
     challenges: t.challenges + ' (428)', other_4xx: t.other4xx,
