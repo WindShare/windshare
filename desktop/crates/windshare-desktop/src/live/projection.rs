@@ -1,6 +1,6 @@
 use crate::{
     localization::format_bytes,
-    model::{Share, ShareAge, ShareContents, ShareError, ShareState},
+    model::{Share, ShareAge, ShareContents, ShareError, ShareState, StartupWait},
     sharing::SharePublication,
 };
 use std::time::{Duration, SystemTime};
@@ -69,7 +69,7 @@ pub fn update_share(
             } else {
                 ShareState::Preparing {
                     error: None,
-                    retry_at_ms: None,
+                    wait: None,
                 }
             };
         }
@@ -141,19 +141,17 @@ pub fn update_share(
                     };
                 }
                 HostState::Admitting => {
-                    share.state = ShareState::Preparing {
-                        error,
-                        retry_at_ms: None,
-                    };
+                    share.state = ShareState::Preparing { error, wait: None };
                 }
                 HostState::Preparing {
                     startup_retry_at_ms,
+                    relay,
                     ..
                 } => {
-                    share.state = ShareState::Preparing {
-                        error,
-                        retry_at_ms: *startup_retry_at_ms,
-                    };
+                    let wait = startup_retry_at_ms
+                        .map(StartupWait::RetryAt)
+                        .or_else(|| relay.as_ref()?.proxy_problem.map(StartupWait::Proxy));
+                    share.state = ShareState::Preparing { error, wait };
                 }
                 HostState::Sharing {
                     url,

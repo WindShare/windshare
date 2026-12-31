@@ -266,11 +266,13 @@ func (renderer *Renderer) RenderRelayRecovery(event engine.RelayRecovery, isShar
 		if event.State == engine.RelayRecoveryStarted || event.State == engine.RelayRecoverySuperseded {
 			return
 		}
-		// Only the final startup result can tell whether the proxy blocked
-		// every route. A healthy sibling may already be publishing the link.
-		if isShare && event.Terminal && event.Generation == 0 && event.Failure != nil &&
-			(event.Failure.Code == engine.FailureProxyAuth || event.Failure.Code == engine.FailureProxyCertificate || event.Failure.Code == engine.FailureProxyConfig) {
-			return
+		// Only aggregate availability or the final startup result can tell
+		// whether the proxy blocked every route.
+		if isShare && event.Failure != nil && (event.State == engine.RelayRecoveryWaiting || event.Terminal && event.Generation == 0) {
+			switch event.Failure.Code {
+			case engine.FailureProxyUnavailable, engine.FailureProxyAuth, engine.FailureProxyCertificate, engine.FailureProxyConfig:
+				return
+			}
 		}
 		// Before a receiver establishes any session, per-relay terminal failures
 		// belong to initial join admission rather than relay recovery. Suppressing

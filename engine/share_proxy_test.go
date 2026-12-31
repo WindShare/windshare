@@ -13,8 +13,33 @@ import (
 	"testing"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
+	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/engine/relayprofile"
 )
+
+func TestShareProxyWaitUsesOneFailureCodeAcrossAdmissionAndRegistration(t *testing.T) {
+	for _, tc := range []struct {
+		problem proxyroute.Problem
+		code    FailureCode
+	}{
+		{proxyroute.Connection, FailureProxyUnavailable},
+		{proxyroute.Authentication, FailureProxyAuth},
+		{proxyroute.Certificate, FailureProxyCertificate},
+	} {
+		auth := registrationAuthorizationFailure(relayset.Attempt{
+			Authorization: relayset.AuthorizationTemporaryFailure,
+			Failure:       &proxyroute.Failure{Problem: tc.problem},
+		})
+		availability := relayAvailability(relayset.SenderAvailability{Total: 2, ProxyProblem: tc.problem})
+		if auth == nil || auth.Code != tc.code || availability.ProxyProblem != tc.code {
+			t.Errorf("%s: authorization=%v availability=%+v", tc.problem, auth, availability)
+		}
+	}
+	if got := relayAvailability(relayset.SenderAvailability{Total: 1}); got.ProxyProblem != "" {
+		t.Fatalf("ordinary handshake blamed the proxy: %+v", got)
+	}
+}
 
 func TestExplicitShareProxyFailures(t *testing.T) {
 	// The native transport snapshots its environment once per process. Both

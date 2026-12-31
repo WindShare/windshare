@@ -37,14 +37,16 @@ func (p proxyDisposition) waitingForRepair() bool {
 	return p == awaitProxyAuthentication || p == awaitProxyCertificate
 }
 
-func (p proxyDisposition) registrationWait(fallback RegistrationState) RegistrationState {
+func (p proxyDisposition) problem() proxyroute.Problem {
 	switch p {
+	case retryProxyConnection:
+		return proxyroute.Connection
 	case awaitProxyAuthentication:
-		return RegistrationProxyAuth
+		return proxyroute.Authentication
 	case awaitProxyCertificate:
-		return RegistrationProxyCertificate
+		return proxyroute.Certificate
 	default:
-		return fallback
+		return ""
 	}
 }
 

@@ -209,6 +209,12 @@ pub enum ShareSource {
     Native { operation_id: String },
 }
 
+#[derive(Clone, Copy)]
+pub enum StartupWait {
+    RetryAt(u64),
+    Proxy(windshare_host::ProxyProblem),
+}
+
 #[derive(Clone)]
 pub enum ShareState {
     AwaitingAuthorization {
@@ -224,7 +230,7 @@ pub enum ShareState {
         error: Option<ShareError>,
     },
     Preparing {
-        retry_at_ms: Option<u64>,
+        wait: Option<StartupWait>,
         error: Option<ShareError>,
     },
     Live {
@@ -271,10 +277,15 @@ impl Share {
                 relay_status: Some(windshare_host::RelayStatus::Recovering),
                 ..
             } => Some(Text::RelayReconnecting),
-            ShareState::Live {
+            ShareState::Preparing {
+                wait: Some(StartupWait::Proxy(problem)),
+                ..
+            }
+            | ShareState::Live {
                 relay_status: Some(windshare_host::RelayStatus::WaitingForProxy(problem)),
                 ..
             } => Some(match problem {
+                windshare_host::ProxyProblem::Connection => Text::ProxyRetrying,
                 windshare_host::ProxyProblem::Authentication => Text::ProxyAuth,
                 windshare_host::ProxyProblem::Certificate => Text::ProxyCertificate,
             }),

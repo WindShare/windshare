@@ -99,7 +99,7 @@ func TestAccountProxyRejectionWaitsForIndependentAnonymousPolicy(t *testing.T) {
 }
 
 func TestAdmittedAccountRecoversAfterProxyRepair(t *testing.T) {
-	for _, problem := range []proxyroute.Problem{proxyroute.Authentication, proxyroute.Certificate} {
+	for _, problem := range []proxyroute.Problem{proxyroute.Connection, proxyroute.Authentication, proxyroute.Certificate} {
 		t.Run(string(problem), func(t *testing.T) {
 			testAdmittedAccountProxyRepair(t, problem)
 		})
@@ -133,8 +133,8 @@ func testAdmittedAccountProxyRepair(t *testing.T, problem proxyroute.Problem) {
 		source := share.Source("https://node.example")
 		synctest.Wait()
 		wait := source.ReserveRecoveryAuthorization()
-		if f := proxyroute.OnlyFailure(wait.Cause); wait.State != serviceauthority.AdmissionTemporaryFailure || !f.RequiresAction() || f.Problem != problem {
-			t.Fatalf("missing proxy rejection: %s cause=%v", wait.State.Name(), wait.Cause)
+		if f := proxyroute.OnlyFailure(wait.Cause); wait.State != serviceauthority.AdmissionTemporaryFailure || f == nil || f.Problem != problem || f.RequiresAction() != (problem != proxyroute.Connection) {
+			t.Fatalf("missing proxy diagnosis: %s cause=%v", wait.State.Name(), wait.Cause)
 		}
 		time.Sleep(MinimumRetry)
 		synctest.Wait()

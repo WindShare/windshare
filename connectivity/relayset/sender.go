@@ -129,7 +129,9 @@ func (s *Sender) run(ctx context.Context, url string, dial SenderFactory) {
 	}
 	if err == nil {
 		endpoint.ObserveRegistration(func(update RegistrationUpdate) {
-			s.setRegistration(url, routeRegistration{state: update.State, scheduledRetryAt: update.ScheduledRetryAt})
+			s.setRegistration(url, routeRegistration{
+				state: update.State, scheduledRetryAt: update.ScheduledRetryAt, proxyProblem: update.ProxyProblem,
+			})
 		})
 		err = endpoint.WaitReady(ctx)
 	}

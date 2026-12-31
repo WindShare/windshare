@@ -1,6 +1,6 @@
 use crate::{
     localization::{Language, OmissionExample},
-    model::{Share, ShareState},
+    model::{Share, ShareState, StartupWait},
 };
 use gpui::{Div, prelude::*, px, relative};
 use windshare_ui::{Theme, Tone, column, row, text_tooltip};
@@ -9,7 +9,7 @@ pub(super) fn status_notice(theme: Theme, share: &Share, locale: Language) -> Op
     let text = if let Some(error) = share.error_message(locale) {
         theme.label(error, 15.).text_color(Tone::Rose.text(theme))
     } else if let ShareState::Preparing {
-        retry_at_ms: Some(at),
+        wait: Some(StartupWait::RetryAt(at)),
         ..
     } = &share.state
     {

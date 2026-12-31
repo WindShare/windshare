@@ -166,7 +166,7 @@ impl Desktop {
                     omissions: None,
                     state: ShareState::Preparing {
                         error: None,
-                        retry_at_ms: None,
+                        wait: None,
                     },
                 },
             );

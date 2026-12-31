@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/core/diagnostics"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
@@ -120,6 +121,8 @@ type RegistrationState uint8
 
 type RegistrationUpdate struct {
 	State RegistrationState
+	// Describes the wait without changing fallback or authorization policy.
+	ProxyProblem proxyroute.Problem
 	// Only rate-limited routes announce a retry. The scheduled attempt
 	// includes local backoff and can move earlier on a network change.
 	ScheduledRetryAt time.Time
@@ -134,8 +137,6 @@ const (
 	// Unlike a bounded check, local quota may never become available.
 	RegistrationWaitingSource
 	RegistrationRetrying
-	RegistrationProxyAuth
-	RegistrationProxyCertificate
 	RegistrationAvailable
 )
 

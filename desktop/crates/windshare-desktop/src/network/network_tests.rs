@@ -440,6 +440,7 @@ fn share_scoped_dialog_stays_open_on_setup_cancel_and_closes_when_share_ends() {
             ShareState::Preparing {
                 task_id: "task:1".into(),
                 startup_retry_at_ms: None,
+                relay: None,
                 error: None,
             },
         )],

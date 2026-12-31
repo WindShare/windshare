@@ -16,6 +16,7 @@ import (
 	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/engine/internal/networkruntime"
 	"github.com/windshare/windshare/engine/internal/receive"
 	"github.com/windshare/windshare/engine/internal/share"
 	"github.com/windshare/windshare/engine/internal/task"
@@ -118,7 +119,7 @@ const (
 	RelayWaitBandwidth  RelayWaitReason = "bandwidth"
 )
 
-// RelayAvailability reports current relay admission counts for a live share.
+// RelayAvailability covers both initial publication and live relay admission.
 type RelayAvailability struct {
 	Available    uint32      `json:"available"`
 	Total        uint32      `json:"total"`
@@ -128,10 +129,14 @@ type RelayAvailability struct {
 }
 
 func relayAvailability(value relayset.SenderAvailability) RelayAvailability {
-	return RelayAvailability{
+	availability := RelayAvailability{
 		Available: value.Available, Total: value.Total, EverReady: value.EverReady,
-		Terminal: value.Terminal, ProxyProblem: FailureCode(value.ProxyProblem),
+		Terminal: value.Terminal,
 	}
+	if value.ProxyProblem != "" {
+		availability.ProxyProblem = FailureCode(networkruntime.ProxyReason(value.ProxyProblem))
+	}
+	return availability
 }
 
 func (RelayAvailability) EngineEvent() {}
@@ -532,7 +537,9 @@ func proxyRepairFailure(cause error) *Failure {
 func registrationAuthorizationFailure(attempt relayset.Attempt) *Failure {
 	if !attempt.Terminal {
 		if attempt.Authorization == relayset.AuthorizationTemporaryFailure {
-			return proxyRepairFailure(attempt.Failure)
+			if f, ok := classifyNetworkBlock(attempt.Failure); ok {
+				return &f
+			}
 		}
 		return nil
 	}
@@ -584,7 +591,7 @@ func translateSenderAttempt(value share.RelayAttempt) (task.Event, bool) {
 		return nil, false
 	}
 	var failure *Failure
-	if state == RelayRecoveryFailed {
+	if state == RelayRecoveryFailed || state == RelayRecoveryWaiting && attempt.Failure != nil {
 		f, _ := DescribeFailure(attempt.Failure)
 		// A previously usable route remains eligible for recovery; treat a
 		// non-terminal 404 as transient unavailability rather than a route config error.

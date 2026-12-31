@@ -95,6 +95,8 @@ pub struct RelayAvailability {
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 pub enum ProxyProblem {
+    #[serde(rename = "proxy_unavailable")]
+    Connection,
     #[serde(rename = "proxy_auth")]
     Authentication,
     #[serde(rename = "proxy_certificate")]
@@ -148,6 +150,7 @@ pub enum ShareState {
     Preparing {
         task_id: String,
         startup_retry_at_ms: Option<u64>,
+        relay: Option<RelayAvailability>,
         error: Option<Failure>,
     },
     Sharing {

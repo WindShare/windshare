@@ -485,10 +485,11 @@ func (share *ShareAuthorization) accountWaitLocked(identity shareAttribution, re
 	switch {
 	case share.credential != nil && !record.sameDevice(service.record):
 		authorization.State = serviceauthority.AdmissionExpired
-	case state == Unavailable && proxy.RequiresAction():
+	case state == Unavailable && proxy != nil:
 		// Expired evidence can outlive the share that caused it. A fresh
-		// attempt must wait for the worker to recheck the proxy.
-		if !service.retryAt.IsZero() && !now.Before(service.retryAt) {
+		// attempt must recheck a rejection before retiring the route.
+		// Transient outages already have a worker retry scheduled.
+		if proxy.RequiresAction() && !service.retryAt.IsZero() && !now.Before(service.retryAt) {
 			service.wakeRefreshLocked()
 			return authorization
 		}

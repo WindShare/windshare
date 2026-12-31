@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -74,17 +75,16 @@ func TestAccountProxyRejectionStopsInitialRegistration(t *testing.T) {
 }
 
 func TestProxyNoticeRequiresAllRemainingRoutes(t *testing.T) {
-	for state, problem := range map[RegistrationState]proxyroute.Problem{
-		RegistrationProxyAuth: proxyroute.Authentication, RegistrationProxyCertificate: proxyroute.Certificate,
-	} {
-		sender := &Sender{everReady: true, routes: map[string]routeRegistration{"blocked": {state: state}}}
+	for _, problem := range []proxyroute.Problem{proxyroute.Connection, proxyroute.Authentication, proxyroute.Certificate} {
+		sender := &Sender{everReady: true, routes: map[string]routeRegistration{"blocked": {proxyProblem: problem}}}
 		for _, route := range []routeRegistration{
 			{state: RegistrationPending}, {state: RegistrationAvailable}, {state: RegistrationRetrying},
-			{state: RegistrationProxyAuth}, {state: RegistrationProxyCertificate}, {terminal: true},
+			{state: RegistrationWaitingAuthorization, proxyProblem: proxyroute.Connection},
+			{proxyProblem: proxyroute.Authentication}, {proxyProblem: proxyroute.Certificate}, {terminal: true},
 		} {
 			sender.routes["other"] = route
 			var want proxyroute.Problem
-			if route.terminal || route.state == state {
+			if route.terminal || route.proxyProblem == problem {
 				want = problem
 			}
 			if got := sender.Status().Availability.ProxyProblem; got != want {
@@ -92,6 +92,59 @@ func TestProxyNoticeRequiresAllRemainingRoutes(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestSenderProxyOutageKeepsRetryAndPublicationIndependent(t *testing.T) {
+	t.Run("startup", func(t *testing.T) { testSenderProxyOutage(t, nil) })
+	t.Run("live", func(t *testing.T) {
+		testSenderProxyOutage(t, &senderRelayTestEndpoint{accept: func(context.Context) (*relayv2.Channel, error) {
+			return nil, relayv2.ErrClosed
+		}})
+	})
+}
+
+func testSenderProxyOutage(t *testing.T, initial SenderTransport) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		dialer := &senderRelayTestDialer{dial: func(context.Context, relayv2.SenderConfig) (SenderConnection, error) {
+			if calls.Add(1) <= 3 {
+				return SenderConnection{}, proxyDialFailure(&proxyroute.Failure{Problem: proxyroute.Connection})
+			}
+			return NewSenderConnection(&senderRelayTestEndpoint{accept: newEndpoint().Accept}), nil
+		}}
+		lifecycle := newSenderRelayTestLifecycle(t, initial, dialer, nil)
+		sender, err := NewSender(t.Context(), []string{"relay"}, func(context.Context, string) (SenderEndpoint, error) {
+			return lifecycle, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sender.StopRecovery()
+		synctest.Wait()
+		if got := sender.Status(); calls.Load() != 1 || got.Availability.ProxyProblem != "" || got.Availability.EverReady != (initial != nil) {
+			t.Fatalf("first fast retry interrupted: calls=%d status=%+v", calls.Load(), got)
+		}
+		var notices []proxyroute.Problem
+		sender.ObserveStatus(func(s SenderStatus) {
+			notices = append(notices, s.Availability.ProxyProblem)
+		})
+		time.Sleep(senderRelayRetryInitial)
+		synctest.Wait()
+		if got := sender.Status(); calls.Load() != 2 || got.Availability.ProxyProblem != proxyroute.Connection || !got.StartupRetryAt.IsZero() {
+			t.Fatalf("proxy wait: calls=%d status=%+v", calls.Load(), got)
+		}
+		time.Sleep(2 * senderRelayRetryInitial)
+		synctest.Wait()
+		sender.ObserveStatus(nil)
+		if calls.Load() != 3 || !slices.Equal(slices.Compact(notices), []proxyroute.Problem{"", proxyroute.Connection}) {
+			t.Fatalf("unstable retry: calls=%d notices=%v", calls.Load(), notices)
+		}
+		sender.Wake()
+		synctest.Wait()
+		if got := sender.Status().Availability; calls.Load() != 4 || got.Available != 1 || got.ProxyProblem != "" {
+			t.Fatalf("did not recover in place: calls=%d availability=%+v", calls.Load(), got)
+		}
+	})
 }
 
 func TestSenderStillPublishesWithRejectedProxy(t *testing.T) {
@@ -176,11 +229,11 @@ func TestSenderRecoversAfterProxyOutage(t *testing.T) {
 	for _, tc := range []struct {
 		failure *proxyroute.Failure
 		delay   time.Duration
-		wait    RegistrationState
+		wait    proxyroute.Problem
 	}{
-		{proxyroute.Rejection(http.StatusProxyAuthRequired), senderRelaySlowRetry, RegistrationProxyAuth},
-		{&proxyroute.Failure{Problem: proxyroute.Certificate}, senderRelaySlowRetry, RegistrationProxyCertificate},
-		{&proxyroute.Failure{Problem: proxyroute.Connection}, senderRelayRetryInitial, RegistrationPending},
+		{proxyroute.Rejection(http.StatusProxyAuthRequired), senderRelaySlowRetry, proxyroute.Authentication},
+		{&proxyroute.Failure{Problem: proxyroute.Certificate}, senderRelaySlowRetry, proxyroute.Certificate},
+		{&proxyroute.Failure{Problem: proxyroute.Connection}, senderRelayRetryInitial, ""},
 	} {
 		t.Run(string(tc.failure.Problem), func(t *testing.T) {
 			initial := &senderRelayTestEndpoint{accept: func(context.Context) (*relayv2.Channel, error) { return nil, relayv2.ErrClosed }}
@@ -197,11 +250,12 @@ func TestSenderRecoversAfterProxyOutage(t *testing.T) {
 			clock := newSenderRelayTestClock()
 			lifecycle := newSenderRelayTestLifecycle(t, initial, dialer, clock)
 			lifecycle.config.Jitter = func(d time.Duration) time.Duration { return d }
-			var states []RegistrationState
-			lifecycle.ObserveRegistration(func(update RegistrationUpdate) { states = append(states, update.State) })
+			var states []RegistrationUpdate
+			lifecycle.ObserveRegistration(func(update RegistrationUpdate) { states = append(states, update) })
 			ch, err := lifecycle.Accept(t.Context())
 			if err != nil || ch != accepted || calls != 2 || !slices.Equal(clock.Waits(), []time.Duration{tc.delay}) ||
-				!slices.Contains(states, tc.wait) || states[len(states)-1] != RegistrationAvailable {
+				!slices.Contains(states, RegistrationUpdate{State: RegistrationPending, ProxyProblem: tc.wait}) ||
+				states[len(states)-1] != (RegistrationUpdate{State: RegistrationAvailable}) {
 				t.Fatalf("resume err=%v attempts=%d waits=%v states=%v", err, calls, clock.Waits(), states)
 			}
 		})

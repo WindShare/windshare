@@ -9,6 +9,7 @@ import (
 type routeRegistration struct {
 	state            RegistrationState
 	scheduledRetryAt time.Time
+	proxyProblem     proxyroute.Problem
 	terminal         bool
 	// A fresh pending notification ends a wait, but cannot erase a
 	// registration failure already observed for this share.
@@ -81,7 +82,8 @@ func (s *Sender) Status() SenderStatus {
 
 func (s *Sender) statusLocked() SenderStatus {
 	availability := SenderAvailability{Total: uint32(len(s.routes)), EverReady: s.everReady}
-	var blocked, quota, proxyAuth, proxyCertificate uint32
+	var blocked, quota, agreeing uint32
+	var problem proxyroute.Problem
 	var firstAttempt bool
 	for _, route := range s.routes {
 		switch {
@@ -93,21 +95,19 @@ func (s *Sender) statusLocked() SenderStatus {
 			blocked++
 		case route.state == RegistrationWaitingSource:
 			quota++
-		case route.state == RegistrationProxyAuth:
-			proxyAuth++
-		case route.state == RegistrationProxyCertificate:
-			proxyCertificate++
 		case route.scheduledRetryAt.IsZero() && !route.canYield() && !route.retryInFlight():
 			firstAttempt = true
 		}
+		if !route.terminal && route.proxyProblem != "" && (problem == "" || problem == route.proxyProblem) {
+			problem = route.proxyProblem
+			agreeing++
+		}
 	}
-	// A single rejected proxy must not interrupt an independent viable path.
+	// Discovery can still supply an independent route. Never wait for it to
+	// publish a link, but let it settle before blaming a shared proxy.
 	remaining := availability.Total - availability.Terminal
-	switch {
-	case proxyAuth > 0 && proxyAuth == remaining:
-		availability.ProxyProblem = proxyroute.Authentication
-	case proxyCertificate > 0 && proxyCertificate == remaining:
-		availability.ProxyProblem = proxyroute.Certificate
+	if agreeing > 0 && agreeing == remaining && availability.Available == 0 && (s.everReady || s.cancelDiscovery == nil) {
+		availability.ProxyProblem = problem
 	}
 	status := SenderStatus{Availability: availability}
 	if !s.startupOpenLocked() || s.startup != nil && s.startup.discover != nil {
@@ -139,10 +139,20 @@ func (s *Sender) setRegistration(url string, registration routeRegistration) {
 func (s *Sender) transitionRegistrationLocked(url string, registration routeRegistration, shareIncompatible bool) (func(), bool) {
 	current, exists := s.routes[url]
 	registration.attemptFailed = current.attemptFailed || registration.state == RegistrationRetrying
+	// A retry of the same failed dial provides no new evidence until it
+	// finishes. Keep the notice stable across fast retries.
+	if current.state == RegistrationRetrying && registration.state == RegistrationPending {
+		registration.proxyProblem = current.proxyProblem
+	}
 	if !exists || current == registration || current.terminal {
 		return nil, false
 	}
 	s.routes[url] = registration
+	if current.state == registration.state && current.terminal == registration.terminal && current.scheduledRetryAt.Equal(registration.scheduledRetryAt) {
+		// A change in diagnosis alone cannot advance the fallback wave.
+		s.publishStatusLocked()
+		return nil, false
+	}
 	s.everReady = s.everReady || registration.state == RegistrationAvailable
 	notifyFallback := s.advanceStartupLocked(url, registration, !shareIncompatible && !current.canYield())
 	retired := false

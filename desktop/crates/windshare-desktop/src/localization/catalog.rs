@@ -264,6 +264,7 @@ messages! {
     CheckProxySettings => ("Check proxy settings", "请检查代理设置"),
     ProxyConfig => ("Check the proxy address, port and protocol. If you change HTTP_PROXY, HTTPS_PROXY or ALL_PROXY, restart WindShare.", "请检查代理地址、端口和协议。若修改了 HTTP_PROXY、HTTPS_PROXY 或 ALL_PROXY，请重启 WindShare。"),
     ProxyUnavailable => ("Couldn’t connect through the proxy. Check the proxy service and retry.", "无法通过代理连接，请检查代理服务后重试。"),
+    ProxyRetrying => ("Couldn’t connect through the proxy. Check your proxy service or network. Retrying automatically.", "无法通过代理连接，请检查代理服务或网络。正在自动重试。"),
     SaveSettings => ("Save", "保存"),
     RelayConnected => ("Relay connected and enabled", "中转已连接并启用"),
     RelaySaved => ("Relay saved", "中转已保存"),

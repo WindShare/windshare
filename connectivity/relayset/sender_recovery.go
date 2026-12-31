@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/serviceauthority"
@@ -163,7 +164,13 @@ func (lifecycle *SenderLifecycle) runRegistrationAttempt(caller, recovery contex
 	// Sibling shares inherit only the server limit. This share also needs
 	// its own backoff to decide whether a standby could connect sooner.
 	lifecycle.scheduleRetry(event, schedule, proxy)
-	return lifecycle.markRetrying(proxy, schedule.retryAt)
+	problem := proxy.problem()
+	// Give the first fast retry a chance to recover silently. This only
+	// affects the notice, never the retry clock or standby eligibility.
+	if event.Number == 1 && event.NextDelay <= senderRelayRetryInitial && problem == proxyroute.Connection {
+		problem = ""
+	}
+	return lifecycle.markRetrying(problem, schedule.retryAt)
 }
 
 func nextAttemptNumber(attempt uint32) uint32 {
@@ -173,19 +180,18 @@ func nextAttemptNumber(attempt uint32) uint32 {
 	return attempt + 1
 }
 
-func (lifecycle *SenderLifecycle) markRetrying(proxy proxyDisposition, retryAt time.Time) error {
+func (lifecycle *SenderLifecycle) markRetrying(problem proxyroute.Problem, retryAt time.Time) error {
 	lifecycle.mu.Lock()
 	defer lifecycle.mu.Unlock()
 	if lifecycle.stopping {
 		return ErrStopped
 	}
-	if lifecycle.generation != 0 {
-		lifecycle.setRegistrationLocked(proxy.registrationWait(RegistrationPending))
-		return nil
-	}
-	update := RegistrationUpdate{State: RegistrationRetrying}
-	if !lifecycle.serverRetryAt.IsZero() {
-		update.ScheduledRetryAt = retryAt
+	update := RegistrationUpdate{State: RegistrationPending, ProxyProblem: problem}
+	if lifecycle.generation == 0 {
+		update.State = RegistrationRetrying
+		if !lifecycle.serverRetryAt.IsZero() {
+			update.ScheduledRetryAt = retryAt
+		}
 	}
 	lifecycle.updateRegistrationLocked(update)
 	return nil
@@ -204,6 +210,9 @@ func (lifecycle *SenderLifecycle) scheduleRetry(event *Attempt, schedule *recove
 	if schedule.slow && !schedule.waitingAnnounced {
 		waiting := *event
 		waiting.State, waiting.Failure, waiting.Slow = AttemptWaiting, nil, true
+		if proxy != normalRecovery {
+			waiting.Failure = event.Failure
+		}
 		lifecycle.observeRecoveryAttempt(waiting)
 		schedule.waitingAnnounced = true
 	}

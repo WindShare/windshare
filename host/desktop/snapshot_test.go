@@ -86,6 +86,25 @@ func TestProjectStartupRetryPreservesDeadlineAndOptionalAuthorization(t *testing
 	}
 }
 
+func TestProjectProxyWaitPreservesRunningShare(t *testing.T) {
+	current := running{task: &fakeShare{id: "engine:1"}}
+	state := engine.ShareSnapshot{
+		State: engine.TaskRunning, Startup: engine.SharePreparing,
+		RelayAvailability: &engine.RelayAvailability{Total: 2, ProxyProblem: engine.FailureProxyUnavailable},
+	}
+	var view Share
+	projectTaskSnapshot(&view, current, state)
+	if view.State != Preparing || view.Error != nil || view.Relay == nil || view.Relay.ProxyProblem != engine.FailureProxyUnavailable {
+		t.Fatalf("automatic recovery should keep the original task: %+v", view)
+	}
+	state.State = engine.TaskStopping
+	var stopping Share
+	projectTaskSnapshot(&stopping, current, state)
+	if stopping.State != Stopping || stopping.Relay != nil {
+		t.Fatalf("stopped retry is still advertised: %+v", stopping)
+	}
+}
+
 func TestProjectTaskPublishesAndClearsBackupURL(t *testing.T) {
 	publicKey := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)).Public().(ed25519.PublicKey)
 	capability, err := link.NewSenderAuthenticated(make([]byte, link.ReadSecretBytes), publicKey, nil)

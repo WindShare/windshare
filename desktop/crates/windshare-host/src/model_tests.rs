@@ -1,6 +1,28 @@
 use super::*;
 
 #[test]
+fn preparing_share_can_retry_through_a_proxy_without_a_server_deadline() {
+    let state: ShareState = serde_json::from_value(serde_json::json!({
+        "state": "preparing", "task_id": "task",
+        "relay": {"available": 0, "total": 2, "terminal": 0,
+                  "ever_ready": false, "proxy_problem": "proxy_unavailable"}
+    }))
+    .unwrap();
+    let ShareState::Preparing {
+        relay: Some(relay),
+        startup_retry_at_ms: None,
+        ..
+    } = state
+    else {
+        panic!("missing proxy wait");
+    };
+    assert_eq!(
+        relay.status(),
+        RelayStatus::WaitingForProxy(ProxyProblem::Connection)
+    );
+}
+
+#[test]
 fn startup_deadlines_preserve_alternatives_without_a_server_wait() {
     let at_ms = 1_798_732_799_123_u64;
     let preparing: ShareState = serde_json::from_value(serde_json::json!({

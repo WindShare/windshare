@@ -176,6 +176,7 @@ func buildV5TracePayloadSchemas() map[string]*v5TraceObjectSchema {
 		"relay_availability": v5TraceSchema(
 			v5TraceFields(v5TraceInteger, "available", "total", "terminal"),
 			v5TraceFields(v5TraceBool, "ever_ready"),
+			v5TraceOptionalFields(v5TraceString, "proxy_problem"),
 		),
 		"relay_authorization": v5TraceSchema(
 			v5TraceObjectField("relay_origin", relayOrigin, false),
