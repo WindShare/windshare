@@ -1,15 +1,82 @@
 package account
 
 import (
+	"context"
+	"errors"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/windshare/windshare/connectivity/proxyroute"
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
 )
+
+func TestNicknameCancellationPreservesSubmissionOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		method   string
+		outcome  RemoteOutcome
+		recovery RecoveryAction
+	}{
+		{http.MethodConnect, NotSubmitted, ""},
+		{http.MethodPost, Unconfirmed, CheckChange},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			config, issued := accountFixture(t)
+			stream, err := diagnostics.NewStream(16, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			config.Diagnostics = stream.Sink()
+			config.Store = &MemoryStore{record: cachedRecord(issued)}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			release := make(chan struct{})
+			defer close(release)
+			server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != tc.method {
+					t.Errorf("unexpected request: %s", r.Method)
+				}
+				cancel()
+				<-release
+			}))
+			client := server.Client()
+			config.Client = client
+			if tc.method == http.MethodConnect {
+				client.Transport = proxyroute.NewTransport(client.Transport.(*http.Transport).Clone(), time.Second)
+				defer client.CloseIdleConnections()
+				config.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
+					return client.Do(proxyroute.Bind(req, &url.URL{Scheme: "http", Host: "proxy.example:8080"}))
+				})
+			}
+			service := testService(t, config)
+			before, _ := service.Snapshot()
+			err = service.SetNickname(ctx, before.Account, "New")
+			after, _ := service.Snapshot()
+			receipt := ResolveCommandFailure(err, after)
+			if !errors.Is(err, context.Canceled) || receipt.ConnectionIssue != "" || receipt.Code != FailureCanceled {
+				t.Fatalf("cancellation reported as %s (%s): %v", receipt.Code, receipt.ConnectionIssue, err)
+			}
+			if receipt.Attempt.Outcome != tc.outcome || receipt.Recovery != tc.recovery || after.ProfileReview.Nickname != (tc.outcome == Unconfirmed) {
+				t.Fatalf("outcome=%s recovery=%s review=%v", receipt.Attempt.Outcome, receipt.Recovery, after.ProfileReview)
+			}
+			service.Close()
+			var result diagnostics.Value
+			for _, event := range drainDiagnostics(stream) {
+				if event.Name() == "account_command_completed" {
+					result = event.Payload()
+				}
+			}
+			if result.Get("state").Text() != "canceled" || result.Get("remote_outcome").Text() != string(tc.outcome) || result.Get("connection_issue").Present() {
+				t.Fatalf("incorrect cancellation diagnostic: %s", result.Text())
+			}
+		})
+	}
+}
 
 func TestAccountProxyRejectionWaitsForIndependentAnonymousPolicy(t *testing.T) {
 	_, key, descriptor := loadNodeDiscoveryFixture(t)

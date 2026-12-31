@@ -515,6 +515,7 @@ pub enum AccountFailureCode {
     EmailDeliveryRefused,
     EmailDeliveryUnavailable,
     EmailDeliveryTimeout,
+    AccountCanceled,
     AccountTimeout,
     #[serde(other)]
     Other,

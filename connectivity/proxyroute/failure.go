@@ -1,6 +1,7 @@
 package proxyroute
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -10,6 +11,19 @@ import (
 
 	"github.com/windshare/windshare/core/diagnostics"
 )
+
+// CanceledBeforeSendError proves the destination request was never sent.
+// A cancellation cause can describe another route or contain private details.
+// Preserve identity checks without exposing it to proxy diagnosis via Unwrap.
+type CanceledBeforeSendError struct{ cause error }
+
+func (e *CanceledBeforeSendError) Error() string {
+	return "request canceled before sending to destination"
+}
+
+func (e *CanceledBeforeSendError) Is(target error) bool {
+	return target == context.Canceled || errors.Is(e.cause, target)
+}
 
 type Problem string
 

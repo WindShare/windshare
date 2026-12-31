@@ -52,6 +52,37 @@ func TestEnvironmentTransportChoosesEachNextHopOnce(t *testing.T) {
 	}
 }
 
+func TestCONNECTCancellation(t *testing.T) {
+	// A cancellation can carry an error from a different attempt. It cannot
+	// establish that this request's proxy failed.
+	other := &net.OpError{Op: "proxyconnect", Err: errors.New("private cause")}
+	for _, cause := range []error{context.Canceled, other} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			release := make(chan struct{})
+			defer close(release)
+			proxy := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodConnect {
+					t.Errorf("unexpected request: %s", r.Method)
+				}
+				cancel(cause)
+				<-release
+			}))
+			tr := NewTransport(proxy.Client().Transport.(*http.Transport).Clone(), time.Second)
+			defer tr.CloseIdleConnections()
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://example.com", nil)
+			_, err := tr.RoundTrip(Bind(req, &url.URL{Scheme: "http", Host: "proxy.example:8080"}))
+			if !errors.Is(err, context.Canceled) || !errors.Is(err, cause) || strings.Contains(err.Error(), "private cause") {
+				t.Fatalf("lost or exposed cancellation cause: %v", err)
+			}
+			if OnlyFailure(err) != nil || ConnectFailure(err) != nil || SharedFailure([]error{Rejection(http.StatusBadGateway), err}) != nil {
+				t.Fatalf("cancellation blamed the proxy: %v", err)
+			}
+		})
+	}
+}
+
 func TestCONNECTBudget(t *testing.T) {
 	for _, complete := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
@@ -103,6 +134,9 @@ func TestCONNECTBudget(t *testing.T) {
 			}
 			if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != time.Second {
 				t.Fatal("caller deadline", err, time.Since(start))
+			}
+			if f := OnlyFailure(err); f == nil || f.Problem != Connection {
+				t.Fatalf("lost CONNECT timeout diagnosis: %v", err)
 			}
 			if elapsed := (<-closed).Sub(start); elapsed > budget {
 				t.Fatalf("CONNECT lasted %s", elapsed)

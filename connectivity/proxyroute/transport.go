@@ -2,6 +2,7 @@ package proxyroute
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -87,7 +88,16 @@ func (t *Transport) throughProxy(req *http.Request, addr *url.URL) (*http.Respon
 	ctx := context.WithValue(req.Context(), connectKey{}, &state)
 	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { state.connected.Store(true) }}
 	resp, err := t.base.RoundTrip(req.WithContext(httptrace.WithClientTrace(ctx, trace)))
-	if err != nil && state.awaiting.Load() && !state.connected.Load() {
+	if err == nil || state.connected.Load() {
+		return resp, err
+	}
+	// The detached dial can finish after cancellation. Only GotConn permits
+	// the target request to be sent. Match the actual cause so a late cancel
+	// cannot hide an independent proxy rejection or timeout.
+	if errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, context.Cause(ctx)) {
+		return nil, &CanceledBeforeSendError{cause: err}
+	}
+	if state.awaiting.Load() {
 		return nil, &Failure{Problem: Connection, cause: err}
 	}
 	return resp, err

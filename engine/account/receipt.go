@@ -293,7 +293,7 @@ func (service *Service) finishCommand(ctx context.Context, op Operation, record 
 		return err
 	}
 	event := "account_command_completed"
-	if err != nil && (op == CommandRegister || op == CommandResume) {
+	if err != nil && (op == CommandRegister || op == CommandResume) && !errors.Is(err, context.Canceled) {
 		event = "account_registration_failed"
 	}
 	service.emitCommandResult(ctx, event, op, err, diagnostics.Fields{})
@@ -302,11 +302,16 @@ func (service *Service) finishCommand(ctx context.Context, op Operation, record 
 
 func (service *Service) emitCommandResult(ctx context.Context, event string, op Operation, err error, fields diagnostics.Fields) {
 	if err != nil {
-		fields["state"] = diagnostics.Text("failed")
 		service.mu.Lock()
 		current := service.selectionSnapshotLocked(service.state, service.config.Now())
 		service.mu.Unlock()
-		ResolveCommandFailure(err, current).AddDiagnosticFields(fields)
+		receipt := ResolveCommandFailure(err, current)
+		receipt.AddDiagnosticFields(fields)
+		if receipt.Code == FailureCanceled {
+			fields["state"] = diagnostics.Text("canceled")
+		} else {
+			fields["state"] = diagnostics.Text("failed")
+		}
 	} else {
 		fields["state"] = diagnostics.Text("succeeded")
 		op.AddSuccessDiagnosticFields(fields)

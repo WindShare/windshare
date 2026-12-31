@@ -113,6 +113,11 @@ func (service *Service) callWithTimeout(ctx context.Context, route, bearer strin
 	}
 	response, err := service.config.Client.Do(request)
 	if err != nil {
+		// Cancellation alone leaves a write uncertain. Only the transport
+		// can prove the request never reached the authority.
+		if canceled, ok := errors.AsType[*proxyroute.CanceledBeforeSendError](err); ok {
+			return canceled
+		}
 		failed := &requestFailure{cause: err}
 		switch describeConnectionIssue(err) {
 		case ConnectionDNS, ConnectionProxy, ConnectionProxyAuth, ConnectionProxyCertificate, ConnectionProxyConfig, ConnectionTLS, ConnectionRefused:
