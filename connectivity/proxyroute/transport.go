@@ -2,6 +2,7 @@ package proxyroute
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -60,12 +61,20 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return t.base.RoundTrip(req)
 	}
 	resp, err := t.throughProxy(req, addr)
-	if err != nil {
-		if failure := ConnectFailure(err); failure != nil {
-			return nil, failure
+	if err == nil {
+		return resp, nil
+	}
+	// ConnectFailure can strip the wrapper identifying another request's
+	// failure. Match the cause first so a late cancel cannot hide a real rejection.
+	if ctx := req.Context(); errors.Is(ctx.Err(), context.Canceled) {
+		if cause := context.Cause(ctx); errors.Is(err, cause) {
+			return nil, &requestCancellation{cause: cause}
 		}
 	}
-	return resp, err
+	if failure := ConnectFailure(err); failure != nil {
+		return nil, failure
+	}
+	return nil, err
 }
 
 func (t *Transport) throughProxy(req *http.Request, addr *url.URL) (*http.Response, error) {
@@ -81,13 +90,10 @@ func (t *Transport) throughProxy(req *http.Request, addr *url.URL) (*http.Respon
 		}
 		return resp, err
 	}
-	// A pooled connection can win a race with a pending CONNECT. Do not
-	// attribute errors on that established connection to the outstanding dial.
 	var state connectState
 	ctx := context.WithValue(req.Context(), connectKey{}, &state)
-	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { state.connected.Store(true) }}
-	resp, err := t.base.RoundTrip(req.WithContext(httptrace.WithClientTrace(ctx, trace)))
-	if err != nil && state.awaiting.Load() && !state.connected.Load() {
+	resp, err := t.base.RoundTrip(req.WithContext(httptrace.WithClientTrace(ctx, state.trace())))
+	if err != nil && state.awaitingResponse() {
 		return nil, &Failure{Problem: Connection, cause: err}
 	}
 	return resp, err
@@ -95,10 +101,54 @@ func (t *Transport) throughProxy(req *http.Request, addr *url.URL) (*http.Respon
 
 type connectKey struct{}
 type connectState struct {
-	awaiting, connected atomic.Bool
-	// A pooled socket can win while a dial is still in progress. Match
-	// the response to its own dial, even on a transparent HTTP retry.
-	pending sync.Map
+	current atomic.Pointer[connectAttempt]
+	pending sync.Map // dial context -> pendingConnect
+}
+
+type connectAttempt struct{ awaiting atomic.Bool }
+
+type pendingConnect struct {
+	conn    net.Conn
+	attempt *connectAttempt
+}
+
+// A pooled connection can win a race with CONNECT and then fail on
+// first use. Only the retry's own handshake can explain its timeout.
+func (state *connectState) trace() *httptrace.ClientTrace {
+	return &httptrace.ClientTrace{
+		GetConn: func(string) { state.current.Store(&connectAttempt{}) },
+		GotConn: func(httptrace.GotConnInfo) { state.current.Store(nil) },
+	}
+}
+
+func (state *connectState) awaitingResponse() bool {
+	attempt := state.current.Load()
+	return attempt != nil && attempt.awaiting.Load()
+}
+
+func (state *connectState) beginHandshake(ctx context.Context) {
+	// Custom TLS dialers bypass DialContext for HTTPS proxies. Pin the
+	// attempt here at the latest, before a late reply can race a retry.
+	entry, _ := state.pending.LoadOrStore(ctx, pendingConnect{attempt: state.current.Load()})
+	if attempt := entry.(pendingConnect).attempt; attempt != nil {
+		attempt.awaiting.Store(true)
+	}
+}
+
+func (state *connectState) finishHandshake(ctx context.Context, status int) error {
+	entry, ok := state.pending.LoadAndDelete(ctx)
+	if !ok {
+		return nil
+	}
+	dial := entry.(pendingConnect)
+	if dial.attempt != nil {
+		dial.attempt.awaiting.Store(false)
+	}
+	if status == http.StatusOK && dial.conn != nil {
+		// Target TLS and long-lived WebSockets have their own lifetimes.
+		return dial.conn.SetDeadline(time.Time{})
+	}
+	return nil
 }
 
 func boundConnect(transport *http.Transport, timeout time.Duration) {
@@ -111,6 +161,7 @@ func boundConnect(transport *http.Transport, timeout time.Duration) {
 		if !ok {
 			return dial(ctx, network, address)
 		}
+		attempt := state.current.Load()
 		// net/http detaches pending dials from caller cancellation. Its own
 		// CONNECT timeout can exceed the entire discovery budget.
 		deadline := time.Now().Add(timeout)
@@ -124,7 +175,7 @@ func boundConnect(transport *http.Transport, timeout time.Duration) {
 			_ = conn.Close()
 			return nil, err
 		}
-		state.pending.Store(ctx, conn)
+		state.pending.Store(ctx, pendingConnect{conn, attempt})
 		return conn, nil
 	}
 	// net/http drops the status after this hook. Never forward proxy-provided
@@ -132,7 +183,7 @@ func boundConnect(transport *http.Transport, timeout time.Duration) {
 	getHeader := transport.GetProxyConnectHeader
 	transport.GetProxyConnectHeader = func(ctx context.Context, proxy *url.URL, target string) (http.Header, error) {
 		if state, ok := ctx.Value(connectKey{}).(*connectState); ok {
-			state.awaiting.Store(true)
+			state.beginHandshake(ctx)
 		}
 		if getHeader != nil {
 			return getHeader(ctx, proxy, target)
@@ -142,12 +193,8 @@ func boundConnect(transport *http.Transport, timeout time.Duration) {
 	onConnect := transport.OnProxyConnectResponse
 	transport.OnProxyConnectResponse = func(ctx context.Context, proxy *url.URL, req *http.Request, res *http.Response) error {
 		if state, ok := ctx.Value(connectKey{}).(*connectState); ok {
-			state.awaiting.Store(false)
-			if conn, found := state.pending.LoadAndDelete(ctx); found && res.StatusCode == http.StatusOK {
-				// Target TLS and long-lived WebSockets have their own lifetimes.
-				if err := conn.(net.Conn).SetDeadline(time.Time{}); err != nil {
-					return err
-				}
+			if err := state.finishHandshake(ctx, res.StatusCode); err != nil {
+				return err
 			}
 		}
 		status := res.StatusCode

@@ -361,8 +361,14 @@ func TestAccountOperationLimitPreservesLastReceiptAndReplay(t *testing.T) {
 
 func TestAccountCommandReplayAndShutdownOwnOneCancelableOperation(t *testing.T) {
 	service := &controlledAccount{started: make(chan struct{}), changed: make(chan struct{})}
+	var completion diagnostics.Fields
 	app := newApplication("test", dependencies{
-		accounts: service, log: func(string, any) {},
+		accounts: service,
+		log: func(event string, data any) {
+			if event == "host.account_completed" {
+				completion = data.(diagnostics.Fields)
+			}
+		},
 		close: func(context.Context) error {
 			if !service.finished.Load() {
 				t.Error("engine closed before account command joined")
@@ -405,6 +411,9 @@ func TestAccountCommandReplayAndShutdownOwnOneCancelableOperation(t *testing.T) 
 	}
 	if service.calls.Load() != 1 {
 		t.Fatal("replay duplicated login")
+	}
+	if completion["state"].Text() != "canceled" || completion["error_code"].Text() != string(account.FailureCanceled) {
+		t.Fatalf("shutdown cancellation misreported: %v", completion)
 	}
 	if result := app.execute(other); result.Error == nil || result.Error.Code != "host_closing" {
 		t.Fatalf("closed host: %+v", result.Error)

@@ -45,8 +45,10 @@ async fn read_body(request: &mut Request) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+const MILLIS_PER_SECOND: u64 = 1_000;
+
 fn now_seconds() -> u64 {
-    worker::Date::now().as_millis() / 1000
+    worker::Date::now().as_millis() / MILLIS_PER_SECOND
 }
 
 struct WorkerEnvironment {
@@ -82,6 +84,13 @@ impl Instance {
     fn add_metrics(&self, snapshot: &mut serde_json::Value, database: &Database) {
         let now = now_seconds();
         snapshot["activity"] = serde_json::json!(self.activity.borrow().report(now));
+        snapshot["today"] = match self.history.borrow().today(database, now) {
+            Ok(period) => serde_json::json!(period),
+            Err(error) => {
+                tracing::warn!(event = "monitor_today_unavailable", %error, now);
+                serde_json::Value::Null
+            }
+        };
         snapshot["daily_relay_usage"] = match crate::usage::daily::report(database, now) {
             Ok(days) => serde_json::json!(days),
             Err(error) => {
@@ -114,6 +123,10 @@ impl NetworkAuthority {
             // A failed metrics bootstrap must not block login or ticket issuance.
             if let Err(error) = crate::usage::daily::initialize(&mut database, now_seconds()) {
                 tracing::warn!(event = "relay_usage_initialization_failed", %error);
+            }
+            if let Err(error) = crate::monitoring::roster::initialize(&mut database, now_seconds())
+            {
+                tracing::warn!(event = "monitor_roster_initialization_failed", %error);
             }
             // Bindings are immutable for this instance. Observe a rotation even
             // if the first request under the new sender never asks for email.
@@ -181,13 +194,20 @@ impl NetworkAuthority {
                 .map_err(|reason| *reason),
             peppers,
         };
-        self.instance.observations.transaction(|| {
-            storage::transaction(&self.state, move || {
-                let mut authority =
-                    Authority::with_sends(database, environment, signing, registration_sends)?;
-                action(&mut authority, &env)
+        self.instance
+            .observations
+            .transaction(|| {
+                storage::transaction(&self.state, move || {
+                    let mut authority =
+                        Authority::with_sends(database, environment, signing, registration_sends)?;
+                    action(&mut authority, &env)
+                })
             })
-        })
+            .inspect_err(|_| {
+                // A console read can bootstrap the directory and see that roster
+                // before transactionSync confirms the import.
+                self.instance.history.borrow().invalidate_roster();
+            })
     }
 
     async fn handle(&self, mut request: Request, endpoint: Endpoint) -> Result<Reply> {
@@ -242,6 +262,7 @@ impl NetworkAuthority {
 impl DurableObject for NetworkAuthority {
     fn new(state: State, env: Env) -> Self {
         telemetry::install(&env);
+        let started = worker::Date::now().as_millis();
         Self {
             state: Rc::new(state),
             mailer: mail::VerificationMailer::from_env(&env),
@@ -252,8 +273,10 @@ impl DurableObject for NetworkAuthority {
             instance: Rc::new(Instance {
                 observations: fleet::Observations::default(),
                 work_issuance: RefCell::default(),
-                activity: RefCell::new(Activity::new(now_seconds())),
-                history: RefCell::default(),
+                activity: RefCell::new(Activity::new(started / MILLIS_PER_SECOND)),
+                history: RefCell::new(crate::monitoring::History::new(
+                    started.div_ceil(MILLIS_PER_SECOND),
+                )),
             }),
             schema_ready: Cell::new(false),
             delivery: Rc::default(),
@@ -269,7 +292,7 @@ impl DurableObject for NetworkAuthority {
         if let Some(service) = endpoint.service() {
             let outcome = match &result {
                 Ok(Reply::AccountCreated(_)) => Outcome::AccountCreated,
-                Ok(Reply::RelayStatus(_, sample)) => Outcome::RelayStatus(*sample),
+                Ok(Reply::RelayStatus(_, receipt)) => Outcome::RelayStatus(*receipt),
                 Ok(Reply::Standard(response)) => Outcome::Response(service, response.status_code()),
                 Err(_) => Outcome::HandlerError(service),
             };

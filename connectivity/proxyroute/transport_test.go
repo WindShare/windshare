@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"reflect"
 	"strings"
@@ -49,6 +50,118 @@ func TestEnvironmentTransportChoosesEachNextHopOnce(t *testing.T) {
 		if len(dials) != 1 || <-dials != tc.want {
 			t.Fatalf("%s: expected only %s", tc.target, tc.want)
 		}
+	}
+}
+
+func TestProxyCancellationDuringDial(t *testing.T) {
+	// Client.Do wraps a proxy rejection. Extracting just the rejection loses
+	// the identity of the request error that canceled this dial.
+	other := &url.Error{Op: "Get", URL: "https://private.example", Err: Rejection(http.StatusProxyAuthRequired)}
+	for _, tc := range []struct{ proxy, target string }{
+		{"http", "http"},
+		{"http", "https"},
+		{"socks5", "https"},
+		{"socks5h", "https"},
+	} {
+		t.Run(tc.proxy+"/"+tc.target, func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			release := make(chan struct{})
+			defer close(release)
+			tr := NewTransport(&http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+				cancel(other)
+				<-release
+				return nil, context.Canceled
+			}}, time.Second)
+			defer tr.CloseIdleConnections()
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, tc.target+"://relay.example", nil)
+			_, err := tr.RoundTrip(Bind(req, &url.URL{Scheme: tc.proxy, Host: "proxy.example:8080"}))
+			requireProxyCancellation(t, err, other, other.URL)
+		})
+	}
+}
+
+func TestCONNECTCancellation(t *testing.T) {
+	// A cancellation can carry an error from a different attempt. It cannot
+	// establish that this request's proxy failed.
+	other := &net.OpError{Op: "proxyconnect", Err: errors.New("private cause")}
+	for _, tc := range []struct {
+		cause    error
+		tunneled bool
+	}{
+		{context.Canceled, false},
+		{other, false},
+		{other, true},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			release := make(chan struct{})
+			defer close(release)
+			var proxy *httptest.Server
+			proxy = httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodConnect {
+					t.Errorf("unexpected request: %s", r.Method)
+				}
+				if tc.tunneled {
+					conn, _, err := http.NewResponseController(w).Hijack()
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					defer conn.Close()
+					_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\n\r\n")
+					if _, err := http.ReadRequest(bufio.NewReader(tls.Server(conn, proxy.TLS))); err != nil {
+						t.Error(err)
+						return
+					}
+				}
+				cancel(tc.cause)
+				<-release
+			}))
+			tr := NewTransport(proxy.Client().Transport.(*http.Transport).Clone(), time.Second)
+			defer tr.CloseIdleConnections()
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://example.com", nil)
+			_, err := tr.RoundTrip(Bind(req, &url.URL{Scheme: "http", Host: "proxy.example:8080"}))
+			requireProxyCancellation(t, err, tc.cause, "private cause")
+		})
+	}
+}
+
+func requireProxyCancellation(t *testing.T, err, cause error, private string) {
+	t.Helper()
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, cause) || strings.Contains(err.Error(), private) {
+		t.Fatalf("lost or exposed cancellation cause: %v", err)
+	}
+	if OnlyFailure(err) != nil || ConnectFailure(err) != nil || SharedFailure([]error{Rejection(http.StatusBadGateway), err}) != nil {
+		t.Fatalf("cancellation blamed the proxy: %v", err)
+	}
+}
+
+func TestLateCONNECTResponseDuringRetry(t *testing.T) {
+	// net/http can leave a losing dial alive for the pool. Deliver its
+	// response between the retry's CONNECT and the retry's timeout.
+	first, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	retry := t.Context()
+	var state connectState
+	trace := state.trace()
+	trace.GetConn("proxy")
+	state.beginHandshake(first)
+	trace.GotConn(httptrace.GotConnInfo{Reused: true})
+	if state.awaitingResponse() {
+		t.Fatal("a pooled connection inherited an outstanding CONNECT")
+	}
+	trace.GetConn("proxy")
+	if state.awaitingResponse() {
+		t.Fatal("the retry inherited an outstanding CONNECT")
+	}
+	state.beginHandshake(retry)
+	if err := state.finishHandshake(first, http.StatusOK); err != nil {
+		t.Fatal(err)
+	}
+	if !state.awaitingResponse() {
+		t.Fatal("a late CONNECT reply cleared the retry's handshake")
 	}
 }
 
@@ -103,6 +216,9 @@ func TestCONNECTBudget(t *testing.T) {
 			}
 			if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != time.Second {
 				t.Fatal("caller deadline", err, time.Since(start))
+			}
+			if f := OnlyFailure(err); f == nil || f.Problem != Connection {
+				t.Fatalf("lost CONNECT timeout diagnosis: %v", err)
 			}
 			if elapsed := (<-closed).Sub(start); elapsed > budget {
 				t.Fatalf("CONNECT lasted %s", elapsed)

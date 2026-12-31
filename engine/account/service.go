@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -69,7 +68,7 @@ func New(config Config) (*Service, error) {
 		config.Store = &MemoryStore{}
 	}
 	if config.Client == nil {
-		config.Client = &http.Client{Transport: proxyroute.DefaultTransport(), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		config.Client = newAuthorityClient(proxyroute.DefaultTransport())
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	service := &Service{

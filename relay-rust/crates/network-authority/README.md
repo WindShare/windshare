@@ -66,11 +66,19 @@ The authority serves the signed head at `/.well-known/windshare-network`. A tran
 
 **Drain** stops fresh relay registrations while existing shares can resume and accept receivers. **Disable** withdraws all advertised services. **Remove** retires a disabled node and retains its policy version and permanent alias. Disable and removal require a fresh confirmation of the current policy and zero resident shares, or an explicit early cutoff. Activate can restore a Canary, draining or disabled node. STUN-only nodes always refuse new relay registrations.
 
-**Nodes** shows 15 minutes of activity, reset on Durable Object restart. **Relay trends** sums each relay’s latest sessions, resident shares and valid average rate per rolling minute of receipts. A share counts once per host. Refusals include all valid intervals. Dashed lines mean missing samples. **Service API** excludes admin traffic and edge rejections. New accounts exclude retries and recovery.
+**Overview** shows current load and UTC-day totals. Select a **Today** incident to inspect that day’s service breakdown or node ranking. New accounts exclude retries and recovery.
 
-**History** shows 24 UTC hours or 30 UTC days by receipt time. Select a period in **API & incidents** for requests, errors and 429s by service. Older requests may be unclassified. Open minutes can be lost on restart.
+The live 15-minute window resets on Durable Object restart. Each minute sums the latest sessions, resident shares and valid average rate per relay. A share counts once per host. Refusals include all valid intervals.
 
-A relay peak shows the highest observed 5-second or heartbeat average and the capacity at that time. Fleet peaks use concurrent minute totals of heartbeat averages. High load counts heartbeat intervals averaging above 80% of capacity. Egress includes anonymous WebSocket writes. Pool saturation and refusals are independent.
+**Service API** excludes admin traffic and edge rejections. Select a minute or a source’s error or 429 peak to pin the live chart and service counts in local time. **Back to live totals** returns to the rolling window.
+
+**Network trends** covers 24 UTC hours or 30 UTC days. Highlights open the busiest period (latest on ties). API errors and 429s show services. Heartbeat timeouts, high load, refusals and full pools rank nodes.
+
+Coverage counts closed UTC minutes when reporting was expected, including Canary and draining relays. Select the longest unverified gap or data loss to compare periods around it. Neither proves a node outage. Heartbeat timeouts count verified silence beyond 180 seconds and reset on collection gaps. Overlapping timeouts count once across the fleet.
+
+Failed writes retry with the next batch. The authority keeps five deferred minutes plus the open minute. Evicted batches are marked lost on recovery. Minutes without evidence, including restarts and older history, are unverified. Totals include available samples only.
+
+A relay peak shows the highest observed 5-second or heartbeat average and the capacity at that time. Fleet peaks use concurrent minute totals of heartbeat averages. High load sums time above 80% of capacity across nodes using heartbeat averages. Egress includes anonymous WebSocket writes. Pool saturation, admission totals and connection refusal categories are sampled independently. Older samples may lack categories or service details.
 
 **Official relay usage** shows seven UTC days, with up to 30 days in **History**. It counts recorded bytes and distinct accounts with positive charges, excluding direct and anonymous traffic. Late reports update the original day. Pruned days are unavailable.
 

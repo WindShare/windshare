@@ -8,28 +8,17 @@ import { useCopy, useLocale } from '../ui/use-locale'
 import { ValidatedForm } from '../ui/ValidatedForm'
 import type { AuthorityClient } from './api'
 import { DAY_MS, utcDate } from './accounting-day'
+import { durationFormat } from './duration'
 import { accountFromFragment, decode, directlyBlocked, encode } from './identity'
 import { networkCopy } from './locales'
 import { identityErrors } from './locales/identity'
 import type { AccountDetails, AccountPage, Blocks, Snapshot } from './model'
-import { useListNavigation } from './list-navigation'
+import { useListNavigation } from './navigation/list-navigation'
 import { DirectBlock, type AccessProps } from './blocks'
 
-const SECONDS_PER_MINUTE = 60
-const SECONDS_PER_HOUR = 60 * SECONDS_PER_MINUTE
-
-function PriorityTime({ seconds }: { seconds: number }) {
+function usePriorityTime() {
   const { locale } = useLocale()
-  const hours = Math.floor(seconds / SECONDS_PER_HOUR)
-  const minutes = Math.floor((seconds % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE)
-  const remainder = seconds % SECONDS_PER_MINUTE
-  const format = (value: number, unit: 'hour' | 'minute' | 'second') =>
-    new Intl.NumberFormat(locale, { style: 'unit', unit, unitDisplay: 'short' }).format(value)
-  return <>{[
-    hours > 0 && format(hours, 'hour'),
-    minutes > 0 && format(minutes, 'minute'),
-    (remainder > 0 || (hours === 0 && minutes === 0)) && format(remainder, 'second'),
-  ].filter(Boolean).join(' ')}</>
+  return useMemo(() => durationFormat(locale), [locale])
 }
 
 function AccountOverview({ snapshot }: { snapshot: Snapshot }) {
@@ -78,6 +67,7 @@ function AccountLookup({ api, leaving, visible }: { api: AuthorityClient; leavin
 
 function AccountsTable({ page, settings, blocks, leaving }: { page: AccountPage; settings: Snapshot['settings']; blocks: Blocks; leaving: () => void }) {
   const t = useCopy(networkCopy)
+  const priorityTime = usePriorityTime()
   const blockedAccounts = new Set(blocks.accounts.map(encode))
   const usage = t.relayed + ' · ' + utcDate(page.today_day) + ' UTC'
   return <div className="table-wrap panel" role="region" aria-label={t.registeredAccounts} tabIndex={0}>
@@ -92,7 +82,7 @@ function AccountsTable({ page, settings, blocks, leaving }: { page: AccountPage;
           <td data-label={t.registeredAt}><DateStamp millis={entry.created_at * 1000} /></td>
           <td data-label={usage}><div><Bytes value={entry.today_bytes} /> / <Bytes value={settings.daily_bytes} />
             {entry.today_bytes >= settings.daily_bytes && <small><Badge tone="warning">{t.exhausted}</Badge></small>}</div></td>
-          <td data-label={t.priorityTime}><div><PriorityTime seconds={entry.today_priority_seconds} /> / <PriorityTime seconds={settings.daily_priority_seconds} /></div></td>
+          <td data-label={t.priorityTime}><div>{priorityTime(entry.today_priority_seconds)} / {priorityTime(settings.daily_priority_seconds)}</div></td>
           <td data-label={t.status}><div><Badge tone={blocked ? 'warning' : 'good'}>{blocked ? t.restricted : t.normal}</Badge></div></td>
         </tr>
       })}</tbody>
@@ -134,14 +124,15 @@ function AccountList({ api, snapshot, leaving, visible }: { api: AuthorityClient
 
 function Usage({ account }: { account: AccountDetails }) {
   const t = useCopy(networkCopy)
+  const priorityTime = usePriorityTime()
   return <section className="panel padded"><div className="section-title"><h2>{t.dailyUsage}</h2>
     <small>{utcDate(account.today_day)} UTC</small></div>
     <dl className="facts"><dt>{t.used}</dt><dd><Bytes value={account.today_bytes} /></dd>
       <dt>{t.dailyLimit}</dt><dd><Bytes value={account.daily_limit_bytes} /></dd>
       <dt>{t.remaining}</dt><dd><Bytes value={account.remaining_bytes} /></dd>
-      <dt>{t.priorityTime}</dt><dd><PriorityTime seconds={account.today_priority_seconds} /> / <PriorityTime seconds={account.daily_priority_seconds} /></dd></dl>
+      <dt>{t.priorityTime}</dt><dd>{priorityTime(account.today_priority_seconds)} / {priorityTime(account.daily_priority_seconds)}</dd></dl>
     {account.recent_usage.length === 0 ? <p>{t.noUsage}</p> : <dl className="usage-days">{account.recent_usage.map(({ day, bytes, priority_seconds }) =>
-      <div key={day}><dt><time dateTime={utcDate(day)}>{utcDate(day)} UTC</time></dt><dd><Bytes value={bytes} /> · {t.priorityTimeShort} <PriorityTime seconds={priority_seconds} /></dd></div>)}</dl>}
+      <div key={day}><dt><time dateTime={utcDate(day)}>{utcDate(day)} UTC</time></dt><dd><Bytes value={bytes} /> · {t.priorityTimeShort} {priorityTime(priority_seconds)}</dd></div>)}</dl>}
     {account.has_older_usage && <p>{t.recentUsageLimit}</p>}
   </section>
 }

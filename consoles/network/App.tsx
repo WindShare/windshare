@@ -14,6 +14,9 @@ import { AuthorityClient } from './api'
 import { EnrollNode } from './onboarding'
 import type { Blocks, ReceivedSnapshot } from './model'
 import { Nodes } from './nodes'
+import { FleetOverview } from './overview'
+import { useHistory } from './trends/use-history'
+import { workspaceRoute } from './navigation/routes'
 import { useFleet } from './fleet/use-fleet'
 import { Community } from './community'
 import { useCommunity } from './community/use-community'
@@ -43,62 +46,71 @@ function Dashboard({ api, snapshot: incoming, resource }: {
 }) {
   const { busy: refreshing, error, retry, reload: refresh } = resource
   const t = useCopy(networkCopy)
-  const [page, id] = usePage().split('/')
+  const route = workspaceRoute(usePage())
+  const { section } = route
   // A lookup, a write receipt and a full refresh can arrive in any order. Only the
   // block version orders them, and none of them should cancel an unrelated read.
   const [blocks, acceptBlocks] = useReducer(newerBlocks, incoming.blocks)
   if (incoming.blocks.version > blocks.version) acceptBlocks(incoming.blocks)
   const editor = usePolicyEditor(incoming.settings)
-  const community = page === 'community'
-  const policy = page === 'policy'
-  const accounts = page === 'accounts' || page === 'account'
-  const showingBlocks = page === 'restrictions'
   const [accountRevision, setAccountRevision] = useState({ list: 0, detail: 0 })
 
-  const communityResource = useCommunity(api, community)
-  const nodes = !community && !policy && !accounts && !showingBlocks
-  const nodeView = page === 'node' ? { node: id ?? '' } : 'list'
-  const { fleet, detail } = useFleet(api, incoming, nodes && page !== 'enroll' ? nodeView : undefined)
+  const communityResource = useCommunity(api, section === 'community')
+  // Overview and node management share one observation and its refresh deadline.
+  const { fleet, detail } = useFleet(api, incoming, route.fleetView)
+  // Keep the hourly observation across short visits to node details. Only
+  // the overview watches it, independently of the live snapshot's success.
+  const hourly = useHistory({ api, range: 'hours' }, section === 'overview')
+  const currentFleet = section === 'overview' || section === 'nodes' ? detail ?? fleet : undefined
   const snapshot = { ...incoming, blocks, account_count: fleet.cache.list.account_count }
   const access = { api, blocks, acceptBlocks }
 
-  function refreshCurrent(): Promise<void> {
-    if (detail) return detail.refresh()
-    if (nodes) return fleet.refresh()
-    if (page === 'accounts') setAccountRevision(current => ({ ...current, list: current.list + 1 }))
-    if (page === 'account') setAccountRevision(current => ({ ...current, detail: current.detail + 1 }))
+  async function refreshCurrent(): Promise<void> {
+    if (section === 'overview') {
+      await Promise.all([fleet.refresh(), hourly.refresh()])
+      return
+    }
+    if (currentFleet) return currentFleet.refresh()
+    if (section === 'accounts') {
+      const key = route.id === undefined ? 'list' : 'detail'
+      setAccountRevision(current => ({ ...current, [key]: current[key] + 1 }))
+    }
     return refresh()
   }
 
   let view
-  if (policy) {
+  if (section === 'policy') {
     view = <PolicySettings api={api} snapshot={snapshot} editor={editor} refresh={refresh}
       saved={policy => resource.update(current => current && { ...current, ...policy })}
       reviewsSaved={reviews => resource.update(current => current && { ...current, reviews })} />
-  } else if (page === 'enroll') {
+  } else if (route.enroll) {
     view = <EnrollNode api={api} saved={fleet.enrolled} setup={fleet.cache.list.directory.setup} />
-  } else if (community) {
+  } else if (section === 'community') {
     view = <Community resource={communityResource} />
-  } else if (accounts) {
-    view = <Accounts {...access} snapshot={snapshot} revision={accountRevision} refresh={refresh} selectedId={page === 'account' ? id ?? '' : undefined} />
-  } else if (showingBlocks) {
+  } else if (section === 'accounts') {
+    view = <Accounts {...access} snapshot={snapshot} revision={accountRevision} refresh={refresh} selectedId={route.id} />
+  } else if (section === 'restrictions') {
     view = <BlocksView {...access} />
+  } else if (section === 'nodes') {
+    view = <Nodes fleet={fleet} detail={detail} selected={route.filter} />
   } else {
-    view = <Nodes fleet={fleet} detail={detail} />
+    view = <FleetOverview fleet={fleet} hourly={hourly} />
   }
-  const refreshAction = community
+  const busy = (currentFleet?.refreshing ?? refreshing) || (section === 'overview' && hourly.refreshing)
+  const refreshAction = section === 'community'
     ? <WorkspaceRefreshAction busy={communityResource.busy} idleLabel={t.resample} busyLabel={t.sampling} onRefresh={communityResource.reload} />
-    : <WorkspaceRefreshAction busy={nodes ? detail?.refreshing ?? fleet.refreshing : refreshing} idleLabel={t.refreshSnapshot} busyLabel={t.refreshing} onRefresh={refreshCurrent} />
+    : <WorkspaceRefreshAction busy={busy} idleLabel={t.refreshSnapshot} busyLabel={t.refreshing} onRefresh={refreshCurrent} />
   return <div className="workspace">
     <WorkspaceNav label={t.management} destinations={[
-      { href: '#nodes', label: t.nodes, icon: 'server', current: nodes },
-      { href: '#accounts', label: t.accounts, icon: 'user', current: accounts },
-      { href: '#restrictions', label: t.restrictions, icon: 'shield', current: showingBlocks },
-      { href: '#policy', label: t.policy, icon: 'policy', current: policy },
-      { href: '#community', label: t.community, icon: 'globe', current: community },
+      { href: '#overview', label: t.overview, icon: 'network', current: section === 'overview' },
+      { href: '#nodes', label: t.nodes, icon: 'server', current: section === 'nodes' },
+      { href: '#accounts', label: t.accounts, icon: 'user', current: section === 'accounts' },
+      { href: '#restrictions', label: t.restrictions, icon: 'shield', current: section === 'restrictions' },
+      { href: '#policy', label: t.policy, icon: 'policy', current: section === 'policy' },
+      { href: '#community', label: t.community, icon: 'globe', current: section === 'community' },
     ]} action={refreshAction} />
     <ReadError error={error} retry={retry} />
-    {page === 'enroll' && <ReadError error={fleet.error} retry={fleet.refresh} />}
+    {route.enroll && <ReadError error={fleet.error} retry={fleet.refresh} />}
     <Notice feedback={fleet.feedback} />
     {view}
   </div>

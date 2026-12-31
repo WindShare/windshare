@@ -1,3 +1,5 @@
+import type { Activity, DailyRelayUsage, Period } from './trends/model'
+
 export type Zone = 'cn' | 'global'
 export type Role = 'relay' | 'stun'
 export interface Discovery { node_key: string; relay: string; roles: Role[]; stun: string[]; zone: Zone; region: string; capacity_mbps: number | null }
@@ -218,47 +220,8 @@ export interface PolicySnapshot {
 export type Target = { kind: 'share' | 'account'; id: number[] }
 export interface Blocks { version: number; shares: number[][]; accounts: number[][] }
 export interface MilestoneReview { count: number; reached_at: number }
-export type Service = 'registration' | 'login' | 'tickets' | 'accounts' | 'devices' | 'nodes'
-export interface ApiCounts {
-  requests: number
-  server_errors: number
-  rate_limited: number
-}
-interface RequestCounts extends ApiCounts {
-  challenges: number
-  other_4xx: number
-}
-interface RelayMinute {
-  reporting_relays: number
-  active_sessions: number
-  resident_shares: number
-  intervals: {
-    sampled_relays: number
-    egress_bps: number
-    admission_refusals: number
-  } | null
-}
-export interface ActivityMinute extends ApiCounts {
-  relay?: RelayMinute
-  first_second: number
-  last_second: number
-  accounts_created: number
-}
-export interface Activity {
-  sampled_at: number
-  minutes: (ActivityMinute | null)[]
-  window_seconds: number
-  covered_seconds: number
-  accounts_created: number
-  total: RequestCounts
-  services: (RequestCounts & { service: Service })[]
-}
-export interface DailyRelayUsage {
-  day: number
-  bytes: string
-  accounts: number
-}
 export interface Overview extends FleetObservation {
+  today: Period | null
   daily_relay_usage: DailyRelayUsage[] | null
   directory: Publication
   activity: Activity

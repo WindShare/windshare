@@ -400,10 +400,9 @@ func (a *Application) accountCommand(request Request) error {
 		fields := diagnostics.Fields{
 			"operation_id": diagnostics.Text(operationID),
 			"action":       diagnostics.Text(action),
-			"state":        diagnostics.Text(result.State),
 		}
 		if result.Error != nil {
-			result.Error.AddDiagnosticFields(fields)
+			result.Error.AddCompletionDiagnosticFields(fields)
 		} else {
 			result.Completed.AddSuccessDiagnosticFields(fields)
 		}

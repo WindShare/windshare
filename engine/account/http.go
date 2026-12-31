@@ -9,8 +9,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -99,7 +101,8 @@ func (service *Service) callWithTimeout(ctx context.Context, route, bearer strin
 	}
 	requestContext, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	request, err := http.NewRequestWithContext(requestContext, http.MethodPost,
+	traceContext, submission := traceSubmission(requestContext, service.config.Client)
+	request, err := http.NewRequestWithContext(traceContext, http.MethodPost,
 		strings.TrimRight(service.config.URL, "/")+route, bytes.NewReader(data))
 	if err != nil {
 		return err
@@ -113,17 +116,14 @@ func (service *Service) callWithTimeout(ctx context.Context, route, bearer strin
 	}
 	response, err := service.config.Client.Do(request)
 	if err != nil {
-		failed := &requestFailure{cause: err}
-		switch describeConnectionIssue(err) {
-		case ConnectionDNS, ConnectionProxy, ConnectionProxyAuth, ConnectionProxyCertificate, ConnectionProxyConfig, ConnectionTLS, ConnectionRefused:
-			return failed
-		default:
-			return Unconfirmed.failure(failed)
-		}
+		return submission.failure(requestContext, err)
 	}
 	defer response.Body.Close()
 	data, err = io.ReadAll(io.LimitReader(response.Body, serviceauthority.MaximumResponseBytes+1))
 	if err != nil {
+		if requestCanceled(requestContext, err) {
+			return Unconfirmed.failure(context.Canceled)
+		}
 		return Unconfirmed.failure(&requestFailure{cause: err})
 	}
 	if len(data) > serviceauthority.MaximumResponseBytes {
@@ -136,6 +136,69 @@ func (service *Service) callWithTimeout(ctx context.Context, route, bearer strin
 		return Unconfirmed.failure(fmt.Errorf("%w: %w", serviceauthority.ErrFormat, err))
 	}
 	return nil
+}
+
+// Only this client guarantees that a second connection belongs to the same
+// round trip. A redirect could follow an already delivered account change.
+type authorityClient struct{ http.Client }
+
+func newAuthorityClient(transport http.RoundTripper) *authorityClient {
+	return &authorityClient{http.Client{
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}
+}
+
+const (
+	connectionUnobserved uint32 = iota
+	acquiringConnection
+	connectionAcquired
+)
+
+type submissionTrace struct{ phase atomic.Uint32 }
+
+func traceSubmission(ctx context.Context, client HTTPClient) (context.Context, *submissionTrace) {
+	// An injected Do may trace only its last hop. Even a dial failure on
+	// that hop cannot rule out a previous submission.
+	if _, ok := client.(*authorityClient); !ok {
+		return ctx, nil
+	}
+	// net/http only retries our non-idempotent POST when safe to replay.
+	// A stale pooled connection can fail with zero bytes written even
+	// after WroteRequest has reported success into the write buffer.
+	s := &submissionTrace{}
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GetConn: func(string) { s.phase.Store(acquiringConnection) },
+		GotConn: func(httptrace.GotConnInfo) { s.phase.Store(connectionAcquired) },
+	}), s
+}
+
+func (s *submissionTrace) failure(ctx context.Context, err error) error {
+	if requestCanceled(ctx, err) {
+		err = context.Canceled
+	} else {
+		err = &requestFailure{cause: err}
+	}
+	if s != nil {
+		switch s.phase.Load() {
+		case acquiringConnection:
+			return err
+		case connectionUnobserved:
+			// The built-in transport can reject proxy settings before
+			// net/http starts acquiring a connection. Silence alone proves nothing.
+			if proxy := proxyroute.OnlyFailure(err); proxy != nil && proxy.Problem == proxyroute.Configuration {
+				return err
+			}
+		}
+	}
+	return Unconfirmed.failure(err)
+}
+
+// Callers can inspect context.Cause on their own context. Propagating it
+// here could import a different request's proxy failure or account change.
+func requestCanceled(ctx context.Context, err error) bool {
+	return errors.Is(ctx.Err(), context.Canceled) &&
+		(errors.Is(err, context.Canceled) || errors.Is(err, context.Cause(ctx)))
 }
 
 func decodeAuthorityFault(route string, status int, data []byte) error {

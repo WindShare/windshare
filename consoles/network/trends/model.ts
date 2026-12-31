@@ -1,10 +1,69 @@
-import type { ApiCounts, DailyRelayUsage, Service } from '../model'
+export type Service = 'registration' | 'login' | 'tickets' | 'accounts' | 'devices' | 'nodes'
+export interface ApiCounts {
+  requests: number
+  server_errors: number
+  rate_limited: number
+}
+export interface RequestCounts extends ApiCounts {
+  challenges: number
+  other_4xx: number
+}
+interface RelayMinute {
+  reporting_relays: number
+  active_sessions: number
+  resident_shares: number
+  intervals: {
+    sampled_relays: number
+    egress_bps: number
+    admission_refusals: number
+  } | null
+}
+interface LiveApi {
+  accounts_created: number
+  services: (RequestCounts & { service: Service })[]
+}
+export interface ActivityMinute extends LiveApi, RequestCounts {
+  relay?: RelayMinute
+  first_second: number
+  last_second: number
+}
+export interface LastServiceError {
+  service: Service
+  at: number
+  subsequent_successes: number
+}
+export interface Activity extends LiveApi {
+  sampled_at: number
+  last_errors: LastServiceError[]
+  minutes: (ActivityMinute | null)[]
+  window_seconds: number
+  covered_seconds: number
+  total: RequestCounts
+}
+export interface DailyRelayUsage {
+  day: number
+  bytes: string
+  accounts: number
+}
 
 export type HistoryRange = 'hours' | 'days'
 
+export interface TimeSpan {
+  start: number
+  end: number
+}
+
+export type GapKind = 'lost' | 'unknown'
+
 export interface HistoryReport {
   periods: Period[]
+  longest_timeout?: TimeSpan
+  longest_gaps?: Partial<Record<GapKind, TimeSpan>>
   daily_relay_usage: DailyRelayUsage[] | null
+}
+
+export interface Comparison {
+  nodes: Record<string, Period>
 }
 
 export interface ApiPeriod extends ApiCounts {
@@ -13,12 +72,45 @@ export interface ApiPeriod extends ApiCounts {
   unclassified: ApiCounts | null
 }
 
+export type ApiReport = LiveApi | ApiPeriod
+
+interface SampledCount {
+  count: number
+  sampled_seconds: number
+}
+
+export interface RefusalTotals {
+  sampled_seconds: number
+  senders: number
+  receivers: number
+  controls: number
+  public?: SampledCount
+  attempt_rate?: SampledCount
+}
+
+export interface CollectionMinutes {
+  expected: number
+  collected: number
+  lost: number
+  unknown: number
+}
+
+export type Reporting = {
+  collection: CollectionMinutes
+  heartbeat_minutes: number
+  sampled_minutes: number
+  timeout_seconds: number | null
+} & (
+  | { scope: 'fleet'; timed_out_nodes: number }
+  | { scope: 'node'; alias: string; longest_timeout: TimeSpan | null }
+)
+
 export interface Period {
   start: number
+  coverage: Reporting | null
+  api_coverage?: CollectionMinutes
   api: ApiPeriod | null
   relay: {
-    complete_minutes: number
-    elapsed_minutes: number
     peak_active_sessions: number
     peak_resident_shares: number
     peak_5s?: { bps: number; capacity_mbps: number }
@@ -31,6 +123,7 @@ export interface Period {
       high_load_seconds: number
       sampled_seconds: number
       admission_refusals: number
+      connection_refusals?: RefusalTotals
     } | null
   } | null
 }

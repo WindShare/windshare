@@ -1,6 +1,10 @@
 use super::*;
 use serde_json::{Value, json};
 
+fn record_sample(auth: &mut Authority<Memory, Clock>, signed: &[u8]) -> RelaySample {
+    auth.usage(signed).unwrap().relay.unwrap().sample().unwrap()
+}
+
 fn draining_relay() -> (Authority<Memory, Clock>, String, SigningKey) {
     let mut auth = fixture();
     let admin = auth
@@ -42,13 +46,16 @@ fn status_peaks_are_signed_once_and_do_not_change_the_counter_baseline() {
             },
         };
         let signed = trust::sign(USAGE_DOMAIN, &serde_json::to_vec(&batch).unwrap(), &node);
-        let sample = auth.usage(&signed).unwrap().relay.unwrap();
+        let sample = record_sample(&mut auth, &signed);
         assert_eq!(sample.peak_5s_egress_bps, expected);
         assert_eq!(
             sample.interval.unwrap().egress_bytes,
             if id == 2 { 2 } else { 1 }
         );
-        assert!(auth.usage(&signed).unwrap().relay.is_none());
+        assert!(matches!(
+            auth.usage(&signed).unwrap().relay,
+            Some(crate::RelayReceipt::Liveness { .. })
+        ));
     }
 }
 
@@ -72,8 +79,12 @@ fn only_live_relay_status_produces_a_sample_without_extra_storage() {
         let signed = sign_status(&auth, &node, 1, auth.environment.now, 2, 0);
         auth.store.reset_reads();
         let writes = auth.store.put_count;
-        let sample = auth.usage(&signed).unwrap().relay;
-        assert_eq!(sample.is_some(), expected);
+        let receipt = auth.usage(&signed).unwrap().relay;
+        assert_eq!(receipt.is_some(), expected);
+        assert_eq!(
+            receipt.and_then(crate::RelayReceipt::sample).is_some(),
+            expected
+        );
         // Enrollment, accounting cursor, block and revocation watermarks, load.
         assert_eq!(auth.store.read_counts.borrow().values().sum::<usize>(), 5);
         assert_eq!(auth.store.key_reads(&record), 1);
@@ -110,7 +121,7 @@ fn full_pool_samples_require_observed_occupancy_at_a_hard_limit() {
             ..status_load(2, 0)
         };
         let signed = sign_load(&auth, &node, 2, auth.environment.now, load, None);
-        auth.usage(&signed).unwrap().relay.unwrap().pool_full
+        record_sample(&mut auth, &signed).pool_full
     };
     assert_eq!(sample(None), None);
     assert_eq!(sample(Some(pools)), Some(true));
@@ -140,7 +151,7 @@ fn committed_samples_keep_exact_bytes_and_the_capacity_at_receipt() {
             ..status_load(2, 12)
         };
         let signed = sign_load(&auth, &node, step, now, load, None);
-        let sample = auth.usage(&signed).unwrap().relay.unwrap();
+        let sample = record_sample(&mut auth, &signed);
         assert_eq!((sample.created_at, sample.reported_at), (now, now));
         assert_eq!((sample.active_sessions, sample.resident_shares), (3, 12));
         let report = auth.node_by_key(&admin, &id).unwrap().report.unwrap();
@@ -190,7 +201,8 @@ fn out_of_order_status_updates_drain_but_cannot_replay_an_interval_after_evictio
         let signed = sign_load(&auth, &node, step, start + sent, load, None);
         auth.store.reset_reads();
         let writes = auth.store.put_count;
-        let sample = auth.usage(&signed).unwrap().relay;
+        let status = auth.usage(&signed).unwrap().relay.unwrap();
+        let sample = status.sample();
         assert_eq!(auth.store.key_reads(&record), 1);
         assert_eq!(auth.store.put_count, writes + 1);
         assert_eq!(sample.map(|s| s.interval.map(|i| i.egress_bytes)), expected);
@@ -203,6 +215,7 @@ fn out_of_order_status_updates_drain_but_cannot_replay_an_interval_after_evictio
         let report = detail.report.unwrap();
         assert_eq!(report.heartbeat.created_at, start + sent);
         let receipt = if step == 7 { 200 } else { received };
+        assert_eq!(status.identity(), (id, start + receipt));
         assert_eq!(report.heartbeat.reported_at, start + receipt);
         assert_eq!(
             report.interval,
@@ -230,10 +243,13 @@ fn retry_does_not_erase_a_comparable_baseline_or_emit_another_snapshot() {
         },
         None,
     );
-    let first = auth.usage(&signed).unwrap().relay.unwrap();
+    let first = record_sample(&mut auth, &signed);
     assert_eq!(first.interval.unwrap().egress_bytes, 3);
     auth.environment.now += 1;
-    assert!(auth.usage(&signed).unwrap().relay.is_none());
+    assert!(matches!(
+        auth.usage(&signed).unwrap().relay,
+        Some(crate::RelayReceipt::Liveness { .. })
+    ));
     auth.environment.now = at + REPORT_INTERVAL_SECONDS;
     let signed = sign_load(
         &auth,
@@ -247,13 +263,7 @@ fn retry_does_not_erase_a_comparable_baseline_or_emit_another_snapshot() {
         },
         None,
     );
-    let next = auth
-        .usage(&signed)
-        .unwrap()
-        .relay
-        .unwrap()
-        .interval
-        .unwrap();
+    let next = record_sample(&mut auth, &signed).interval.unwrap();
     assert_eq!((next.egress_bytes, next.admission_refusals), (1, 1));
 }
 
@@ -269,15 +279,18 @@ fn bad_monitoring_boundaries_neither_block_drain_nor_silence_future_samples() {
         auth.environment.now += REPORT_INTERVAL_SECONDS;
         let signed = sign_status(&auth, &node, 2, auth.environment.now, 2, 0);
         auth.store.reset_reads();
-        assert!(auth.usage(&signed).unwrap().relay.is_none());
+        assert!(matches!(
+            auth.usage(&signed).unwrap().relay,
+            Some(crate::RelayReceipt::Liveness { .. })
+        ));
         assert_eq!(auth.store.key_reads(&record), 1);
         assert!(auth.node_by_key(&admin, &id).unwrap().cutoff_ready);
         auth.environment.now += trust::CLOCK_SKEW;
         let signed = sign_status(&auth, &node, 3, auth.environment.now, 2, 0);
-        assert_eq!(auth.usage(&signed).unwrap().relay.unwrap().interval, None);
+        assert_eq!(record_sample(&mut auth, &signed).interval, None);
         auth.environment.now += REPORT_INTERVAL_SECONDS;
         let signed = sign_status(&auth, &node, 4, auth.environment.now, 2, 0);
-        let sample = auth.usage(&signed).unwrap().relay.unwrap();
+        let sample = record_sample(&mut auth, &signed);
         assert_eq!(sample.interval.unwrap().egress_bytes, 0);
     }
 }
@@ -457,7 +470,7 @@ fn legacy_pool_limits_survive_rollout_and_rewrite_on_the_next_status() {
         "body": { "kind": "status", "resident_accounts": [], "load": row["load"] }
     });
     let signed = trust::sign(USAGE_DOMAIN, &serde_json::to_vec(&batch).unwrap(), &node);
-    let sample = auth.usage(&signed).unwrap().relay.unwrap();
+    let sample = record_sample(&mut auth, &signed);
     assert_eq!(
         sample.interval.unwrap().seconds.get(),
         REPORT_INTERVAL_SECONDS
@@ -484,7 +497,7 @@ fn signed_status_replaces_a_broken_interval_from_raw_counters_with_one_read_and_
     let signed = sign_load(&auth, &node, 2, auth.environment.now, load, None);
     auth.store.reset_reads();
     let writes = auth.store.put_count;
-    let sample = auth.usage(&signed).unwrap().relay.unwrap();
+    let sample = record_sample(&mut auth, &signed);
     assert_eq!(sample.node, id);
     assert_eq!(sample.reported_at, auth.environment.now);
     assert_eq!(auth.store.key_reads(&record), 1);

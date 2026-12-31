@@ -50,6 +50,7 @@ var failureMessages = map[account.FailureCode]string{
 	account.FailureInvalidInput:              "Check the details you entered and try again.",
 	account.FailureDenied:                    "The account service denied this request.",
 	account.FailureAccountChanged:            "The active account changed.",
+	account.FailureCanceled:                  "Account request cancelled.",
 	account.FailureTimeout:                   "The account operation timed out.",
 	account.FailureOperation:                 "The account operation failed.",
 }

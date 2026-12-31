@@ -97,10 +97,13 @@ test('the local Worker preserves account and node policy across signed reports a
   const consoleState = (await call('/v1/admin/console', undefined, { admin: true, method: 'GET' })).value;
   assert.equal(consoleState.username, administrator.username);
   assert.equal(consoleState.activity.total.requests, 0, 'operator activity must not count as API traffic');
+  assert.equal(consoleState.today.api, null);
+  assert.equal(consoleState.today.relay, null);
   assert.equal(consoleState.activity.window_seconds, 900);
   assert.equal(consoleState.activity.minutes.length, 15);
   assert.equal(consoleState.activity.minutes.at(-1).last_second, consoleState.activity.sampled_at);
   assert.equal(consoleState.activity.minutes.at(-1).requests, 0);
+  assert.deepEqual(consoleState.activity.minutes.at(-1).services, []);
   assert.ok(consoleState.activity.covered_seconds < consoleState.activity.window_seconds);
   assert.deepEqual(consoleState.blocks, { version: 0, shares: [], accounts: [] });
   assert.equal(consoleState.restrictions, undefined);
@@ -177,10 +180,14 @@ test('the local Worker preserves account and node policy across signed reports a
   const encodedNodeKey = Buffer.from(node).toString('base64url');
   await call(nodesEndpoint, undefined, { method: 'GET', status: 403 });
   const { value: fleet } = await call(nodesEndpoint, undefined, adminGet);
-  assert.deepEqual(Object.keys(fleet).sort(), ['account_count', 'activity', 'daily_relay_usage', 'directory', 'entries', 'next_cursor', 'observation']);
+  assert.deepEqual(Object.keys(fleet).sort(), ['account_count', 'activity', 'daily_relay_usage', 'directory', 'entries', 'next_cursor', 'observation', 'today']);
   assert.ok(fleet.observation > consoleState.observation);
   assert.equal(fleet.daily_relay_usage.length, 7);
   assert.ok(fleet.daily_relay_usage.every(row => row.accounts === 0 && row.bytes === '0'));
+  assert.equal(fleet.today.api.accounts_created, 1);
+  assert.equal(fleet.today.api.requests, fleet.activity.total.requests);
+  assert.equal(fleet.today.relay.traffic, null);
+  assert.equal(fleet.today.start, fleet.activity.sampled_at - fleet.activity.sampled_at % 86400);
   assert.equal(fleet.activity.accounts_created, 1, 'a registration retry must not count twice');
   assert.equal(fleet.activity.total.requests, 6);
   const history = '/v1/admin/history?range=';
@@ -197,6 +204,15 @@ test('the local Worker preserves account and node policy across signed reports a
   assert.equal(daily.daily_relay_usage, null);
   assert.ok(daily.periods.every(p => !p.api));
   assert.equal(daily.periods.find(p => p.relay).relay.peak_active_sessions, 0);
+  const period = daily.periods.find(p => p.relay);
+  const comparison = history + 'days&start=' + period.start;
+  await call(comparison, undefined, { method: 'GET', status: 403 });
+  await call(comparison + '&node=' + encodedNodeKey, undefined, { ...adminGet, status: 400 });
+  await call(history + 'hours&start=invalid', undefined, { ...adminGet, status: 400 });
+  const { value: compared } = await call(comparison, undefined, adminGet);
+  assert.deepEqual(Object.keys(compared.nodes), [encodedNodeKey]);
+  assert.deepEqual(compared.nodes[encodedNodeKey].relay, period.relay);
+  assert.equal(compared.nodes[encodedNodeKey].api, null);
   const minutes = fleet.activity.minutes.filter(Boolean);
   assert.deepEqual(minutes.flatMap(minute => minute.relay ?? []), [
     { reporting_relays: 1, active_sessions: 0, resident_shares: 0, intervals: null },
@@ -208,6 +224,13 @@ test('the local Worker preserves account and node policy across signed reports a
   assert.deepEqual(Object.fromEntries(fleet.activity.services.map(row => [row.service, row.requests])), {
     registration: 2, login: 1, tickets: 1, accounts: 1, devices: 0, nodes: 1,
   });
+  for (const { service, ...counts } of fleet.activity.services) {
+    const rows = minutes.flatMap(minute => minute.services).filter(row => row.service === service);
+    assert.ok(rows.every(row => row.requests > 0));
+    for (const [key, count] of Object.entries(counts)) {
+      assert.equal(rows.reduce((sum, row) => sum + row[key], 0), count, service + '.' + key);
+    }
+  }
   assert.equal(fleet.account_count, consoleState.account_count + 1);
   assert(fleet.directory.keys.includes(encodedNodeKey));
   assert.deepEqual(fleet.entries.find(entry => entry.spec.node_key === encodedNodeKey).report.load, initialLoad);
@@ -236,6 +259,7 @@ test('the local Worker preserves account and node policy across signed reports a
   assert(!nextNodes.entries.some(item => Buffer.from(item.key).equals(Buffer.from(node))));
   assert.equal(nextNodes.directory, undefined);
   assert.equal(nextNodes.activity, undefined);
+  assert.equal(nextNodes.today, undefined);
   assert.equal(nextNodes.daily_relay_usage, undefined);
   await call(nodesEndpoint + '?after=invalid', undefined, { ...adminGet, status: 400 });
   const { value: missingNode } = await call(nodesEndpoint + '/' + Buffer.from(randomBytes(32)).toString('base64url'),

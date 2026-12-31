@@ -1,6 +1,10 @@
 use super::{
     FleetMinute, Outcome, RelayWindow,
     api::{ApiRollup, Breakdown},
+    collection::Collection,
+    refusals::RefusalTotals,
+    reporting::Receipts,
+    roster::Roster,
 };
 use crate::RelaySample;
 use serde::{Deserialize, Serialize};
@@ -13,7 +17,15 @@ const HIGH_LOAD_BPS_PER_MBPS: u64 = BITS_PER_MEGABIT * 80 / 100;
 pub(super) struct Totals {
     pub api: ApiRollup,
     pub reporting_minutes: u64,
-    pub complete_minutes: u64,
+    #[serde(default, skip_serializing_if = "Collection::is_empty")]
+    pub collection: Collection,
+    // Earlier receipts mixed verified gaps with gaps of unknown origin.
+    #[serde(
+        default,
+        rename = "verified_receipts",
+        skip_serializing_if = "Receipts::is_empty"
+    )]
+    pub receipts: Receipts,
     pub peak_active_sessions: u64,
     pub peak_resident_shares: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -42,6 +54,8 @@ pub(super) struct Traffic {
     pub sampled_seconds: u64,
     pub high_load_seconds: u64,
     pub admission_refusals: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection_refusals: Option<RefusalTotals>,
     pub peak_egress_bps: u64,
     pub peak_capacity_mbps: Option<u32>,
     // Fleet rates have one observation per sampled minute regardless of
@@ -79,11 +93,20 @@ impl Traffic {
         self.admission_refusals = self
             .admission_refusals
             .saturating_add(other.admission_refusals);
+        if let Some(counts) = &other.connection_refusals {
+            self.connection_refusals.get_or_insert_default().add(counts);
+        }
     }
 }
 
-#[derive(Default)]
 pub(super) struct RelayMinute {
+    pub first: u64,
+    pub last: u64,
+    load: Option<Load>,
+}
+
+#[derive(Default)]
+struct Load {
     window: RelayWindow,
     peak_active_sessions: u64,
     peak_resident_shares: u64,
@@ -92,7 +115,7 @@ pub(super) struct RelayMinute {
     traffic: Option<Traffic>,
 }
 
-impl RelayMinute {
+impl Load {
     fn record(&mut self, sample: RelaySample) {
         self.window.append(sample.into());
         // Node peaks can occur at different times, even within a minute.
@@ -121,61 +144,98 @@ impl RelayMinute {
         traffic.sampled_seconds += seconds;
         traffic.egress_bytes += u128::from(interval.egress_bytes);
         traffic.admission_refusals = rates.admission_refusals;
+        // The window already sums admissions. Listener counters are independent
+        // deltas, so take each once even on multiple receipts in this minute.
+        if let Some(counts) = interval.connection_refusals {
+            traffic
+                .connection_refusals
+                .get_or_insert_default()
+                .add(&RefusalTotals::interval(counts, seconds));
+        }
         if bps > u64::from(sample.capacity_mbps) * HIGH_LOAD_BPS_PER_MBPS {
             traffic.high_load_seconds += seconds;
         }
     }
 }
 
+impl RelayMinute {
+    pub(super) fn sampled(&self) -> bool {
+        self.load
+            .as_ref()
+            .is_some_and(|load| load.traffic.is_some())
+    }
+}
+
 #[derive(Default)]
 pub struct Minute {
-    api: Breakdown,
+    pub(super) api: Breakdown,
     pub(super) relays: BTreeMap<[u8; 32], RelayMinute>,
 }
 
 impl Minute {
     pub fn record(&mut self, outcome: Outcome) {
         self.api.record(outcome);
-        if let Outcome::RelayStatus(sample) = outcome {
-            self.relays.entry(sample.node).or_default().record(sample);
+        if let Outcome::RelayStatus(receipt) = outcome {
+            let (node, at) = receipt.identity();
+            let relay = self.relays.entry(node).or_insert(RelayMinute {
+                first: at,
+                last: at,
+                load: None,
+            });
+            // A delayed pair can land in one minute. The first receipt ends
+            // prior silence and the last starts the next freshness window.
+            relay.first = relay.first.min(at);
+            relay.last = relay.last.max(at);
+            if let Some(sample) = receipt.sample() {
+                relay.load.get_or_insert_default().record(sample);
+            }
         }
     }
 
-    pub(super) fn project(&self, scope: Option<&[u8; 32]>, expected: usize, into: &mut Totals) {
+    pub(super) fn project(
+        &self,
+        scope: Option<&[u8; 32]>,
+        at: u64,
+        closed: Option<&Roster>,
+        into: &mut Totals,
+    ) {
         if let Some(node) = scope {
             if let Some(relay) = self.relays.get(node) {
-                into.add_node(relay);
+                if let Some(load) = &relay.load {
+                    into.add_node(load);
+                }
+                if closed.is_some_and(|roster| roster.expected(node, at)) {
+                    into.receipts.observe(at, relay.sampled());
+                }
             }
         } else {
-            into.add_fleet(self, expected);
+            into.add_fleet(self);
+            if let Some(roster) = closed.filter(|_| !self.relays.is_empty()) {
+                into.receipts.fleet(at, roster, self);
+            }
         }
     }
 }
 
 impl Totals {
-    fn add_gauges(&mut self, sessions: u64, shares: u64, complete: bool) {
+    fn add_gauges(&mut self, sessions: u64, shares: u64) {
         self.reporting_minutes = self.reporting_minutes.saturating_add(1);
-        self.complete_minutes = self.complete_minutes.saturating_add(u64::from(complete));
         self.peak_active_sessions = self.peak_active_sessions.max(sessions);
         self.peak_resident_shares = self.peak_resident_shares.max(shares);
     }
 
-    fn add_pools(&mut self, other: &RelayMinute) {
+    fn add_pools(&mut self, other: &Load) {
         if let Some(full) = other.full_pool_samples {
             let total = self.full_pool_samples.get_or_insert(0);
             *total = total.saturating_add(full);
         }
     }
 
-    fn add_node(&mut self, other: &RelayMinute) {
+    fn add_node(&mut self, other: &Load) {
         if let Some(peak) = other.peak_5s {
             peak.record(&mut self.peak_5s);
         }
-        self.add_gauges(
-            other.peak_active_sessions,
-            other.peak_resident_shares,
-            other.traffic.is_some(),
-        );
+        self.add_gauges(other.peak_active_sessions, other.peak_resident_shares);
         self.add_pools(other);
         if let Some(volume) = &other.traffic {
             let traffic = self.traffic.get_or_insert_default();
@@ -184,21 +244,21 @@ impl Totals {
         }
     }
 
-    fn add_fleet(&mut self, minute: &Minute, expected: usize) {
+    fn add_fleet(&mut self, minute: &Minute) {
         self.api.add(&minute.api);
-        if minute.relays.is_empty() {
-            return;
-        }
+        let loads = minute
+            .relays
+            .values()
+            .filter_map(|relay| relay.load.as_ref());
         let mut fleet = FleetMinute::default();
-        for relay in minute.relays.values() {
+        for relay in loads.clone() {
             fleet.add_relay(relay.window);
             self.add_pools(relay);
         }
-        let complete = fleet.reporting_relays == expected
-            && fleet
-                .intervals
-                .is_some_and(|i| i.sampled_relays == expected);
-        self.add_gauges(fleet.active_sessions, fleet.resident_shares, complete);
+        if fleet.reporting_relays == 0 {
+            return;
+        }
+        self.add_gauges(fleet.active_sessions, fleet.resident_shares);
         if let Some(rates) = fleet.intervals {
             let traffic = self.traffic.get_or_insert_default();
             traffic.observe(rates.egress_bps, None);
@@ -206,7 +266,7 @@ impl Totals {
                 .minute_bps_sum
                 .saturating_add(u128::from(rates.egress_bps));
             traffic.sampled_minutes = traffic.sampled_minutes.saturating_add(1);
-            for relay in minute.relays.values() {
+            for relay in loads {
                 if let Some(volume) = &relay.traffic {
                     traffic.add_volume(volume);
                 }

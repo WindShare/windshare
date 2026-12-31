@@ -67,6 +67,7 @@ impl Context {
                 Some(super::history::Query {
                     range: parameter("range")?,
                     node: parameter("node")?,
+                    start: parameter("start")?,
                 })
             } else {
                 None
@@ -254,7 +255,7 @@ pub fn dispatch(
             let outcome = authority.usage(bytes)?;
             let response = Response::from_json(&outcome.reply).map_err(failure)?;
             return Ok(match outcome.relay {
-                Some(sample) => Reply::RelayStatus(response, sample),
+                Some(receipt) => Reply::RelayStatus(response, receipt),
                 None => Reply::Standard(response),
             });
         }

@@ -89,6 +89,7 @@ const fn primary_text(failure: AccountIssue, page: AccountPage) -> Text {
             Some(Connection::Refused) => Text::AccountConnectionRefused,
             Some(Connection::Other) | None => Text::AccountUnavailable,
         },
+        Code::AccountCanceled => Text::AccountCanceled,
         Code::AccountTimeout => Text::AccountTimeout,
         Code::AccountStorageError => storage_text(failure.storage),
         Code::Other

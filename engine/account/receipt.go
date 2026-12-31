@@ -287,35 +287,47 @@ func (service *Service) emitCommandEvent(ctx context.Context, event string, fiel
 	service.emitDiagnostic(event, fields)
 }
 
+const commandCompletedEvent = "account_command_completed"
+
 func (service *Service) finishCommand(ctx context.Context, op Operation, record Record, err error) error {
 	err = op.bindFailure(record, err)
 	if service == nil || !service.config.Diagnostics.Enabled() {
 		return err
 	}
-	event := "account_command_completed"
-	if err != nil && (op == CommandRegister || op == CommandResume) {
-		event = "account_registration_failed"
-	}
-	service.emitCommandResult(ctx, event, op, err, diagnostics.Fields{})
+	service.emitCommandResult(ctx, commandCompletedEvent, op, err, diagnostics.Fields{})
 	return err
 }
 
 func (service *Service) emitCommandResult(ctx context.Context, event string, op Operation, err error, fields diagnostics.Fields) {
 	if err != nil {
-		fields["state"] = diagnostics.Text("failed")
 		service.mu.Lock()
 		current := service.selectionSnapshotLocked(service.state, service.config.Now())
 		service.mu.Unlock()
-		ResolveCommandFailure(err, current).AddDiagnosticFields(fields)
+		receipt := ResolveCommandFailure(err, current)
+		receipt.AddCompletionDiagnosticFields(fields)
+		if event == commandCompletedEvent && (op == CommandRegister || op == CommandResume) && receipt.Code != FailureCanceled {
+			event = "account_registration_failed"
+		}
 	} else {
-		fields["state"] = diagnostics.Text("succeeded")
 		op.AddSuccessDiagnosticFields(fields)
 	}
 	service.emitCommandEvent(ctx, event, fields)
 }
 
+// A host may carry cancellation in its failure envelope. Diagnostics report
+// the command outcome independently of that wire representation.
+func (failure CommandFailure) AddCompletionDiagnosticFields(fields diagnostics.Fields) {
+	failure.AddDiagnosticFields(fields)
+	if failure.Code == FailureCanceled {
+		fields["state"] = diagnostics.Text("canceled")
+	} else {
+		fields["state"] = diagnostics.Text("failed")
+	}
+}
+
 // Registration and refresh can succeed on a cached prompt without an authority confirmation.
 func (op Operation) AddSuccessDiagnosticFields(fields diagnostics.Fields) {
+	fields["state"] = diagnostics.Text("succeeded")
 	fields["operation"] = diagnostics.Text(string(op))
 	switch op {
 	case CommandLogin, CommandResume, CommandPassword,

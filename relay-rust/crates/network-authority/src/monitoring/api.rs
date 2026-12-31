@@ -1,4 +1,4 @@
-use crate::RelaySample;
+use crate::RelayReceipt;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -25,9 +25,15 @@ pub(super) const SERVICES: [Service; 6] = [
 #[derive(Clone, Copy)]
 pub enum Outcome {
     AccountCreated,
-    RelayStatus(RelaySample),
+    RelayStatus(RelayReceipt),
     Response(Service, u16),
     HandlerError(Service),
+}
+
+impl From<crate::RelaySample> for Outcome {
+    fn from(sample: crate::RelaySample) -> Self {
+        Self::RelayStatus(RelayReceipt::Sample(sample))
+    }
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize)]
@@ -40,6 +46,14 @@ pub(super) struct Counts {
 }
 
 impl Counts {
+    pub fn successes(self) -> u32 {
+        self.requests
+            .saturating_sub(self.server_errors)
+            .saturating_sub(self.rate_limited)
+            .saturating_sub(self.challenges)
+            .saturating_sub(self.other_4xx)
+    }
+
     pub fn add(&mut self, other: Self) {
         self.requests = self.requests.saturating_add(other.requests);
         self.server_errors = self.server_errors.saturating_add(other.server_errors);
@@ -58,6 +72,30 @@ pub(super) struct Breakdown {
 }
 
 impl Breakdown {
+    pub fn add(&mut self, other: &Self) {
+        self.accounts_created = self.accounts_created.saturating_add(other.accounts_created);
+        for (sum, counts) in self.services.iter_mut().zip(&other.services) {
+            if counts.requests > 0 {
+                sum.add(*counts);
+            }
+        }
+    }
+
+    pub fn total(&self) -> Counts {
+        let mut total = Counts::default();
+        for counts in self.services {
+            total.add(counts);
+        }
+        total
+    }
+
+    pub fn rows(&self) -> [ServiceReport<Counts>; SERVICES.len()] {
+        SERVICES.map(|service| ServiceReport {
+            service,
+            counts: self.counts(service),
+        })
+    }
+
     pub fn counts(&self, service: Service) -> Counts {
         self.services[service as usize]
     }
@@ -82,7 +120,7 @@ impl Breakdown {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct ServiceReport<T> {
     pub service: Service,
     #[serde(flatten)]

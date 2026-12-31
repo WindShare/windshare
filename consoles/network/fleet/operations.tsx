@@ -5,6 +5,7 @@ import { Confirm } from '../../ui/forms'
 import { RequestError } from '../../ui/request'
 import { useCopy } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
+import { workspaceRoute } from '../navigation/routes'
 import type { AuthorityClient } from '../api'
 import { servesRelay } from './health'
 import type { FleetAction, NodeReceipt, NodeDetails } from '../model'
@@ -53,7 +54,10 @@ export function FleetControls({ node, api, managed }: {
       try {
         const receipt = await api.manage(observed, command)
         managed(receipt, command, observed.spec.alias)
-        if ('removed' in receipt.value && location.hash === '#node/' + receipt.value.removed) location.hash = 'nodes'
+        if ('removed' in receipt.value) {
+          const { fleetView } = workspaceRoute(location.hash.slice(1))
+          if (typeof fleetView === 'object' && fleetView.node === receipt.value.removed) location.hash = 'nodes'
+        }
       } catch (error) {
         if (canEscalateDrainPending(error, command)) {
           // Escalate a stale-snapshot drain conflict straight into the early-cutoff confirmation

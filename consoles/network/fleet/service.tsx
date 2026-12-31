@@ -20,7 +20,7 @@ export function DirectoryBadges({ head }: { head: DirectoryRevision }) {
   </>
 }
 
-export function DirectoryExpiry({ directory }: { directory: Publication }) {
+function DirectoryExpiry({ directory }: { directory: Publication }) {
   const t = useCopy(networkCopy)
   if (directory.validity === 'current') return null
   const expired = directory.validity === 'expired'
@@ -28,6 +28,17 @@ export function DirectoryExpiry({ directory }: { directory: Publication }) {
     {t.directoryVersion(directory.generation, directory.serial)} · {expired ? t.directoryExpired : t.directoryExpires}
     <DateStamp millis={directory.expires * 1000} />
   </Badge>
+}
+
+export function PublicationStatus({ directory, head }: { directory: Publication; head: DirectoryRevision }) {
+  const t = useCopy(networkCopy)
+  const expiry = directory.expiring_certificates
+  return <>
+    <DirectoryBadges head={head} />
+    <DirectoryExpiry directory={directory} />
+    {expiry.directory !== null && <Badge tone="warning">{t.directoryCertExpiry} · <DateStamp millis={expiry.directory * 1000} /></Badge>}
+    {expiry.ticket !== null && <Badge tone="warning">{t.ticketCertExpiry} · <DateStamp millis={expiry.ticket * 1000} /></Badge>}
+  </>
 }
 
 export function DirectoryActivity({ directory, head }: {

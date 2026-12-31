@@ -1,6 +1,7 @@
 import type {
-  ConnectionLoad, ConnectionRefusals, LoadInterval, LoadReport, NodeBuild, NodeDetails, PoolLoad, PublicConnectionLoad, RelayNode, Zone,
+  ConnectionLoad, LoadInterval, LoadReport, NodeBuild, NodeDetails, PoolLoad, PublicConnectionLoad, RelayNode, Zone,
 } from '../model'
+import { rankedRefusals } from './refusals.ts'
 
 export function servesRelay(node: Pick<RelayNode, 'spec'>): boolean {
   return node.spec.roles.includes('relay')
@@ -20,26 +21,20 @@ function publicPoolUnderPressure(pool: PublicConnectionLoad): boolean {
 const pools = ['senders', 'receivers', 'controls'] as const
 type Pool = typeof pools[number] | 'public'
 
-const refusalKinds = [...pools, 'public', 'attempt_rate'] as const
-export type RefusalCount = { kind: keyof ConnectionRefusals; count: number | null }
-
-// A stable tie order keeps the leading categories consistent across refreshes.
-function rankedRefusals(counts: ConnectionRefusals, connections: ConnectionLoad) {
-  const all = refusalKinds
-    .filter(kind => kind !== 'public' || connections.public)
-    .map(kind => ({ kind, count: counts[kind] ?? null }))
-    .sort((a, b) => (b.count ?? -1) - (a.count ?? -1))
-  return { all, active: all.filter(r => r.count !== null && r.count > 0) }
-}
-
 function findLimitedPools(connections: ConnectionLoad, anonymous: boolean): Pool[] {
   const limitedPools: Pool[] = pools.filter(pool => poolUnderPressure(connections[pool], anonymous))
   if (connections.public && publicPoolUnderPressure(connections.public)) limitedPools.push('public')
   return limitedPools
 }
 
-export type NodeIssue = 'heartbeatOverdue' | 'connectionPressure' | 'recentRefusals' | 'awaitingReport' | 'policySyncPending'
+export const nodeIssues = [
+  'heartbeatOverdue', 'highEgress', 'connectionPressure', 'recentRefusals', 'awaitingReport', 'policySyncPending',
+] as const
+export type NodeIssue = typeof nodeIssues[number]
+
 export const BITS_PER_MEGABIT = 1_000_000
+// Match the authority's high-load duration threshold on unrounded interval rates.
+export const HIGH_UTILIZATION = 0.8
 export type RelayEgress = { bps: number; capacityMbps: number; utilization: number }
 type Health = {
   currentReport: LoadReport | null
@@ -84,14 +79,15 @@ export function nodeHealth(node: NodeDetails): Health {
   const egress = interval && relayEgress(node, interval.average_egress_bps)
   const connections = relay ? load.connections : undefined
   const connectionRefusals = connections && interval?.connection_refusals
-    ? rankedRefusals(interval.connection_refusals, connections) : null
+    ? rankedRefusals(interval.connection_refusals, !!connections.public) : null
   const senderPool = connections?.senders ?? null
   const limitedPools = connections ? findLimitedPools(connections, node.anonymous) : []
   const issues: NodeIssue[] = []
+  if (egress && egress.utilization > HIGH_UTILIZATION) issues.push('highEgress')
   if (limitedPools.length) issues.push('connectionPressure')
   // Either snapshot can see a refusal first. Only the independent admission
   // counter contributes to the fleet total.
-  if (interval && (interval.admission_refusals > 0 || connectionRefusals?.active.length)) issues.push('recentRefusals')
+  if (interval && (interval.admission_refusals > 0 || connectionRefusals?.total)) issues.push('recentRefusals')
   const policySynced = policyConfirmed(node)
   if (!policySynced) issues.push('policySyncPending')
   return { currentReport: node.report, policySynced, senderPool, interval, connectionRefusals, egress, issues, limitedPools }
@@ -168,7 +164,7 @@ export function summarizeNodes(nodes: NodeDetails[], directoryKeys: string[]) {
   const published = new Set(directoryKeys)
   const versions = new Set<string>()
   const counts: Record<NodeIssue, number> = {
-    heartbeatOverdue: 0, connectionPressure: 0, recentRefusals: 0, awaitingReport: 0, policySyncPending: 0,
+    heartbeatOverdue: 0, highEgress: 0, connectionPressure: 0, recentRefusals: 0, awaitingReport: 0, policySyncPending: 0,
   }
   const totals = relayTotals()
   const zones: Record<Zone, ZoneSummary> = { cn: zoneSummary('cn'), global: zoneSummary('global') }

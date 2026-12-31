@@ -22,6 +22,10 @@ type clientFunc func(*http.Request) (*http.Response, error)
 
 func (call clientFunc) Do(request *http.Request) (*http.Response, error) { return call(request) }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
 func accountFixture(t *testing.T) (Config, session) {
 	t.Helper()
 	data, err := os.ReadFile("../../testdata/network/authority.json")

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { nodeHealth, policyConfirmed, reportedPolicyVersion, summarizeNodes } from '../network/fleet/health.ts'
+import { currentHealth } from '../network/overview/health.ts'
 
 function node({
   key = 'relay', zone = 'global', state = 'active', admission = 'accepting', roles = ['relay'],
@@ -20,6 +21,125 @@ function node({
 const pool = { in_use: 1, limit: 20, standard_limit: 18, anonymous_limit: 16, refusals: 100 }
 const connections = { senders: pool, receivers: pool, controls: pool, attempt_rate_refusals: 50 }
 
+const idleRelay = {
+  bps: 0, load: { connections }, breakdown: { senders: 0, receivers: 0, controls: 0, attempt_rate: 0 },
+}
+
+const sampledAt = 10_000
+function overview({ relays = [node(idleRelay)], listed = ['relay'], api = {}, coverage = 900, lastError, ...changes } = {}) {
+  const directory = { validity: 'current', expiring_certificates: { directory: null, ticket: null } }
+  const { service = 'login', ...counts } = api
+  const total = { requests: 100, server_errors: 0, rate_limited: 0, challenges: 0, other_4xx: 0, ...counts }
+  const last_errors = total.server_errors ? [{ service, at: sampledAt, subsequent_successes: 0, ...lastError }] : []
+  return currentHealth({
+    summary: summarizeNodes(relays, listed), complete: true, stale: false, directory,
+    head: { kv_delivery: { state: 'delivered' } },
+    activity: { total, services: [{ service, ...total }], covered_seconds: coverage, window_seconds: 900,
+      sampled_at: sampledAt, last_errors }, ...changes,
+  })
+}
+
+test('a complete quiet window confirms node health without inferring client traffic', () => {
+  const idle = overview({ api: { service: 'nodes', requests: 15 } })
+  assert.equal(idle.status, 'idle')
+  assert.equal(idle.api.client.requests, 0)
+  assert.equal(idle.api.nodes.requests, 15)
+  assert.equal(overview({ api: { service: 'nodes' }, coverage: 12 }).status, 'incomplete')
+  assert.equal(overview({ api: { other_4xx: 100 } }).status, 'normal')
+  assert.equal(overview({ api: { challenges: 100 } }).status, 'normal')
+})
+
+test('health requires comparable intervals and a current, complete roster', () => {
+  assert.equal(overview().status, 'normal')
+  assert.equal(overview({ stale: true }).status, 'stale')
+  assert.equal(overview({ stale: true, api: { server_errors: 1 } }).status, 'stale')
+  assert.deepEqual(overview({ complete: false }).regions, [])
+  assert.equal(overview({ relays: [] }).status, 'noRelays')
+  for (const changes of [
+    { api: { requests: 0 } }, { coverage: 0 }, { relays: [node()] }, { relays: [node({ load: null })] },
+    { complete: false, listed: [] }, { relays: [node({ ...idleRelay, breakdown: undefined })] },
+  ]) assert.equal(overview(changes).status, 'incomplete')
+})
+
+test('restrictions never certify a fault or mask a known failure, even during startup', () => {
+  for (const service of ['accounts', 'login', 'nodes']) {
+    const api = { service, rate_limited: 1 }
+    const result = overview({ api })
+    assert.equal(result.status, service === 'nodes' ? 'idle' : 'normal')
+    assert.equal(result.api[service === 'nodes' ? 'nodes' : 'client'].rate_limited, 1)
+    assert.equal(overview({ api, coverage: 10, complete: false }).status, 'incomplete')
+    const failed = overview({ api: { ...api, server_errors: 1 }, coverage: 10, complete: false })
+    assert.equal(failed.status, 'apiErrors')
+    assert.equal(failed.incidents[0].service, service)
+  }
+})
+
+test('identical totals distinguish recent errors, unconfirmed recovery and subsequent successes', () => {
+  const api = { requests: 15, server_errors: 1 }
+  const sample = (age, successes, changes) => overview({
+    api, lastError: { at: sampledAt - age, subsequent_successes: successes }, ...changes,
+  })
+  const past = sample(840, 14)
+  assert.equal(past.status, 'normal')
+  assert.equal(past.incidents[0].minutesAgo, 14)
+  assert.equal(past.api.client.server_errors, 1)
+  assert.equal(sample(0, 0).status, 'apiErrors')
+  assert.equal(sample(59, 14).status, 'apiErrors')
+  assert.equal(sample(60, 0).status, 'apiUnconfirmed')
+  assert.equal(sample(60, 1).status, 'apiUnconfirmed')
+  assert.equal(sample(60, 2).status, 'normal')
+  assert.equal(sample(60, 2, { coverage: 90 }).status, 'incomplete')
+  assert.deepEqual(sample(0, 0, { stale: true }).incidents, [])
+
+  const busy = { relays: [node({ ...idleRelay, bps: 180_000_000 })] }
+  assert.equal(sample(0, 0, busy).status, 'apiErrors')
+  assert.equal(sample(60, 0, busy).status, 'highEgress')
+  assert.equal(sample(840, 14, busy).status, 'highEgress')
+})
+
+test('each affected service keeps its own evidence when several share a traffic source', () => {
+  const counts = { requests: 3, server_errors: 1, rate_limited: 0, challenges: 0, other_4xx: 0 }
+  const services = ['login', 'tickets', 'nodes'].map(service => ({ service, ...counts }))
+  const last_errors = [
+    { service: 'login', at: sampledAt - 60, subsequent_successes: 2 },
+    { service: 'tickets', at: sampledAt - 180, subsequent_successes: 0 },
+    { service: 'nodes', at: sampledAt - 10, subsequent_successes: 0 },
+  ]
+  const activity = { total: { ...counts, requests: 9, server_errors: 3 }, services, covered_seconds: 900,
+    window_seconds: 900, sampled_at: sampledAt, last_errors }
+  const health = overview({ activity })
+  assert.equal(health.status, 'apiErrors')
+  assert.deepEqual(health.incidents.map(({ service, state }) => [service, state]), [
+    ['nodes', 'recent'], ['tickets', 'unconfirmed'], ['login', 'past'],
+  ])
+  assert.equal(overview({ activity: { ...activity, sampled_at: sampledAt + 60 } }).status, 'apiUnconfirmed')
+})
+
+test('only a complete roster can establish a regional admission gap', () => {
+  const cn = { key: 'cn', zone: 'cn', ...idleRelay }
+  for (const issue of [{ state: 'canary' }, { state: 'draining' }, { admission: 'disabled' }]) {
+    const regional = { relays: [node(idleRelay), node({ ...cn, ...issue })], listed: ['relay', 'cn'] }
+    assert.equal(overview(regional).status, 'noPrimary')
+    assert.equal(overview({ ...regional, complete: false }).status, 'incomplete')
+    assert.equal(overview({ ...regional, api: { rate_limited: 1 } }).status, 'noPrimary')
+  }
+  assert.equal(overview({ listed: [] }).status, 'noPrimary')
+  assert.equal(overview({ relays: [node({ stale: true })] }).status, 'overdue')
+  assert.deepEqual(overview({ stale: true }).regions, [])
+})
+
+test('health distinguishes capacity evidence, refusal counters and directory lifecycle', () => {
+  const status = changes => overview({ relays: [node({ ...idleRelay, ...changes })] }).status
+  assert.equal(status({ bps: 180_000_000 }), 'highEgress')
+  assert.equal(status({ breakdown: { ...idleRelay.breakdown, controls: 1 } }), 'refusals')
+  assert.equal(status({ load: { connections: { ...connections, receivers: { ...pool, in_use: 16 } } } }), 'pressure')
+  assert.equal(overview({ head: { kv_delivery: { state: 'failed' } } }).status, 'delivery')
+  assert.equal(overview({ head: { kv_delivery: { state: 'pending' } } }).status, 'publishing')
+  const directory = { validity: 'current', expiring_certificates: { directory: null, ticket: 12 } }
+  assert.equal(overview({ directory }).status, 'expiring')
+  assert.equal(overview({ directory: { ...directory, validity: 'expired' } }).status, 'expired')
+})
+
 test('only fresh relays contribute load, including draining and dual-role nodes', () => {
   const summary = summarizeNodes([
     node({ key: 'canary', state: 'canary', roles: ['stun', 'relay'] }),
@@ -35,7 +155,7 @@ test('only fresh relays contribute load, including draining and dual-role nodes'
   assert.equal(summary.fresh, 3)
   assert.equal(summary.relays, 4)
   assert.deepEqual(summary.load, { reportingRelays: 2, sessions: 4, residentShares: 8 })
-  assert.deepEqual(summary.counts, { heartbeatOverdue: 1, awaitingReport: 1, recentRefusals: 0, connectionPressure: 0, policySyncPending: 0 })
+  assert.deepEqual(summary.counts, { heartbeatOverdue: 1, highEgress: 0, awaitingReport: 1, recentRefusals: 0, connectionPressure: 0, policySyncPending: 0 })
 })
 
 test('disabling a node needs an applied policy report for confirmation without keeping it in health counts', () => {
@@ -105,6 +225,19 @@ test('bandwidth has its own coverage and only includes fresh relay samples', () 
   assert.equal(summary.load.reportingRelays, 4)
   assert.deepEqual(summary.intervals, { bps: 386_000_000, sampledRelays: 3, refusals: 0 })
   assert.deepEqual(summary.rows.map(row => row.egress?.utilization ?? null), [0.93, 0.24, 0.08, null, null, null, null])
+})
+
+test('high egress uses the current relay interval and a strict 80% threshold, independent of refusals', () => {
+  const atLimit = 160_000_000
+  const busy = { bps: atLimit + 1 }
+  const summary = summarizeNodes([
+    node({ bps: atLimit }), node(busy), node({ ...busy, state: 'draining' }),
+    node({ ...busy, state: 'disabled' }), node({ ...busy, stale: true }), node({ ...busy, roles: ['stun'] }),
+    node({ bps: 0, refusals: 1 }), node(),
+  ], [])
+  assert.equal(summary.counts.highEgress, 2)
+  assert.deepEqual(summary.rows.map(row => row.issues.includes('highEgress')),
+    [false, true, true, false, false, false, false, false])
 })
 
 test('an absent sample, idle, low traffic and rates above capacity remain distinct', () => {
@@ -177,7 +310,7 @@ test('simultaneous limits count once per relay and can coexist with pending poli
   const load = { applied_policy_version: 2, connections: { ...connections, senders: full, controls: full } }
   const summary = summarizeNodes([node({ load }), node({ load, stale: true }), node({ load, state: 'disabled' })], [])
   assert.deepEqual(summary.rows.map(row => row.limitedPools), [['senders', 'controls'], [], []])
-  assert.deepEqual(summary.counts, { heartbeatOverdue: 1, awaitingReport: 0, recentRefusals: 0, connectionPressure: 1, policySyncPending: 1 })
+  assert.deepEqual(summary.counts, { heartbeatOverdue: 1, highEgress: 0, awaitingReport: 0, recentRefusals: 0, connectionPressure: 1, policySyncPending: 1 })
   assert.deepEqual(nodeHealth(node({ roles: ['stun'], load })).issues, ['policySyncPending'])
 })
 
@@ -214,6 +347,7 @@ test('connection categories can lead the total without inflating traffic or impl
     { kind: 'attempt_rate', count: 9 }, { kind: 'senders', count: 2 },
     { kind: 'receivers', count: 2 }, { kind: 'public', count: 1 },
   ])
+  assert.equal(row.connectionRefusals.total, 14)
   assert.deepEqual(row.issues, ['recentRefusals'])
   assert.ok(others.every(r => r.connectionRefusals === null))
   assert.equal(summary.counts.recentRefusals, 2)

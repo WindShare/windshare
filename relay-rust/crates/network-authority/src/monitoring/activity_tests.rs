@@ -40,6 +40,37 @@ fn completed_requests_are_separated_by_service_and_outcome() {
 }
 
 #[test]
+fn only_later_successes_for_the_same_service_survive_a_moving_minute_boundary() {
+    let mut activity = Activity::new(1_000);
+    activity.record(1_000, Outcome::HandlerError(Service::Login));
+    activity.record(1_001, Outcome::Response(Service::Login, 200));
+    activity.record(1_002, Outcome::Response(Service::Login, 503));
+    activity.record(1_002, Outcome::Response(Service::Login, 200));
+    activity.record(1_003, Outcome::AccountCreated);
+    activity.record(1_003, Outcome::HandlerError(Service::Nodes));
+    for status in [429, 428, 401, 200, 200] {
+        activity.record(1_004, Outcome::Response(Service::Login, status));
+    }
+
+    for now in [1_004, 1_062, 1_064, 1_901] {
+        let report = activity.report(now);
+        let errors: Vec<_> = report
+            .last_errors
+            .iter()
+            .map(|e| (e.service, e.at, e.subsequent_successes))
+            .collect();
+        assert_eq!(
+            errors,
+            [(Service::Login, 1_002, 2), (Service::Nodes, 1_003, 0)]
+        );
+    }
+    let report = activity.report(1_902);
+    assert_eq!(report.last_errors.len(), 1);
+    assert_eq!(report.last_errors[0].service, Service::Nodes);
+    assert!(activity.report(1_903).last_errors.is_empty());
+}
+
+#[test]
 fn rolling_window_expires_idle_slots_and_resets_on_reuse_and_restart() {
     let mut activity = Activity::new(1_000);
     let window = WINDOW_SECONDS as u64;
@@ -82,7 +113,8 @@ fn startup_second_and_idle_time_are_distinct_from_missing_history() {
     activity.record(10, Outcome::AccountCreated);
     let startup = activity.report(10);
     assert_eq!(startup.covered_seconds, 0);
-    assert_eq!(startup.minutes[WINDOW_MINUTES - 1].unwrap().requests, 1);
+    let initial = startup.minutes[WINDOW_MINUTES - 1].as_ref().unwrap();
+    assert_eq!(initial.total.requests, 1);
 
     let report = activity.report(130);
     let observed: Vec<_> = report.minutes.into_iter().flatten().collect();
@@ -92,7 +124,11 @@ fn startup_second_and_idle_time_are_distinct_from_missing_history() {
             Minute {
                 first_second: 10,
                 last_second: 10,
-                requests: 1,
+                total: startup.total,
+                services: vec![ServiceReport {
+                    service: Service::Registration,
+                    counts: startup.total,
+                }],
                 accounts_created: 1,
                 ..Minute::default()
             },
@@ -123,27 +159,70 @@ fn rolling_minutes_partition_the_same_seconds_as_the_summary() {
     let report = activity.report(now);
     let minutes = report.minutes.map(Option::unwrap);
     assert_eq!(minutes[0].first_second, now - 899);
-    assert_eq!(minutes[0].server_errors, 1);
+    assert_eq!(minutes[0].total.server_errors, 1);
     assert_eq!(minutes[WINDOW_MINUTES - 2].accounts_created, 1);
     assert_eq!(
-        minutes[WINDOW_MINUTES - 1],
-        Minute {
-            first_second: now - 59,
-            last_second: now,
-            relay: None,
+        minutes[WINDOW_MINUTES - 1].total,
+        Counts {
             requests: 3,
             server_errors: 1,
             rate_limited: 1,
-            accounts_created: 0,
+            challenges: 1,
+            other_4xx: 0,
         }
     );
-    let sum = |field: fn(&Minute) -> u32| minutes.iter().map(field).sum::<u32>();
-    assert_eq!(sum(|m| m.requests), report.total.requests);
-    assert_eq!(sum(|m| m.server_errors), report.total.server_errors);
-    assert_eq!(sum(|m| m.rate_limited), report.total.rate_limited);
-    assert_eq!(sum(|m| m.accounts_created), report.accounts_created);
+    assert_eq!(minutes[WINDOW_MINUTES - 1].first_second, now - 59);
+    assert_eq!(minutes[WINDOW_MINUTES - 1].last_second, now);
+    let mut total = Counts::default();
+    for minute in &minutes {
+        total.add(minute.total);
+    }
+    assert_eq!(total, report.total);
+    assert_eq!(
+        minutes.iter().map(|m| m.accounts_created).sum::<u32>(),
+        report.accounts_created
+    );
     assert_eq!(report.total.requests, 5);
     assert_eq!(report.accounts_created, 1);
+}
+
+#[test]
+fn identical_window_and_minute_totals_preserve_different_error_origins() {
+    let sample = |first, second| {
+        let mut activity = Activity::new(1_001);
+        activity.record(1_001, Outcome::HandlerError(first));
+        activity.record(1_060, Outcome::Response(first, 403));
+        activity.record(1_061, Outcome::Response(second, 503));
+        activity.record(1_120, Outcome::Response(second, 403));
+        activity.report(1_180)
+    };
+    let a = sample(Service::Login, Service::Nodes);
+    let b = sample(Service::Nodes, Service::Login);
+    assert_eq!(a.services, b.services);
+    let observed = |report: Report| {
+        report
+            .minutes
+            .into_iter()
+            .flatten()
+            .map(|m| (m.total, m.services))
+            .collect::<Vec<_>>()
+    };
+    let counts = Counts {
+        requests: 2,
+        server_errors: 1,
+        other_4xx: 1,
+        ..Counts::default()
+    };
+    let active = |service| (counts, vec![ServiceReport { service, counts }]);
+    let idle = || (Counts::default(), vec![]);
+    assert_eq!(
+        observed(a),
+        [active(Service::Login), active(Service::Nodes), idle()]
+    );
+    assert_eq!(
+        observed(b),
+        [active(Service::Nodes), active(Service::Login), idle()]
+    );
 }
 
 fn relay(node: u8, at: u64, sessions: u64, shares: u64, deltas: Option<(u64, u64)>) -> RelaySample {
@@ -166,11 +245,17 @@ fn relay(node: u8, at: u64, sessions: u64, shares: u64, deltas: Option<(u64, u64
 }
 
 fn observe(activity: &mut Activity, sample: RelaySample) {
-    activity.record(sample.reported_at, Outcome::RelayStatus(sample));
+    activity.record(sample.reported_at, Outcome::from(sample));
 }
 
 fn latest(activity: &Activity, now: u64) -> Minute {
-    activity.report(now).minutes[WINDOW_MINUTES - 1].unwrap()
+    activity
+        .report(now)
+        .minutes
+        .into_iter()
+        .last()
+        .unwrap()
+        .unwrap()
 }
 
 #[test]
@@ -187,11 +272,19 @@ fn relay_gauges_use_each_nodes_last_sample_but_refusals_are_deltas() {
     }
     let report = activity.report(1_117);
     assert_eq!(report.total.requests, 5);
-    let first = report.minutes[WINDOW_MINUTES - 2].unwrap().relay.unwrap();
+    let first = report.minutes[WINDOW_MINUTES - 2]
+        .as_ref()
+        .unwrap()
+        .relay
+        .unwrap();
     assert_eq!((first.reporting_relays, first.active_sessions), (1, 1));
     assert_eq!(first.resident_shares, 8);
     assert_eq!(first.intervals, None);
-    let last = report.minutes[WINDOW_MINUTES - 1].unwrap().relay.unwrap();
+    let last = report.minutes[WINDOW_MINUTES - 1]
+        .as_ref()
+        .unwrap()
+        .relay
+        .unwrap();
     assert_eq!((last.reporting_relays, last.active_sessions), (3, 12));
     assert_eq!(last.resident_shares, 7);
     let rates = last.intervals.unwrap();
@@ -211,8 +304,8 @@ fn relay_receipts_expire_with_api_minutes_and_keep_missing_distinct_from_zero() 
     let mut activity = Activity::new(1_000);
     observe(&mut activity, relay(1, 1_001, 0, 0, Some((0, 0))));
     let report = activity.report(1_900);
-    let first = report.minutes[0].unwrap();
-    assert_eq!(first.requests, 1);
+    let first = report.minutes[0].as_ref().unwrap();
+    assert_eq!(first.total.requests, 1);
     let idle = first.relay.unwrap();
     assert_eq!(idle.active_sessions, 0);
     assert_eq!(idle.resident_shares, 0);
@@ -244,7 +337,7 @@ fn same_second_snapshots_update_gauges_without_erasing_the_interval() {
         },
     );
     let minute = latest(&activity, 559);
-    assert_eq!(minute.requests, 2);
+    assert_eq!(minute.total.requests, 2);
     let total = minute.relay.unwrap();
     assert_eq!(total.active_sessions, 3);
     assert_eq!(total.resident_shares, 2);

@@ -1,5 +1,5 @@
 use super::{
-    Instance, NetworkAuthority, now_seconds, routes,
+    Instance, MILLIS_PER_SECOND, NetworkAuthority, now_seconds, routes,
     storage::{self, Database},
 };
 use crate::{
@@ -12,7 +12,7 @@ use std::rc::Rc;
 use wasm_bindgen::prelude::wasm_bindgen;
 
 const RETRY_MS: u32 = 5_000;
-const MILLIS_PER_SECOND: u64 = 1_000;
+const MAX_ATTEMPTS: u8 = 2;
 
 // Workers returns object timer handles, incompatible with worker::Delay.
 #[wasm_bindgen]
@@ -24,6 +24,7 @@ extern "C" {
 pub(super) struct Query {
     pub range: Option<String>,
     pub node: Option<String>,
+    pub start: Option<String>,
 }
 
 impl NetworkAuthority {
@@ -43,24 +44,23 @@ impl NetworkAuthority {
                 .is_err()
             {
                 tracing::warn!(event = "monitor_timer_failed", start);
-                instance.history.borrow_mut().finish(start, false);
                 return;
             }
-            for attempt in 1..=2 {
+            for attempt in 1..=MAX_ATTEMPTS {
                 let pending = Rc::clone(&instance);
                 let mut database = Database::new(&state);
                 let result = storage::transaction(&state, move || {
                     pending.history.borrow().persist(&mut database, start)
                 });
                 match result {
-                    Ok(()) => {
-                        instance.history.borrow_mut().finish(start, true);
-                        tracing::debug!(event = "monitor_minute_committed", start, attempt);
+                    Ok(count) => {
+                        instance.history.borrow_mut().committed(start);
+                        tracing::debug!(event = "monitor_minutes_committed", start, attempt, count);
                         return;
                     }
                     Err(error) => {
                         tracing::warn!(event = "monitor_minute_failed", start, attempt, %error);
-                        if attempt == 1
+                        if attempt < MAX_ATTEMPTS
                             && js_sys::futures::JsFuture::from(wait_ms(RETRY_MS))
                                 .await
                                 .is_err()
@@ -70,7 +70,9 @@ impl NetworkAuthority {
                     }
                 }
             }
-            instance.history.borrow_mut().finish(start, false);
+            // The next nonempty minute will drain the backlog. Avoid keeping
+            // an idle object awake indefinitely during a storage outage.
+            tracing::warn!(event = "monitor_flush_deferred", start);
         });
     }
 }
@@ -82,9 +84,18 @@ impl Instance {
             Some("days") => Range::Days,
             _ => return Err(Fault::Invalid.into()),
         };
-        let node = query.node.as_deref().map(routes::node_key).transpose()?;
         let now = now_seconds();
-        let rows = self
+        let node = match (query.node.as_deref(), query.start.as_deref()) {
+            (None, Some(start)) => {
+                let start = start.parse().map_err(|_| Fault::Invalid)?;
+                let nodes = self.history.borrow().compare(store, now, range, start)?;
+                return Ok(json!({ "nodes": nodes }));
+            }
+            (Some(key), None) => Some(routes::node_key(key)?),
+            (None, None) => None,
+            (Some(_), Some(_)) => return Err(Fault::Invalid.into()),
+        };
+        let report = self
             .history
             .borrow()
             .report(store, now, range, node.as_ref())?;
@@ -97,6 +108,8 @@ impl Instance {
         } else {
             None
         };
-        Ok(json!({ "periods": rows, "daily_relay_usage": usage }))
+        let mut response = json!(report);
+        response["daily_relay_usage"] = json!(usage);
+        Ok(response)
     }
 }

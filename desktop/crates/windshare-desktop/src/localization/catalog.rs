@@ -115,6 +115,7 @@ messages! {
     AccountStorageFull => ("Couldn’t save the local account file. Free up disk space.", "无法保存本地账号文件，请清理磁盘空间。"),
     AccountStorageBusy => ("Timed out waiting for the account file. Wait for other account operations to finish.", "等待账号文件超时，请等其他账号操作完成。"),
     AccountStorageTimeout => ("Access to the account file timed out.", "访问账号文件超时。"),
+    AccountCanceled => ("Account request cancelled.", "账号请求已取消。"),
     AccountTimeout => ("The account operation timed out.", "账号操作超时。"),
     AccountBlocked => ("This account is blocked from using the official relay.", "该账号已被禁止使用官方中转。"),
     AccountLoginBlocked => ("The account you tried to sign in to is blocked from using the official relay.", "要登录的账号已被禁止使用官方中转。"),

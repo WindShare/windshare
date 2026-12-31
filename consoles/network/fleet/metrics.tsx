@@ -1,6 +1,7 @@
 import { useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
-import { BITS_PER_MEGABIT, type RefusalCount, type RelayEgress, type SenderSlots } from './health'
+import { BITS_PER_MEGABIT, HIGH_UTILIZATION, type RelayEgress, type SenderSlots } from './health'
+import type { RefusalCount } from './refusals'
 import { fleetRate, formatRate } from './egress'
 
 export function MissingMetric({ label }: { label: string }) {
@@ -38,18 +39,25 @@ export function FleetEgress({ bps }: { bps?: number }) {
   return <>{value} <span className="egress-unit">{unit}</span></>
 }
 
+function capacityUsed(utilization: number, locale: string) {
+  const percent = utilization * 100
+  if (percent > 0 && percent < 1) return '<1%'
+  const rounded = Math.round(percent)
+  const aboveThreshold = utilization > HIGH_UTILIZATION && rounded === HIGH_UTILIZATION * 100
+  return (aboveThreshold ? '>' : '') + rounded.toLocaleString(locale) + '%'
+}
+
 export function NodeEgress({ egress }: { egress: RelayEgress | null }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
   if (!egress) return <MissingMetric label={t.noEgressData} />
   const { bps, capacityMbps, utilization } = egress
   const percent = utilization * 100
-  const usage = percent > 0 && percent < 1 ? '<1%' : Math.round(percent).toLocaleString(locale) + '%'
   return <div className="node-egress">
     {formatRate(bps / BITS_PER_MEGABIT, locale)} <span>/ {t.mbpsValue(capacityMbps)}</span>
     <small title={t.capacityUsed}>
       <svg aria-hidden="true"><rect width={Math.min(percent, 100) + '%'} height="100%" /></svg>
-      <span className="sr-only">{t.capacityUsed} </span>{usage}
+      <span className="sr-only">{t.capacityUsed} </span>{capacityUsed(utilization, locale)}
     </small>
   </div>
 }

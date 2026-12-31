@@ -1,12 +1,14 @@
-import type { Activity, ApiCounts } from '../model'
-import type { HistoryRange, HistoryReport, Period } from './model'
-
-export const SECONDS_PER_MINUTE = 60
-const SECONDS_PER_DAY = 86_400
+import { SECONDS_PER_DAY } from '../duration.ts'
+import { rankedRefusals } from '../fleet/refusals.ts'
+import { apiSummary } from './api-summary.ts'
+import { apiTraffic } from './api-traffic.ts'
+import { relayIncidents } from './incidents.ts'
+import { observationGaps, type ObservationGap } from './collection/observation.ts'
+import type { Activity, ActivityMinute, ApiCounts, CollectionMinutes, HistoryRange, HistoryReport, Period, RefusalTotals, Reporting } from './model'
 
 type Coverage =
   | { kind: 'minute'; reporting: number; sampled: number; enabled: number | null }
-  | { kind: 'period'; complete: number; elapsed: number }
+  | ({ kind: 'period' } & Reporting)
 
 type Values = {
   egress?: number
@@ -16,10 +18,14 @@ type Values = {
   sessions?: number
   shares?: number
   high?: number
+  timeoutSeconds?: number
   requests?: number
+  clientRequests?: number
+  nodeRequests?: number
   errors?: number
   limited?: number
   refusals?: number
+  connectionRefusals?: number
   pools?: number
   created?: number
   active?: number
@@ -29,7 +35,9 @@ export type Metric = keyof Values
 export type Point = {
   start: number
   end?: number
-  api?: Period['api']
+  api?: ActivityMinute | Period['api']
+  apiCoverage?: CollectionMinutes
+  listener?: ReturnType<typeof rankedRefusals> & { partial: boolean }
   coverage?: Coverage
   nodePeak?: { window: 'fiveSeconds' | 'heartbeat'; bps: number; capacityMbps: number }
   values: Values
@@ -38,14 +46,50 @@ export type Point = {
 export type Series = {
   range: 'live' | HistoryRange
   scope: 'fleet' | 'node'
+  longestTimeout?: HistoryReport['longest_timeout']
+  gaps?: ObservationGap[]
   // A null slot predates instance startup. A point without relay data can still have API activity.
   points: (Point | null)[]
 }
 
 export function incomplete(coverage: Coverage) {
-  if (coverage.kind === 'period') return coverage.complete < coverage.elapsed
+  if (coverage.kind === 'period') return coverage.sampled_minutes < coverage.collection.expected
   return coverage.sampled < coverage.reporting
     || (coverage.enabled !== null && coverage.reporting !== coverage.enabled)
+}
+
+export function collectionGap(minutes?: CollectionMinutes) {
+  return !!minutes && minutes.collected < minutes.expected
+}
+
+export function partialGroup(point: Point, group: Group) {
+  const api = (group === 'growth' || group === 'service') && collectionGap(point.apiCoverage)
+  return api || (group !== 'growth' && !!point.coverage && incomplete(point.coverage))
+}
+
+function incidentGap(point: Point) {
+  const { apiCoverage, coverage, values } = point
+  if (!apiCoverage || partialGroup(point, 'service')) return true
+  if (apiCoverage.expected && (values.errors === undefined || values.limited === undefined)) return true
+  // A relay may be absent from the roster for the entire hour. Only
+  // require its counters for closed minutes when it was expected.
+  if (coverage?.kind !== 'period') return values.sessions !== undefined
+  return coverage.collection.expected > 0 &&
+    (values.pools === undefined || values.high === undefined || values.refusals === undefined ||
+      !point.listener || point.listener.partial)
+}
+
+export function incidentCoverage(points: Series['points']) {
+  const observed = points.filter(point => point !== null)
+  // Even if every batch failed, the loss markers are actionable evidence.
+  if (observed.some(point => point.apiCoverage?.lost)) return 'lost'
+  if (observed.some(point => point.apiCoverage?.unknown)) return 'unknown'
+  if (!observed.some(({ values }) => values.requests !== undefined || values.sessions !== undefined || values.timeoutSeconds)) {
+    return 'empty'
+  }
+  // An open minute can contribute incidents before coverage is known.
+  if (!observed.some(point => point.apiCoverage?.collected) || observed.some(incidentGap)) return 'partial'
+  return 'complete'
 }
 
 function apiValues(api: (ApiCounts & { accounts_created: number }) | null) {
@@ -59,11 +103,13 @@ export function liveSeries(activity: Activity, enabled: number | null): Series {
       if (!minute) return null
       const relay = minute.relay
       const intervals = relay?.intervals
+      const { client, nodes } = apiTraffic([minute])
       return {
-        start: minute.first_second, end: minute.last_second,
+        start: minute.first_second, end: minute.last_second, api: minute,
         coverage: relay && { kind: 'minute', reporting: relay.reporting_relays, sampled: intervals?.sampled_relays ?? 0, enabled },
         values: {
           ...apiValues(minute),
+          clientRequests: client.requests, nodeRequests: nodes.requests,
           sessions: relay?.active_sessions, shares: relay?.resident_shares,
           egress: intervals?.egress_bps, refusals: intervals?.admission_refusals,
         },
@@ -85,39 +131,65 @@ function nodePeak(relay: Period['relay']): Point['nodePeak'] {
   }
 }
 
+function listenerCounts(report: RefusalTotals, seconds: number): Point['listener'] {
+  const { senders, receivers, controls, attempt_rate, public: ceiling } = report
+  return {
+    ...rankedRefusals({ senders, receivers, controls, attempt_rate: attempt_rate?.count, public: ceiling?.count }),
+    partial: [report, attempt_rate, ceiling].some(sample => sample && sample.sampled_seconds < seconds),
+  }
+}
+
+export function historyPoint({ start, coverage, relay, api, api_coverage }: Period, scope: Series['scope']): Point {
+  const traffic = relay?.traffic
+  const peak = scope === 'node' ? nodePeak(relay) : undefined
+  const listener = traffic?.connection_refusals && listenerCounts(traffic.connection_refusals, traffic.sampled_seconds)
+  return {
+    start, nodePeak: peak, listener, api: scope === 'fleet' ? api : undefined,
+    apiCoverage: scope === 'fleet' ? api_coverage : undefined,
+    coverage: coverage ? { kind: 'period', ...coverage } : undefined,
+    values: {
+      ...apiValues(scope === 'fleet' ? api : null),
+      egress: peak?.bps ?? traffic?.peak_egress_bps, average: traffic?.average_egress_bps,
+      volume: traffic ? BigInt(traffic.egress_bytes) : undefined,
+      // A UTC minute boundary can separate receipts just 61 seconds apart.
+      // Only the collector knows how long each relay was actually overdue.
+      timeoutSeconds: coverage?.timeout_seconds ?? undefined,
+      sessions: relay?.peak_active_sessions, shares: relay?.peak_resident_shares,
+      high: traffic?.high_load_seconds, pools: relay?.full_pool_samples ?? undefined,
+      refusals: traffic?.admission_refusals, connectionRefusals: listener?.total,
+    },
+  }
+}
+
 export function historySeries(report: HistoryReport, range: HistoryRange, scope: Series['scope']): Series {
   // Accounting days can arrive in reverse order and skip dates that aren't available.
   const usage = new Map(report.daily_relay_usage?.map(day => [day.day * SECONDS_PER_DAY, day]))
   return {
-    range, scope,
-    points: report.periods.map(({ start, relay, api }) => {
-      const day = scope === 'fleet' && range === 'days' ? usage.get(start) : undefined
-      const traffic = relay?.traffic
-      const peak = scope === 'node' ? nodePeak(relay) : undefined
-      return {
-        start, nodePeak: peak, api: scope === 'fleet' ? api : undefined,
-        coverage: relay ? { kind: 'period', complete: relay.complete_minutes, elapsed: relay.elapsed_minutes } : undefined,
-        values: {
-          ...apiValues(scope === 'fleet' ? api : null),
-          egress: peak?.bps ?? traffic?.peak_egress_bps, average: traffic?.average_egress_bps,
-          volume: traffic ? BigInt(traffic.egress_bytes) : undefined,
-          sessions: relay?.peak_active_sessions, shares: relay?.peak_resident_shares,
-          high: traffic?.high_load_seconds, refusals: traffic?.admission_refusals, pools: relay?.full_pool_samples ?? undefined,
-          recorded: day ? BigInt(day.bytes) : undefined, active: day?.accounts,
-        },
+    range, scope, longestTimeout: report.longest_timeout,
+    gaps: scope === 'fleet' ? observationGaps(report, range) : undefined,
+    points: report.periods.map(period => {
+      const point = historyPoint(period, scope)
+      const day = scope === 'fleet' && range === 'days' ? usage.get(period.start) : undefined
+      if (day) {
+        point.values.recorded = BigInt(day.bytes)
+        point.values.active = day.accounts
       }
+      return point
     }),
   }
 }
 
 const peaks = ['egress', 'sessions', 'shares'] as const
-const counters = ['requests', 'errors', 'limited', 'refusals', 'pools', 'created', 'high'] as const
+const apiMetrics = ['requests', 'errors', 'limited'] as const
+const counters = [...apiMetrics, 'clientRequests', 'nodeRequests', ...relayIncidents, 'created', 'high', 'timeoutSeconds'] as const
 
-function relayCoverage(observed: Point[]): 'none' | 'partial' | 'unknown' | 'complete' {
+function relayCoverage(observed: Point[]): 'none' | 'partial' | 'unknown' | 'collecting' | 'complete' {
   const reports = observed.flatMap(point => point.coverage ?? [])
-  if (!reports.length) return 'none'
-  if (reports.length < observed.length || reports.some(incomplete)) return 'partial'
+  if (reports.some(incomplete)) return 'partial'
+  if (!observed.some(point => point.values.sessions !== undefined)) return 'none'
+  if (reports.some(report => report.kind === 'minute') && reports.length < observed.length) return 'partial'
   if (reports.some(report => report.kind === 'minute' && report.enabled === null)) return 'unknown'
+  if (reports.some(report => report.kind === 'period' && !report.collection.expected)) return 'collecting'
   return 'complete'
 }
 
@@ -139,36 +211,65 @@ function accumulate(totals: Totals, values: Values) {
   }
 }
 
+export function samplesFor(points: Series['points'], metric: Metric) {
+  let samples = 0
+  let expected = 0
+  for (const point of points) {
+    if (!point) continue
+    const { coverage, values } = point
+    if (values[metric] !== undefined) samples++
+    else if (coverage?.kind === 'period' && !coverage.collection.expected) continue
+    else if (!coverage && point.end === undefined && values.sessions === undefined
+      && (metric === 'volume' || metric === 'high' || metric === 'shares')) continue
+    expected++
+  }
+  return { samples, expected }
+}
+
 export function summarize({ points }: Series) {
   const observed = points.filter(point => point !== null)
   const values: Totals = {}
-  for (const point of observed) accumulate(values, point.values)
-  const apiSamples = observed.filter(point => point.values.requests !== undefined).length
+  const apiCoverage: CollectionMinutes = { expected: 0, collected: 0, lost: 0, unknown: 0 }
+  for (const point of observed) {
+    accumulate(values, point.values)
+    const api = point.apiCoverage
+    if (api) {
+      apiCoverage.expected += api.expected
+      apiCoverage.collected += api.collected
+      apiCoverage.lost += api.lost
+      apiCoverage.unknown += api.unknown
+    }
+  }
   const peakWindow = observed.find(point => point.nodePeak && point.nodePeak.bps === values.egress)?.nodePeak?.window
-  return { values, peakWindow, coverage: relayCoverage(observed), observed: observed.length, apiSamples }
+  return { values, peakWindow, coverage: relayCoverage(observed), observed: observed.length, apiCoverage, api: apiSummary(observed) }
 }
 
 export type Summary = ReturnType<typeof summarize>
 export type Group = 'bandwidth' | 'load' | 'growth' | 'service'
 
+export function selectedIndex(points: Series['points'], start?: number) {
+  const index = start === undefined ? -1 : points.findIndex(point => point?.start === start)
+  return index < 0 ? points.length - 1 : index
+}
+
 const liveMetrics: Record<Group, Metric[]> = {
   bandwidth: ['egress'],
   load: ['sessions', 'shares'],
   growth: ['created'],
-  service: ['requests', 'errors', 'limited', 'refusals'],
+  service: ['clientRequests', 'nodeRequests', 'errors', 'limited', 'refusals'],
 }
 
 const nodeMetrics: Record<Group, Metric[]> = {
   bandwidth: ['egress', 'average', 'volume'],
   load: ['sessions', 'shares', 'high'],
   growth: [],
-  service: ['refusals', 'pools'],
+  service: [...relayIncidents],
 }
 
 const hourlyMetrics: Record<Group, Metric[]> = {
   ...nodeMetrics,
   growth: liveMetrics.growth,
-  service: [...liveMetrics.service, 'pools'],
+  service: [...apiMetrics, ...relayIncidents],
 }
 
 const dailyMetrics: Record<Group, Metric[]> = {
@@ -177,7 +278,10 @@ const dailyMetrics: Record<Group, Metric[]> = {
   growth: ['created', 'active'],
 }
 
-export function metrics({ range, scope }: Series, group: Group): readonly Metric[] {
+export function metrics({ range, scope, points }: Series, group: Group): readonly Metric[] {
+  if (range !== 'live' && group === 'load' && points.some(point => point?.values.timeoutSeconds)) {
+    return points.some(point => point?.values.sessions !== undefined) ? [...nodeMetrics.load, 'timeoutSeconds'] : ['timeoutSeconds']
+  }
   if (scope === 'node') return nodeMetrics[group]
   if (range === 'live') return liveMetrics[group]
   return range === 'days' ? dailyMetrics[group] : hourlyMetrics[group]

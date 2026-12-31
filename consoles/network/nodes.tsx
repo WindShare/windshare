@@ -1,20 +1,22 @@
-import { useState, type ReactNode } from 'react'
+import type { ReactNode } from 'react'
 import {
   nodeHealth, policyConfirmed, reportedPolicyVersion, servesRelay, summarizeNodes, type FleetSummary, type NodeIssue,
 } from './fleet/health'
-import { FleetOverview, NodeFilters, NodeIssues } from './fleet/overview'
+import { NodeFilters, NodeIssues } from './fleet/issues'
+import { EnrollLink, FleetTitle, StaleSnapshot } from './fleet/status'
 import { directoryHead, visibleFleet } from './fleet/cache'
 import type { Fleet } from './fleet/use-fleet'
 import type { NodeView } from './fleet/use-node'
 import { FleetControls } from './fleet/operations'
 import { NodeTrends } from './trends'
-import { DirectoryBadges } from './fleet/service'
+import { DirectoryBadges, PublicationStatus } from './fleet/service'
 import { MissingMetric, NodeEgress, RefusalBreakdown, SenderUsage } from './fleet/metrics'
 import { useAction } from '../ui/activity'
 import { message } from '../ui/locale'
-import { useCopy } from '../ui/use-locale'
+import { useCopy, useLocale } from '../ui/use-locale'
 import { sharedCopy } from '../ui/locales'
 import { networkCopy } from './locales'
+import { nodeHref, nodesHref } from './navigation/routes'
 import { NodeVersion } from './NodeVersion'
 import { BackLink, Badge, Bytes, DateStamp, EmptyState, Notice, ReadError } from '../ui/layout'
 import { Icon } from '../ui/Icon'
@@ -94,7 +96,9 @@ function Latest({ report, issues, children }: { report: LoadReport | null; issue
   </>
 }
 
-function NodeTable({ rows, directoryFor }: { rows: FleetSummary['rows']; directoryFor: (id: string) => DirectoryRevision }) {
+function NodeTable({ rows, directoryFor, selected }: {
+  rows: FleetSummary['rows']; directoryFor: (id: string) => DirectoryRevision; selected: NodeIssue | null
+}) {
   const t = useCopy(networkCopy)
   const columns = [t.nodeDetails, t.savedRelayPolicy, t.senderSlots, t.averageEgress, t.lastReport, t.directory, t.version]
   return <div className="table-wrap panel" role="region" aria-labelledby="node-heading" tabIndex={0}>
@@ -103,7 +107,7 @@ function NodeTable({ rows, directoryFor }: { rows: FleetSummary['rows']; directo
       <tbody>{rows.map(({ node, listed, currentReport, senderPool, limitedPools, egress, issues, connectionRefusals }) => {
         const id = node.spec.node_key
         return <tr key={id}>
-          <th scope="row"><a className="node-link" href={'#node/' + id}>
+          <th scope="row"><a className="node-link" href={nodeHref(id, selected)}>
             <span className="row-icon"><Icon name="server" size={19} /></span>
             <span>{node.spec.alias}<small>{t.zones[node.spec.zone]} · <code>{id.slice(0, 8)}</code></small></span></a></th>
           <td data-label={t.savedRelayPolicy}><div><RelayPolicyCell node={node} /></div></td>
@@ -128,33 +132,33 @@ function NodeTable({ rows, directoryFor }: { rows: FleetSummary['rows']; directo
   </div>
 }
 
-export function Nodes({ fleet, detail }: { fleet: Fleet; detail?: NodeView }) {
-  const t = useCopy(networkCopy)
+export function Nodes({ fleet, detail, selected }: { fleet: Fleet; detail?: NodeView; selected: NodeIssue | null }) {
+  const { locale } = useLocale()
+  const t = networkCopy[locale]
   const shared = useCopy(sharedCopy)
-  // Keep the operator's filter when stepping into a node and back.
-  const [selected, select] = useState<NodeIssue | null>(null)
   const head = directoryHead(fleet.cache)
-  if (detail) return <SelectedNode key={detail.id} head={head} detail={detail} />
-  const { cache, loadMore, loading, error, pagingError } = fleet
+  if (detail) return <SelectedNode key={detail.id} head={head} detail={detail} selected={selected} />
+  const { cache, loadMore, loading, pagingError } = fleet
   const { snapshot, listed, directoryFor } = visibleFleet(cache)
   const { entries: nodes, next_cursor: cursor } = snapshot.node_page
   const summary = summarizeNodes(nodes, listed)
   const visible = selected ? summary.rows.filter(row => row.issues.includes(selected)) : summary.rows
-  const enroll = <a className="button" href="#enroll"><Icon name="plus" size={17} />{t.enroll}</a>
-  return <div className="view"><div className="page-title fleet-title">
-    <div className="fleet-heading">
-      <h1 id="node-heading">{t.nodes}</h1>
-      <small>{cache.invalidated && !error ? <span role="status">{t.updatingNodes}</span>
-        : <>{t.snapshotReceived} <DateStamp millis={snapshot.receivedAt} seconds /></>}</small>
+  return <div className="view">
+    <FleetTitle title={t.nodes} fleet={fleet}>{nodes.length > 0 && <EnrollLink />}</FleetTitle>
+    <div className="actions fleet-meta">
+      <small>{cursor ? t.loadedNodes : t.enrolledCount} {nodes.length.toLocaleString(locale)}
+        {' · '}{cursor ? t.loadedListed : t.listedCount} {summary.listedCount.toLocaleString(locale)}</small>
+      <PublicationStatus head={head} directory={snapshot.directory} />
+      {cursor && <Badge tone="info">{t.loadedOnly}</Badge>}
+      {summary.versionCount > 1 && <Badge tone="info">
+        {cursor ? t.multipleLoadedVersions(summary.versionCount) : t.multipleVersions(summary.versionCount)}
+      </Badge>}
     </div>
-    {nodes.length > 0 && enroll}</div>
-    {error && <StaleSnapshot />}
-    <FleetOverview summary={summary} snapshot={snapshot} head={head} api={fleet.api} />
     {nodes.length === 0 ? <div className="panel"><EmptyState icon="network" title={t.noNodes}>
-      <p>{t.registerHint}</p>{enroll}</EmptyState></div>
+      <p>{t.registerHint}</p><EnrollLink /></EmptyState></div>
       : <><div>
-        <NodeFilters summary={summary} selected={selected} select={select} />
-        {visible.length ? <NodeTable key={selected} rows={visible} directoryFor={directoryFor} />
+        <NodeFilters summary={summary} selected={selected} />
+        {visible.length ? <NodeTable key={selected} rows={visible} directoryFor={directoryFor} selected={selected} />
           : <div className="panel padded" role="status">{t.noMatchingNodes}</div>}
       </div>
       <Notice feedback={pagingError} />
@@ -163,16 +167,12 @@ export function Nodes({ fleet, detail }: { fleet: Fleet; detail?: NodeView }) {
   </div>
 }
 
-function StaleSnapshot() {
-  return <Notice feedback={{ kind: 'warning', message: message(networkCopy, 'snapshotStale') }} />
-}
-
-function SelectedNode({ detail, head }: { detail: NodeView; head: DirectoryRevision }) {
+function SelectedNode({ detail, head, selected }: { detail: NodeView; head: DirectoryRevision; selected: NodeIssue | null }) {
   const t = useCopy(networkCopy)
   const { snapshot, error, refresh, refreshing, api, policySaved, managed } = detail
   // A confirmed absence is a snapshot too. Only an unresolved lookup needs a blocking loader.
   const unresolved = snapshot === undefined
-  return <div className="view"><BackLink href="#nodes">{t.backToNodes}</BackLink>
+  return <div className="view"><BackLink href={nodesHref(selected)}>{t.backToNodes}</BackLink>
     <div className="section-title">
       <h1>{snapshot?.node.spec.alias ?? t.nodeDetails}</h1>
       {snapshot && head.kv_delivery.state !== 'delivered' && <div className="actions"><DirectoryBadges head={head} /></div>}
@@ -223,7 +223,7 @@ function NodeDetail({ node, directory, api, policySaved, managed }: NodeDetailPr
         <dt>{t.lastReport}</dt><dd><Latest report={report} issues={issues.filter(issue => issue !== 'recentRefusals')} /></dd>
         {hasRelay && <>
           <dt>{t.averageEgress}</dt><dd><NodeEgress egress={egress} /></dd>
-          <dt>{t.recentRefusals}</dt><dd>{interval
+          <dt>{t.admissionRefusals}</dt><dd>{interval
             ? t.intervalRefusals(interval.admission_refusals, interval.seconds)
             : <MissingMetric label={t.noInterval} />}</dd>
           <dt>{t.connectionRefusals}</dt><dd><RefusalBreakdown counts={connectionRefusals?.all} /></dd>
