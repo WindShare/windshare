@@ -52,14 +52,7 @@ fn concurrent_bursts_keep_separate_peaks_and_never_change_fleet_rates() {
         .unwrap();
     assert_eq!(traffic.peak_egress_bps, 33_333_334);
     assert_eq!(traffic.high_load_seconds, 0);
-    let reads = store.read_counts.borrow();
-    assert_eq!(reads.len(), 24);
-    assert!(
-        reads
-            .iter()
-            .all(|(key, count)| key.starts_with("monitor/h/") && *count == 1)
-    );
-    drop(reads);
+    assert_window_read(store, "monitor/h/", 24);
     assert_eq!(store.put_count, writes);
     for (range, node) in [(Range::Days, None), (Range::Hours, Some(&[1; 32]))] {
         assert!(

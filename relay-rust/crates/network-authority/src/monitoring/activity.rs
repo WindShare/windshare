@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 const WINDOW: usize = 15;
+const PREFIX: &str = "monitor/live/";
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Failure {
@@ -76,7 +77,7 @@ pub(super) struct Live {
 }
 
 pub(super) fn key(start: u64) -> String {
-    format!("monitor/live/{:02}", start / MINUTE % WINDOW as u64)
+    format!("{PREFIX}{:02}", start / MINUTE % WINDOW as u64)
 }
 
 impl Live {
@@ -89,10 +90,9 @@ impl Live {
         }
     }
 
-    pub fn read(store: &impl Store, start: u64) -> Option<Self> {
-        let key = key(start);
-        match crate::store::load::<Self>(store, &key) {
-            Ok(value) => value.filter(|sample| sample.start == start),
+    fn decode(raw: &str, start: u64) -> Option<Self> {
+        match serde_json::from_str::<Self>(raw) {
+            Ok(sample) => (sample.start == start).then_some(sample),
             Err(error) => {
                 tracing::warn!(event="monitor_live_unavailable",start,%error);
                 None
@@ -133,9 +133,16 @@ pub struct Report {
 }
 
 impl History {
-    // UTC minute keys stay stable while polling. A missing or recycled slot
-    // is unknown, never an assertion that the service received no traffic.
     pub fn activity(&self, store: &impl Store, now: u64) -> Report {
+        // Slot order wraps. Replay in UTC order so only later successes can
+        // confirm recovery, and never reuse an older minute in the same slot.
+        let mut slots: BTreeMap<_, _> = match store.scan(PREFIX, Some(WINDOW)) {
+            Ok(rows) => rows.into_iter().collect(),
+            Err(error) => {
+                tracing::warn!(event="monitor_live_window_unavailable",now,%error);
+                BTreeMap::new()
+            }
+        };
         let mut api = Breakdown::default();
         let mut operations = Operations::default();
         let minutes = std::array::from_fn(|index| {
@@ -145,7 +152,7 @@ impl History {
                 .pending
                 .get(&first_second)
                 .map(|minute| Live::sample(first_second, minute))
-                .or_else(|| Live::read(store, first_second))?;
+                .or_else(|| Live::decode(&slots.remove(&key(first_second))?, first_second))?;
             api.add(&slot.api);
             for (operation, evidence) in slot.operations.0 {
                 operations.append(operation, evidence);

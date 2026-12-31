@@ -2,6 +2,33 @@ use super::*;
 use serde_json::{Value, json};
 
 #[test]
+fn wrapped_live_scan_orders_evidence_and_isolates_corrupt_and_expired_slots() {
+    let mut store = Memory::default();
+    let mut history = collector();
+    let login = Operation::Login;
+    for (offset, outcome) in [
+        (2, Outcome::AccountCreated),
+        (13, Outcome::HandlerError(login)),
+        (15, Outcome::Response(login, 200)),
+    ] {
+        let at = MIDNIGHT + offset * MINUTE;
+        history.record(&store, at, outcome);
+        commit(&mut history, &mut store, at);
+    }
+    store.records.insert("monitor/live/14".into(), "bad".into());
+    let now = MIDNIGHT + 17 * MINUTE;
+    history.record(&store, now, Outcome::Response(login, 200));
+    store.reset_reads();
+    let report = json!(history.activity(&store, now));
+    assert_window_read(&store, "monitor/live/", 15);
+    assert_eq!(report["last_errors"][0]["subsequent_successes"], 2);
+    assert_eq!(report["accounts_created"], 0);
+    assert!(report["minutes"][11].is_null());
+    assert_eq!(report["minutes"][14]["first_second"], now);
+    assert_eq!(report["total"]["requests"], 3);
+}
+
+#[test]
 fn live_slots_survive_restart_preserve_errors_and_expire_by_utc_minute() {
     let mut history = collector();
     let mut store = Memory::default();

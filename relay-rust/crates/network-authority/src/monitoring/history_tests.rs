@@ -40,6 +40,45 @@ fn commit(history: &mut History, store: &mut Memory, start: u64) {
     history.committed(next);
 }
 
+fn assert_window_read(store: &Memory, prefix: &str, limit: usize) {
+    assert!(store.read_counts.borrow().is_empty());
+    assert_eq!(*store.scans.borrow(), [(prefix.to_owned(), Some(limit))]);
+}
+
+#[test]
+fn history_scan_keeps_window_edges_and_gaps_until_the_next_prune() {
+    let mut store = Memory::default();
+    let mut history = collector();
+    history.record(&store, MIDNIGHT, Outcome::AccountCreated);
+    commit(&mut history, &mut store, MIDNIGHT);
+    for (range, prefix, width, count) in [
+        (Range::Hours, "monitor/h/", 3600, 24),
+        (Range::Days, "monitor/d/", DAY_SECONDS, 30),
+    ] {
+        let key = |index| format!("{prefix}{:020}", MIDNIGHT - index * width);
+        let valid = store.records[&key(0)].clone();
+        // Three expired rows would push the latest valid row past the limit
+        // if the scan started at the prefix instead of the UTC boundary.
+        for index in 3..=count + 2 {
+            store.records.insert(key(index), valid.clone());
+        }
+        store.records.insert(key(2), "bad".into());
+        store.reset_reads();
+        let rows = history
+            .report(&store, MIDNIGHT, range, None)
+            .unwrap()
+            .periods;
+        assert_eq!(rows[0].start, MIDNIGHT - (count - 1) * width);
+        assert!(rows[0].api.is_some());
+        let count = usize::try_from(count).unwrap();
+        assert_window_read(&store, prefix, count);
+        assert_eq!(rows.len(), count);
+        assert!(rows[count - 3].api.is_none());
+        assert!(rows[count - 2].api.is_none());
+        assert_eq!(rows[count - 1].api.as_ref().unwrap().accounts_created, 1);
+    }
+}
+
 #[test]
 fn only_closed_minutes_decide_coverage_even_when_the_open_minute_has_a_rate() {
     let mut authority = fixture();
@@ -167,10 +206,11 @@ fn comparison_reads_only_one_retained_bucket_and_merges_unflushed_nodes() {
                 .periods
                 .pop()
                 .unwrap();
-            assert_eq!(
-                store.read_counts.borrow().values().sum::<usize>(),
-                usize::try_from(count).unwrap()
-            );
+            let prefix = match range {
+                Range::Hours => "monitor/h/",
+                Range::Days => "monitor/d/",
+            };
+            assert_window_read(&store, prefix, usize::try_from(count).unwrap());
             assert_eq!(
                 serde_json::to_value(row).unwrap(),
                 serde_json::to_value(detail).unwrap()

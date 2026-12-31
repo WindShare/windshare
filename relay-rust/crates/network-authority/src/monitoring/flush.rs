@@ -6,10 +6,7 @@ use super::{
     heartbeat::Cursor,
     rollup::{RelayMinute, Totals},
 };
-use crate::{
-    Store,
-    store::{load, save},
-};
+use crate::{Store, store::save};
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -119,14 +116,17 @@ impl<'a> Frame<'a> {
 
 impl Bucket {
     pub fn read(store: &impl Store, key: &str) -> Result<Self> {
-        match load::<Self>(store, key) {
-            Ok(bucket) => Ok(bucket.unwrap_or_default()),
-            Err(error) if error.is::<serde_json::Error>() => {
-                tracing::warn!(event="monitor_period_discarded",key,%error);
-                Ok(Self::default())
-            }
-            Err(error) => Err(error),
-        }
+        Ok(Self::decode(key, store.get(key)?.as_deref()))
+    }
+
+    pub fn decode(key: &str, raw: Option<&str>) -> Self {
+        let Some(raw) = raw else {
+            return Self::default();
+        };
+        serde_json::from_str(raw).unwrap_or_else(|error| {
+            tracing::warn!(event="monitor_period_discarded",key,%error);
+            Self::default()
+        })
     }
 
     pub fn add(&mut self, frame: &Frame<'_>, period_start: u64) {

@@ -76,12 +76,11 @@ impl NodeBucket {
 }
 
 impl Bucket {
-    fn preview(store: &impl Store, range: Range, start: u64, frames: &[Frame<'_>]) -> Result<Self> {
-        let mut bucket = Self::read(store, &range.key(start))?;
+    fn preview(mut self, range: Range, start: u64, frames: &[Frame<'_>]) -> Self {
         for frame in frames.iter().filter(|f| range.start(f.live.start) == start) {
-            bucket.add(frame, start);
+            self.add(frame, start);
         }
-        Ok(bucket)
+        self
     }
 
     fn observation(&self, range: Range, start: u64, now: u64) -> CollectionMinutes {
@@ -119,14 +118,46 @@ impl Bucket {
     }
 }
 
+impl Range {
+    fn buckets(self, store: &impl Store, now: u64) -> Result<impl Iterator<Item = (u64, Bucket)>> {
+        let first = self.first(now);
+        let last = self.start(now);
+        let width = self.layout().1;
+        let count = (last - first) / width + 1;
+        let mut records: BTreeMap<_, _> = self
+            .scan_from(store, first, usize::try_from(count)?)?
+            .into_iter()
+            .collect();
+        // A later heartbeat can prove silence in an earlier period, even
+        // across gaps. Decode only one fleet bucket at a time, newest first.
+        Ok((0..count).map(move |offset| {
+            let start = last - offset * width;
+            let key = self.key(start);
+            (start, Bucket::decode(&key, records.remove(&key).as_deref()))
+        }))
+    }
+
+    fn scan_from(
+        self,
+        store: &impl Store,
+        start: u64,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>> {
+        // scan_after excludes its cursor. Start just before the first UTC
+        // period so expired rows awaiting the next flush cannot displace it.
+        let prefix = self.layout().0;
+        let after = start.checked_sub(1).map(|at| format!("{prefix}{at:020}"));
+        store.scan_after(prefix, after.as_deref(), Some(limit))
+    }
+}
+
 impl History {
     pub fn today(&self, store: &impl Store, now: u64) -> Result<Period> {
         let range = Range::Days;
         let start = range.start(now);
-        Ok(
-            Bucket::preview(store, range, start, &self.frames(store, now))?
-                .report(range, start, now, None),
-        )
+        Ok(Bucket::read(store, &range.key(start))?
+            .preview(range, start, &self.frames(store, now))
+            .report(range, start, now, None))
     }
 
     pub fn report(
@@ -143,11 +174,8 @@ impl History {
         let mut periods = Vec::new();
         let width = range.layout().1;
         let mut preceding = BTreeMap::new();
-        // The next occupied bucket can prove a quiet tail in this one.
-        // Walk backwards so each row is still read exactly once.
-        for offset in 0..=(range.start(now) - range.first(now)) / width {
-            let start = range.start(now) - offset * width;
-            let mut bucket = Bucket::preview(store, range, start, &frames)?;
+        for (start, bucket) in range.buckets(store, now)? {
+            let mut bucket = bucket.preview(range, start, &frames);
             bucket.include_silence(&preceding, start, width);
             if bucket.observed > 0 {
                 preceding = std::mem::take(&mut bucket.preceding);
@@ -183,7 +211,7 @@ impl History {
             Fault::Invalid
         );
         let frames = self.frames(store, now);
-        let mut bucket = Bucket::preview(store, range, start, &frames)?;
+        let mut bucket = Bucket::read(store, &range.key(start))?.preview(range, start, &frames);
         let observation = bucket.observation(range, start, now);
         if start < range.start(now) && observation.collected < observation.expected {
             let width = range.layout().1;
@@ -224,9 +252,7 @@ fn next_silence(
         #[serde(default)]
         preceding: BTreeMap<String, Silence>,
     }
-    let prefix = range.layout().0;
-    let after = format!("{prefix}{:020}", end - 1);
-    if let Some((key, raw)) = store.scan_after(prefix, Some(&after), Some(1))?.pop() {
+    if let Some((key, raw)) = range.scan_from(store, end, 1)?.pop() {
         let edge = serde_json::from_str::<Edge>(&raw).unwrap_or_else(|error| {
             tracing::warn!(event="monitor_silence_unavailable",key,%error);
             Edge::default()

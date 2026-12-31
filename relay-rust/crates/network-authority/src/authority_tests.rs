@@ -72,10 +72,12 @@ struct Memory {
     range_deletes: usize,
     revocation_scans: Cell<usize>,
     read_counts: RefCell<BTreeMap<String, usize>>,
+    scans: RefCell<Vec<(String, Option<usize>)>>,
 }
 impl Memory {
     fn reset_reads(&self) {
         self.read_counts.borrow_mut().clear();
+        self.scans.borrow_mut().clear();
     }
 
     fn key_reads(&self, key: &str) -> usize {
@@ -134,6 +136,7 @@ impl Store for Memory {
         after: Option<&str>,
         limit: Option<usize>,
     ) -> Result<Vec<(String, String)>> {
+        self.scans.borrow_mut().push((prefix.into(), limit));
         if prefix == "revocation/" {
             self.revocation_scans.set(self.revocation_scans.get() + 1);
         }
