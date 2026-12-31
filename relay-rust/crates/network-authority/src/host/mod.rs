@@ -76,14 +76,18 @@ impl Environment for WorkerEnvironment {
 struct Instance {
     observations: fleet::Observations,
     work_issuance: RefCell<WorkIssuance>,
-    history: RefCell<crate::monitoring::History>,
+    history: OnceCell<RefCell<crate::monitoring::History>>,
+    saving_history: Cell<bool>,
 }
 
 impl Instance {
     fn add_metrics(&self, snapshot: &mut serde_json::Value, database: &Database) {
         let now = now_seconds();
-        snapshot["activity"] = serde_json::json!(self.history.borrow().activity(database, now));
-        snapshot["today"] = match self.history.borrow().today(database, now) {
+        // Even if the open minute was unreadable, closed periods remain usable.
+        let fallback = RefCell::default();
+        let history = self.history.get().unwrap_or(&fallback).borrow();
+        snapshot["activity"] = serde_json::json!(history.activity(database, now));
+        snapshot["today"] = match history.today(database, now) {
             Ok(period) => serde_json::json!(period),
             Err(error) => {
                 tracing::warn!(event = "monitor_today_unavailable", %error, now);
@@ -138,6 +142,12 @@ impl NetworkAuthority {
             }
             self.schema_ready.set(true);
             tracing::debug!(event = "authority_schema_ready");
+        }
+        if self.instance.history.get().is_none() {
+            match crate::monitoring::History::restore(&database) {
+                Ok(history) => _ = self.instance.history.set(RefCell::new(history)),
+                Err(error) => tracing::warn!(event = "monitor_restore_failed", %error),
+            }
         }
         Ok(database)
     }
@@ -262,7 +272,8 @@ impl DurableObject for NetworkAuthority {
             instance: Rc::new(Instance {
                 observations: fleet::Observations::default(),
                 work_issuance: RefCell::default(),
-                history: RefCell::default(),
+                history: OnceCell::new(),
+                saving_history: Cell::new(false),
             }),
             schema_ready: Cell::new(false),
             delivery: Rc::default(),
@@ -276,10 +287,9 @@ impl DurableObject for NetworkAuthority {
         let result = self.handle(request, endpoint).await;
         // Only observe committed results. A successful transaction callback
         // can still roll back, and email delivery may suspend between requests.
-        if let Some(outcome) = endpoint.operation().outcome(&result) {
-            let now = now_seconds();
-            self.record_history(now, outcome);
-        }
+        // Admin reads and the hourly tick can retire a closed snapshot without
+        // generating monitored traffic of their own.
+        self.record_history(endpoint.operation().outcome(&result));
         result.map(|reply| match reply {
             Reply::Standard(response)
             | Reply::AccountCreated(response)

@@ -272,12 +272,13 @@ test('the Worker isolates registration email challenges while tracking retries',
   const updated = await patchSettings({ daily_bytes: daily_bytes + 1 });
   assert.equal(updated.value.registration_mode, 'email');
   assert.equal(updated.value.settings.daily_bytes, daily_bytes + 1);
-  // Closed UTC minutes survive a restart, including a minute that closed
-  // while the mail binding was being rotated above.
+  // The first failure after a cold start must survive another Worker restart
+  // even if there is no subsequent request in its UTC minute.
   const baseline = (await call('/v1/admin/console', undefined, { method: 'GET', admin: true })).value.activity;
   const pending = { ...alice, client_secret: randomBytes(32).toString('base64url') };
   assert.equal((await register(undefined, undefined, { status: 503, clientSecret: pending.client_secret })).kind,
     'registration_unavailable');
+  worker = await mail.reconfigure(config => { delete config.bindings.EMAIL_FROM; });
   const unavailable = await call('/v1/accounts/email', pending, { status: 503 });
   assert.equal(unavailable.value.kind, 'registration_unavailable');
   const profileChange = await call(

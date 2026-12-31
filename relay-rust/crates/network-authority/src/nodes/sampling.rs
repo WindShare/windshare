@@ -12,7 +12,7 @@ const MAX_SAMPLE_DRIFT_SECONDS: u64 = 10;
 
 // Retries and out-of-order counters refresh live status but cannot contribute
 // gauges, peaks or traffic a second time.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum RelayReceipt {
     Sample(RelaySample),
     Liveness {
@@ -54,7 +54,7 @@ impl RelayReceipt {
 
 /// Snapshot the enrolled capacity alongside the counters. Resizing the relay
 /// later must not change the interpretation of an earlier observation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelaySample {
     pub node: [u8; 32],
     pub created_at: u64,
@@ -68,7 +68,7 @@ pub struct RelaySample {
     pub interval: Option<LoadInterval>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoadInterval {
     pub seconds: NonZeroU64,
     pub egress_bytes: u64,
@@ -227,8 +227,8 @@ impl ConnectionRefusals {
     }
 }
 
-// Only the console projection is cached with liveness. Its rounded rate
-// cannot be used as the source of a byte delta.
+// The console projection rounds rates. Monitoring replays the original
+// receipt, since the byte delta cannot be recovered from that rate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct IntervalReport {
     pub seconds: NonZeroU64,

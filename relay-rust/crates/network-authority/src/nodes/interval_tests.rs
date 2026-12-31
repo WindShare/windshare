@@ -400,7 +400,9 @@ fn damaged_interval_is_local_to_one_node_and_never_written_back_by_console_reads
     let id = node.verifying_key().to_bytes();
     let record = key("node-load", &id);
     let mut row: Value = load(&auth.store, &record).unwrap().unwrap();
-    let intact = row.clone();
+    // The stored row also carries internal monitoring data. Only the public
+    // heartbeat should survive discarding a malformed interval.
+    let intact = json!(serde_json::from_value::<NodeHeartbeat>(row.clone()).unwrap());
     row["interval"] = corrupt_interval();
     save(&mut auth.store, &record, &row).unwrap();
 

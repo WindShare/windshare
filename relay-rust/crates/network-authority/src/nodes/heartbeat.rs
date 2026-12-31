@@ -42,6 +42,10 @@ struct LoadRow<'a> {
     // observation needs a separate boundary to survive object eviction.
     #[serde(skip_serializing_if = "Option::is_none")]
     sampled_through: Option<u64>,
+    // An idle collector may wake between any two nodes. Preserve its input
+    // with the existing heartbeat write, without exposing it in NodeLoadReport.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receipt: Option<RelayReceipt>,
 }
 
 // Serde's flatten decoder buffers the entire nested connection snapshot per
@@ -201,10 +205,18 @@ impl<R: Store, E: Environment> Authority<R, E> {
         if let Some(entry) = previous {
             heartbeat.reported_at = heartbeat.reported_at.max(entry.reported_at);
         }
+        let receipt = observation.relay_receipt(
+            node,
+            relay_capacity_mbps,
+            &heartbeat,
+            previous.map(|r| r.reported_at),
+            peak_5s_egress_bps,
+        );
         let next = LoadRow {
             heartbeat: &heartbeat,
             interval: interval.map(IntervalReport::from),
             sampled_through,
+            receipt,
         };
         save(&mut self.store, &load_key, &next)?;
         if previous_build != next.heartbeat.build.as_ref() {
@@ -215,13 +227,6 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 current = next.heartbeat.build.as_ref().map(ToString::to_string),
             );
         }
-        let receipt = observation.relay_receipt(
-            node,
-            relay_capacity_mbps,
-            &heartbeat,
-            previous.map(|r| r.reported_at),
-            peak_5s_egress_bps,
-        );
         tracing::debug!(
             event = "node_load_recorded",
             ?node,

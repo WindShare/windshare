@@ -3,9 +3,11 @@ use super::{
     activity::Operations,
     api::Breakdown,
     capacity::{Peak, Resolution},
+    checkpoint::Change,
     refusals::RefusalTotals,
 };
 use crate::RelaySample;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, rc::Rc};
 
@@ -88,6 +90,7 @@ impl Traffic {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 pub(super) struct RelayMinute {
     pub first: u64,
     pub previous_reported_at: Option<u64>,
@@ -95,7 +98,7 @@ pub(super) struct RelayMinute {
     load: Option<Load>,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct Load {
     window: RelayWindow,
     utilization: Option<Peak>,
@@ -159,13 +162,14 @@ impl RelayMinute {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Minute {
     pub(super) members: Rc<Members>,
     pub(super) first_at: u64,
     pub(super) dropped_batches: u64,
     pub(super) api: Breakdown,
     pub(super) operations: Operations,
-    pub(super) relays: BTreeMap<[u8; 32], RelayMinute>,
+    pub(super) relays: BTreeMap<String, RelayMinute>,
 }
 
 impl Minute {
@@ -182,13 +186,17 @@ impl Minute {
         minute
     }
 
-    pub fn record(&mut self, at: u64, outcome: Outcome) {
+    pub(super) fn record(&mut self, at: u64, outcome: Outcome) -> Change {
         self.first_at = self.first_at.min(at);
         self.api.record(outcome);
         self.operations.record(at, outcome);
         if let Outcome::RelayStatus(receipt) = outcome {
             let (node, at) = receipt.identity();
-            let relay = self.relays.entry(node).or_insert_with(|| RelayMinute {
+            let entry = self.relays.entry(URL_SAFE_NO_PAD.encode(node));
+            // The latest node-load row can replay a first receipt. A second
+            // receipt replaces that row, so its aggregate needs a checkpoint.
+            let repeated = matches!(entry, std::collections::btree_map::Entry::Occupied(_));
+            let relay = entry.or_insert_with(|| RelayMinute {
                 first: at,
                 previous_reported_at: receipt.previous_reported_at(),
                 last: at,
@@ -204,7 +212,11 @@ impl Minute {
             if let Some(sample) = receipt.sample() {
                 relay.load.get_or_insert_default().record(sample);
             }
+            if !repeated {
+                return Change::Replayable;
+            }
         }
+        Change::NeedsSnapshot
     }
 
     pub(super) fn fleet(&self) -> Option<FleetMinute> {

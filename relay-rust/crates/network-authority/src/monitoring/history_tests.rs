@@ -3,6 +3,8 @@ use super::*;
 mod activity;
 #[path = "capacity_tests.rs"]
 mod capacity;
+#[path = "checkpoint_tests.rs"]
+mod checkpoint;
 #[path = "heartbeat_tests.rs"]
 mod heartbeat;
 #[path = "performance_tests.rs"]
@@ -229,10 +231,8 @@ fn crossing_midnight_uses_receipt_time_and_preserves_idle_and_missing_samples() 
     let before = relay(1, MIDNIGHT - 1, 5, None);
     let after = relay(1, MIDNIGHT + 1, 0, Some(0));
     for sample in [before, after] {
-        let start = history
-            .record(store, sample.reported_at, Outcome::from(sample))
-            .unwrap();
-        commit(&mut history, store, start);
+        history.record(store, sample.reported_at, Outcome::from(sample));
+        commit(&mut history, store, sample.reported_at / MINUTE * MINUTE);
     }
     for range in [Range::Days, Range::Hours] {
         let mut rows = collector()
@@ -661,20 +661,18 @@ fn overview_projects_only_the_current_fleet_day_including_unflushed_minutes() {
 fn api_only_batch_survives_rollback_and_expires_without_heartbeats() {
     let mut history = collector();
     let mut store = Memory::default();
-    let start = history
-        .record(&store, MIDNIGHT, Outcome::AccountCreated)
-        .unwrap();
+    history.record(&store, MIDNIGHT, Outcome::AccountCreated);
     for outcome in [
         Outcome::Response(Operation::ApproveDevice, 200),
         Outcome::Response(Operation::Login, 429),
         Outcome::Response(Operation::SetPassword, 503),
         Outcome::HandlerError(Operation::RefreshTicket),
     ] {
-        assert_eq!(history.record(&store, MIDNIGHT, outcome), None);
+        history.record(&store, MIDNIGHT, outcome);
     }
     assert_eq!(store.put_count, 0);
-    history.persist(&mut store.clone(), start).unwrap();
-    commit(&mut history, &mut store, start);
+    history.persist(&mut store.clone(), MIDNIGHT).unwrap();
+    commit(&mut history, &mut store, MIDNIGHT);
     assert_eq!(store.put_count, 3);
     let mut rows = collector()
         .report(&store, MIDNIGHT, Range::Hours, None)
@@ -694,7 +692,7 @@ fn api_only_batch_survives_rollback_and_expires_without_heartbeats() {
         ),
         (5, 1, 1, 2)
     );
-    let later = start + 30 * DAY_SECONDS;
+    let later = MIDNIGHT + 30 * DAY_SECONDS;
     let mut history = collector();
     history.record(
         &store,

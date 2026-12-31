@@ -8,7 +8,6 @@ use super::{
 };
 use crate::{Store, store::save};
 use anyhow::Result;
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -89,7 +88,7 @@ impl<'a> Frame<'a> {
             .iter()
             .map(|(id, relay)| {
                 (
-                    URL_SAFE_NO_PAD.encode(id),
+                    id.clone(),
                     Reading {
                         receipt: Some(relay),
                         ..Reading::default()

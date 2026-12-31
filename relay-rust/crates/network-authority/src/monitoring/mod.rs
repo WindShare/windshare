@@ -1,6 +1,7 @@
 mod activity;
 mod api;
 mod capacity;
+mod checkpoint;
 mod fleet;
 mod flush;
 mod heartbeat;
@@ -22,7 +23,7 @@ const HOUR: u64 = 60 * MINUTE;
 // Bound retries and synchronous catch-up work even if SQLite remains unavailable.
 const MAX_PENDING: usize = 6;
 
-#[derive(Clone)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 struct Member {
     key: [u8; 32],
     alias: String,
@@ -62,6 +63,7 @@ impl Range {
 
 #[derive(Default)]
 pub struct History {
+    schedule: checkpoint::Schedule,
     cursor: heartbeat::Cursor,
     pending: BTreeMap<u64, Minute>,
     members: Option<Rc<Members>>,
@@ -77,6 +79,7 @@ impl History {
         if self.pending.contains_key(&start) {
             let current = self.members(store);
             if let Some(open) = self.pending.get_mut(&start) {
+                self.schedule.expedite();
                 Rc::make_mut(&mut open.members).retain(|id, member| {
                     current
                         .get(id)
@@ -122,7 +125,7 @@ impl History {
     }
 
     // Attribute a whole delta to its receipt minute, even across UTC midnight.
-    pub fn record(&mut self, store: &impl Store, now: u64, outcome: Outcome) -> Option<u64> {
+    pub fn record(&mut self, store: &impl Store, now: u64, outcome: Outcome) {
         let at = match outcome {
             Outcome::RelayStatus(receipt) => receipt.identity().1,
             _ => now,
@@ -137,16 +140,18 @@ impl History {
         };
         if start < boundary {
             tracing::warn!(event = "monitor_late_receipt_discarded", start, now);
-            return None;
+            return;
         }
         if let Some(minute) = self.pending.get_mut(&start) {
-            minute.record(at, outcome);
-            return None;
+            let change = minute.record(at, outcome);
+            self.schedule.observe(change);
+            return;
         }
         // A change after this minute opened must not retroactively change
         // which relays were expected when a deferred write is retried.
         let minute = Minute::open(self.members(store), at, outcome);
         self.pending.insert(start, minute);
+        self.schedule.expedite();
         if self.pending.len() > MAX_PENDING
             && let Some((lost, dropped)) = self.pending.pop_first()
         {
@@ -162,6 +167,5 @@ impl History {
                 limit = MAX_PENDING
             );
         }
-        Some(start)
     }
 }

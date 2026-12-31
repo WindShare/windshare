@@ -136,9 +136,11 @@ impl NetworkAuthority {
             }
             Ok(receipt)
         });
-        if result.is_ok() && matches!(route, Route::Enroll | Route::Manage) {
-            self.instance
-                .history
+        if result.is_ok()
+            && matches!(route, Route::Enroll | Route::Manage)
+            && let Some(history) = self.instance.history.get()
+        {
+            history
                 .borrow_mut()
                 .members_changed(&Database::new(&self.state), super::now_seconds());
         }

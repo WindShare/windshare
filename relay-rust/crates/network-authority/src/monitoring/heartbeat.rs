@@ -110,7 +110,7 @@ impl Cursor {
                 continue;
             };
             // A deferred flush can run after a later minute overwrote node-load.
-            let receipt = pending.values().find_map(|m| m.relays.get(&member.key));
+            let receipt = pending.values().find_map(|m| m.relays.get(id));
             let latest = receipt.map_or_else(
                 || last_reported_at(store, &member.key),
                 |beat| Ok(beat.previous_reported_at),

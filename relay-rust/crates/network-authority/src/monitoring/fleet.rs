@@ -3,14 +3,14 @@ use serde::{Deserialize, Serialize};
 
 // The caller defines the window (rolling or UTC). Keep only the fields that
 // contribute to a fleet point, even when retaining one receipt per second.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
 pub struct RelayWindow {
     pub active_sessions: u64,
     pub resident_shares: u64,
     pub intervals: Option<Intervals>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct Intervals {
     pub latest_egress_bps: u64,
     pub admission_refusals: u64,
