@@ -1,4 +1,43 @@
-import type { ApiCounts, DailyRelayUsage, Service } from '../model'
+export type Service = 'registration' | 'login' | 'tickets' | 'accounts' | 'devices' | 'nodes'
+export interface ApiCounts {
+  requests: number
+  server_errors: number
+  rate_limited: number
+}
+interface RequestCounts extends ApiCounts {
+  challenges: number
+  other_4xx: number
+}
+interface RelayMinute {
+  reporting_relays: number
+  active_sessions: number
+  resident_shares: number
+  intervals: {
+    sampled_relays: number
+    egress_bps: number
+    admission_refusals: number
+  } | null
+}
+export interface ActivityMinute extends ApiCounts {
+  relay?: RelayMinute
+  first_second: number
+  last_second: number
+  accounts_created: number
+}
+export interface Activity {
+  sampled_at: number
+  minutes: (ActivityMinute | null)[]
+  window_seconds: number
+  covered_seconds: number
+  accounts_created: number
+  total: RequestCounts
+  services: (RequestCounts & { service: Service })[]
+}
+export interface DailyRelayUsage {
+  day: number
+  bytes: string
+  accounts: number
+}
 
 export type HistoryRange = 'hours' | 'days'
 

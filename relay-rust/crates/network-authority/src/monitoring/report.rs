@@ -38,6 +38,15 @@ impl Window {
 }
 
 impl History {
+    // The overview shares the daily projection without reading the rest of
+    // the retention window or enumerating per-node history.
+    pub fn today(&self, store: &impl Store, now: u64) -> Result<Period> {
+        let (prefix, width, _) = Range::Days.layout();
+        let start = now / width * width;
+        let window = Window { start, width, now };
+        self.read_period(store, prefix, window, None)
+    }
+
     pub fn report(
         &self,
         store: &impl Store,
@@ -48,11 +57,19 @@ impl History {
         let (prefix, width, _) = range.layout();
         (range.first(now)..=now)
             .step_by(usize::try_from(width)?)
-            .map(|start| {
-                let totals = read_totals(store, &record_key(prefix, start, node))?;
-                self.period(store, Window { start, width, now }, node, totals)
-            })
+            .map(|start| self.read_period(store, prefix, Window { start, width, now }, node))
             .collect()
+    }
+
+    fn read_period(
+        &self,
+        store: &impl Store,
+        prefix: &str,
+        window: Window,
+        node: Option<&[u8; 32]>,
+    ) -> Result<Period> {
+        let totals = read_totals(store, &record_key(prefix, window.start, node))?;
+        self.period(store, window, node, totals)
     }
 
     pub fn compare(

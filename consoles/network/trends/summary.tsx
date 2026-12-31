@@ -15,6 +15,16 @@ function IncidentTotal({ metric, values }: { metric: Incident; values: Summary['
   </span>
 }
 
+export function HighlightTotal({ metric, values, fleet, format }: {
+  metric: Highlight['metric']; values: Summary['values']; fleet: boolean; format: TrendFormat
+}) {
+  const t = useCopy(networkCopy)
+  if (metric !== 'high') return <IncidentTotal metric={metric} values={values} />
+  return <span title={fleet ? t.fleetLoad : t.nodeHighLoad}>
+    {fleet ? t.fleetHighTotal : t.nodeHighTotal} <strong>{format.value(metric, values.high!)}</strong>
+  </span>
+}
+
 export function LiveIncidents({ summary, range, show }: { summary: Summary; range: string; show?: () => void }) {
   const { values } = summary
   const active = incidentKeys.filter(key => values[key])
@@ -40,11 +50,7 @@ export function HistoryHighlights({ series, summary, format, jump }: {
     {highlights.map(highlight => {
       const { metric, peak } = highlight
       return <button key={metric} type="button" data-metric={metric} onClick={() => jump(highlight)}>
-        {metric === 'high'
-          ? <span>{series.scope === 'fleet' ? t.fleetHighTotal : t.nodeHighTotal}{' '}
-            <strong>{format.value(metric, summary.values.high!)}</strong>
-          </span>
-          : <IncidentTotal metric={metric} values={summary.values} />}
+        <HighlightTotal metric={metric} values={summary.values} fleet={series.scope === 'fleet'} format={format} />
         <span className="highlight-time" title={format.time(peak) + ' UTC'}>
           {t.peakPeriod} {format.tick(peak)} UTC <Icon name="right" size={14} />
         </span>

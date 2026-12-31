@@ -66,7 +66,9 @@ The authority serves the signed head at `/.well-known/windshare-network`. A tran
 
 **Drain** stops fresh relay registrations while existing shares can resume and accept receivers. **Disable** withdraws all advertised services. **Remove** retires a disabled node and retains its policy version and permanent alias. Disable and removal require a fresh confirmation of the current policy and zero resident shares, or an explicit early cutoff. Activate can restore a Canary, draining or disabled node. STUN-only nodes always refuse new relay registrations.
 
-**Overview** shows 15 minutes of activity, reset on Durable Object restart. Each rolling minute sums the latest sessions, resident shares and valid average rate per relay. A share counts once per host. Refusals include all valid intervals. **Service API** excludes admin traffic and edge rejections. New accounts exclude retries and recovery.
+**Overview** shows current load and UTC-day totals. Select a **Today** incident to inspect that day’s service breakdown or node ranking. New accounts exclude retries and recovery.
+
+The live 15-minute window resets on Durable Object restart. Each minute sums the latest sessions, resident shares and valid average rate per relay. A share counts once per host. Refusals include all valid intervals. **Service API** excludes admin traffic and edge rejections.
 
 **Network trends** groups receipts into 24 UTC hours or 30 UTC days. Select a highlight to inspect its busiest period (latest on ties). High load, refusals and full pools open **Compare nodes** ranked by that metric for the selected period. API errors and 429s show the service breakdown. Only finished minutes count toward coverage. Open samples can be lost on restart.
 

@@ -1,4 +1,4 @@
-import type { DailyRelayUsage } from './model'
+import type { DailyRelayUsage } from './trends/model'
 
 export const DAY_MS = 86_400_000
 const DAY_SECONDS = DAY_MS / 1000

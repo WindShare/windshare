@@ -2,7 +2,8 @@ import { Bytes } from '../../ui/layout'
 import { useLocale } from '../../ui/use-locale'
 import { dailyUsageAt, utcDate } from '../accounting-day'
 import { networkCopy } from '../locales'
-import type { DailyRelayUsage, Overview } from '../model'
+import type { Overview } from '../model'
+import type { DailyRelayUsage } from '../trends/model'
 import { Breakdown } from '../fleet/breakdown'
 import { MissingMetric } from '../fleet/metrics'
 
@@ -35,16 +36,14 @@ function UsageHistory({ days }: { days: DailyRelayUsage[] }) {
 export function RelayUsage({ snapshot }: { snapshot: Overview }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
-  const { daily_relay_usage: days, account_count, accounts_created_today: created, activity } = snapshot
+  const { daily_relay_usage: days, account_count, activity } = snapshot
   const { day, usage } = dailyUsageAt(days, activity.sampled_at)
   const missing = <MissingMetric label={t.usageUnavailable} />
   return <section className="panel daily-summary">
     <div className="section-title">
-      <h2>{t.today}</h2><small><time dateTime={utcDate(day)}>{utcDate(day)}</time> UTC</small>
+      <h2>{t.relayUsage}</h2><small><time dateTime={utcDate(day)}>{utcDate(day)}</time> UTC</small>
     </div>
     <dl>
-      <dt>{t.accountsCreated}</dt><dd>{created?.toLocaleString(locale) ?? <MissingMetric label={t.noApiSample} />}</dd>
-      <dt>{t.activeAccounts}</dt><dd>{usage?.accounts.toLocaleString(locale) ?? missing}</dd>
       <dt>{t.recordedBytes}</dt><dd>{usage ? <Bytes value={usage.bytes} /> : missing}</dd>
     </dl>
     {!usage && <small>{days?.length === 0 ? t.usagePending : t.usageUnavailable}</small>}

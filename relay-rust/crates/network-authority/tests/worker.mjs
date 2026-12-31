@@ -97,6 +97,8 @@ test('the local Worker preserves account and node policy across signed reports a
   const consoleState = (await call('/v1/admin/console', undefined, { admin: true, method: 'GET' })).value;
   assert.equal(consoleState.username, administrator.username);
   assert.equal(consoleState.activity.total.requests, 0, 'operator activity must not count as API traffic');
+  assert.equal(consoleState.today.api, null);
+  assert.equal(consoleState.today.relay, null);
   assert.equal(consoleState.activity.window_seconds, 900);
   assert.equal(consoleState.activity.minutes.length, 15);
   assert.equal(consoleState.activity.minutes.at(-1).last_second, consoleState.activity.sampled_at);
@@ -177,11 +179,14 @@ test('the local Worker preserves account and node policy across signed reports a
   const encodedNodeKey = Buffer.from(node).toString('base64url');
   await call(nodesEndpoint, undefined, { method: 'GET', status: 403 });
   const { value: fleet } = await call(nodesEndpoint, undefined, adminGet);
-  assert.deepEqual(Object.keys(fleet).sort(), ['account_count', 'accounts_created_today', 'activity', 'daily_relay_usage', 'directory', 'entries', 'next_cursor', 'observation']);
+  assert.deepEqual(Object.keys(fleet).sort(), ['account_count', 'activity', 'daily_relay_usage', 'directory', 'entries', 'next_cursor', 'observation', 'today']);
   assert.ok(fleet.observation > consoleState.observation);
   assert.equal(fleet.daily_relay_usage.length, 7);
   assert.ok(fleet.daily_relay_usage.every(row => row.accounts === 0 && row.bytes === '0'));
-  assert.equal(fleet.accounts_created_today, 1);
+  assert.equal(fleet.today.api.accounts_created, 1);
+  assert.equal(fleet.today.api.requests, fleet.activity.total.requests);
+  assert.equal(fleet.today.relay.traffic, null);
+  assert.equal(fleet.today.start, fleet.activity.sampled_at - fleet.activity.sampled_at % 86400);
   assert.equal(fleet.activity.accounts_created, 1, 'a registration retry must not count twice');
   assert.equal(fleet.activity.total.requests, 6);
   const history = '/v1/admin/history?range=';
@@ -246,6 +251,7 @@ test('the local Worker preserves account and node policy across signed reports a
   assert(!nextNodes.entries.some(item => Buffer.from(item.key).equals(Buffer.from(node))));
   assert.equal(nextNodes.directory, undefined);
   assert.equal(nextNodes.activity, undefined);
+  assert.equal(nextNodes.today, undefined);
   assert.equal(nextNodes.daily_relay_usage, undefined);
   await call(nodesEndpoint + '?after=invalid', undefined, { ...adminGet, status: 400 });
   const { value: missingNode } = await call(nodesEndpoint + '/' + Buffer.from(randomBytes(32)).toString('base64url'),

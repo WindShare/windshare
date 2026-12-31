@@ -488,28 +488,74 @@ fn daily_registrations_match_open_and_committed_minutes_across_utc_midnight() {
     let mut history = History::default();
     let mut store = Memory::default();
     history.record(MIDNIGHT - 1, Outcome::AccountCreated);
-    assert_eq!(
-        history.accounts_created_today(&store, MIDNIGHT).unwrap(),
-        None
-    );
+    assert!(history.today(&store, MIDNIGHT).unwrap().api.is_none());
     history.record(MIDNIGHT, Outcome::Response(Service::Registration, 200));
-    assert_eq!(
-        history.accounts_created_today(&store, MIDNIGHT).unwrap(),
-        Some(0)
-    );
+    let today = history.today(&store, MIDNIGHT).unwrap();
+    assert_eq!(today.api.unwrap().accounts_created, 0);
+    assert!(today.relay.is_none());
     history.record(MIDNIGHT, Outcome::AccountCreated);
     commit(&mut history, &mut store, MIDNIGHT);
     let now = MIDNIGHT + MINUTE;
     history.record(now, Outcome::AccountCreated);
-    assert_eq!(
-        history.accounts_created_today(&store, now).unwrap(),
-        Some(2)
-    );
+    let read = |history: &History, store: &Memory| {
+        history
+            .today(store, now)
+            .unwrap()
+            .api
+            .unwrap()
+            .accounts_created
+    };
+    assert_eq!(read(&history, &store), 2);
     commit(&mut history, &mut store, now);
+    assert_eq!(read(&history, &store), 2);
+}
+
+#[test]
+fn overview_projects_only_the_current_fleet_day_including_unflushed_minutes() {
+    let mut authority = fixture();
+    authority.seed_node([1; 32], Zone::Global, "relay");
+    let store = &mut authority.store;
+    let mut history = History::default();
+    let now = MIDNIGHT + 3 * MINUTE;
+    for (at, bytes) in [
+        (MIDNIGHT - 1, 90_000_000),
+        (MIDNIGHT, 0),
+        (MIDNIGHT + MINUTE, 7_500_000),
+        (now, 15_000_000),
+    ] {
+        history.record(at, Outcome::RelayStatus(relay(1, at, 2, Some(bytes))));
+        history.record(at, Outcome::HandlerError(Service::Login));
+    }
+    commit(&mut history, store, MIDNIGHT - MINUTE);
+    commit(&mut history, store, MIDNIGHT);
+    let writes = store.put_count;
+    store.reset_reads();
+    let today = history.today(store, now).unwrap();
+    assert_eq!(store.read_counts.borrow().len(), 1);
     assert_eq!(
-        history.accounts_created_today(&store, now).unwrap(),
-        Some(2)
+        store.key_reads(&format!("monitor/d/{MIDNIGHT:020}/fleet")),
+        1
     );
+    assert_eq!(store.put_count, writes);
+    let last = history
+        .report(store, now, Range::Days, None)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(serde_json::json!(today), serde_json::json!(last));
+    assert_eq!(today.start, MIDNIGHT);
+    assert_eq!(today.api.unwrap().total.server_errors, 3);
+    assert_eq!(
+        today.coverage,
+        Coverage::Partial {
+            complete: 2,
+            elapsed: 3
+        }
+    );
+    let traffic = today.relay.unwrap().traffic.unwrap();
+    assert_eq!(traffic.egress_bytes, "22500000");
+    assert_eq!(traffic.peak_egress_bps, 2_000_000);
+    assert_eq!(traffic.high_load_seconds, 120);
 }
 
 #[test]

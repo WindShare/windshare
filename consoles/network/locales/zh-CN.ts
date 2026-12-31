@@ -105,6 +105,7 @@ export const zhCN = {
   highEgress: '带宽超过 80%',
   zoneStatus: '区域运行情况',
   today: '今日统计',
+  todayUnavailable: '今日监控数据暂不可用',
   usageHistory: '近 7 天用量',
   serviceActivity: '后台 API',
   networkTrends: '网络趋势',

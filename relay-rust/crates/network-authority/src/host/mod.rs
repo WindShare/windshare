@@ -82,14 +82,13 @@ impl Instance {
     fn add_metrics(&self, snapshot: &mut serde_json::Value, database: &Database) {
         let now = now_seconds();
         snapshot["activity"] = serde_json::json!(self.activity.borrow().report(now));
-        snapshot["accounts_created_today"] =
-            match self.history.borrow().accounts_created_today(database, now) {
-                Ok(count) => serde_json::json!(count),
-                Err(error) => {
-                    tracing::warn!(event = "daily_registrations_unavailable", %error, now);
-                    serde_json::Value::Null
-                }
-            };
+        snapshot["today"] = match self.history.borrow().today(database, now) {
+            Ok(period) => serde_json::json!(period),
+            Err(error) => {
+                tracing::warn!(event = "monitor_today_unavailable", %error, now);
+                serde_json::Value::Null
+            }
+        };
         snapshot["daily_relay_usage"] = match crate::usage::daily::report(database, now) {
             Ok(days) => serde_json::json!(days),
             Err(error) => {

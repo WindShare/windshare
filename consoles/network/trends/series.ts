@@ -1,5 +1,5 @@
-import type { Activity, ApiCounts, ConnectionRefusals } from '../model'
-import type { HistoryRange, HistoryReport, Period, RefusalTotals } from './model'
+import type { ConnectionRefusals } from '../model'
+import type { Activity, ApiCounts, HistoryRange, HistoryReport, Period, RefusalTotals } from './model'
 
 const SECONDS_PER_DAY = 86_400
 

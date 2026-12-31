@@ -44,7 +44,7 @@ function Amount({ n, text }: { n?: number | bigint; text: string }) {
   return typeof n === 'bigint' ? <Bytes value={String(n)} /> : text
 }
 
-function Totals({ series, summary, group, format }: {
+export function TrendTotals({ series, summary, group, format }: {
   series: Series; summary: Summary; group: Group; format: TrendFormat
 }) {
   const t = useCopy(networkCopy)
@@ -54,6 +54,7 @@ function Totals({ series, summary, group, format }: {
   const keys = metrics(series, group).filter(key => key === 'volume' || key === 'recorded' || key === 'high' || key === 'shares')
   if (!keys.length) return null
   return <div className="trend-totals">
+    {series.range !== 'live' && <span>{t[series.range]}</span>}
     {keys.map(key => {
       const n = values[key]
       const { samples, expected } = samplesFor(series.points, key)
@@ -73,11 +74,10 @@ interface ChartProps {
   series: Series
   group: Group
   format: TrendFormat
-  summary: Summary
   title: string
 }
 
-export function TrendChart({ series, group, format, summary, title, checked, pin }: ChartProps) {
+export function TrendChart({ series, group, format, title, checked, pin }: ChartProps) {
   const t = useCopy(networkCopy)
   const radio = useId()
   const columns = useMemo(() => describe(series, group, format, t.noSample), [series, group, format, t.noSample])
@@ -107,7 +107,6 @@ export function TrendChart({ series, group, format, summary, title, checked, pin
   }
 
   return <>
-    <Totals series={series} summary={summary} format={format} group={group} />
     <div className="trend-chart" data-group={group} data-rows={point.bars.length}>
       <div className="trend-heading">
         <span>{format.interval}</span>

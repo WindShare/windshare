@@ -10,11 +10,12 @@
 .overview-empty, .current-issues, .daily-accounts { display: flex; align-items: center; flex-wrap: wrap; }
 .overview-empty { padding: var(--pad); gap: 1rem; justify-content: space-between; }
 .overview-empty p { font-size: .86rem; margin-top: .25rem; }
-.current-metrics dl {
+.current-metrics dl, .today dl {
   display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
-  padding-block: var(--pad); row-gap: 1.1rem;
+  row-gap: 1.1rem;
 }
-.current-metrics dl > div {
+.current-metrics dl { padding-block: var(--pad); }
+.current-metrics dl > div, .today dl > div {
   display: grid; grid-template-rows: subgrid; grid-row: span 2; row-gap: 0;
   padding-inline: var(--pad);
 }
@@ -40,6 +41,30 @@
 }
 .current-issues .badge { padding: .3rem .55rem .3rem .75rem; font-size: .82rem; overflow-wrap: anywhere; }
 .current-issues a:hover .badge { outline: 1px solid currentColor; }
+.today {
+  padding-block: 1rem 1.15rem;
+  border-top: 1px solid var(--line);
+}
+.today-heading {
+  display: flex; align-items: baseline; flex-wrap: wrap;
+  gap: .2rem .7rem; margin: 0 var(--pad) .75rem;
+}
+.today-heading h2 { font-size: .96rem; }
+.today-heading small { font-size: .78rem; }
+.today-heading [data-gap="true"] { color: var(--warning-ink); }
+.today dl { row-gap: .75rem; }
+.today dt { font-size: .83rem; }
+.today dd {
+  margin-top: .15rem; font-size: clamp(1.15rem, 2vw, 1.4rem);
+  line-height: 1.25; font-weight: 580; letter-spacing: -.02em; overflow-wrap: anywhere;
+}
+.today .egress-unit { font-size: .7em; letter-spacing: 0; }
+.today .byte-value { white-space: normal; }
+.today .today-highlights { display: flex; margin: .95rem var(--pad) 0; gap: .4rem; }
+.today-highlights button[data-metric] {
+  display: inline-flex; flex-wrap: nowrap; justify-content: space-between;
+  align-items: center; gap: .4rem; padding: .4rem .65rem .4rem .8rem;
+}
 .overview-details { display: grid; grid-template-columns: minmax(0, 2fr) minmax(19rem, 1fr); gap: var(--spacing); align-items: start; }
 .overview-details > :only-child { grid-column: 1/-1; }
 .zone-coverage { padding: var(--pad); display: grid; gap: .9rem; }
@@ -64,7 +89,7 @@
   .overview-details { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 54rem) {
-  .current-metrics dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .current-metrics dl, .today dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .current-metrics dl > div:nth-child(odd) { border: 0; }
 }
 @media (max-width: 46rem) {
@@ -78,4 +103,6 @@
   .current-metrics dt { font-size: .8rem; align-items: start; }
   .current-metrics .metric-icon { display: none; }
   .current-metrics dd { font-size: 1.5rem; margin-top: .25rem; }
+  .today-heading small:nth-of-type(2) { flex-basis: 100%; }
+  .today .today-highlights button { flex-grow: 1; }
 }

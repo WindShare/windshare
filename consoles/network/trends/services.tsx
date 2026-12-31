@@ -2,8 +2,7 @@ import { useCopy, useLocale } from '../../ui/use-locale'
 import { rankedRefusals } from '../fleet/health'
 import { RefusalBreakdown } from '../fleet/metrics'
 import { networkCopy } from '../locales'
-import type { Activity, ApiCounts, Service } from '../model'
-import type { ApiPeriod } from './model'
+import type { Activity, ApiCounts, ApiPeriod, Service } from './model'
 import type { Point } from './series'
 
 export function ListenerCounts({ point, time }: { point: Point; time: string }) {
