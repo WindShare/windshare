@@ -1,7 +1,7 @@
 use crate::{
     account::AccountEntry,
     desktop::Desktop,
-    localization::{Language, Text, language},
+    localization::{Text, language},
     model::{Action, ConfigurationRecovery, Share, ShareSource},
 };
 use gpui::{App, Div, prelude::*, px};
@@ -13,9 +13,6 @@ use windshare_host::{
 use windshare_ui::{ButtonStyle, Icon, Theme, column, row};
 
 const BLOCKED_CARD_WIDTH: f32 = 560.;
-const SECONDS_PER_MINUTE: u64 = 60;
-const SECONDS_PER_HOUR: u64 = 60 * SECONDS_PER_MINUTE;
-const SECONDS_PER_DAY: u64 = 24 * SECONDS_PER_HOUR;
 
 pub fn retry_deadline(blocking: CreationBlock) -> Option<SystemTime> {
     blocking
@@ -132,8 +129,10 @@ impl Desktop {
                     })))
                 })
                 .when_some(
-                    alternatives.and_then(|a| a.retry_local.as_deref()),
-                    |card, at| card.child(theme.caption(locale.relay_retry(at))),
+                    alternatives
+                        .and_then(|a| a.retry_at_ms)
+                        .and_then(|at| locale.relay_retry(at)),
+                    |card, message| card.child(theme.caption(message)),
                 )
                 .child(actions.child(Self::button(
                     "cancel-authorization",
@@ -274,8 +273,12 @@ impl Desktop {
         if show_reason_caption {
             content = content.child(theme.caption(locale.text(message)));
         }
-        if cooling_down && let Some(at) = blocking.retry_at_ms {
-            content = content.child(theme.caption(retry_time(locale, at)));
+        if cooling_down
+            && let Some(message) = blocking
+                .retry_at_ms
+                .and_then(|at| locale.retry_available_after(at))
+        {
+            content = content.child(theme.caption(message));
         }
         if blocking.recovery == RecoveryAction::RepairSettings
             && let Some(error) = share.error_message(locale)
@@ -327,19 +330,5 @@ impl Desktop {
             Action::StopShare(share.id),
             cx,
         )))
-    }
-}
-
-fn retry_time(locale: Language, milliseconds: u64) -> String {
-    let seconds = milliseconds.div_ceil(1000) % SECONDS_PER_DAY;
-    let clock = format!(
-        "{:02}:{:02}:{:02} UTC",
-        seconds / SECONDS_PER_HOUR,
-        seconds / SECONDS_PER_MINUTE % SECONDS_PER_MINUTE,
-        seconds % SECONDS_PER_MINUTE
-    );
-    match locale {
-        Language::English => format!("Retry available after {clock}"),
-        Language::SimplifiedChinese => format!("可在 {clock} 后重试"),
     }
 }

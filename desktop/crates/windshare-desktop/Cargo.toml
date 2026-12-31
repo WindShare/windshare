@@ -49,6 +49,7 @@ windshare-activation = { path = "../windshare-activation", features = ["window"]
 async-channel = "2.5.0"
 raw-window-handle = "0.6.2"
 windshare-host = { path = "../windshare-host" }
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 tracing-appender = "0.2.5"
 getrandom = "0.4.3"
 dirs.workspace = true

@@ -260,7 +260,7 @@ fn stopping_shares_present_as_ended_and_immediately_repeatable() {
 
     let preparing = share_with(ShareState::Preparing {
         error: None,
-        retry_local: None,
+        retry_at_ms: None,
     });
     assert!(!preparing.finished());
     assert!(preparing.has_link_stage());

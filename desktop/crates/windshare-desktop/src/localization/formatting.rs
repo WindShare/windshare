@@ -7,16 +7,34 @@ use super::{
     },
 };
 use crate::model::ShareError;
+use chrono::{DateTime, Local, TimeZone};
 use std::{borrow::Cow, time::Duration};
 
 #[cfg(test)]
 #[path = "formatting_tests.rs"]
 mod tests;
 
+const MILLIS_PER_SECOND: u64 = 1_000;
 const SECONDS_PER_MINUTE: u64 = 60;
 const SECONDS_PER_HOUR: u64 = 60 * SECONDS_PER_MINUTE;
 const HOURS_PER_DAY: u8 = 24;
 const SECONDS_PER_DAY: u64 = HOURS_PER_DAY as u64 * SECONDS_PER_HOUR;
+
+fn local_retry_time(at_ms: u64, now: &DateTime<impl TimeZone>) -> Option<String> {
+    // Round up before choosing the date so a wait through midnight
+    // never suggests retrying a second early.
+    let seconds = i64::try_from(at_ms.div_ceil(MILLIS_PER_SECOND)).ok()?;
+    let at = now
+        .timezone()
+        .timestamp_opt(seconds, 0)
+        .single()?
+        .naive_local();
+    Some(if at.date() == now.date_naive() {
+        at.time().to_string()
+    } else {
+        at.to_string()
+    })
+}
 
 impl Language {
     pub fn share_idle(self, hours: u8) -> String {
@@ -371,11 +389,20 @@ impl Language {
         }
     }
 
-    pub fn relay_retry(self, local_time: &str) -> String {
-        match self {
+    pub fn retry_available_after(self, at_ms: u64) -> Option<String> {
+        let local_time = local_retry_time(at_ms, &Local::now())?;
+        Some(match self {
+            Self::English => format!("Retry available after {local_time}"),
+            Self::SimplifiedChinese => format!("可在 {local_time} 后重试"),
+        })
+    }
+
+    pub fn relay_retry(self, at_ms: u64) -> Option<String> {
+        let local_time = local_retry_time(at_ms, &Local::now())?;
+        Some(match self {
             Self::English => format!("Relays busy. Automatic retry after {local_time}"),
             Self::SimplifiedChinese => format!("中转暂时繁忙，{local_time} 后自动重试"),
-        }
+        })
     }
 
     pub fn priority_time(self, seconds: u64) -> String {

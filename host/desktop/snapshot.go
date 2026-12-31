@@ -178,18 +178,18 @@ func projectTask(view *Share, current running) {
 
 func projectTaskSnapshot(view *Share, current running, state engine.ShareSnapshot) {
 	view.TaskID, view.State = string(current.task.ID()), Preparing
-	var retryLocal string
+	var retryAtMS int64
 	if !state.StartupRetryAt.IsZero() && state.State == engine.TaskRunning {
-		retryLocal = state.StartupRetryAt.Local().Format(time.DateTime)
+		retryAtMS = state.StartupRetryAt.UnixMilli()
 	}
 	switch state.Startup {
 	case engine.SharePreparing:
-		view.StartupRetryLocal = retryLocal
+		view.StartupRetryAtMS = retryAtMS
 	case engine.ShareAuthorizationOptional, engine.ShareAuthorizationRequired:
 		view.State = AwaitingAuthorization
 		view.Authorization = state.Authorization
 		if state.Startup == engine.ShareAuthorizationOptional && state.State == engine.TaskRunning {
-			view.RelayAlternatives = &RelayAlternatives{RetryLocal: retryLocal}
+			view.RelayAlternatives = &RelayAlternatives{RetryAtMS: retryAtMS}
 		}
 	case engine.ShareReadyReached:
 		projectShareReady(view, current, state.Ready)

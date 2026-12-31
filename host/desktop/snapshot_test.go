@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/link"
@@ -62,6 +63,26 @@ func TestShareStateLogsOnlyChangedSharesWhenInsertionShiftsOrder(t *testing.T) {
 				t.Fatalf("host.share_state logged %v; want %v", logged, test.want)
 			}
 		})
+	}
+}
+
+func TestProjectStartupRetryPreservesDeadlineAndOptionalAuthorization(t *testing.T) {
+	current := running{task: &fakeShare{id: "engine:1"}}
+	deadline := time.Date(2026, 12, 31, 23, 59, 59, 123_000_000, time.UTC)
+	state := engine.ShareSnapshot{State: engine.TaskRunning, Startup: engine.SharePreparing, StartupRetryAt: deadline}
+	var preparing Share
+	projectTaskSnapshot(&preparing, current, state)
+	if preparing.StartupRetryAtMS != deadline.UnixMilli() || preparing.RelayAlternatives != nil {
+		t.Fatalf("preparing lost the server deadline: %+v", preparing)
+	}
+
+	state.Startup = engine.ShareAuthorizationOptional
+	state.Authorization = &engine.ShareAuthorization{Kind: engine.ShareOfficialAuthorization}
+	state.StartupRetryAt = time.Time{}
+	var waiting Share
+	projectTaskSnapshot(&waiting, current, state)
+	if waiting.RelayAlternatives == nil || waiting.RelayAlternatives.RetryAtMS != 0 {
+		t.Fatalf("pending alternatives should survive without a deadline: %+v", waiting)
 	}
 }
 

@@ -81,7 +81,7 @@ pub enum ShareAuthorization {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct RelayAlternatives {
-    pub retry_local: Option<String>,
+    pub retry_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -147,7 +147,7 @@ pub enum ShareState {
     Admitting,
     Preparing {
         task_id: String,
-        startup_retry_local: Option<String>,
+        startup_retry_at_ms: Option<u64>,
         error: Option<Failure>,
     },
     Sharing {

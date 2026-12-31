@@ -9,11 +9,11 @@ pub(super) fn status_notice(theme: Theme, share: &Share, locale: Language) -> Op
     let text = if let Some(error) = share.error_message(locale) {
         theme.label(error, 15.).text_color(Tone::Rose.text(theme))
     } else if let ShareState::Preparing {
-        retry_local: Some(at),
+        retry_at_ms: Some(at),
         ..
     } = &share.state
     {
-        theme.caption(locale.relay_retry(at))
+        theme.caption(locale.relay_retry(*at)?)
     } else if matches!(share.state, ShareState::Stopped { .. }) {
         theme.caption(locale.text(crate::localization::Text::ShareAgainNewLink))
     } else {

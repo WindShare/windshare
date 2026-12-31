@@ -69,7 +69,7 @@ pub fn update_share(
             } else {
                 ShareState::Preparing {
                     error: None,
-                    retry_local: None,
+                    retry_at_ms: None,
                 }
             };
         }
@@ -143,16 +143,16 @@ pub fn update_share(
                 HostState::Admitting => {
                     share.state = ShareState::Preparing {
                         error,
-                        retry_local: None,
+                        retry_at_ms: None,
                     };
                 }
                 HostState::Preparing {
-                    startup_retry_local,
+                    startup_retry_at_ms,
                     ..
                 } => {
                     share.state = ShareState::Preparing {
                         error,
-                        retry_local: startup_retry_local.clone(),
+                        retry_at_ms: *startup_retry_at_ms,
                     };
                 }
                 HostState::Sharing {

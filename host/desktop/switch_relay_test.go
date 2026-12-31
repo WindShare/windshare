@@ -24,7 +24,7 @@ func TestSwitchRelayReusesSelectionAfterJoiningUnpublishedAttempt(t *testing.T) 
 	a.execute(create)
 	waiting := awaitShare(t, a, create.OperationID, func(s Share) bool { return s.State == AwaitingAuthorization })
 	if waiting.TaskID != string(original.ID()) || waiting.URL != "" || !a.snapshot().active() ||
-		waiting.RelayAlternatives == nil || waiting.RelayAlternatives.RetryLocal != original.state.StartupRetryAt.Local().Format(time.DateTime) {
+		waiting.RelayAlternatives == nil || waiting.RelayAlternatives.RetryAtMS != original.state.StartupRetryAt.UnixMilli() {
 		t.Fatalf("authorization wait lost the underlying task: %+v", waiting)
 	}
 

@@ -55,7 +55,7 @@ fn empty_share() -> Share {
         omissions: None,
         state: ShareState::Preparing {
             error: None,
-            retry_local: None,
+            retry_at_ms: None,
         },
     }
 }

@@ -224,7 +224,7 @@ pub enum ShareState {
         error: Option<ShareError>,
     },
     Preparing {
-        retry_local: Option<String>,
+        retry_at_ms: Option<u64>,
         error: Option<ShareError>,
     },
     Live {
