@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -201,6 +202,68 @@ func TestSOCKSDeadlineEndsWithHandshakeAndPoolsFollowProxy(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestSOCKSIgnoresBaseCustomTLSDialers(t *testing.T) {
+	fixture := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	serverTLS := fixture.TLS.Clone()
+	clientTLS := fixture.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	fixture.Close()
+
+	for _, hook := range []string{"DialTLSContext", "DialTLS"} {
+		t.Run(hook, func(t *testing.T) {
+			var socksDials atomic.Int32
+			base := &http.Transport{
+				TLSClientConfig: clientTLS.Clone(),
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					if addr != "proxy.example:1080" {
+						t.Errorf("unexpected direct dial %s", addr)
+					}
+					socksDials.Add(1)
+					client, server := net.Pipe()
+					go func() {
+						defer server.Close()
+						if err := acceptSOCKS(server); err != nil {
+							t.Error(err)
+							return
+						}
+						tlsConn := tls.Server(server, serverTLS)
+						if _, err := http.ReadRequest(bufio.NewReader(tlsConn)); err != nil {
+							t.Error(err)
+							return
+						}
+						_, _ = io.WriteString(tlsConn, "HTTP/1.1 204 No Content\r\n\r\n")
+					}()
+					return client, nil
+				},
+			}
+			if hook == "DialTLSContext" {
+				base.DialTLSContext = func(context.Context, string, string) (net.Conn, error) {
+					t.Error("DialTLSContext bypassed SOCKS")
+					return nil, errors.New("unexpected DialTLSContext")
+				}
+			} else {
+				// Populate the deprecated DialTLS hook dynamically so the test covers
+				// the legacy bypass without referencing a deprecated identifier.
+				reflect.ValueOf(base).Elem().FieldByName("DialTLS").Set(reflect.ValueOf(func(string, string) (net.Conn, error) {
+					t.Error("DialTLS bypassed SOCKS")
+					return nil, errors.New("unexpected DialTLS")
+				}))
+			}
+
+			tr := NewTransport(base, time.Second)
+			defer tr.CloseIdleConnections()
+			req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://example.com", nil)
+			resp, err := tr.RoundTrip(Bind(req, &url.URL{Scheme: "socks5h", Host: "proxy.example"}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusNoContent || socksDials.Load() != 1 {
+				t.Fatalf("status=%d socksDials=%d", resp.StatusCode, socksDials.Load())
+			}
+		})
+	}
 }
 
 func acceptSOCKS(server net.Conn) error {

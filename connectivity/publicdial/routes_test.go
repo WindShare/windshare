@@ -54,9 +54,9 @@ func TestSOCKSResolvesCommunityHostname(t *testing.T) {
 			return "socks5://" + ln.Addr().String()
 		}
 		return ""
-	}), Policy: Policy{Lookup: func(context.Context, string, string) ([]netip.Addr, error) {
+	}), Lookup: func(context.Context, string, string) ([]netip.Addr, error) {
 		return nil, errors.New("unexpected local resolution")
-	}}}
+	}}
 	client := routes.CommunityClient().HTTPClient()
 	client.Timeout = 3 * time.Second
 	defer client.CloseIdleConnections()
@@ -98,7 +98,7 @@ func TestSyntheticDNSAllowsLocalAndGatewayFakeIPWithoutPublicAnswer(t *testing.T
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			routes := Routes{
-				Policy: Policy{Lookup: func(context.Context, string, string) ([]netip.Addr, error) { return tc.answers, nil }},
+				Lookup: func(context.Context, string, string) ([]netip.Addr, error) { return tc.answers, nil },
 				Snapshot: func(context.Context) (networkstate.Snapshot, error) {
 					if slices.Contains(tc.answers, public) {
 						t.Fatal("public fast path queried local interfaces")
@@ -132,10 +132,10 @@ func TestCommunityProxyCannotBypassOriginChecksOrFallBackToDirect(t *testing.T) 
 	defer proxy.Close()
 	env := map[string]string{"ALL_PROXY": proxy.URL, "NO_PROXY": "excluded.example"}
 	routes := Routes{Proxy: proxyroute.Selector(func(k string) string { return env[k] }),
-		Policy: Policy{Lookup: func(context.Context, string, string) ([]netip.Addr, error) {
+		Lookup: func(context.Context, string, string) ([]netip.Addr, error) {
 			lookups.Add(1)
 			return []netip.Addr{netip.MustParseAddr("192.168.1.1")}, nil
-		}}}
+		}}
 	client := routes.CommunityClient().HTTPClient()
 	defer client.CloseIdleConnections()
 	for _, target := range []string{"http://relay.example", "https://[::1]", "https://127.0.0.1",
