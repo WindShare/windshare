@@ -107,10 +107,7 @@ fn silence_is_not_filled_and_recycled_slots_cannot_prove_an_outage() {
     history.record(store, later, Outcome::AccountCreated);
     commit(&mut history, store, later);
     let day = json!(history.today(store, later + MINUTE).unwrap());
-    assert_eq!(
-        day["observation"],
-        json!({"expected":17,"collected":2,"dropped_batches":0})
-    );
+    assert_eq!(day["observation"], json!({"expected":17,"collected":2}));
     assert_eq!(day["coverage"]["timed_out_nodes"], Value::Null);
     let rows = json!(
         history
@@ -250,8 +247,38 @@ fn losing_an_uncommitted_heartbeat_breaks_the_silence_clock() {
     );
     let row = &rows[URL_SAFE_NO_PAD.encode([1; 32])];
     assert_eq!(row["coverage"]["timeout_seconds"], 3 * MINUTE);
-    assert_eq!(row["observation"]["dropped_batches"], 1);
+    assert_eq!(row["observation"], json!({"expected":17,"collected":7}));
     assert_eq!(row["coverage"]["heartbeat_minutes"], 1);
+}
+
+#[test]
+fn cross_midnight_drops_are_reported_once_for_the_fleet_only() {
+    let mut history = collector();
+    let mut store = Memory::default();
+    // Two evictions carry their count into the first surviving minute at midnight.
+    let now = MIDNIGHT + 6 * MINUTE;
+    let first = MIDNIGHT - 2 * MINUTE;
+    for minute in first / MINUTE..now / MINUTE {
+        history.record(&store, minute * MINUTE, Outcome::AccountCreated);
+    }
+    let check = |history: &History, store: &Memory| {
+        let full = json!({"expected":6,"collected":6});
+        assert_eq!(json!(history.today(store, now).unwrap().observation), full);
+        for range in [Range::Hours, Range::Days] {
+            let report = json!(history.report(store, now, range, None).unwrap());
+            assert_eq!(report["reported_batch_drops"], 2);
+            let periods = report["periods"].as_array().unwrap();
+            assert_eq!(periods.last().unwrap()["observation"], full);
+            assert_eq!(periods[periods.len() - 2]["observation"]["collected"], 0);
+            let node = json!(history.report(store, now, range, Some(&[1; 32])).unwrap());
+            assert!(node.get("reported_batch_drops").is_none());
+        }
+    };
+    check(&history, &store);
+    commit(&mut history, &mut store, MIDNIGHT);
+    check(&history, &store);
+    commit(&mut history, &mut store, now - MINUTE);
+    check(&collector(), &store);
 }
 
 #[test]

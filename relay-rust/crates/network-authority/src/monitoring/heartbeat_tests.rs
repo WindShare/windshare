@@ -227,7 +227,10 @@ fn full_minute_counts_do_not_prove_silence_when_the_checkpoint_is_missing() {
     commit(&mut cold, store, MIDNIGHT + MINUTE);
     let (node, fleet) = inspect(&collector(), store, MIDNIGHT + 2 * MINUTE, MIDNIGHT);
     assert_eq!(fleet["observation"]["collected"], 2);
-    assert_eq!(fleet["observation"]["dropped_batches"], 0);
+    let report = collector()
+        .report(store, MIDNIGHT + 2 * MINUTE, Range::Hours, None)
+        .unwrap();
+    assert!(report.reported_batch_drops.is_none());
     assert_eq!(fleet["coverage"]["timed_out_nodes"], Value::Null);
     assert_eq!(node["coverage"]["timeout_seconds"], Value::Null);
 }

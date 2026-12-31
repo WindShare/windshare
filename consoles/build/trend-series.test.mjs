@@ -13,7 +13,7 @@ const minute = {
 }
 
 function collection(expected, missing = 0) {
-  return { expected, collected: expected - missing, dropped_batches: 0 }
+  return { expected, collected: expected - missing }
 }
 
 test('a sparse period settles on the first later closed sample', () => {
@@ -169,9 +169,10 @@ test('quiet hours require verified collection and measured relay counters, inclu
   const lost = { ...open, observation: collection(60, 60) }
   assert.equal(check(lost), 'empty')
   assert.equal(check(quiet, lost), 'partial')
-  const dropped = { ...quiet, observation: { ...collection(60), dropped_batches: 2 } }
-  assert.equal(check(dropped), 'partial')
-  assert.equal(summarize(historySeries({ periods: [quiet, dropped] }, 'hours', 'fleet')).observation.dropped_batches, 2)
+  const report = historySeries({ periods: [quiet], reported_batch_drops: 2 }, 'hours', 'fleet')
+  assert.equal(incidentCoverage(report.points), 'complete')
+  assert.equal(partialGroup(report.points[0], 'service'), false)
+  assert.deepEqual(summarize(report).observation, collection(60))
   assert.equal(check({ ...quiet, observation: collection(60, 1) }), 'partial')
   assert.equal(check({ ...quiet, coverage: fleetCoverage(60, 60, 59) }), 'partial')
   assert.equal(check({ ...quiet, relay: { ...relay, full_pool_samples: null } }), 'partial')

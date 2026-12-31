@@ -18,6 +18,7 @@ function project(report: HistoryReport, { range, node }: Query) {
     Object.values(point.values).some(value => value !== undefined)))
   return {
     series, empty, summary, highlights: historyHighlights(series, summary), capacity: report.capacity,
+    reportedBatchDrops: report.reported_batch_drops,
     usageUnavailable: !node && range === 'days' && !report.daily_relay_usage,
     receivedAt: Date.now(),
   }

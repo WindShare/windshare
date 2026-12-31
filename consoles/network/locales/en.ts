@@ -140,7 +140,7 @@ export const en = {
   noIncidents: 'No incidents observed',
   noSampledIncidents: 'No incidents in available samples',
   incompleteHistory: 'Partial coverage',
-  droppedBatches: (count: number) => `${number.format(count)} min of monitoring data lost`,
+  droppedBatches: (count: number) => `The monitoring queue overflowed and dropped ${number.format(count)} ${count === 1 ? 'batch' : 'batches'}`,
   totalTimeout: 'Total heartbeat timeout',
   lastHistory: 'Refresh failed · Last updated',
   historyUnavailable: 'Hourly history unavailable',

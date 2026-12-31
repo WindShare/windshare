@@ -57,6 +57,7 @@
 [data-group="growth"] .trend-preview svg { fill: var(--lilac-ink); }
 .trend-preview rect[data-gap="true"] { fill: var(--sand-ink); }
 .trend-preview path { stroke: var(--control-border); }
+.monitor-backlog { color: var(--warning-ink); font-size: .78rem; }
 .trend-coverage { color: var(--muted); font-size: .78rem; }
 .trend-coverage[data-gap="true"] { color: var(--warning-ink); }
 .trend-detail { padding-block-start: .25rem; scroll-margin-block: 1rem; }

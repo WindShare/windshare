@@ -64,6 +64,7 @@ export interface CapacityLeader {
 
 export interface HistoryReport {
   periods: Period[]
+  reported_batch_drops?: number
   capacity?: { leaders: CapacityLeader[] }
   daily_relay_usage: DailyRelayUsage[] | null
 }
@@ -96,7 +97,6 @@ export interface RefusalTotals {
 export interface CollectionMinutes {
   expected: number
   collected: number
-  dropped_batches: number
 }
 
 export type Reporting = {

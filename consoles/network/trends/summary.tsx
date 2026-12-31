@@ -82,10 +82,11 @@ export function HistoryHighlights({ data, jump }: {
 }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
-  const { highlights, series, summary } = data
+  const { highlights, series, summary, reportedBatchDrops } = data
   const format = useMemo(() => trendFormat(locale, series.range), [locale, series.range])
-  if (!highlights.length || series.range === 'live') return null
-  return <div className="trend-highlights" role="group" aria-label={t[series.range]}>
+  const backlog = reportedBatchDrops ? <small className="monitor-backlog">{t.droppedBatches(reportedBatchDrops)}</small> : null
+  if (!highlights.length || series.range === 'live') return backlog
+  const peaks = <div className="trend-highlights" role="group" aria-label={t[series.range]}>
     {highlights.map(highlight => {
       const { metric, peak } = highlight
       const key = metric === 'errors' ? metric + '-' + highlight.source : metric
@@ -103,6 +104,7 @@ export function HistoryHighlights({ data, jump }: {
       </button>
     })}
   </div>
+  return <>{backlog}{peaks}</>
 }
 
 const STRIDE = 5

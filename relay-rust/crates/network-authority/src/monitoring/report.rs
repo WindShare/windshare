@@ -10,13 +10,12 @@ use crate::{Fault, Store};
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroU64};
 
 #[derive(Clone, Copy, Serialize)]
 pub struct CollectionMinutes {
     pub expected: u64,
     pub collected: u64,
-    pub dropped_batches: u64,
 }
 
 impl CollectionMinutes {
@@ -89,7 +88,6 @@ impl Bucket {
         CollectionMinutes {
             expected: (now - start).min(range.layout().1) / MINUTE,
             collected: self.observed,
-            dropped_batches: self.dropped_batches,
         }
     }
 
@@ -140,6 +138,7 @@ impl History {
     ) -> Result<Report> {
         let frames = self.frames(store, now);
         let mut ranking = capacity::Ranking::default();
+        let mut reported_batch_drops = 0;
         let node = node.map(|id| URL_SAFE_NO_PAD.encode(id));
         let mut periods = Vec::new();
         let width = range.layout().1;
@@ -153,14 +152,21 @@ impl History {
             if bucket.observed > 0 {
                 preceding = std::mem::take(&mut bucket.preceding);
             }
-            if matches!(range, Range::Hours) && node.is_none() {
-                ranking.add(&bucket);
+            if node.is_none() {
+                // The first surviving batch can report drops from an earlier UTC
+                // period. Only the fleet report can surface them without guessing
+                // which minutes or relays lost data.
+                reported_batch_drops += bucket.dropped_batches;
+                if matches!(range, Range::Hours) {
+                    ranking.add(&bucket);
+                }
             }
             periods.push(bucket.report(range, start, now, node.as_deref()));
         }
         periods.reverse();
         Ok(Report {
             periods,
+            reported_batch_drops: NonZeroU64::new(reported_batch_drops),
             capacity: ranking.report(),
         })
     }
@@ -237,6 +243,8 @@ fn next_silence(
 #[derive(Serialize)]
 pub struct Report {
     pub periods: Vec<Period>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reported_batch_drops: Option<NonZeroU64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capacity: Option<capacity::Summary>,
 }

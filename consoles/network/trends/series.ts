@@ -56,7 +56,7 @@ export function incomplete(coverage: Coverage) {
 }
 
 export function collectionGap(minutes?: CollectionMinutes) {
-  return !!minutes && (minutes.collected < minutes.expected || minutes.dropped_batches > 0)
+  return !!minutes && minutes.collected < minutes.expected
 }
 
 export type PeriodState = 'current' | 'awaitingSample' | 'closed'
@@ -239,14 +239,13 @@ export function samplesFor(points: Series['points'], metric: Metric) {
 export function summarize({ points }: Series) {
   const observed = points.filter(point => point !== null)
   const values: Totals = {}
-  const observation: CollectionMinutes = { expected: 0, collected: 0, dropped_batches: 0 }
+  const observation: CollectionMinutes = { expected: 0, collected: 0 }
   for (const point of observed) {
     accumulate(values, point.values)
     const minutes = point.observation
     if (minutes) {
       observation.expected += minutes.expected
       observation.collected += minutes.collected
-      observation.dropped_batches += minutes.dropped_batches
     }
   }
   const peakWindow = observed.find(point => point.nodePeak && point.nodePeak.bps === values.egress)?.nodePeak?.window

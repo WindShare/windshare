@@ -86,9 +86,8 @@ export function trendFormat(locale: Locale, range: Series['range']) {
     return t.historyCoverage(coverage.heartbeat_minutes, coverage.sampled_minutes, coverage.observed_minutes, coverage.scope)
   }
 
-  function collection({ collected, expected, dropped_batches }: CollectionMinutes) {
-    const sampled = t.minutesCollected(collected, expected)
-    return dropped_batches ? sampled + ' · ' + t.droppedBatches(dropped_batches) : sampled
+  function collection({ collected, expected }: CollectionMinutes) {
+    return t.minutesCollected(collected, expected)
   }
 
   function detail(point: Point, group: Group | 'today') {
