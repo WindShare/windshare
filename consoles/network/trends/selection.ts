@@ -30,8 +30,7 @@ export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
     select({ group, start: peak.start, comparison: sort ? { kind: 'highlight', sort } : { kind: 'collapsed' } })
   }
 
-  // History may still be loading when a shortcut is pressed. Reveal its
-  // chart on commit, unless the operator has since focused something else.
+  // Wait for the selected range and period to commit before moving focus.
   function reveal(target: HTMLDivElement | null) {
     if (!target || !focusFrom.current) return
     const source = focusFrom.current
@@ -70,17 +69,13 @@ export function useTrendRange<R extends Series['range']>(initial: R) {
 
 export function useFleetTrends() {
   const trends = useTrendRange<Series['range']>('live')
-  const panel = useRef<HTMLElement>(null)
 
-  function inspectDay(highlight: Highlight) {
-    // Pin the sampled UTC day even if the history read crosses midnight.
-    // Recomputing the peak across all 30 days could lead to a different incident.
-    panel.current?.focus()
-    trends.setRange('days')
+  function inspectHour(highlight: Highlight) {
+    trends.setRange('hours')
     trends.board.jump(highlight)
   }
 
-  return { ...trends, panel, inspectDay }
+  return { ...trends, inspectHour }
 }
 
 export type FleetTrendNavigation = ReturnType<typeof useFleetTrends>

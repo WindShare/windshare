@@ -1,9 +1,11 @@
+import { useMemo } from 'react'
 import { Icon } from '../../ui/Icon'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
-import { errorRate, type TrendFormat } from './format'
-import { affectedNodes, historyHighlights, incidentKeys, type Highlight, type Incident } from './highlights'
+import { errorRate, trendFormat, type TrendFormat } from './format'
+import { affectedNodes, incidentKeys, type Highlight, type Incident } from './highlights'
 import { collectionGap, incomplete, type Group, type Metric, type Series, type Summary } from './series'
+import type { HistoryData } from './use-history'
 
 function IncidentTotal({ metric, values }: { metric: Incident; values: Summary['values'] }) {
   const { locale } = useLocale()
@@ -15,12 +17,12 @@ function IncidentTotal({ metric, values }: { metric: Incident; values: Summary['
   </span>
 }
 
-export function HighlightTotal({ highlight, values, fleet, format }: {
+function HighlightTotal({ highlight, values, fleet, format }: {
   highlight: Highlight; values: Summary['values']; fleet: boolean; format: TrendFormat
 }) {
   const t = useCopy(networkCopy)
   const { metric, peak } = highlight
-  if (metric === 'missing') return <span>{t.missedReports(affectedNodes(peak))}</span>
+  if (metric === 'missing') return <span title={t.missingScope}>{t.peakMissedReports(affectedNodes(peak))}</span>
   if (metric !== 'high') return <IncidentTotal metric={metric} values={values} />
   return <span title={fleet ? t.fleetLoad : t.nodeHighLoad}>
     {fleet ? t.fleetHighTotal : t.nodeHighTotal} <strong>{format.value(metric, values.high!)}</strong>
@@ -42,11 +44,13 @@ export function LiveIncidents({ summary, range, show }: { summary: Summary; rang
   </button>
 }
 
-export function HistoryHighlights({ series, summary, format, jump }: {
-  series: Series; summary: Summary; format: TrendFormat; jump: (highlight: Highlight) => void
+export function HistoryHighlights({ data, jump }: {
+  data: HistoryData; jump: (highlight: Highlight) => void
 }) {
-  const t = useCopy(networkCopy)
-  const highlights = historyHighlights(series)
+  const { locale } = useLocale()
+  const t = networkCopy[locale]
+  const { highlights, series, summary } = data
+  const format = useMemo(() => trendFormat(locale, series.range), [locale, series.range])
   if (!highlights.length || series.range === 'live') return null
   return <div className="trend-highlights" role="group" aria-label={t[series.range]}>
     {highlights.map(highlight => {
@@ -54,7 +58,7 @@ export function HistoryHighlights({ series, summary, format, jump }: {
       return <button key={metric} type="button" data-metric={metric} onClick={() => jump(highlight)}>
         <HighlightTotal highlight={highlight} values={summary.values} fleet={series.scope === 'fleet'} format={format} />
         <span className="highlight-time" title={format.time(peak) + ' UTC'}>
-          {t.peakPeriod} {format.tick(peak)} UTC <Icon name="right" size={14} />
+          {t.peakPeriod} {format.peak(peak)} UTC <Icon name="right" size={14} />
         </span>
       </button>
     })}

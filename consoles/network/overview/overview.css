@@ -3,6 +3,8 @@
   --pad: clamp(1rem, 2.1vw, 1.55rem);
   font-variant-numeric: tabular-nums;
 }
+.workspace:has(> .overview) { padding-block-start: clamp(1rem, 2vw, 1.6rem); }
+.workspace:has(> .overview) .workspace-bar { margin-bottom: clamp(1rem, 2vw, 1.6rem); }
 .view.overview > * + * { margin-block-start: var(--spacing); }
 .overview h1 { font-size: clamp(1.6rem, 3vw, 2rem); }
 .overview .fleet-heading { flex: 1; justify-content: space-between; align-items: center; }
@@ -41,17 +43,34 @@
 }
 .current-issues .badge { padding: .3rem .55rem .3rem .75rem; font-size: .82rem; overflow-wrap: anywhere; }
 .current-issues a:hover .badge { outline: 1px solid currentColor; }
-.today {
-  padding-block: 1rem 1.15rem;
-  border-top: 1px solid var(--line);
+.hourly-incidents, .today { border-top: 1px solid var(--line); }
+.hourly-incidents {
+  display: flex; align-items: center; flex-wrap: wrap; gap: .65rem 1.25rem;
+  padding: .85rem var(--pad);
 }
-.today-heading {
+.today { padding-block: 1rem 1.15rem; }
+.today-heading, .incident-heading {
   display: flex; align-items: baseline; flex-wrap: wrap;
-  gap: .2rem .7rem; margin: 0 var(--pad) .75rem;
+  gap: .25rem .7rem;
 }
-.today-heading h2 { font-size: .96rem; }
-.today-heading small { font-size: .78rem; }
-.today-heading [data-gap="true"] { color: var(--warning-ink); }
+.today-heading { margin: 0 var(--pad) .75rem; }
+.today-heading h2, .incident-heading h2 { font-size: .96rem; }
+.today-heading small, .incident-heading small { font-size: .78rem; }
+.incident-heading { align-items: center; }
+.incident-heading small { display: inline-flex; gap: .35rem; align-items: center; flex-wrap: wrap; }
+.incident-clear { color: var(--success-ink); font-weight: 540; }
+.today-heading [data-gap="true"], .incident-gap { color: var(--warning-ink); }
+.hourly-incidents .read-error { flex-basis: 100%; }
+.hourly-incidents .trend-highlights { min-width: 0; gap: .45rem; }
+.hourly-incidents .trend-highlights:has(> button + button) {
+  width: 100%; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(10rem, 100%), 1fr));
+}
+.hourly-incidents .trend-highlights button {
+  min-width: 0; padding: .6rem .7rem; align-content: space-between;
+  transition: border-color .15s var(--ease);
+}
+.hourly-incidents .highlight-time { gap: .2rem; }
+.hourly-incidents .trend-highlights strong { display: inline-block; max-width: 100%; }
 .today dl { row-gap: .75rem; }
 .today dt { font-size: .83rem; }
 .today dd {
@@ -60,11 +79,6 @@
 }
 .today .egress-unit { font-size: .7em; letter-spacing: 0; }
 .today .byte-value { white-space: normal; }
-.today .today-highlights { display: flex; margin: .95rem var(--pad) 0; gap: .4rem; }
-.today-highlights button[data-metric] {
-  display: inline-flex; flex-wrap: nowrap; justify-content: space-between;
-  align-items: center; gap: .4rem; padding: .4rem .65rem .4rem .8rem;
-}
 .overview-details { display: grid; grid-template-columns: minmax(0, 2fr) minmax(19rem, 1fr); gap: var(--spacing); align-items: start; }
 .overview-details > :only-child { grid-column: 1/-1; }
 .zone-coverage { padding: var(--pad); display: grid; gap: .9rem; }
@@ -97,6 +111,11 @@
   .current-issues > span { flex-basis: 100%; }
   .current-issues a { min-height: 2.65rem; }
 }
+@media (max-width: 44rem) {
+  .hourly-incidents .trend-highlights { width: 100%; }
+  .hourly-incidents .trend-highlights:has(> button + button) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .hourly-incidents .trend-highlights button { padding: .55rem; }
+}
 @media (max-width: 38rem) {
   .overview .fleet-title { display: block; }
   .overview .fleet-heading { display: flex; align-items: start; flex-direction: column; }
@@ -104,5 +123,5 @@
   .current-metrics .metric-icon { display: none; }
   .current-metrics dd { font-size: 1.5rem; margin-top: .25rem; }
   .today-heading small:nth-of-type(2) { flex-basis: 100%; }
-  .today .today-highlights button { flex-grow: 1; }
+  .incident-heading small:has(+ small) { order: 1; flex-basis: 100%; }
 }

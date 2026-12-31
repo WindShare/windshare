@@ -1,5 +1,4 @@
 import { useMemo } from 'react'
-import { Icon } from '../../ui/Icon'
 import { Bytes } from '../../ui/layout'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { dailyUsageAt, utcDate } from '../accounting-day'
@@ -7,9 +6,7 @@ import { FleetEgress, MissingMetric } from '../fleet/metrics'
 import { networkCopy } from '../locales'
 import type { Overview } from '../model'
 import { trendFormat, type TrendFormat } from '../trends/format'
-import { historyHighlights, type Highlight } from '../trends/highlights'
 import { historyPoint, partialGroup, type Point } from '../trends/series'
-import { HighlightTotal } from '../trends/summary'
 
 function Coverage({ point, format }: { point: Point | null; format: TrendFormat }) {
   const t = useCopy(networkCopy)
@@ -20,7 +17,7 @@ function Coverage({ point, format }: { point: Point | null; format: TrendFormat 
   return null
 }
 
-export function Today({ snapshot, inspect }: { snapshot: Overview; inspect: (highlight: Highlight) => void }) {
+export function Today({ snapshot }: { snapshot: Overview }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
   const { today, activity, daily_relay_usage: days } = snapshot
@@ -28,7 +25,6 @@ export function Today({ snapshot, inspect }: { snapshot: Overview; inspect: (hig
   const format = useMemo(() => trendFormat(locale, 'days'), [locale])
   const point = today && historyPoint(today, 'fleet')
   const values = point?.values
-  const highlights = point ? historyHighlights({ range: 'days', scope: 'fleet', points: [point] }) : []
   const missing = <MissingMetric label={today ? t.noSample : t.todayUnavailable} />
   return <section className="today" aria-label={t.today}>
     <div className="today-heading">
@@ -46,12 +42,5 @@ export function Today({ snapshot, inspect }: { snapshot: Overview; inspect: (hig
       <div title={t.relayUsageScope}><dt>{t.activeAccounts}</dt>
         <dd>{usage?.accounts.toLocaleString(locale) ?? <MissingMetric label={days?.length === 0 ? t.usagePending : t.usageUnavailable} />}</dd></div>
     </dl>
-    {values && highlights.length > 0 && <div className="trend-highlights today-highlights">
-      {highlights.map(highlight => <button key={highlight.metric} type="button" data-metric={highlight.metric}
-        onClick={() => inspect(highlight)}>
-        <HighlightTotal highlight={highlight} values={values} fleet format={format} />
-        <Icon name="right" size={14} />
-      </button>)}
-    </div>}
   </section>
 }

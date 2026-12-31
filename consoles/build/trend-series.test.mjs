@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { dailyUsageAt } from '../network/accounting-day.ts'
 import { historyHighlights } from '../network/trends/highlights.ts'
-import { historyPoint, historySeries, liveSeries, partialGroup, selectedIndex, summarize } from '../network/trends/series.ts'
+import { historyPoint, historySeries, incidentCoverage, liveSeries, partialGroup, selectedIndex, summarize } from '../network/trends/series.ts'
 import { rank } from '../network/trends/ranking.ts'
 
 const minute = {
@@ -120,6 +120,40 @@ test('partial API minutes, collector losses and confirmed relay gaps stay indepe
   assert.equal(unknown.values.gapMinutes, undefined)
   assert.equal(observed.apiCoverage, undefined)
   assert.equal(rank(unknown, point, { column: 'gapMinutes', direction: 'descending' }), 1)
+})
+
+test('hourly incidents retain overnight peaks across the UTC daily reset', () => {
+  const hour = 3600
+  const midnight = 24 * hour
+  const period = (start, errors) => ({
+    start, api_coverage: collection(60), relay: null, coverage: null,
+    api: { requests: 120, server_errors: errors, rate_limited: 0, accounts_created: 0 },
+  })
+  const yesterday = period(midnight - 5 * hour, 12)
+  const today = period(midnight, 0)
+  const hours = historySeries({ periods: [yesterday, today] }, 'hours', 'fleet')
+  assert.deepEqual(historyHighlights(historySeries({ periods: [today] }, 'days', 'fleet')), [])
+  const [incident] = historyHighlights(hours)
+  assert.equal(incident.peak.start, yesterday.start)
+  assert.equal(incident.peak.api.server_errors, 12)
+  assert.equal(incident.group, 'service')
+  assert.equal(incident.sort, undefined)
+})
+
+test('quiet hours require verified collection and measured relay counters, including pool samples', () => {
+  const api = { requests: 120, server_errors: 0, rate_limited: 0, accounts_created: 0 }
+  const relay = { peak_active_sessions: 0, full_pool_samples: 0,
+    traffic: { high_load_seconds: 0, admission_refusals: 0, egress_bytes: '0' } }
+  const quiet = { start: 0, api_coverage: collection(60), coverage: fleetCoverage(60), relay, api }
+  const open = { start: 3600, api_coverage: collection(0), coverage: fleetCoverage(0), relay: null, api: null }
+  const check = (...periods) => incidentCoverage(historySeries({ periods }, 'hours', 'fleet').points)
+  assert.equal(check(open), 'empty')
+  assert.equal(check({ ...open, api }), 'partial')
+  assert.equal(check(quiet, open), 'complete')
+  assert.equal(check({ ...quiet, api_coverage: collection(60, 0, 1) }), 'partial')
+  assert.equal(check({ ...quiet, coverage: fleetCoverage(60, 60, 59) }), 'partial')
+  assert.equal(check({ ...quiet, relay: { ...relay, full_pool_samples: null } }), 'partial')
+  assert.equal(check({ ...quiet, relay: null, api: null, coverage: fleetCoverage(60, 0, 0, 1) }), 'partial')
 })
 
 test('a missing traffic interval does not create a heartbeat gap or outrank a silent relay', () => {

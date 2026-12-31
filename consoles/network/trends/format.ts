@@ -54,6 +54,9 @@ export function trendFormat(locale: Locale, range: Series['range']) {
   const tick = new Intl.DateTimeFormat(locale, range === 'days'
     ? { timeZone: 'UTC', month: 'short', day: 'numeric' }
     : { timeZone: live ? undefined : 'UTC', timeStyle: 'short', hourCycle: 'h23' })
+  const peak = range === 'hours' ? new Intl.DateTimeFormat(locale, {
+    timeZone: 'UTC', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }) : stamp
   const clock = new Intl.DateTimeFormat(locale, { timeZone: 'UTC', timeStyle: 'short', hourCycle: 'h23' })
 
   function gap({ coverage }: Point) {
@@ -107,6 +110,7 @@ export function trendFormat(locale: Locale, range: Series['range']) {
   return {
     labels, peakLabels: t.peakWindows, value, utilization, time, sources, gap, detail,
     tick: (point: Point) => tick.format((point.end ?? point.start) * MILLIS_PER_SECOND),
+    peak: (point: Point) => peak.format(point.start * MILLIS_PER_SECOND),
     interval: intervals[range],
   }
 }

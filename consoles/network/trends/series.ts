@@ -59,6 +59,27 @@ export function partialGroup(point: Point, group: Group) {
   return api || (group !== 'growth' && !!point.coverage && incomplete(point.coverage))
 }
 
+function incidentGap(point: Point) {
+  const { apiCoverage, coverage, values } = point
+  if (!apiCoverage || partialGroup(point, 'service')) return true
+  if (apiCoverage.expected && values.errors === undefined) return true
+  // A relay may be absent from the roster for the entire hour. Only
+  // require its counters for closed minutes when it was expected.
+  if (coverage?.kind !== 'period') return values.sessions !== undefined
+  return coverage.collection.expected > 0 &&
+    (values.pools === undefined || values.high === undefined || values.refusals === undefined)
+}
+
+export function incidentCoverage(points: Series['points']) {
+  const observed = points.filter(point => point !== null)
+  if (!observed.some(({ values }) => values.requests !== undefined || values.sessions !== undefined || values.gapMinutes)) {
+    return 'empty'
+  }
+  // An open minute can contribute incidents before coverage is known.
+  if (!observed.some(point => point.apiCoverage?.collected) || observed.some(incidentGap)) return 'partial'
+  return 'complete'
+}
+
 function apiValues(api: (ApiCounts & { accounts_created: number }) | null) {
   return { requests: api?.requests, errors: api?.server_errors, limited: api?.rate_limited, created: api?.accounts_created }
 }

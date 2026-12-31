@@ -5,6 +5,7 @@ import { useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import { FleetTrends } from '../trends'
 import { useFleetTrends } from '../trends/selection'
+import type { HistoryResource } from '../trends/use-history'
 import { directoryHead, visibleFleet } from '../fleet/cache'
 import { summarizeNodes, type FleetSummary } from '../fleet/health'
 import { CurrentIssues } from '../fleet/issues'
@@ -12,6 +13,7 @@ import { FleetEgress, MissingMetric } from '../fleet/metrics'
 import { DirectoryActivity, PublicationStatus } from '../fleet/service'
 import { EnrollLink, FleetTitle } from '../fleet/status'
 import type { Fleet } from '../fleet/use-fleet'
+import { HourlyIncidents } from './hourly-incidents'
 import { RelayUsage } from './relay-usage'
 import { Today } from './today'
 import { ZoneCoverage } from './zone-coverage'
@@ -47,7 +49,7 @@ function CurrentMetrics({ summary, complete }: { summary: FleetSummary; complete
   </section>
 }
 
-export function FleetOverview({ fleet }: { fleet: Fleet }) {
+export function FleetOverview({ fleet, hourly }: { fleet: Fleet; hourly: HistoryResource }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
   const { snapshot, listed } = visibleFleet(fleet.cache)
@@ -68,9 +70,10 @@ export function FleetOverview({ fleet }: { fleet: Fleet }) {
         : <div className="overview-empty">
           <div><h2>{t.noNodes}</h2><p>{t.registerHint}</p></div><EnrollLink />
         </div>}
-      <Today snapshot={snapshot} inspect={trends.inspectDay} />
+      <HourlyIncidents history={hourly} inspect={trends.inspectHour} />
+      <Today snapshot={snapshot} />
     </div>
-    <FleetTrends trends={trends} api={fleet.api} activity={activity} nodes={node_page.entries}
+    <FleetTrends trends={trends} hourly={hourly} api={fleet.api} activity={activity} nodes={node_page.entries}
       currentRelays={complete ? summary.relays : null} />
     <div className="overview-details">
       {summary.relays > 0 && <ZoneCoverage summary={summary} complete={complete} />}

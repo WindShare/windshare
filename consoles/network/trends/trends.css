@@ -122,10 +122,9 @@
   .trend-preview svg { display: none; }
   .trend-preview strong { display: block; }
   .trend-alert { gap: .35rem .65rem; }
-  .trend-highlights { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(8.5rem, 100%), 1fr)); }
+  .trend-highlights { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .trend-highlights button { padding: .5rem .6rem; }
-  .trend-highlights button:only-child { grid-column: 1 / -1; }
-  .trend-highlights button[data-metric="high"] {
+  .trend-highlights button:last-child:nth-child(odd) {
     display: flex; flex-wrap: wrap; justify-content: space-between; grid-column: 1 / -1;
   }
   .highlight-time { gap: .25rem; }

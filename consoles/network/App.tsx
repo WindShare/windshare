@@ -15,6 +15,7 @@ import { EnrollNode } from './onboarding'
 import type { Blocks, ReceivedSnapshot } from './model'
 import { Nodes } from './nodes'
 import { FleetOverview } from './overview'
+import { useHistory } from './trends/use-history'
 import { workspaceRoute } from './navigation/routes'
 import { useFleet } from './fleet/use-fleet'
 import { Community } from './community'
@@ -57,11 +58,18 @@ function Dashboard({ api, snapshot: incoming, resource }: {
   const communityResource = useCommunity(api, section === 'community')
   // Overview and node management share one observation and its refresh deadline.
   const { fleet, detail } = useFleet(api, incoming, route.fleetView)
+  // Keep the hourly observation across short visits to node details. Only
+  // the overview watches it, independently of the live snapshot's success.
+  const hourly = useHistory({ api, range: 'hours' }, section === 'overview')
   const currentFleet = section === 'overview' || section === 'nodes' ? detail ?? fleet : undefined
   const snapshot = { ...incoming, blocks, account_count: fleet.cache.list.account_count }
   const access = { api, blocks, acceptBlocks }
 
-  function refreshCurrent(): Promise<void> {
+  async function refreshCurrent(): Promise<void> {
+    if (section === 'overview') {
+      await Promise.all([fleet.refresh(), hourly.refresh()])
+      return
+    }
     if (currentFleet) return currentFleet.refresh()
     if (section === 'accounts') {
       const key = route.id === undefined ? 'list' : 'detail'
@@ -86,11 +94,12 @@ function Dashboard({ api, snapshot: incoming, resource }: {
   } else if (section === 'nodes') {
     view = <Nodes fleet={fleet} detail={detail} selected={route.filter} />
   } else {
-    view = <FleetOverview fleet={fleet} />
+    view = <FleetOverview fleet={fleet} hourly={hourly} />
   }
+  const busy = (currentFleet?.refreshing ?? refreshing) || (section === 'overview' && hourly.refreshing)
   const refreshAction = section === 'community'
     ? <WorkspaceRefreshAction busy={communityResource.busy} idleLabel={t.resample} busyLabel={t.sampling} onRefresh={communityResource.reload} />
-    : <WorkspaceRefreshAction busy={currentFleet?.refreshing ?? refreshing} idleLabel={t.refreshSnapshot} busyLabel={t.refreshing} onRefresh={refreshCurrent} />
+    : <WorkspaceRefreshAction busy={busy} idleLabel={t.refreshSnapshot} busyLabel={t.refreshing} onRefresh={refreshCurrent} />
   return <div className="workspace">
     <WorkspaceNav label={t.management} destinations={[
       { href: '#overview', label: t.overview, icon: 'network', current: section === 'overview' },
