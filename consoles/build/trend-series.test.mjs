@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { dailyUsageAt } from '../network/accounting-day.ts'
-import { historyPoint, historySeries, liveSeries, summarize } from '../network/trends/series.ts'
+import { historyPoint, historySeries, incidentPeak, liveSeries, selectedIndex, summarize } from '../network/trends/series.ts'
 import { rank } from '../network/trends/ranking.ts'
 
 const minute = {
@@ -98,4 +98,41 @@ test('rank uses capacity at the winning peak, exact bytes and missing-last order
   assert.deepEqual(order('utilization', 'descending'), [first, second, idle, missing])
   assert.deepEqual(order('volume', 'descending'), [second, first, idle, missing])
   assert.deepEqual(order('volume', 'ascending'), [idle, first, second, missing])
+})
+
+test('incident peaks are independent, skip gaps and prefer the newest equally busy UTC period', () => {
+  const points = [
+    { start: 0, values: { errors: 3, limited: 0, refusals: 10 } },
+    { start: 3600, values: { errors: 3, limited: 0, refusals: 1, pools: 2 } },
+    { start: 7200, values: { pools: 8 } },
+    { start: 10800, values: {} },
+  ]
+  for (const window of [points, points.toReversed()]) {
+    assert.equal(incidentPeak(window, 'errors').start, 3600)
+    assert.equal(incidentPeak(window, 'refusals').start, 0)
+    assert.equal(incidentPeak(window, 'pools').start, 7200)
+    assert.equal(incidentPeak(window, 'limited'), undefined)
+  }
+  assert.equal(incidentPeak([null, { start: 0, values: {} }], 'errors'), undefined)
+  const start = incidentPeak(points, 'errors').start
+  assert.equal(selectedIndex(points, start), 1)
+  assert.equal(selectedIndex(points.slice(1), start), 0)
+  assert.equal(selectedIndex(points.slice(2), start), 1)
+  assert.equal(selectedIndex(points), 3)
+})
+
+test('optional listener categories keep unknown, partial and measured zero separate from admissions', () => {
+  const counts = { senders: 8, receivers: 0, controls: 0, sampled_seconds: 120 }
+  const point = connection_refusals => historyPoint({
+    coverage: { state: 'complete', minutes: 2 },
+    relay: { traffic: { egress_bytes: '0', sampled_seconds: 120, admission_refusals: 3, connection_refusals } },
+  }, 'fleet')
+  assert.equal(point().listener, undefined)
+  assert.equal(point(counts).values.refusals, 3)
+  assert.equal(point(counts).listener.counts.public, undefined)
+  assert.equal(point(counts).listener.partial, false)
+  assert.equal(point({ ...counts, sampled_seconds: 60 }).listener.partial, true)
+  const partial = point({ ...counts, attempt_rate: { count: 0, sampled_seconds: 60 } })
+  assert.equal(partial.listener.counts.attempt_rate, 0)
+  assert.equal(partial.listener.partial, true)
 })

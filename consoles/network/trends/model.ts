@@ -17,6 +17,20 @@ export interface ApiPeriod extends ApiCounts {
   unclassified: ApiCounts | null
 }
 
+interface SampledCount {
+  count: number
+  sampled_seconds: number
+}
+
+export interface RefusalTotals {
+  sampled_seconds: number
+  senders: number
+  receivers: number
+  controls: number
+  public?: SampledCount
+  attempt_rate?: SampledCount
+}
+
 export interface Period {
   start: number
   coverage:
@@ -37,6 +51,7 @@ export interface Period {
       high_load_seconds: number
       sampled_seconds: number
       admission_refusals: number
+      connection_refusals?: RefusalTotals
     } | null
   } | null
 }

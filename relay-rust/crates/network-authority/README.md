@@ -68,9 +68,9 @@ The authority serves the signed head at `/.well-known/windshare-network`. A tran
 
 **Overview** shows 15 minutes of activity, reset on Durable Object restart. Each rolling minute sums the latest sessions, resident shares and valid average rate per relay. A share counts once per host. Refusals include all valid intervals. **Service API** excludes admin traffic and edge rejections. New accounts exclude retries and recovery.
 
-**Network trends** groups receipts into 24 UTC hours or 30 UTC days. Select a period and expand **Compare nodes** to rank reporting relays or open one relay’s history. **API & incidents** groups requests, errors and 429s by service. Older requests may be unclassified. Only finished minutes count toward coverage. Open samples can be lost on restart.
+**Network trends** groups receipts into 24 UTC hours or 30 UTC days. Select an incident to inspect its busiest period (latest on ties). Refusals and full pools open **Compare nodes** ranked by that metric. API errors and 429s show the service breakdown. Select any period to inspect it manually. Only finished minutes count toward coverage. Open samples can be lost on restart.
 
-A relay peak shows the highest observed 5-second or heartbeat average and the capacity at that time. Fleet peaks use concurrent minute totals of heartbeat averages. High load counts heartbeat intervals averaging above 80% of capacity. Egress includes anonymous WebSocket writes. Pool saturation and refusals are independent.
+A relay peak shows the highest observed 5-second or heartbeat average and the capacity at that time. Fleet peaks use concurrent minute totals of heartbeat averages. High load counts heartbeat intervals averaging above 80% of capacity. Egress includes anonymous WebSocket writes. Pool saturation, admission totals and connection refusal categories are sampled independently. Older samples may lack categories or service details.
 
 **Official relay usage** shows seven UTC days, with up to 30 days in **History**. It counts recorded bytes and distinct accounts with positive charges, excluding direct and anonymous traffic. Late reports update the original day. Pruned days are unavailable.
 

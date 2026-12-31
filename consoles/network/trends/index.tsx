@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { Icon } from '../../ui/Icon'
 import { ReadError } from '../../ui/layout'
 import { useCopy, useLocale } from '../../ui/use-locale'
@@ -7,13 +7,14 @@ import { Breakdown } from '../fleet/breakdown'
 import { useMonitor } from '../fleet/use-monitor'
 import { networkCopy } from '../locales'
 import type { Activity, NodeDetails } from '../model'
-import { TrendChart, type ChartSelection } from './chart'
-import { NodeComparison } from './comparison'
-import { trendFormat } from './format'
+import { TrendChart } from './chart'
+import { NodeComparison, type ComparisonState } from './comparison'
+import { trendFormat, type TrendFormat } from './format'
 import type { HistoryRange, HistoryReport } from './model'
-import { historySeries, liveSeries, SECONDS_PER_MINUTE, summarize, type Group, type Series, type Summary } from './series'
-import { ServiceTable } from './services'
-import { Incidents, SummaryStrip } from './summary'
+import { historySeries, liveSeries, metrics, SECONDS_PER_MINUTE, selectedIndex, summarize,
+  type Group, type Incident, type Point, type Series, type Summary } from './series'
+import { ListenerCounts, ServiceTable } from './services'
+import { HistoryIncidents, LiveIncidents, SummaryStrip } from './summary'
 import './trends.css'
 
 type Range = Series['range']
@@ -44,53 +45,103 @@ function ScopeNote({ series, group, gaps }: { series: Series; group: Group; gaps
   return (notes[group] || legend) && <small>{notes[group]} {legend}</small>
 }
 
+type HistoryView = { api: AuthorityClient; range: HistoryRange } & (
+  | { kind: 'fleet'; nodes: NodeDetails[] }
+  | { kind: 'node'; node: string; start?: number }
+)
+
+function PeriodDetails({ view, point, format, group, latest, comparison, change }: {
+  view: HistoryView; point: Point; format: TrendFormat; group: Group; latest: boolean
+  comparison: ComparisonState; change: (state: ComparisonState) => void
+}) {
+  const time = format.time(point) + ' UTC'
+  return <>
+    {group === 'service' && <ListenerCounts point={point} time={time} />}
+    {view.kind === 'fleet' && <NodeComparison api={view.api} range={view.range} nodes={view.nodes}
+      group={group} point={point} format={format} state={comparison} change={change} latest={latest}>
+      {(node, start) => <NodeHistory api={view.api} range={view.range} node={node} start={start} initialGroup={group} />}
+    </NodeComparison>}
+    {group === 'service' && point.api !== undefined && <ServiceTable report={point.api} time={time} />}
+  </>
+}
+
 interface BoardProps {
-  selection?: ChartSelection
+  view: HistoryView | { kind: 'live'; activity: Activity; duration: string }
   series: Series
   summary: Summary
   selected: Group
   choose: (group: Group) => void
-  children?: ReactNode
 }
 
-function Board({ series, summary, selected, choose, children, selection }: BoardProps) {
+function Board({ series, summary, selected, choose, view }: BoardProps) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
   const format = useMemo(() => trendFormat(locale, series.range), [locale, series.range])
+  const [pinned, pin] = useState(view.kind === 'node' ? view.start : undefined)
+  const [comparison, setComparison] = useState<ComparisonState>({ open: false })
+  const details = useRef<HTMLDivElement>(null)
+  const checked = selectedIndex(series.points, pinned)
+  const point = series.points[checked]
+  const service = selected === 'service'
+  const hasData = metrics(series, selected).some(key => series.points.some(row => row?.values[key] !== undefined))
+
+  function jump(metric: Incident, start: number) {
+    choose('service')
+    pin(start)
+    setComparison(metric === 'refusals' || metric === 'pools'
+      ? { open: true, sort: { column: metric, direction: 'descending' } }
+      : { open: false })
+    // A shortcut can change the chart height and reveal content below the fold.
+    requestAnimationFrame(() => {
+      const target = details.current
+      if (!target) return
+      target.focus({ preventScroll: true })
+      if (target.getBoundingClientRect().bottom > window.innerHeight) target.scrollIntoView({ block: 'start' })
+    })
+  }
+
   // Daily accounting can still supply recorded bytes when every heartbeat is missing.
   const relayOnly = selected === 'load' || (selected === 'bandwidth' && summary.values.recorded === undefined)
+  const empty = relayOnly && summary.coverage === 'none' ? t.noRelaySamples : t.historyEmpty
   return <>
+    {view.kind === 'live'
+      ? <LiveIncidents summary={summary} range={view.duration} show={service ? undefined : () => choose('service')} />
+      : <HistoryIncidents series={series} summary={summary} format={format} jump={jump} />}
     <SummaryStrip series={series} summary={summary} format={format} selected={selected} choose={choose} />
-    {relayOnly && summary.coverage === 'none' ? <small role="status">{t.noRelaySamples}</small> : <div className="trend-detail">
-      <TrendChart series={series} summary={summary} group={selected} format={format} {...selection}
-        title={selected === 'service' && series.scope === 'node' ? t.relayIncidents : t.trendGroups[selected]} />
+    {!hasData || !point ? <small role="status">{empty}</small> : <div className="trend-detail" ref={details} tabIndex={-1}>
+      <TrendChart series={series} summary={summary} group={selected} format={format} checked={checked} pin={pin}
+        title={service && series.scope === 'node' ? t.relayIncidents : t.trendGroups[selected]} />
+      {view.kind !== 'live' && selected !== 'growth' && <PeriodDetails view={view} point={point} format={format}
+        group={selected} comparison={comparison} change={setComparison} latest={checked === series.points.length - 1} />}
       <ScopeNote series={series} group={selected} gaps={summary.coverage === 'partial'} />
-      {selected === 'service' && children}
+      {service && view.kind === 'live' && <>
+        <ServiceTable report={view.activity} time={view.duration} />
+        <small>{t.activityScope} {t.serverErrorScope}</small>
+      </>}
     </div>}
   </>
 }
 
-function Historical({ api, range, node, group, choose, selection }: {
-  api: AuthorityClient; range: HistoryRange; node?: string; group: Group; choose: (group: Group) => void
-  selection?: ChartSelection
+function Historical({ view, group, choose }: {
+  view: HistoryView; group: Group; choose: (group: Group) => void
 }) {
   const t = useCopy(networkCopy)
+  const { api, range, kind } = view
+  const node = kind === 'node' ? view.node : undefined
   const [report, setReport] = useState<HistoryReport>()
   const { error, refresh } = useMonitor({
     scope: node ?? 'fleet', receivedAt: null, watching: true,
     read: signal => api.history(range, node, signal), accept: setReport,
   })
-  const series = useMemo(() => report && historySeries(report, range, node ? 'node' : 'fleet'), [report, range, node])
+  const series = useMemo(() => report && historySeries(report, range, kind), [report, range, kind])
   if (!series || !report) return error ? <ReadError error={error} retry={refresh} />
     : <span className="resource-loading" role="status"><Icon name="loader" />{t.historyLoading}</span>
   const summary = summarize(series)
   const empty = !series.points.some(point => point && Object.values(point.values).some(value => value !== undefined))
   return <>
     <ReadError error={error} retry={refresh} />
-    {empty ? <small role="status">{t.historyEmpty}</small> : <>
-      <Incidents summary={summary} range={t[range]} show={group === 'service' ? undefined : () => choose('service')} />
-      <Board series={series} summary={summary} selected={group} choose={choose} selection={selection} />
-    </>}
+    {empty ? <small role="status">{t.historyEmpty}</small> :
+      <Board series={series} summary={summary} selected={group} choose={choose} view={view} />}
     {!node && range === 'days' && !report.daily_relay_usage && <small>{t.usageUnavailable}</small>}
   </>
 }
@@ -99,7 +150,7 @@ function NodeHistory({ api, range, node, start, initialGroup = 'bandwidth' }: {
   api: AuthorityClient; range: HistoryRange; node: string; start?: number; initialGroup?: Group
 }) {
   const [group, choose] = useState(initialGroup)
-  return <Historical key={range} range={range} node={node} api={api} group={group} choose={choose} selection={{ initialStart: start }} />
+  return <Historical key={range} group={group} choose={choose} view={{ kind: 'node', api, range, node, start }} />
 }
 
 export function FleetTrends({ api, activity, nodes, currentRelays }: {
@@ -122,19 +173,9 @@ export function FleetTrends({ api, activity, nodes, currentRelays }: {
       <Ranges options={['live', 'hours', 'days']} range={range} select={setRange}
         liveLabel={t.activityWindow(window_seconds / SECONDS_PER_MINUTE)} />
     </div>
-    {range === 'live' ? <>
-      <Incidents summary={summary} range={duration} show={group === 'service' ? undefined : () => setGroup('service')} />
-      <Board series={series} summary={summary} selected={group} choose={setGroup}>
-        <ServiceTable report={activity} time={duration} />
-        <small>{t.activityScope} {t.serverErrorScope}</small>
-      </Board>
-    </> : <Historical key={range} range={range} api={api} group={group} choose={setGroup}
-      selection={group === 'growth' ? undefined : {
-        detail: (point, format, latest) => <NodeComparison api={api} range={range} group={group} nodes={nodes}
-          point={point} format={format} latest={latest}>
-          {(node, start) => <NodeHistory api={api} range={range} node={node} start={start} initialGroup={group} />}
-        </NodeComparison>,
-      }} />}
+    {range === 'live'
+      ? <Board series={series} summary={summary} selected={group} choose={setGroup} view={{ kind: 'live', activity, duration }} />
+      : <Historical key={range} group={group} choose={setGroup} view={{ kind: 'fleet', api, range, nodes }} />}
   </section>
 }
 

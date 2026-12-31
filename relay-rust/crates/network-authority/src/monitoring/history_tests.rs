@@ -284,6 +284,82 @@ fn node_rates_weight_seconds_and_retain_capacity_at_peak() {
 }
 
 #[test]
+fn listener_deltas_keep_their_own_coverage_across_relays_and_flushes() {
+    let mut store = Memory::default();
+    let mut history = History::default();
+    let counts = ConnectionRefusals {
+        senders: 8,
+        receivers: 0,
+        controls: 1,
+        public: None,
+        attempt_rate: Some(0),
+    };
+    let late = ConnectionRefusals {
+        senders: 0,
+        receivers: 3,
+        controls: 0,
+        public: Some(2),
+        attempt_rate: None,
+    };
+    let now = MIDNIGHT + MINUTE;
+    for (node, offset, counters) in [
+        (1, 0, Some(counts)),
+        (1, 30, Some(late)),
+        (2, 30, None),
+        (2, MINUTE, Some(counts)),
+        (1, MINUTE, None),
+    ] {
+        let at = MIDNIGHT + offset;
+        let mut sample = relay(node, at, 0, Some(0));
+        let interval = sample.interval.as_mut().unwrap();
+        interval.seconds = NonZeroU64::new(30).unwrap();
+        interval.connection_refusals = counters;
+        history.record(at, Outcome::RelayStatus(sample));
+    }
+    commit(&mut history, &mut store, MIDNIGHT);
+    let old = History::default()
+        .report(&store, now, Range::Hours, Some(&[2; 32]))
+        .unwrap()
+        .pop()
+        .unwrap()
+        .relay
+        .unwrap()
+        .traffic
+        .unwrap();
+    assert_eq!(old.admission_refusals, 2);
+    assert!(old.connection_refusals.is_none());
+    for committed in [false, true] {
+        if committed {
+            commit(&mut history, &mut store, now);
+        }
+        for range in [Range::Hours, Range::Days] {
+            let mut rows = history.report(&store, now, range, None).unwrap();
+            let traffic = rows.pop().unwrap().relay.unwrap().traffic.unwrap();
+            assert_eq!(traffic.sampled_seconds, 150);
+            assert_eq!(traffic.admission_refusals, 10);
+            let breakdown = traffic.connection_refusals.unwrap();
+            assert_eq!(
+                serde_json::to_value(breakdown).unwrap(),
+                serde_json::json!({
+                    "sampled_seconds": 90, "senders": 16, "receivers": 3, "controls": 2,
+                    "attempt_rate": {"count": 0, "sampled_seconds": 60},
+                    "public": {"count": 2, "sampled_seconds": 30},
+                })
+            );
+            let nodes = history.compare(&store, now, range, MIDNIGHT).unwrap();
+            let second = &nodes[&URL_SAFE_NO_PAD.encode([2; 32])];
+            let traffic = second.relay.as_ref().unwrap().traffic.as_ref().unwrap();
+            assert_eq!(traffic.sampled_seconds, 60);
+            let breakdown = traffic.connection_refusals.as_ref().unwrap();
+            assert_eq!(breakdown.sampled_seconds, 30);
+            assert_eq!(breakdown.senders, 8);
+            assert!(breakdown.public.is_none());
+        }
+    }
+    assert_eq!(store.put_count, 12);
+}
+
+#[test]
 fn fleet_peak_combines_contemporaneous_gauges_and_keeps_all_deltas() {
     let mut authority = fixture();
     for id in [1, 2] {

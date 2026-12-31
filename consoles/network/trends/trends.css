@@ -55,7 +55,11 @@
 .trend-preview path { stroke: var(--control-border); }
 .trend-coverage { color: var(--muted); font-size: .78rem; }
 .trend-coverage[data-gap="true"] { color: var(--warning-ink); }
-.trend-detail { padding-block-start: .25rem; }
+.trend-detail { padding-block-start: .25rem; scroll-margin-block: 1rem; }
+.trend-detail:focus-visible { outline-offset: .3rem; }
+.trend-refusals { display: flex; flex-wrap: wrap; align-items: baseline; gap: .3rem 1rem; font-size: .82rem; }
+.trend-refusals strong { font-weight: 590; }
+.trend-refusals small { color: var(--warning-ink); }
 .activity-table caption { text-align: start; padding-block: .2rem .55rem; color: var(--ink); font-size: .84rem; font-weight: 590; }
 .activity-table td { font-variant-numeric: tabular-nums; }
 .activity-table td[data-limited="true"] { color: var(--warning-ink); font-weight: 610; }
@@ -80,6 +84,26 @@
 .trend-alert[data-error="true"]:enabled:hover { background: var(--error-surface); }
 .trend-alert strong { margin-inline-start: .22rem; font-variant-numeric: tabular-nums; }
 .trend-alert .icon:last-child { margin-inline-start: auto; }
+.trend-incidents { display: flex; flex-wrap: wrap; gap: .5rem; }
+.trend-incidents button {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .2rem;
+  padding: .5rem .8rem;
+  background: var(--warning-surface);
+  color: var(--warning-ink);
+  font-size: .81rem;
+  font-weight: 510;
+  text-align: start;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.trend-incidents button[data-error="true"] { background: var(--error-surface); color: var(--error-ink); }
+.trend-incidents button:enabled:hover { border-color: currentColor; background: var(--warning-surface); }
+.trend-incidents button[data-error="true"]:enabled:hover { background: var(--error-surface); }
+.trend-incidents strong { margin-inline-start: .25rem; font-weight: 660; }
+.incident-time { display: flex; align-items: center; gap: .45rem; font-size: .75rem; font-weight: 460; }
+.incident-time .icon { margin-inline-start: auto; }
 
 @media (max-width: 64rem) {
   .trend-groups { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -94,6 +118,8 @@
   .trend-preview svg { display: none; }
   .trend-preview strong { display: block; }
   .trend-alert { gap: .35rem .65rem; }
+  .trend-incidents { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(8.5rem, 100%), 1fr)); }
+  .trend-incidents button { padding: .5rem .6rem; }
   .trend-toolbar .trend-ranges { order: 1; width: 100%; }
   .trend-toolbar .trend-ranges button { flex: 1; padding-inline: .2rem; min-height: 2.2rem; }
 }

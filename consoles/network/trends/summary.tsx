@@ -2,29 +2,51 @@ import { Icon } from '../../ui/Icon'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import { errorRate, type TrendFormat } from './format'
-import { incomplete, type Group, type Metric, type Series, type Summary } from './series'
+import { incidentKeys, incidentPeak, incomplete, type Group, type Incident, type Metric, type Series, type Summary } from './series'
 
-const incidents = ['errors', 'limited', 'refusals', 'pools'] as const
-
-export function Incidents({ summary, range, show }: { summary: Summary; range: string; show?: () => void }) {
+function IncidentTotal({ metric, values }: { metric: Incident; values: Summary['values'] }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
-  const { values } = summary
-  const active = incidents.filter(key => values[key])
-  if (!active.length) return null
   const labels = { errors: t.serverErrors, limited: t.limited + ' (429)', refusals: t.admissionRefusals, pools: t.fullPools }
+  return <span title={metric === 'errors' ? t.serverErrorScope : undefined}>
+    {labels[metric]} <strong>{values[metric]?.toLocaleString(locale)}</strong>
+    {metric === 'errors' && values.errors && values.requests ? ' (' + errorRate(values.errors, values.requests, locale) + ')' : null}
+  </span>
+}
+
+export function LiveIncidents({ summary, range, show }: { summary: Summary; range: string; show?: () => void }) {
+  const { values } = summary
+  const active = incidentKeys.filter(key => values[key])
+  if (!active.length) return null
   const totals = <>
     <Icon name="alert" size={16} />
     <span>{range}</span>
-    {active.map(key => <span key={key} title={key === 'errors' ? t.serverErrorScope : undefined}>
-      {labels[key]} <strong>{values[key]?.toLocaleString(locale)}</strong>
-      {key === 'errors' && values.errors && values.requests ? ' (' + errorRate(values.errors, values.requests, locale) + ')' : null}
-    </span>)}
+    {active.map(key => <IncidentTotal key={key} metric={key} values={values} />)}
   </>
   if (!show) return <div className="trend-alert" data-error={!!values.errors}>{totals}</div>
   return <button type="button" className="trend-alert" data-error={!!values.errors} onClick={show}>
     {totals}<Icon name="right" size={16} />
   </button>
+}
+
+export function HistoryIncidents({ series, summary, format, jump }: {
+  series: Series; summary: Summary; format: TrendFormat; jump: (metric: Incident, start: number) => void
+}) {
+  const t = useCopy(networkCopy)
+  const active = incidentKeys.filter(key => summary.values[key])
+  if (!active.length || series.range === 'live') return null
+  return <div className="trend-incidents" role="group" aria-label={t[series.range]}>
+    {active.map(key => {
+      const peak = incidentPeak(series.points, key)
+      if (!peak) return null
+      return <button key={key} type="button" data-error={key === 'errors'} onClick={() => jump(key, peak.start)}>
+        <IncidentTotal metric={key} values={summary.values} />
+        <span className="incident-time" title={format.time(peak) + ' UTC'}>
+          {t.peakPeriod} {format.tick(peak)} UTC <Icon name="right" size={14} />
+        </span>
+      </button>
+    })}
+  </div>
 }
 
 const STRIDE = 5

@@ -1,6 +1,7 @@
 use super::{
     FleetMinute, Outcome, RelayWindow,
     api::{ApiRollup, Breakdown},
+    refusals::RefusalTotals,
 };
 use crate::RelaySample;
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,8 @@ pub(super) struct Traffic {
     pub sampled_seconds: u64,
     pub high_load_seconds: u64,
     pub admission_refusals: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection_refusals: Option<RefusalTotals>,
     pub peak_egress_bps: u64,
     pub peak_capacity_mbps: Option<u32>,
     // Fleet rates have one observation per sampled minute regardless of
@@ -79,6 +82,9 @@ impl Traffic {
         self.admission_refusals = self
             .admission_refusals
             .saturating_add(other.admission_refusals);
+        if let Some(counts) = &other.connection_refusals {
+            self.connection_refusals.get_or_insert_default().add(counts);
+        }
     }
 }
 
@@ -121,6 +127,14 @@ impl RelayMinute {
         traffic.sampled_seconds += seconds;
         traffic.egress_bytes += u128::from(interval.egress_bytes);
         traffic.admission_refusals = rates.admission_refusals;
+        // The window already sums admissions. Listener counters are independent
+        // deltas, so take each once even on multiple receipts in this minute.
+        if let Some(counts) = interval.connection_refusals {
+            traffic
+                .connection_refusals
+                .get_or_insert_default()
+                .add(&RefusalTotals::interval(counts, seconds));
+        }
         if bps > u64::from(sample.capacity_mbps) * HIGH_LOAD_BPS_PER_MBPS {
             traffic.high_load_seconds += seconds;
         }

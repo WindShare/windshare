@@ -2,6 +2,7 @@ use super::{
     FLEET, History, MINUTE, NodePeak, Range,
     api::ApiReport,
     bucket_key, decode_totals, read_totals, record_key,
+    refusals::RefusalTotals,
     rollup::{Totals, Traffic},
 };
 use crate::{Fault, Store, fleet::topology::public_key};
@@ -168,6 +169,8 @@ pub struct Bandwidth {
     pub sampled_seconds: u64,
     pub high_load_seconds: u64,
     pub admission_refusals: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection_refusals: Option<RefusalTotals>,
 }
 
 impl Period {
@@ -197,6 +200,7 @@ impl From<Traffic> for Bandwidth {
             sampled_seconds: value.sampled_seconds,
             high_load_seconds: value.high_load_seconds,
             admission_refusals: value.admission_refusals,
+            connection_refusals: value.connection_refusals,
         }
     }
 }

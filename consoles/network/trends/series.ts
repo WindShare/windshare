@@ -1,5 +1,5 @@
-import type { Activity, ApiCounts } from '../model'
-import type { HistoryRange, HistoryReport, Period } from './model'
+import type { Activity, ApiCounts, ConnectionRefusals } from '../model'
+import type { HistoryRange, HistoryReport, Period, RefusalTotals } from './model'
 
 export const SECONDS_PER_MINUTE = 60
 const SECONDS_PER_DAY = 86_400
@@ -30,6 +30,7 @@ export type Point = {
   start: number
   end?: number
   api?: Period['api']
+  listener?: { counts: ConnectionRefusals; partial: boolean }
   coverage?: Coverage
   nodePeak?: { window: 'fiveSeconds' | 'heartbeat'; bps: number; capacityMbps: number }
   values: Values
@@ -85,11 +86,20 @@ function nodePeak(relay: Period['relay']): Point['nodePeak'] {
   }
 }
 
+function listenerCounts(report: RefusalTotals, seconds: number): Point['listener'] {
+  const { senders, receivers, controls, attempt_rate, public: ceiling } = report
+  return {
+    counts: { senders, receivers, controls, attempt_rate: attempt_rate?.count, public: ceiling?.count },
+    partial: [report, attempt_rate, ceiling].some(sample => sample && sample.sampled_seconds < seconds),
+  }
+}
+
 export function historyPoint({ start, coverage, relay, api }: Period, scope: Series['scope']): Point {
   const traffic = relay?.traffic
   const peak = scope === 'node' ? nodePeak(relay) : undefined
   return {
     start, nodePeak: peak, api: scope === 'fleet' ? api : undefined,
+    listener: traffic?.connection_refusals && listenerCounts(traffic.connection_refusals, traffic.sampled_seconds),
     coverage: coverage.state === 'none' ? undefined : { kind: 'period', ...coverage },
     values: {
       ...apiValues(scope === 'fleet' ? api : null),
@@ -173,6 +183,27 @@ export function summarize({ points }: Series) {
 
 export type Summary = ReturnType<typeof summarize>
 export type Group = 'bandwidth' | 'load' | 'growth' | 'service'
+
+export const incidentKeys = ['errors', 'limited', 'refusals', 'pools'] as const
+export type Incident = typeof incidentKeys[number]
+
+// Jump to the most recent peak on ties. A missing period or a measured
+// zero is never an incident, even when it's the only observation.
+export function incidentPeak(points: Series['points'], key: Incident) {
+  let peak: Point | undefined
+  for (const point of points) {
+    const count = point?.values[key]
+    if (!point || !count) continue
+    const previous = peak?.values[key] ?? 0
+    if (!peak || count > previous || (count === previous && point.start > peak.start)) peak = point
+  }
+  return peak
+}
+
+export function selectedIndex(points: Series['points'], start?: number) {
+  const index = start === undefined ? -1 : points.findIndex(point => point?.start === start)
+  return index < 0 ? points.length - 1 : index
+}
 
 const liveMetrics: Record<Group, Metric[]> = {
   bandwidth: ['egress'],

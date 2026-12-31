@@ -1,6 +1,7 @@
 mod activity;
 mod api;
 mod fleet;
+mod refusals;
 mod report;
 mod rollup;
 

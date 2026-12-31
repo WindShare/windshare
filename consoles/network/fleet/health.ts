@@ -24,9 +24,9 @@ const refusalKinds = [...pools, 'public', 'attempt_rate'] as const
 export type RefusalCount = { kind: keyof ConnectionRefusals; count: number | null }
 
 // A stable tie order keeps the leading categories consistent across refreshes.
-function rankedRefusals(counts: ConnectionRefusals, connections: ConnectionLoad) {
+export function rankedRefusals(counts: ConnectionRefusals, includePublic = counts.public !== undefined) {
   const all = refusalKinds
-    .filter(kind => kind !== 'public' || connections.public)
+    .filter(kind => kind !== 'public' || includePublic)
     .map(kind => ({ kind, count: counts[kind] ?? null }))
     .sort((a, b) => (b.count ?? -1) - (a.count ?? -1))
   return { all, active: all.filter(r => r.count !== null && r.count > 0) }
@@ -90,7 +90,7 @@ export function nodeHealth(node: NodeDetails): Health {
   const egress = interval && relayEgress(node, interval.average_egress_bps)
   const connections = relay ? load.connections : undefined
   const connectionRefusals = connections && interval?.connection_refusals
-    ? rankedRefusals(interval.connection_refusals, connections) : null
+    ? rankedRefusals(interval.connection_refusals, !!connections.public) : null
   const senderPool = connections?.senders ?? null
   const limitedPools = connections ? findLimitedPools(connections, node.anonymous) : []
   const issues: NodeIssue[] = []

@@ -1,7 +1,21 @@
-import { useLocale } from '../../ui/use-locale'
+import { useCopy, useLocale } from '../../ui/use-locale'
+import { rankedRefusals } from '../fleet/health'
+import { RefusalBreakdown } from '../fleet/metrics'
 import { networkCopy } from '../locales'
 import type { Activity, ApiCounts, Service } from '../model'
 import type { ApiPeriod } from './model'
+import type { Point } from './series'
+
+export function ListenerCounts({ point, time }: { point: Point; time: string }) {
+  const t = useCopy(networkCopy)
+  const { listener } = point
+  if (!listener && !point.values.refusals) return null
+  return <div className="trend-refusals">
+    <strong>{t.connectionRefusals} · {time}</strong>
+    {listener ? <RefusalBreakdown counts={rankedRefusals(listener.counts).all} /> : <small>{t.noRefusalData}</small>}
+    {listener?.partial && <small>{t.partialRefusals}</small>}
+  </div>
+}
 
 type Row = Activity['services'][number] | (ApiCounts & { service: Service | null })
 
