@@ -4,6 +4,7 @@ use super::{
 };
 use crate::Fault;
 use serde_json::json;
+use windshare_relay_access::is_json_content_type;
 use worker::{Context, Env, Method, Request, RequestInit, Response, Result, event};
 
 const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
@@ -101,9 +102,11 @@ fn reject(req: &Request, access: Access, has_origin: bool) -> Result<Option<Resp
             return Response::error("browser requests require an origin", 403).map(Some);
         }
         if access != Access::NodeReport
-            && !super::media_type::is_json(headers.get("Content-Type")?.as_deref())
+            && !is_json_content_type(headers.get("Content-Type")?.as_deref())
         {
-            return Response::error("JSON required", 415).map(Some);
+            return Ok(Some(
+                Response::from_json(&json!({"kind": "json_required"}))?.with_status(415),
+            ));
         }
     }
     if access == Access::AdminSession {
@@ -134,6 +137,11 @@ fn reject(req: &Request, access: Access, has_origin: bool) -> Result<Option<Resp
 async fn admit(request: Request, env: &Env, route: Endpoint, has_origin: bool) -> Result<Response> {
     let policy = route.admission();
     if let Some(response) = reject(&request, policy.access, has_origin)? {
+        tracing::debug!(
+            event = "authority_edge_rejected",
+            operation = policy.burst_route().operation,
+            status = response.status_code(),
+        );
         return Ok(response);
     }
     let length = request

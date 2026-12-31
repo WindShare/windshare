@@ -143,6 +143,11 @@ func decodeAuthorityFault(route string, status int, data []byte) error {
 	if json.Unmarshal(data, &failure) != nil {
 		return Unconfirmed.failure(HTTPStatusError(status))
 	}
+	// Only the authority's explicit edge rejection rules out execution. A
+	// proxy-generated 415 alone cannot settle a pending account change.
+	if status == http.StatusUnsupportedMediaType && failure.Kind == "json_required" {
+		return Rejected.failure(HTTPStatusError(status))
+	}
 	if route == registrationPath && status == http.StatusPreconditionRequired && failure.Kind == "registration_available" {
 		return Rejected.failure(errRegistrationAvailable)
 	}

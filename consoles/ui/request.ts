@@ -25,7 +25,9 @@ function resolveFaultMessage(
   code: string,
   fault: Fault,
 ): Message {
-  if (!messages || !Object.hasOwn(messages, code)) return requestFailed
+  if (!messages || !Object.hasOwn(messages, code)) {
+    return code === 'json_required' ? message(sharedCopy, 'invalidContentType') : requestFailed
+  }
   const entry = messages[code]
   return typeof entry === 'function' ? entry(fault) : entry
 }

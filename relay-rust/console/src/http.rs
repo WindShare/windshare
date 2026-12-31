@@ -1,11 +1,7 @@
 //! Transport-independent HTTP error contracts, CSRF/header guards, cookies, and JSON parsing.
 use crate::{ADMIN_SESSION_LIFETIME_MS, parse_id};
-use mediatype::{
-    MediaType,
-    names::{APPLICATION, JSON},
-};
 use serde_json::{Value, json};
-use windshare_relay_access::{POLL_INTERVAL_MS, Refusal};
+use windshare_relay_access::{POLL_INTERVAL_MS, Refusal, is_json_content_type};
 
 pub const STATUS_ACCEPTED: u16 = 202;
 pub const STATUS_BAD_REQUEST: u16 = 400;
@@ -140,13 +136,7 @@ pub fn check_mutation_headers(
     if !is_claimant_endpoint(path) && origin != Some(expected_origin) {
         return Err(ConsoleError::forbidden("origin_required"));
     }
-    // Proxies can fold duplicate fields after a parameter. Only a quoted
-    // parameter can legitimately contain a comma in a single media type.
-    let is_json = content_type.is_some_and(|value| {
-        MediaType::parse(value.trim_matches([' ', '\t']))
-            .is_ok_and(|media| media.essence() == MediaType::new(APPLICATION, JSON))
-    });
-    if !is_json {
+    if !is_json_content_type(content_type) {
         return Err(ConsoleError::new(
             STATUS_UNSUPPORTED_MEDIA_TYPE,
             "json_required",

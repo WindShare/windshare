@@ -131,5 +131,4 @@ export const en = {
   invalidValues: 'This node could not accept these values. Check the form and try again.',
   invalidProxySource: 'This node could not identify your network address. Check its proxy source-IP header configuration.',
   invalidRequestOrigin: 'The node could not verify the request origin. Check the console URL and how your proxy forwards Origin and Sec-Fetch-Site.',
-  invalidContentType: 'The node expected JSON. Check that your proxy forwards a single Content-Type header with application/json.',
 }
