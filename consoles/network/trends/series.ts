@@ -56,7 +56,18 @@ export function incomplete(coverage: Coverage) {
 }
 
 export function collectionGap(minutes?: CollectionMinutes) {
-  return !!minutes && minutes.collected < minutes.expected
+  return !!minutes && (minutes.collected < minutes.expected || minutes.dropped_batches > 0)
+}
+
+export type PeriodState = 'current' | 'awaitingSample' | 'closed'
+
+// A later closed minute settles every preceding gap even if the longest
+// timeout and number of affected relays both stay unchanged.
+export function periodState(points: Series['points'], point: Point): PeriodState {
+  if (points.at(-1)?.start === point.start) return 'current'
+  const seen = point.observation
+  if (seen && seen.collected === seen.expected) return 'closed'
+  return points.some(p => p && p.start > point.start && p.observation?.collected) ? 'closed' : 'awaitingSample'
 }
 
 export function partialGroup(point: Point, group: Group) {
@@ -228,13 +239,14 @@ export function samplesFor(points: Series['points'], metric: Metric) {
 export function summarize({ points }: Series) {
   const observed = points.filter(point => point !== null)
   const values: Totals = {}
-  const observation: CollectionMinutes = { expected: 0, collected: 0 }
+  const observation: CollectionMinutes = { expected: 0, collected: 0, dropped_batches: 0 }
   for (const point of observed) {
     accumulate(values, point.values)
     const minutes = point.observation
     if (minutes) {
       observation.expected += minutes.expected
       observation.collected += minutes.collected
+      observation.dropped_batches += minutes.dropped_batches
     }
   }
   const peakWindow = observed.find(point => point.nodePeak && point.nodePeak.bps === values.egress)?.nodePeak?.window

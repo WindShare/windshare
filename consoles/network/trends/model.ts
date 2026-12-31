@@ -96,6 +96,7 @@ export interface RefusalTotals {
 export interface CollectionMinutes {
   expected: number
   collected: number
+  dropped_batches: number
 }
 
 export type Reporting = {
@@ -103,7 +104,7 @@ export type Reporting = {
   heartbeat_minutes: number
   sampled_minutes: number
 } & (
-  | { scope: 'fleet'; timed_out_nodes: number | null }
+  | { scope: 'fleet'; timed_out_nodes: number | null; max_node_timeout_seconds: number | null }
   | { scope: 'node'; alias: string; timeout_seconds: number | null }
 )
 

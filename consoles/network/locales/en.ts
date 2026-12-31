@@ -139,6 +139,8 @@ export const en = {
   noIncidents: 'No incidents observed',
   noSampledIncidents: 'No incidents in available samples',
   incompleteHistory: 'Partial coverage',
+  droppedBatches: (count: number) => `${number.format(count)} min of monitoring data lost`,
+  totalTimeout: 'Total heartbeat timeout',
   lastHistory: 'Refresh failed · Last updated',
   historyUnavailable: 'Hourly history unavailable',
   today: 'Today',

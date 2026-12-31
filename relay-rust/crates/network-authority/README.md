@@ -72,11 +72,13 @@ The authority serves the signed head at `/.well-known/windshare-network`. A tran
 
 **Live** covers 15 UTC minutes including the open minute. Closed samples survive a restart. Missing minutes stay blank. An API failure stays red for one minute, then amber until two later successes on the same operation or expiry from the window. Select an error or a 429 peak to inspect service counts in local time. Admin traffic and edge rejections are excluded.
 
-**Network trends** covers 24 UTC hours or 30 UTC days. Fleet timeouts count affected relays. Each relay accumulates seconds beyond 180 seconds without a heartbeat. The next closed sample includes verified silence within its UTC hour and day. Earlier periods stay untouched. Restarts, dropped batches and membership changes break continuity. A dash means unknown when coverage is partial.
+**Network trends** covers 24 UTC hours or 30 UTC days. Timeouts count seconds beyond 180 seconds without a heartbeat. The next closed sample assigns confirmed silence to the UTC periods it spans. Fleet highlights rank periods by affected relays, then longest per-relay total, then recency. A relay shows both its range total and peak period. A dash means unknown.
 
 Relay peaks use the higher of the 5-second and heartbeat averages. Fleet peaks use concurrent minute totals of heartbeat averages. High load sums node time above 80% capacity. Egress includes anonymous traffic. Admission and connection refusals are independent counters.
 
-Each active minute writes one live slot, one hour and one day in a separate transaction. Idle minutes schedule no work. A restart can lose uncommitted samples.
+Each active minute writes one live slot, one hour and one day in a separate transaction. Idle minutes schedule no work. Restarts can lose uncommitted samples and resume timing only from the preceding committed minute. Re-enabling a relay restarts its clock. A recovered collector reports known dropped batches separately from gaps.
+
+When upgrading to this history format, reload open consoles. Charts start from new samples. Accounts and usage records are unchanged.
 
 **Cloudflare Free** estimates account-wide row and duration budgets since midnight UTC. Raw invocations exclude billing adjustments for WebSockets. Set the optional deployment secret `ANALYTICS_READ_TOKEN` with Analytics Read access limited to `CLOUDFLARE_ACCOUNT_ID`. The deploy script binds that ID as `ANALYTICS_ACCOUNT_ID`. On-demand queries are cached for five minutes.
 

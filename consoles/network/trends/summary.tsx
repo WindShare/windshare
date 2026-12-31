@@ -38,8 +38,8 @@ function HighlightTotal({ highlight, values, fleet, format }: {
   }
   if (metric === 'timeout') {
     const { timeout } = highlight
-    return <span title={t.timeoutScope}>{t.heartbeatOverdue}{' '}
-      <strong>{timeout.scope === 'fleet' ? t.affectedNodes(timeout.affectedNodes) : format.value('timeoutSeconds', timeout.seconds)}</strong>
+    return <span title={t.timeoutScope}>{timeout.scope === 'fleet' ? t.heartbeatOverdue : t.totalTimeout}{' '}
+      <strong>{timeout.scope === 'fleet' ? t.affectedNodes(timeout.affectedNodes) : format.value('timeoutSeconds', timeout.totalSeconds)}</strong>
     </span>
   }
   if (metric !== 'high') return <IncidentTotal metric={metric} values={values} reason={highlight.reason} />
@@ -89,7 +89,10 @@ export function HistoryHighlights({ data, jump }: {
     {highlights.map(highlight => {
       const { metric, peak } = highlight
       const key = metric === 'errors' ? metric + '-' + highlight.source : metric
-      const label = metric === 'errors' ? t.peakPeriod + ' ' + highlight.peakCounts.server_errors.toLocaleString(locale) + ' · ' : t.peakPeriod + ' '
+      let amount
+      if (metric === 'errors') amount = highlight.peakCounts.server_errors.toLocaleString(locale)
+      if (metric === 'timeout' && highlight.timeout.scope === 'node') amount = format.value('timeoutSeconds', highlight.timeout.peakSeconds)
+      const label = t.peakPeriod + ' ' + (amount ? amount + ' · ' : '')
       return <button key={key} type="button" data-metric={metric}
         onClick={() => jump(highlight)}>
         <HighlightTotal highlight={highlight} values={summary.values} fleet={series.scope === 'fleet'} format={format} />
@@ -144,7 +147,7 @@ export function SummaryStrip({ series, summary, selected, choose, format }: {
   const hints = { none: selected === 'service' ? t.noRelaySamples : null, partial: t.partialCoverage,
     unknown: t.unknownCoverage, complete: null, collecting: null }
   const sparse = collectionGap(observation)
-  const coverageNote = sparse ? t.minutesCollected(observation.collected, observation.expected) : hints[coverage]
+  const coverageNote = sparse ? format.collection(observation) : hints[coverage]
 
   return <>
     <div className="trend-groups" data-scope={series.scope}>

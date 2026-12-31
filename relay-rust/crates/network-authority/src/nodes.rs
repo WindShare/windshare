@@ -73,6 +73,10 @@ pub struct Node {
     state: NodeState,
     pub anonymous: bool,
     pub version: u64,
+    // The policy revision at enrollment or reactivation identifies one
+    // uninterrupted lifetime, even across removal and reuse of a node key.
+    #[serde(default)]
+    pub(crate) enabled_version: u64,
 }
 
 impl Node {
@@ -85,6 +89,7 @@ impl Node {
             state,
             anonymous,
             version,
+            enabled_version: version,
         })
     }
 
@@ -130,6 +135,9 @@ impl Node {
         self.state = state;
         if self.admission() != before {
             self.bump_version()?;
+        }
+        if before == Admission::Disabled && state != NodeState::Disabled {
+            self.enabled_version = self.version;
         }
         Ok(())
     }

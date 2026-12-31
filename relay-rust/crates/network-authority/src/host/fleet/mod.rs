@@ -137,7 +137,10 @@ impl NetworkAuthority {
             Ok(receipt)
         });
         if result.is_ok() && matches!(route, Route::Enroll | Route::Manage) {
-            self.instance.history.borrow_mut().invalidate_members();
+            self.instance
+                .history
+                .borrow_mut()
+                .members_changed(&Database::new(&self.state), super::now_seconds());
         }
         // A failed renewal transaction cannot strand the last committed head in SQLite.
         match route.reconcile_policy() {

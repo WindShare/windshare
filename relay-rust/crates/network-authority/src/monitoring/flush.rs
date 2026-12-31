@@ -1,19 +1,19 @@
 use super::{
-    HOUR, History, MINUTE, Members, Minute, Range,
+    HOUR, History, MINUTE, Minute, Range,
     activity::{self, Live},
     api::ApiRollup,
     capacity::Peak,
+    heartbeat::Cursor,
     rollup::{RelayMinute, Totals},
 };
 use crate::{
     Store,
-    nodes::REPORT_STALE_SECONDS,
     store::{load, save},
 };
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, rc::Rc};
+use std::collections::BTreeMap;
 
 // The entire fleet shares a row per period. Its size depends on membership,
 // never on the number of heartbeats, outages, or API requests.
@@ -23,7 +23,18 @@ pub(super) struct Bucket {
     pub fleet: Totals,
     pub coverage: Samples,
     pub observed: u64,
+    pub dropped_batches: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub preceding: BTreeMap<String, Silence>,
     pub nodes: BTreeMap<String, NodeBucket>,
+}
+
+// The first closed sample can confirm silence in preceding UTC periods.
+// Only its left edge is needed. The right edge is the bucket boundary.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Silence {
+    pub alias: String,
+    pub since: u64,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -40,32 +51,23 @@ pub(super) struct Samples {
     pub expected: u64,
     pub heartbeats: u64,
     pub sampled: u64,
+    pub unverified: u64,
 }
 
 impl Samples {
-    fn observe(&mut self, received: bool, sampled: bool) {
+    fn observe(&mut self, received: bool, sampled: bool, verified: bool) {
         self.expected += 1;
         self.heartbeats += u64::from(received);
         self.sampled += u64::from(sampled);
+        self.unverified += u64::from(!verified);
     }
 }
 
-// Only the same collector can vouch for the absence of intervening heartbeats.
-// Keep that evidence out of the live ring, which survives collector restarts.
-#[derive(Default)]
-pub struct Cursor {
-    pub(super) end: u64,
-    members: Rc<Members>,
-    latest: BTreeMap<String, u64>,
-}
-
-impl Cursor {
-    pub(super) fn after_loss(minute: u64) -> Self {
-        Self {
-            end: minute + MINUTE,
-            ..Self::default()
-        }
-    }
+#[derive(Serialize)]
+struct ClosedSlot<'a> {
+    #[serde(flatten)]
+    live: &'a Live,
+    cursor: &'a Cursor,
 }
 
 pub(super) struct Frame<'a> {
@@ -79,16 +81,12 @@ pub(super) struct Frame<'a> {
 struct Reading<'a> {
     alias: Option<String>,
     receipt: Option<&'a RelayMinute>,
-    overdue: std::ops::Range<u64>,
+    overdue: Option<std::ops::Range<u64>>,
 }
 
 impl<'a> Frame<'a> {
     fn new(start: u64, minute: &'a Minute, closed: bool, previous: &Cursor) -> Self {
-        let mut next = closed.then(|| Cursor {
-            end: start + MINUTE,
-            members: Rc::clone(&minute.members),
-            latest: BTreeMap::new(),
-        });
+        let mut next = closed.then(|| Cursor::closing(start));
         let mut nodes: BTreeMap<_, _> = minute
             .relays
             .iter()
@@ -102,34 +100,13 @@ impl<'a> Frame<'a> {
                 )
             })
             .collect();
-        // A management change can disable and re-enable the same key between
-        // two observations. Never bridge silence across a new membership snapshot.
-        let continuous = Rc::ptr_eq(&previous.members, &minute.members);
-        for (id, name) in minute.members.iter() {
+        for (id, member) in minute.members.iter() {
             let reading = nodes.entry(id.clone()).or_default();
-            reading.alias = Some(name.clone());
-            let Some(cursor) = &mut next else {
-                continue;
-            };
-            // Between commits in the same collector, an empty minute is quiet
-            // even if nobody logs in. The last batch already counted up to its end.
-            let baseline = previous
-                .latest
-                .get(id)
-                .filter(|_| continuous)
-                .copied()
-                .unwrap_or(minute.first_at);
-            let end = reading
-                .receipt
-                .map_or(start + MINUTE, |receipt| receipt.first);
-            reading.overdue = previous
-                .end
-                .max(baseline.saturating_add(REPORT_STALE_SECONDS))
-                ..end;
-            cursor.latest.insert(
-                id.clone(),
-                reading.receipt.map_or(baseline, |receipt| receipt.last),
-            );
+            reading.alias = Some(member.alias.clone());
+            if let Some(cursor) = &mut next {
+                reading.overdue =
+                    cursor.observe(previous, id, member, minute.first_at, reading.receipt);
+            }
         }
         Self {
             live: Live::sample(start, minute),
@@ -156,32 +133,46 @@ impl Bucket {
         self.api.add(&frame.minute.api);
         self.fleet.add_fleet(frame.minute);
         self.observed += u64::from(frame.next.is_some());
+        self.dropped_batches += frame.minute.dropped_batches;
         let mut expected = false;
         let mut received = true;
         let mut sampled = true;
+        let mut verified = true;
         for (id, reading) in &frame.nodes {
             let node = self.nodes.entry(id.clone()).or_default();
             if let Some(receipt) = reading.receipt {
                 receipt.project(&mut node.totals, &mut node.peak);
             }
-            if let Some(alias) = &reading.alias {
-                node.alias = Some(alias.clone());
-                if frame.next.is_some() {
-                    let valid = reading.receipt.is_some_and(RelayMinute::sampled);
-                    node.coverage.observe(reading.receipt.is_some(), valid);
-                    // A quiet spell can cross UTC boundaries. Only charge
-                    // the portion inside this row, never rewrite idle periods.
-                    let overdue = &reading.overdue;
-                    node.timeout_seconds +=
-                        overdue.end.saturating_sub(overdue.start.max(period_start));
-                    expected = true;
-                    received &= reading.receipt.is_some();
-                    sampled &= valid;
-                }
+            let Some(alias) = &reading.alias else {
+                continue;
+            };
+            node.alias = Some(alias.clone());
+            if frame.next.is_none() {
+                continue;
             }
+            let valid = reading.receipt.is_some_and(RelayMinute::sampled);
+            node.coverage
+                .observe(reading.receipt.is_some(), valid, reading.overdue.is_some());
+            expected = true;
+            received &= reading.receipt.is_some();
+            sampled &= valid;
+            let Some(overdue) = &reading.overdue else {
+                verified = false;
+                continue;
+            };
+            if overdue.start < period_start {
+                self.preceding.insert(
+                    id.clone(),
+                    Silence {
+                        alias: alias.clone(),
+                        since: overdue.start,
+                    },
+                );
+            }
+            node.timeout_seconds += overdue.end.saturating_sub(overdue.start.max(period_start));
         }
         if expected {
-            self.coverage.observe(received, sampled);
+            self.coverage.observe(received, sampled, verified);
         }
     }
 }
@@ -205,9 +196,7 @@ impl History {
     pub fn persist(&self, store: &mut impl Store, through: u64) -> Result<Option<Cursor>> {
         let mut next = None;
         for frame in self.frames(through + MINUTE) {
-            if frame.next.is_none() {
-                break;
-            }
+            let Some(cursor) = &frame.next else { break };
             let at = frame.live.start;
             for range in [Range::Hours, Range::Days] {
                 let key = range.key(at);
@@ -215,7 +204,14 @@ impl History {
                 bucket.add(&frame, range.start(at));
                 save(store, &key, &bucket)?;
             }
-            save(store, &activity::key(at), &frame.live)?;
+            save(
+                store,
+                &activity::key(at),
+                &ClosedSlot {
+                    live: &frame.live,
+                    cursor,
+                },
+            )?;
             next = frame.next;
         }
         if next.is_some() && self.pruned_hour != Some(through / HOUR) {

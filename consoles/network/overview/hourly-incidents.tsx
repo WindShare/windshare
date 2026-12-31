@@ -11,6 +11,8 @@ import type { HistoryData, HistoryResource } from '../trends/use-history'
 
 function Coverage({ data }: { data: HistoryData }) {
   const t = useCopy(networkCopy)
+  const { dropped_batches } = data.summary.observation
+  if (dropped_batches) return <small className="incident-gap">{t.droppedBatches(dropped_batches)}</small>
   const coverage = incidentCoverage(data.series.points)
   if (coverage === 'empty') return <small>{t.historyEmpty}</small>
   if (coverage === 'partial') return <small>{data.highlights.length ? t.incompleteHistory : t.noSampledIncidents}</small>

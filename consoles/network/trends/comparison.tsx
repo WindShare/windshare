@@ -12,7 +12,7 @@ import type { TrendFormat } from './format'
 import { primaryIncident } from './incidents'
 import type { Comparison, HistoryRange, HistoryTarget } from './model'
 import { columns as allColumns, hasIncident, rank, type Column, type Sort } from './ranking'
-import { historyPoint, incomplete, type Group, type Point } from './series'
+import { historyPoint, incomplete, type Group, type PeriodState, type Point } from './series'
 import './comparison.css'
 
 function MetricValue({ column, point, format }: { column: Column; point: Point; format: TrendFormat }) {
@@ -93,16 +93,14 @@ function Table({ report, nodes, format, sort, change, inspect }: TableProps & { 
 interface Query {
   api: AuthorityClient
   range: HistoryRange
-  latest: boolean
+  period: PeriodState
 }
 
-function PeriodNodes({ api, range, start, latest, ...table }: Query & TableProps & { start: number }) {
+function PeriodNodes({ api, range, start, period, ...table }: Query & TableProps & { start: number }) {
   const t = useCopy(networkCopy)
   const [report, accept] = useState<Comparison>()
-  // A closed bucket needs a single successful read. The chart keeps polling
-  // independently, so hovering and refreshing the overview never rescan it.
   const { error, refresh } = useMonitor({
-    scope: range + '/' + start, receivedAt: null, watching: latest || !report,
+    scope: range + '/' + start, receivedAt: null, watching: period === 'current' || !report,
     read: signal => api.compareNodes(range, start, signal), accept,
   })
   return <>
@@ -113,7 +111,7 @@ function PeriodNodes({ api, range, start, latest, ...table }: Query & TableProps
 }
 
 function preferredColumn(group: Group, point: Point): Column {
-  if (point.values.timeoutSeconds && point.values.sessions === undefined) return 'timeoutSeconds'
+  if (point.values.timedOutNodes && point.values.sessions === undefined) return 'timeoutSeconds'
   if (group === 'load') return 'high'
   if (group === 'service') return primaryIncident(point.values)
   return 'utilization'
@@ -137,7 +135,7 @@ export function NodeComparison({ point, format, group, nodes, state, change, ins
   return <Breakdown className="comparison" title={t.compareNodes} coverage={format.time(point) + ' UTC'} summary={null}
     disclosure={{ open: state.kind !== 'collapsed', toggle }}>
     {order.column === 'timeoutSeconds' && <small>{t.timeoutScope}</small>}
-    <PeriodNodes key={point.start + '/' + query.latest} start={point.start} {...query} nodes={nodes} format={format}
+    <PeriodNodes key={point.start + '/' + query.period} start={point.start} {...query} nodes={nodes} format={format}
       sort={order} change={sort => change({ kind: 'expanded', sort })} inspect={inspect} />
   </Breakdown>
 }

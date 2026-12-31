@@ -3,6 +3,8 @@ use super::*;
 mod activity;
 #[path = "capacity_tests.rs"]
 mod capacity;
+#[path = "heartbeat_tests.rs"]
+mod heartbeat;
 #[path = "performance_tests.rs"]
 mod performance;
 use crate::monitoring::{History, MINUTE, NodePeak, Operation, Outcome, Range};
@@ -444,7 +446,7 @@ fn fleet_peak_combines_contemporaneous_gauges_and_keeps_all_deltas() {
     assert_eq!(traffic.admission_refusals, 10);
 
     authority.seed_node([3; 32], Zone::Global, "relay");
-    history.invalidate_members();
+    history.members_changed(&authority.store, now);
     history.record(
         &authority.store,
         now,

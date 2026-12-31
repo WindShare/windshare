@@ -3,6 +3,7 @@ mod api;
 mod capacity;
 mod fleet;
 mod flush;
+mod heartbeat;
 mod operation;
 mod refusals;
 mod report;
@@ -21,7 +22,13 @@ const HOUR: u64 = 60 * MINUTE;
 // Bound retries and synchronous catch-up work even if SQLite remains unavailable.
 const MAX_PENDING: usize = 6;
 
-type Members = BTreeMap<String, String>;
+#[derive(Clone)]
+struct Member {
+    alias: String,
+    enabled_version: u64,
+}
+
+type Members = BTreeMap<String, Member>;
 
 #[derive(Clone, Copy)]
 pub enum Range {
@@ -54,15 +61,28 @@ impl Range {
 
 #[derive(Default)]
 pub struct History {
-    cursor: flush::Cursor,
+    cursor: heartbeat::Cursor,
     pending: BTreeMap<u64, Minute>,
     members: Option<Rc<Members>>,
     pruned_hour: Option<u64>,
 }
 
 impl History {
-    pub fn invalidate_members(&mut self) {
+    pub fn members_changed(&mut self, store: &impl Store, now: u64) {
         self.members = None;
+        let start = now / MINUTE * MINUTE;
+        // A disabled relay owes no heartbeat for the partial minute. Older
+        // deferred batches must keep their own membership on every retry.
+        if self.pending.contains_key(&start) {
+            let current = self.members(store);
+            if let Some(open) = self.pending.get_mut(&start) {
+                Rc::make_mut(&mut open.members).retain(|id, member| {
+                    current
+                        .get(id)
+                        .is_some_and(|next| next.enabled_version == member.enabled_version)
+                });
+            }
+        }
     }
 
     // Resolve membership lazily after management commits. Its failure cannot
@@ -77,7 +97,13 @@ impl History {
                 for (id, raw) in rows {
                     match serde_json::from_str::<Node>(&raw) {
                         Ok(node) if node.reporting_capacity().is_some() => {
-                            current.insert(node.spec.node_key, node.spec.alias);
+                            current.insert(
+                                node.spec.node_key,
+                                Member {
+                                    alias: node.spec.alias,
+                                    enabled_version: node.enabled_version,
+                                },
+                            );
                         }
                         Ok(_) => {}
                         Err(error) => tracing::warn!(event="monitor_member_invalid",id,%error),
@@ -100,6 +126,9 @@ impl History {
             _ => now,
         };
         let start = at / MINUTE * MINUTE;
+        if self.cursor.end == 0 && self.pending.is_empty() {
+            self.cursor = heartbeat::Cursor::resume(store, start);
+        }
         if start < self.cursor.end {
             tracing::warn!(event = "monitor_late_receipt_discarded", start, now);
             return None;
@@ -113,9 +142,14 @@ impl History {
         let minute = Minute::open(self.members(store), at, outcome);
         self.pending.insert(start, minute);
         if self.pending.len() > MAX_PENDING
-            && let Some((lost, _)) = self.pending.pop_first()
+            && let Some((lost, dropped)) = self.pending.pop_first()
         {
-            self.cursor = flush::Cursor::after_loss(lost);
+            self.cursor = heartbeat::Cursor::closing(lost);
+            // Carry the count until the first surviving batch is committed.
+            // Silent minutes and restarts alone are never proof of a dropped batch.
+            if let Some(mut next) = self.pending.first_entry() {
+                next.get_mut().dropped_batches += 1 + dropped.dropped_batches;
+            }
             tracing::warn!(
                 event = "monitor_minute_dropped",
                 start = lost,

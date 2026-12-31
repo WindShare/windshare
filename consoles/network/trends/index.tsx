@@ -14,8 +14,8 @@ import { NodeComparison, type ComparisonState } from './comparison'
 import { activityDuration, trendFormat, type TrendFormat } from './format'
 import type { Activity, HistoryRange, HistoryTarget } from './model'
 import { useTrendRange, useTrendSelection, type FleetTrendNavigation, type TrendSelection } from './selection'
-import { metrics, partialGroup, summarize,
-  type Group, type Point, type Series, type Summary } from './series'
+import { metrics, partialGroup, periodState, summarize,
+  type Group, type PeriodState, type Point, type Series, type Summary } from './series'
 import { ListenerCounts, RequestSummary, ServiceTable } from './services'
 import { HistoryHighlights, LiveIncidents, SummaryStrip } from './summary'
 import { useHistory, type HistoryResource } from './use-history'
@@ -58,8 +58,8 @@ type HistoryView = { api: AuthorityClient; range: HistoryRange } & (
   | { kind: 'node'; node: string }
 )
 
-function PeriodDetails({ view, point, format, group, latest, comparison, change }: {
-  view: HistoryView; point: Point; format: TrendFormat; group: Group; latest: boolean
+function PeriodDetails({ view, point, format, group, period, comparison, change }: {
+  view: HistoryView; point: Point; format: TrendFormat; group: Group; period: PeriodState
   comparison: ComparisonState; change: (state: ComparisonState) => void
 }) {
   const [selected, inspect] = useState<HistoryTarget>()
@@ -67,7 +67,7 @@ function PeriodDetails({ view, point, format, group, latest, comparison, change 
   return <>
     {group === 'service' && <ListenerCounts point={point} time={time} />}
     {view.kind === 'fleet' && <NodeComparison api={view.api} range={view.range} nodes={view.nodes}
-      group={group} point={point} format={format} state={comparison} change={change} latest={latest} inspect={inspect} />}
+      group={group} point={point} format={format} state={comparison} change={change} period={period} inspect={inspect} />}
     {selected && <NodeHistoryDialog api={view.api} range={view.range} relay={selected} initialGroup={group}
       close={() => inspect(undefined)} />}
   </>
@@ -117,7 +117,7 @@ function Board({ series, summary, board, view }: BoardProps) {
       <TrendChart series={series} group={selected} format={format} checked={checked} pin={pin}
         title={service && series.scope === 'node' ? t.relayIncidents : t.trendGroups[selected]} />
       {view.kind !== 'live' && selected !== 'growth' && <PeriodDetails view={view} point={point} format={format}
-        group={selected} comparison={comparison} change={compare} latest={checked === series.points.length - 1} />}
+        group={selected} comparison={comparison} change={compare} period={periodState(series.points, point)} />}
       {service && <ServiceDetails view={view} point={point} issue={issue} ref={sourceRow} format={format}
         resume={pinned ? () => board.inspectLatest('service') : undefined} />}
       <ScopeNote series={series} group={selected} gaps={gaps} />

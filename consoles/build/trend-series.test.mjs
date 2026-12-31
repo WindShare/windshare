@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { dailyUsageAt } from '../network/accounting-day.ts'
 import { historyHighlights } from '../network/trends/highlights.ts'
-import { historyPoint, historySeries, incidentCoverage, liveSeries, partialGroup, selectedIndex, summarize } from '../network/trends/series.ts'
+import { historyPoint, historySeries, incidentCoverage, liveSeries, partialGroup, periodState, selectedIndex, summarize } from '../network/trends/series.ts'
 import { primaryIncident } from '../network/trends/incidents.ts'
 import { hasIncident, rank } from '../network/trends/ranking.ts'
 
@@ -13,8 +13,18 @@ const minute = {
 }
 
 function collection(expected, missing = 0) {
-  return { expected, collected: expected - missing }
+  return { expected, collected: expected - missing, dropped_batches: 0 }
 }
+
+test('a sparse period settles on the first later closed sample', () => {
+  const gap = { start: 0, observation: collection(60, 1) }
+  const empty = { start: 3600, observation: collection(60, 60) }
+  const next = { start: 7200, observation: collection(1) }
+  assert.equal(periodState([gap], gap), 'current')
+  assert.equal(periodState([gap, empty], gap), 'awaitingSample')
+  assert.equal(periodState([gap, empty, next], gap), 'closed')
+  assert.equal(periodState([gap, empty, next], empty), 'closed')
+})
 
 function apiTotals(requests, server_errors = 0, rate_limited = 0) {
   const counts = { requests, server_errors, rate_limited }
@@ -23,7 +33,7 @@ function apiTotals(requests, server_errors = 0, rate_limited = 0) {
 
 function fleetCoverage(expected, heartbeats = expected, sampled = heartbeats, affected = 0) {
   return { scope: 'fleet', observed_minutes: expected, heartbeat_minutes: heartbeats, sampled_minutes: sampled,
-    timed_out_nodes: affected }
+    timed_out_nodes: affected, max_node_timeout_seconds: affected }
 }
 
 function nodeCoverage(expected, heartbeats = expected, sampled = heartbeats) {
@@ -159,6 +169,9 @@ test('quiet hours require verified collection and measured relay counters, inclu
   const lost = { ...open, observation: collection(60, 60) }
   assert.equal(check(lost), 'empty')
   assert.equal(check(quiet, lost), 'partial')
+  const dropped = { ...quiet, observation: { ...collection(60), dropped_batches: 2 } }
+  assert.equal(check(dropped), 'partial')
+  assert.equal(summarize(historySeries({ periods: [quiet, dropped] }, 'hours', 'fleet')).observation.dropped_batches, 2)
   assert.equal(check({ ...quiet, observation: collection(60, 1) }), 'partial')
   assert.equal(check({ ...quiet, coverage: fleetCoverage(60, 60, 59) }), 'partial')
   assert.equal(check({ ...quiet, relay: { ...relay, full_pool_samples: null } }), 'partial')
@@ -192,14 +205,17 @@ test('node ranking sorts measured timeouts ahead of partial samples and keeps un
   assert.equal(historyHighlights({ ...fleet, points: fleet.points.slice(0, 1) }).length, 0)
 })
 
-test('fleet timeouts rank affected nodes then the newest period without counting jitter', () => {
-  const period = (start, nodes) => ({ start, coverage: fleetCoverage(60, 57, 0, nodes) })
+test('fleet timeouts rank affected nodes then worst node duration then recency', () => {
+  const period = (start, nodes, seconds = 0) => ({
+    start, coverage: { ...fleetCoverage(60, 57, 0, nodes), max_node_timeout_seconds: seconds },
+  })
   const errors = { start: 0, api: apiTotals(3, 3) }
   const issues = (...periods) => historyHighlights(historySeries({ periods: [errors, ...periods] }, 'hours', 'fleet'))
   assert.deepEqual(issues(period(3600, 0)).map(item => item.metric), ['errors'])
   const peaks = issues(period(3600, 2), period(7200, 2), period(10800, 1))
   assert.deepEqual(peaks.map(item => item.metric), ['errors', 'timeout'])
   assert.equal(peaks[1].peak.start, 7200)
+  assert.equal(issues(period(3600, 1, 3000), period(7200, 1, 5))[1].peak.start, 3600)
   assert.deepEqual(peaks[1].timeout, { scope: 'fleet', affectedNodes: 2 })
   assert.deepEqual(peaks[1].sort, { column: 'timeoutSeconds', direction: 'descending' })
 })
@@ -209,7 +225,7 @@ test('node timeouts select the period with most overdue seconds', () => {
   const after = { start: 86400, coverage: { ...nodeCoverage(10, 8), timeout_seconds: 120 } }
   const series = historySeries({ periods: [after, before] }, 'days', 'node')
   const [incident] = historyHighlights(series)
-  assert.deepEqual(incident.timeout, { scope: 'node', seconds: 300 })
+  assert.deepEqual(incident.timeout, { scope: 'node', totalSeconds: 420, peakSeconds: 300 })
   assert.equal(incident.peak.start, 0)
   assert.equal(summarize(series).values.timeoutSeconds, 420)
 })

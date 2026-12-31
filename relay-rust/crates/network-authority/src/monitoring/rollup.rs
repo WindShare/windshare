@@ -161,6 +161,7 @@ impl RelayMinute {
 pub struct Minute {
     pub(super) members: Rc<Members>,
     pub(super) first_at: u64,
+    pub(super) dropped_batches: u64,
     pub(super) api: Breakdown,
     pub(super) operations: Operations,
     pub(super) relays: BTreeMap<[u8; 32], RelayMinute>,
@@ -171,6 +172,7 @@ impl Minute {
         let mut minute = Self {
             members,
             first_at: at,
+            dropped_batches: 0,
             api: Breakdown::default(),
             operations: Operations::default(),
             relays: BTreeMap::new(),

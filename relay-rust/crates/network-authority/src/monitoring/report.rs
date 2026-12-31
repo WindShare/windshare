@@ -2,27 +2,30 @@ use super::{
     History, MINUTE, NodePeak, Range,
     api::ApiReport,
     capacity,
-    flush::{Bucket, Frame, NodeBucket, Samples},
+    flush::{Bucket, Frame, NodeBucket, Samples, Silence},
     refusals::RefusalTotals,
     rollup::{Totals, Traffic},
 };
 use crate::{Fault, Store};
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Serialize)]
 pub struct CollectionMinutes {
     pub expected: u64,
     pub collected: u64,
+    pub dropped_batches: u64,
 }
 
 impl CollectionMinutes {
     // A positive value is evidence even in a partial period. Zero requires
     // uninterrupted observation and at least one eligible closed minute.
     fn measured_timeout(self, samples: &Samples, value: u64) -> Option<u64> {
-        (value > 0 || (samples.expected > 0 && self.collected == self.expected)).then_some(value)
+        (value > 0
+            || (samples.expected > 0 && samples.unverified == 0 && self.collected == self.expected))
+            .then_some(value)
     }
 }
 
@@ -40,6 +43,7 @@ pub struct Coverage {
 pub enum Detail {
     Fleet {
         timed_out_nodes: Option<u64>,
+        max_node_timeout_seconds: Option<u64>,
     },
     Node {
         alias: String,
@@ -85,8 +89,10 @@ impl Bucket {
         CollectionMinutes {
             expected: (now - start).min(range.layout().1) / MINUTE,
             collected: self.observed,
+            dropped_batches: self.dropped_batches,
         }
     }
+
     fn report(mut self, range: Range, start: u64, now: u64, node: Option<&str>) -> Period {
         let observation = self.observation(range, start, now);
         if let Some(id) = node {
@@ -103,7 +109,12 @@ impl Bucket {
                 .filter(|n| n.timeout_seconds > 0)
                 .count() as u64;
             let timed_out_nodes = observation.measured_timeout(&self.coverage, timed_out_nodes);
-            self.coverage.report(Detail::Fleet { timed_out_nodes })
+            let max_node_timeout_seconds = timed_out_nodes
+                .and_then(|_| self.nodes.values().map(|node| node.timeout_seconds).max());
+            self.coverage.report(Detail::Fleet {
+                timed_out_nodes,
+                max_node_timeout_seconds,
+            })
         });
         let api = self.api.report(self.observed > 0);
         Period::new(start, coverage, observation, api, self.fleet)
@@ -131,13 +142,23 @@ impl History {
         let mut ranking = capacity::Ranking::default();
         let node = node.map(|id| URL_SAFE_NO_PAD.encode(id));
         let mut periods = Vec::new();
-        for start in (range.first(now)..=now).step_by(usize::try_from(range.layout().1)?) {
-            let bucket = Bucket::preview(store, range, start, &frames)?;
+        let width = range.layout().1;
+        let mut preceding = BTreeMap::new();
+        // The next occupied bucket can prove a quiet tail in this one.
+        // Walk backwards so each row is still read exactly once.
+        for offset in 0..=(range.start(now) - range.first(now)) / width {
+            let start = range.start(now) - offset * width;
+            let mut bucket = Bucket::preview(store, range, start, &frames)?;
+            bucket.include_silence(&preceding, start, width);
+            if bucket.observed > 0 {
+                preceding = std::mem::take(&mut bucket.preceding);
+            }
             if matches!(range, Range::Hours) && node.is_none() {
                 ranking.add(&bucket);
             }
             periods.push(bucket.report(range, start, now, node.as_deref()));
         }
+        periods.reverse();
         Ok(Report {
             periods,
             capacity: ranking.report(),
@@ -155,14 +176,62 @@ impl History {
             range.start(start) == start && (range.first(now)..=now).contains(&start),
             Fault::Invalid
         );
-        let bucket = Bucket::preview(store, range, start, &self.frames(now))?;
+        let frames = self.frames(now);
+        let mut bucket = Bucket::preview(store, range, start, &frames)?;
         let observation = bucket.observation(range, start, now);
+        if start < range.start(now) && observation.collected < observation.expected {
+            let width = range.layout().1;
+            let preceding = next_silence(store, range, start + width, &frames)?;
+            bucket.include_silence(&preceding, start, width);
+        }
         Ok(bucket
             .nodes
             .into_iter()
             .map(|(id, node)| (id, node.report(start, observation)))
             .collect())
     }
+}
+
+impl Bucket {
+    fn include_silence(&mut self, preceding: &BTreeMap<String, Silence>, start: u64, width: u64) {
+        for (id, silence) in preceding {
+            let seconds = (start + width).saturating_sub(silence.since.max(start));
+            if seconds > 0 {
+                let node = self.nodes.entry(id.clone()).or_default();
+                node.alias.get_or_insert_with(|| silence.alias.clone());
+                node.timeout_seconds += seconds;
+            }
+        }
+    }
+}
+
+// A sparse historical comparison needs only its next occupied row. Pending
+// minutes always follow committed ones, even after a transaction retry.
+fn next_silence(
+    store: &impl Store,
+    range: Range,
+    end: u64,
+    frames: &[Frame<'_>],
+) -> Result<BTreeMap<String, Silence>> {
+    #[derive(Default, Deserialize)]
+    struct Edge {
+        #[serde(default)]
+        preceding: BTreeMap<String, Silence>,
+    }
+    let prefix = range.layout().0;
+    let after = format!("{prefix}{:020}", end - 1);
+    if let Some((key, raw)) = store.scan_after(prefix, Some(&after), Some(1))?.pop() {
+        let edge = serde_json::from_str::<Edge>(&raw).unwrap_or_else(|error| {
+            tracing::warn!(event="monitor_silence_unavailable",key,%error);
+            Edge::default()
+        });
+        return Ok(edge.preceding);
+    }
+    let mut next = Bucket::default();
+    if let Some(frame) = frames.iter().find(|frame| frame.live.start >= end) {
+        next.add(frame, range.start(frame.live.start));
+    }
+    Ok(next.preceding)
 }
 
 #[derive(Serialize)]

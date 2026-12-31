@@ -23,7 +23,7 @@ type Destination = {
 
 type TimeoutHighlight = Destination & {
   metric: 'timeout'
-  timeout: { scope: 'fleet'; affectedNodes: number } | { scope: 'node'; seconds: number }
+  timeout: { scope: 'fleet'; affectedNodes: number } | { scope: 'node'; totalSeconds: number; peakSeconds: number }
 }
 
 type ApiHighlight = Destination & {
@@ -42,6 +42,10 @@ function soleRefusalReason(points: Series['points'], peak: Point) {
     (point.listener?.active.length === 1 && point.listener.active[0].kind === reason))) return reason
 }
 
+function longestNodeTime({ coverage }: Point) {
+  return coverage?.kind === 'period' && coverage.scope === 'fleet' ? coverage.max_node_timeout_seconds ?? 0 : 0
+}
+
 export function peakPeriod(points: Series['points'], key: Metric | 'timeoutSeconds' | 'timedOutNodes') {
   let peak: Point | undefined
   for (const point of points) {
@@ -52,20 +56,22 @@ export function peakPeriod(points: Series['points'], key: Metric | 'timeoutSecon
       continue
     }
     const difference = value - peak.values[key]!
+      || (key === 'timedOutNodes' ? longestNodeTime(point) - longestNodeTime(peak) : 0)
       || point.start - peak.start
     if (difference > 0) peak = point
   }
   return peak
 }
 
-function timeoutHighlight({ scope, points }: Series): TimeoutHighlight | undefined {
+function timeoutHighlight({ scope, points }: Series, totalSeconds: number | undefined): TimeoutHighlight | undefined {
   const peak = peakPeriod(points, scope === 'fleet' ? 'timedOutNodes' : 'timeoutSeconds')
   if (!peak) return
   if (scope === 'fleet') return {
     metric: 'timeout', group: 'load', peak, sort: { column: 'timeoutSeconds', direction: 'descending' },
     timeout: { scope, affectedNodes: peak.values.timedOutNodes! },
   }
-  return { metric: 'timeout', group: 'load', peak, timeout: { scope, seconds: peak.values.timeoutSeconds! } }
+  const peakSeconds = peak.values.timeoutSeconds!
+  return { metric: 'timeout', group: 'load', peak, timeout: { scope, totalSeconds: totalSeconds ?? peakSeconds, peakSeconds } }
 }
 
 export function historyHighlights(series: Series, summary = summarize(series)): Highlight[] {
@@ -76,7 +82,7 @@ export function historyHighlights(series: Series, summary = summarize(series)): 
     metric: 'errors', group: 'service', peak, source, peakCounts: counts, rangeCounts: api.totals[source],
     service: source === 'client' ? api.clientErrorOrigin : undefined,
   })) : []
-  const timeout = timeoutHighlight(series)
+  const timeout = timeoutHighlight(series, summary.values.timeoutSeconds)
   if (timeout) highlights.push(timeout)
   for (const metric of highlightKeys) {
     const peak = peakPeriod(points, metric)

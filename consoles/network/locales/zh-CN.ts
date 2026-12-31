@@ -138,6 +138,8 @@ export const zhCN = {
   noIncidents: '未发现异常',
   noSampledIncidents: '已有样本中未发现异常',
   incompleteHistory: '采样不完整',
+  droppedBatches: (count: number) => `已确认丢失 ${number.format(count)} 分钟监控数据`,
+  totalTimeout: '心跳超时累计',
   lastHistory: '刷新失败 · 上次更新',
   historyUnavailable: '小时趋势暂不可用',
   today: '今日统计',

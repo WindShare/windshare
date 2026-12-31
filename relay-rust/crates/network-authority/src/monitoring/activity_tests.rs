@@ -107,7 +107,10 @@ fn silence_is_not_filled_and_recycled_slots_cannot_prove_an_outage() {
     history.record(store, later, Outcome::AccountCreated);
     commit(&mut history, store, later);
     let day = json!(history.today(store, later + MINUTE).unwrap());
-    assert_eq!(day["observation"], json!({"expected":17,"collected":2}));
+    assert_eq!(
+        day["observation"],
+        json!({"expected":17,"collected":2,"dropped_batches":0})
+    );
     assert_eq!(day["coverage"]["timed_out_nodes"], Value::Null);
     let rows = json!(
         history
@@ -221,7 +224,7 @@ fn overdue_seconds_never_spill_into_the_wrong_utc_period() {
             );
             rows[&id]["coverage"]["timeout_seconds"].clone()
         };
-        assert_eq!(read(MIDNIGHT - width), Value::Null);
+        assert_eq!(read(MIDNIGHT - width), 180);
         assert_eq!(read(MIDNIGHT), 120);
     }
 }
@@ -247,6 +250,7 @@ fn losing_an_uncommitted_heartbeat_breaks_the_silence_clock() {
     );
     let row = &rows[URL_SAFE_NO_PAD.encode([1; 32])];
     assert_eq!(row["coverage"]["timeout_seconds"], 3 * MINUTE);
+    assert_eq!(row["observation"]["dropped_batches"], 1);
     assert_eq!(row["coverage"]["heartbeat_minutes"], 1);
 }
 
@@ -259,8 +263,11 @@ fn first_observation_and_reenabled_members_never_owe_the_start_of_the_minute() {
         if !cold {
             history.record(&auth.store, MIDNIGHT - MINUTE, Outcome::AccountCreated);
             commit(&mut history, &mut auth.store, MIDNIGHT - MINUTE);
-            // Disabling and re-enabling a key leaves an identical roster.
-            history.invalidate_members();
+            let mut node = auth.seed_node([1; 32], Zone::Global, "relay");
+            node.set_state(crate::fleet::NodeState::Disabled).unwrap();
+            node.set_state(crate::fleet::NodeState::Active).unwrap();
+            save(&mut auth.store, &key("node", &node.key), &node).unwrap();
+            history.members_changed(&auth.store, MIDNIGHT);
         }
         let store = &mut auth.store;
         for offset in [59, 119, 179] {
@@ -276,7 +283,7 @@ fn first_observation_and_reenabled_members_never_owe_the_start_of_the_minute() {
         );
         assert_eq!(
             rows[URL_SAFE_NO_PAD.encode([1; 32])]["coverage"]["timeout_seconds"],
-            0
+            Value::Null
         );
     }
 }
@@ -326,7 +333,7 @@ fn retry_keeps_the_nodes_enabled_when_the_minute_started() {
     history.persist(&mut auth.store.clone(), MIDNIGHT).unwrap();
 
     auth.seed_node([2; 32], Zone::Global, "relay");
-    history.invalidate_members();
+    history.members_changed(&auth.store, MIDNIGHT + MINUTE);
     let next = MIDNIGHT + MINUTE;
     history.record(&auth.store, next, relay(1, next, 1, Some(0)).into());
     commit(&mut history, &mut auth.store, next);

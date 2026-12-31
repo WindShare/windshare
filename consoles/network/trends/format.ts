@@ -4,7 +4,7 @@ import { fleetRate, formatRate } from '../fleet/egress'
 import { BITS_PER_MEGABIT } from '../fleet/health'
 import { networkCopy } from '../locales'
 import { serverErrorRatio } from './api-traffic'
-import type { Activity, ApiCounts } from './model'
+import type { Activity, ApiCounts, CollectionMinutes } from './model'
 import { collectionGap, incomplete, type Group, type Metric, type Point, type Series } from './series'
 
 const MILLIS_PER_SECOND = 1000
@@ -86,22 +86,26 @@ export function trendFormat(locale: Locale, range: Series['range']) {
     return t.historyCoverage(coverage.heartbeat_minutes, coverage.sampled_minutes, coverage.observed_minutes, coverage.scope)
   }
 
+  function collection({ collected, expected, dropped_batches }: CollectionMinutes) {
+    const sampled = t.minutesCollected(collected, expected)
+    return dropped_batches ? sampled + ' · ' + t.droppedBatches(dropped_batches) : sampled
+  }
+
   function detail(point: Point, group: Group | 'today') {
-    if (point.observation && collectionGap(point.observation)) {
-      const { collected, expected } = point.observation
-      const sampled = t.minutesCollected(collected, expected)
-      if (group === 'load' && point.coverage?.kind === 'period'
-        && point.values.timeoutSeconds === undefined && point.values.timedOutNodes === undefined) {
-        return sampled + ' · ' + t.unknownTimeout
-      }
-      return sampled
+    const { observation, coverage, values } = point
+    let note
+    if (observation && collectionGap(observation)) note = collection(observation)
+    else if (group !== 'growth' && coverage && incomplete(coverage)) note = sources(point)
+    if (group === 'load' && coverage?.kind === 'period' && coverage.observed_minutes
+      && values.timeoutSeconds === undefined && values.timedOutNodes === undefined) {
+      return [note, t.unknownTimeout].filter(Boolean).join(' · ')
     }
-    if (group !== 'growth' && point.coverage && incomplete(point.coverage)) return sources(point)
+    return note
   }
 
   const intervals = { live: t.localMinute, hours: t.hourly, days: t.daily }
   return {
-    labels, peakLabels: t.peakWindows, value, utilization, capacityRate, time, sources, detail,
+    labels, peakLabels: t.peakWindows, value, utilization, capacityRate, time, sources, detail, collection,
     tick: (point: Point) => tick.format((point.end ?? point.start) * MILLIS_PER_SECOND),
     peak: (point: Pick<Point, 'start'>) => peak.format(point.start * MILLIS_PER_SECOND),
     interval: intervals[range],
