@@ -177,10 +177,11 @@ test('the local Worker preserves account and node policy across signed reports a
   const encodedNodeKey = Buffer.from(node).toString('base64url');
   await call(nodesEndpoint, undefined, { method: 'GET', status: 403 });
   const { value: fleet } = await call(nodesEndpoint, undefined, adminGet);
-  assert.deepEqual(Object.keys(fleet).sort(), ['account_count', 'activity', 'daily_relay_usage', 'directory', 'entries', 'next_cursor', 'observation']);
+  assert.deepEqual(Object.keys(fleet).sort(), ['account_count', 'accounts_created_today', 'activity', 'daily_relay_usage', 'directory', 'entries', 'next_cursor', 'observation']);
   assert.ok(fleet.observation > consoleState.observation);
   assert.equal(fleet.daily_relay_usage.length, 7);
   assert.ok(fleet.daily_relay_usage.every(row => row.accounts === 0 && row.bytes === '0'));
+  assert.equal(fleet.accounts_created_today, 1);
   assert.equal(fleet.activity.accounts_created, 1, 'a registration retry must not count twice');
   assert.equal(fleet.activity.total.requests, 6);
   const history = '/v1/admin/history?range=';
@@ -197,6 +198,15 @@ test('the local Worker preserves account and node policy across signed reports a
   assert.equal(daily.daily_relay_usage, null);
   assert.ok(daily.periods.every(p => !p.api));
   assert.equal(daily.periods.find(p => p.relay).relay.peak_active_sessions, 0);
+  const period = daily.periods.find(p => p.relay);
+  const comparison = history + 'days&start=' + period.start;
+  await call(comparison, undefined, { method: 'GET', status: 403 });
+  await call(comparison + '&node=' + encodedNodeKey, undefined, { ...adminGet, status: 400 });
+  await call(history + 'hours&start=invalid', undefined, { ...adminGet, status: 400 });
+  const { value: compared } = await call(comparison, undefined, adminGet);
+  assert.deepEqual(Object.keys(compared.nodes), [encodedNodeKey]);
+  assert.deepEqual(compared.nodes[encodedNodeKey].relay, period.relay);
+  assert.equal(compared.nodes[encodedNodeKey].api, null);
   const minutes = fleet.activity.minutes.filter(Boolean);
   assert.deepEqual(minutes.flatMap(minute => minute.relay ?? []), [
     { reporting_relays: 1, active_sessions: 0, resident_shares: 0, intervals: null },

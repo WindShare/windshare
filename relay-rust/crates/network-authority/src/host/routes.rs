@@ -67,6 +67,7 @@ impl Context {
                 Some(super::history::Query {
                     range: parameter("range")?,
                     node: parameter("node")?,
+                    start: parameter("start")?,
                 })
             } else {
                 None

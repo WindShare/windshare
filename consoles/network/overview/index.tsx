@@ -64,7 +64,7 @@ export function FleetOverview({ fleet }: { fleet: Fleet }) {
       : <div className="panel overview-empty">
         <div><h2>{t.noNodes}</h2><p>{t.registerHint}</p></div><EnrollLink />
       </div>}
-    <FleetTrends api={fleet.api} activity={activity} currentRelays={complete ? summary.relays : null} />
+    <FleetTrends api={fleet.api} activity={activity} nodes={node_page.entries} currentRelays={complete ? summary.relays : null} />
     <div className="overview-details">
       {summary.relays > 0 && <ZoneCoverage summary={summary} complete={complete} />}
       <RelayUsage snapshot={snapshot} />

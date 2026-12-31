@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { dailyUsageAt } from '../network/accounting-day.ts'
-import { historySeries, liveSeries, summarize } from '../network/trends/series.ts'
+import { historyPoint, historySeries, liveSeries, summarize } from '../network/trends/series.ts'
+import { rank } from '../network/trends/ranking.ts'
 
 const minute = {
   first_second: 1, last_second: 60, requests: 1, server_errors: 0, rate_limited: 0, accounts_created: 0,
@@ -45,11 +46,13 @@ test('UTC days join sparse usage by date and preserve exact counters without add
   const day = 86400
   const api = { requests: 5, server_errors: 1, rate_limited: 2, accounts_created: 1 }
   const relay = {
-    complete_minutes: 60, elapsed_minutes: 60, peak_active_sessions: 6, peak_resident_shares: 4, full_pool_samples: 2,
+    peak_active_sessions: 6, peak_resident_shares: 4, full_pool_samples: 2,
     traffic: { peak_egress_bps: 50, average_egress_bps: 21, high_load_seconds: 30, admission_refusals: 3, egress_bytes: '9007199254740993' },
   }
+  const fullDay = { state: 'complete', minutes: 1440 }
   const report = {
-    periods: [{ start: day, relay, api }, { start: day * 2, relay: null, api: null }, { start: day * 3, relay, api }],
+    periods: [{ start: day, relay, api, coverage: fullDay }, { start: day * 2, relay: null, api: null, coverage: { state: 'none' } },
+      { start: day * 3, relay, api, coverage: fullDay }],
     daily_relay_usage: [{ day: 3, bytes: '13', accounts: 4 }, { day: 1, bytes: '0', accounts: 0 }],
   }
   const series = historySeries(report, 'days', 'fleet')
@@ -66,4 +69,33 @@ test('UTC days join sparse usage by date and preserve exact counters without add
   assert.equal(node.values.recorded, undefined)
   assert.equal(node.values.requests, undefined)
   assert.equal(summarize(historySeries(report, 'hours', 'fleet')).values.recorded, undefined)
+})
+
+test('an open UTC boundary contributes values without creating a missing observation', () => {
+  const complete = { start: 0, coverage: { state: 'complete', minutes: 60 }, api: { requests: 8 }, relay: { peak_active_sessions: 1 } }
+  const open = { start: 3600, coverage: { state: 'collecting', minutes: 0 }, api: null, relay: null }
+  const summary = current => summarize(historySeries({ periods: [complete, current] }, 'hours', 'fleet'))
+  assert.equal(summary(open).coverage, 'collecting')
+  assert.equal(summary(open).apiPeriods, 1)
+  assert.equal(summarize(historySeries({ periods: [open] }, 'hours', 'fleet')).coverage, 'none')
+  const sample = { ...open, relay: { peak_active_sessions: 7 } }
+  assert.equal(summary(sample).values.sessions, 7)
+  assert.equal(summary({ ...sample, coverage: { state: 'partial', complete: 0, elapsed: 1 } }).coverage, 'partial')
+  assert.equal(summary({ ...open, coverage: { state: 'none' } }).coverage, 'partial')
+})
+
+test('rank uses capacity at the winning peak, exact bytes and missing-last ordering', () => {
+  const point = (burst, rate, bytes) => historyPoint({
+    coverage: { state: 'collecting', minutes: 10 },
+    relay: { peak_5s: { bps: burst, capacity_mbps: 1 },
+      traffic: { peak_egress_bps: rate, peak_capacity_mbps: 2, egress_bytes: bytes } },
+  }, 'node')
+  const first = point(900000, 500000, '9007199254740992')
+  const second = point(0, 1000000, '9007199254740993')
+  const idle = point(0, 0, '0')
+  const missing = historyPoint({ coverage: { state: 'none' }, relay: null }, 'node')
+  const order = (column, direction) => [missing, idle, second, first].sort((a, b) => rank(a, b, { column, direction }))
+  assert.deepEqual(order('utilization', 'descending'), [first, second, idle, missing])
+  assert.deepEqual(order('volume', 'descending'), [second, first, idle, missing])
+  assert.deepEqual(order('volume', 'ascending'), [idle, first, second, missing])
 })

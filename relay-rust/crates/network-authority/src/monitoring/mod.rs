@@ -1,26 +1,28 @@
 mod activity;
 mod api;
 mod fleet;
+mod report;
 mod rollup;
 
 use crate::{
     Node, Store,
     fleet::topology::MAX_NODES,
-    store::{key, load, save},
+    store::{key, save},
 };
 pub use activity::Activity;
 use anyhow::Result;
-use api::ApiReport;
 pub use api::{Outcome, Service};
 pub use fleet::{FleetMinute, RelayWindow};
+#[cfg(test)]
+pub use report::Coverage;
 pub use rollup::NodePeak;
-use rollup::{Minute, Totals, Traffic};
-use serde::Serialize;
+use rollup::{Minute, Totals};
 use std::{cell::Cell, collections::BTreeMap};
 use windshare_relay_access::entitlement::DAY_SECONDS;
 
 pub const MINUTE: u64 = 60;
 const HOUR: u64 = 60 * MINUTE;
+const FLEET: &str = "fleet";
 
 #[derive(Clone, Copy)]
 pub enum Range {
@@ -49,22 +51,28 @@ pub struct History {
     pruned_hour: Option<u64>,
 }
 
+fn bucket_key(prefix: &str, start: u64) -> String {
+    format!("{prefix}{start:020}")
+}
+
 fn record_key(prefix: &str, start: u64, node: Option<&[u8; 32]>) -> String {
-    let bucket = format!("{prefix}{start:020}");
-    node.map_or_else(|| format!("{bucket}/fleet"), |id| key(&bucket, id))
+    let bucket = bucket_key(prefix, start);
+    node.map_or_else(|| format!("{bucket}/{FLEET}"), |id| key(&bucket, id))
 }
 
 fn read_totals(store: &impl Store, id: &str) -> Result<Totals> {
-    match load(store, id) {
-        Ok(row) => Ok(row.unwrap_or_default()),
-        // One damaged projection must not strand an entire minute of healthy
-        // relays. Real SQLite failures still roll back the batch for retry.
-        Err(error) if error.is::<serde_json::Error>() => {
-            tracing::warn!(event = "monitor_period_discarded", id, %error);
-            Ok(Totals::default())
-        }
-        Err(error) => Err(error),
-    }
+    Ok(store
+        .get(id)?
+        .map_or_else(Totals::default, |raw| decode_totals(id, &raw)))
+}
+
+fn decode_totals(id: &str, raw: &str) -> Totals {
+    // One damaged projection must not strand an entire minute of healthy
+    // relays. Real SQLite failures still roll back the batch for retry.
+    serde_json::from_str(raw).unwrap_or_else(|error| {
+        tracing::warn!(event = "monitor_period_discarded", id, %error);
+        Totals::default()
+    })
 }
 
 impl History {
@@ -116,7 +124,7 @@ impl History {
             let period = start / width * width;
             if self.pruned_hour != Some(start / HOUR) {
                 // Time-first keys also expire removed nodes without an inventory.
-                store.delete_range(prefix, &format!("{prefix}{:020}", range.first(start)))?;
+                store.delete_range(prefix, &bucket_key(prefix, range.first(start)))?;
             }
             for scope in std::iter::once(None).chain(minute.relays.keys().map(Some)) {
                 let id = record_key(prefix, period, scope);
@@ -145,94 +153,5 @@ impl History {
             api.add(&minute.api);
         }
         Ok(api.report().map(|report| report.accounts_created))
-    }
-
-    pub fn report(
-        &self,
-        store: &impl Store,
-        now: u64,
-        range: Range,
-        node: Option<&[u8; 32]>,
-    ) -> Result<Vec<Period>> {
-        let (prefix, width, _) = range.layout();
-        let mut rows = Vec::new();
-        for start in (range.first(now)..=now).step_by(usize::try_from(width)?) {
-            let id = record_key(prefix, start, node);
-            let mut totals = read_totals(store, &id)?;
-            // Include the open minute without forcing a write on a console read.
-            for (_, minute) in self.pending.range(start..start + width) {
-                let expected = if node.is_none() && !minute.relays.is_empty() {
-                    self.expected(store)?
-                } else {
-                    0
-                };
-                minute.project(node, expected, &mut totals);
-            }
-            let elapsed = ((now - start) / MINUTE + 1).min(width / MINUTE);
-            rows.push(Period::new(start, elapsed, totals));
-        }
-        Ok(rows)
-    }
-}
-
-#[derive(Serialize)]
-pub struct Period {
-    pub start: u64,
-    pub api: Option<ApiReport>,
-    pub relay: Option<Relay>,
-}
-
-#[derive(Serialize)]
-pub struct Relay {
-    pub complete_minutes: u64,
-    pub elapsed_minutes: u64,
-    pub peak_active_sessions: u64,
-    pub peak_resident_shares: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub peak_5s: Option<NodePeak>,
-    pub full_pool_samples: Option<u64>,
-    pub traffic: Option<Bandwidth>,
-}
-
-#[derive(Serialize)]
-pub struct Bandwidth {
-    pub egress_bytes: String,
-    pub average_egress_bps: u64,
-    pub peak_egress_bps: u64,
-    pub peak_capacity_mbps: Option<u32>,
-    pub sampled_seconds: u64,
-    pub high_load_seconds: u64,
-    pub admission_refusals: u64,
-}
-
-impl Period {
-    fn new(start: u64, elapsed_minutes: u64, totals: Totals) -> Self {
-        Self {
-            start,
-            api: totals.api.report(),
-            relay: (totals.reporting_minutes > 0).then(|| Relay {
-                complete_minutes: totals.complete_minutes,
-                elapsed_minutes,
-                peak_active_sessions: totals.peak_active_sessions,
-                peak_resident_shares: totals.peak_resident_shares,
-                peak_5s: totals.peak_5s,
-                full_pool_samples: totals.full_pool_samples,
-                traffic: totals.traffic.map(Bandwidth::from),
-            }),
-        }
-    }
-}
-
-impl From<Traffic> for Bandwidth {
-    fn from(value: Traffic) -> Self {
-        Self {
-            egress_bytes: value.egress_bytes.to_string(),
-            average_egress_bps: value.average_bps(),
-            peak_egress_bps: value.peak_egress_bps,
-            peak_capacity_mbps: value.peak_capacity_mbps,
-            sampled_seconds: value.sampled_seconds,
-            high_load_seconds: value.high_load_seconds,
-            admission_refusals: value.admission_refusals,
-        }
     }
 }

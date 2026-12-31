@@ -24,6 +24,7 @@ extern "C" {
 pub(super) struct Query {
     pub range: Option<String>,
     pub node: Option<String>,
+    pub start: Option<String>,
 }
 
 impl NetworkAuthority {
@@ -82,8 +83,17 @@ impl Instance {
             Some("days") => Range::Days,
             _ => return Err(Fault::Invalid.into()),
         };
-        let node = query.node.as_deref().map(routes::node_key).transpose()?;
         let now = now_seconds();
+        let node = match (query.node.as_deref(), query.start.as_deref()) {
+            (None, Some(start)) => {
+                let start = start.parse().map_err(|_| Fault::Invalid)?;
+                let nodes = self.history.borrow().compare(store, now, range, start)?;
+                return Ok(json!({ "nodes": nodes }));
+            }
+            (Some(key), None) => Some(routes::node_key(key)?),
+            (None, None) => None,
+            (Some(_), Some(_)) => return Err(Fault::Invalid.into()),
+        };
         let rows = self
             .history
             .borrow()

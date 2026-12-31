@@ -1,9 +1,9 @@
-import { useId, useMemo, useState, type PointerEvent } from 'react'
+import { useId, useMemo, useState, type PointerEvent, type ReactNode } from 'react'
 import { Bytes } from '../../ui/layout'
 import { useCopy } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import type { TrendFormat } from './format'
-import { incomplete, metrics, type Group, type Metric, type Point, type Series, type Summary } from './series'
+import { incomplete, metrics, samplesFor, type Group, type Metric, type Point, type Series, type Summary } from './series'
 import { ServiceTable } from './services'
 import './chart.css'
 
@@ -49,25 +49,30 @@ function Totals({ series, summary, group, format }: {
   series: Series; summary: Summary; group: Group; format: TrendFormat
 }) {
   const t = useCopy(networkCopy)
-  const { values, observed } = summary
+  const { values } = summary
   // Primary values stay in the group buttons. Nonzero incidents already have their own strip.
   const keys = metrics(series, group).filter(key => key === 'volume' || key === 'recorded' || key === 'high' || key === 'shares')
   if (!keys.length) return null
   return <div className="trend-totals">
     {keys.map(key => {
       const n = values[key]
-      const samples = series.points.filter(point => point?.values[key] !== undefined).length
+      const { samples, expected } = samplesFor(series.points, key)
       return <span key={key}>
         {key === 'shares' ? t.peakShares : format.labels[key]} <strong>
           <Amount n={n} text={n === undefined ? t.noSample : format.value(key, n)} />
         </strong>
-        {samples > 0 && samples < observed && <small>{t.samples(samples, observed)}</small>}
+        {samples > 0 && samples < expected && <small>{t.samples(samples, expected)}</small>}
       </span>
     })}
   </div>
 }
 
-interface ChartProps {
+export interface ChartSelection {
+  initialStart?: number
+  detail?: (point: Point, format: TrendFormat, latest: boolean) => ReactNode
+}
+
+interface ChartProps extends ChartSelection {
   series: Series
   group: Group
   format: TrendFormat
@@ -75,18 +80,22 @@ interface ChartProps {
   title: string
 }
 
-export function TrendChart({ series, group, format, summary, title }: ChartProps) {
+export function TrendChart({ series, group, format, summary, title, initialStart, detail }: ChartProps) {
   const t = useCopy(networkCopy)
   const radio = useId()
   const columns = useMemo(() => describe(series, group, format, t.noSample), [series, group, format, t.noSample])
   // Keep a selected UTC period stable as the window advances. The default follows the newest sample.
-  const [pinned, pin] = useState<Point['start'] | null>(null)
+  const [pinned, pin] = useState<number | null>(initialStart ?? null)
   const [hovered, hover] = useState<number | null>(null)
   const latest = columns.length - 1
   const match = columns.findIndex(column => column?.start === pinned)
   const checked = match < 0 ? latest : match
   const current = hovered !== null && columns[hovered] ? hovered : checked
   const point = columns[current]
+  const selected = series.points[checked]
+  // A preview should never re-sort the pinned fleet or start another read.
+  const comparison = useMemo(() => selected && detail?.(selected, format, checked === latest),
+    [selected, detail, format, checked, latest])
   if (!point || !columns.some(column => column?.bars.some(bar => bar.n !== undefined))) {
     return <small role="status">{t.historyEmpty}</small>
   }
@@ -98,10 +107,12 @@ export function TrendChart({ series, group, format, summary, title }: ChartProps
   function scrub(event: PointerEvent<HTMLDivElement>) {
     if (event.pointerType !== 'touch') return
     const strip = event.currentTarget
-    strip.setPointerCapture(event.pointerId)
+    if (event.type === 'pointermove') strip.setPointerCapture(event.pointerId)
     const { left, width } = strip.getBoundingClientRect()
     const index = Math.floor((event.clientX - left) / width * columns.length)
-    if (columns[index]) select(index)
+    if (!columns[index]) return
+    if (event.type === 'pointerup') select(index)
+    else hover(index)
   }
 
   return <>
@@ -114,9 +125,9 @@ export function TrendChart({ series, group, format, summary, title }: ChartProps
       </div>
       <div className="trend-labels">{point.bars.map(bar => <span key={bar.key}>{bar.label}</span>)}</div>
       <div className="trend-columns" role="radiogroup" aria-label={title + ' · ' + format.interval}
-        onPointerMove={scrub} onPointerLeave={() => hover(null)}>
+        onPointerMove={scrub} onPointerUp={scrub} onPointerLeave={() => hover(null)}>
         {columns.map((column, index) => column
-          ? <label key={column.start} data-current={index === current} data-gap={column.partial}
+          ? <label key={column.start} data-current={index === current} data-gap={column.partial} data-pinned={!!detail && index === checked}
             onPointerEnter={event => { if (event.pointerType === 'mouse') hover(index) }}>
             <input type="radio" name={radio} className="sr-only" aria-label={column.description}
               checked={index === checked} onChange={() => select(index)} />
@@ -133,6 +144,7 @@ export function TrendChart({ series, group, format, summary, title }: ChartProps
         <span>{columns[0]?.tick}</span><span>{columns[Math.floor(latest / 2)]?.tick}</span><span>{columns[latest]?.tick}</span>
       </div>
     </div>
+    {comparison}
     {group === 'service' && point.api !== undefined && <ServiceTable report={point.api} time={point.time + ' UTC'} />}
   </>
 }

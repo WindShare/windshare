@@ -53,7 +53,7 @@ export function SummaryStrip({ series, summary, selected, choose, format }: {
 }) {
   const t = useCopy(networkCopy)
   const fleet = series.scope === 'fleet'
-  const { values, coverage, apiSamples, observed } = summary
+  const { values, coverage, apiSamples, apiPeriods } = summary
   const cards: Card[] = [
     { group: 'bandwidth', metric: 'egress', label: summary.peakWindow ? t.peakWindows[summary.peakWindow] : t.peakEgress },
     { group: 'load', metric: 'sessions', label: t.peakSessions },
@@ -63,9 +63,10 @@ export function SummaryStrip({ series, summary, selected, choose, format }: {
     { group: 'growth', metric: 'created', label: t.accountsCreated },
   )
   else cards.push({ group: 'service', metric: 'refusals', label: t.admissionRefusals })
-  const hints = { none: selected === 'service' ? t.noRelaySamples : null, partial: t.partialCoverage, unknown: t.unknownCoverage, complete: null }
-  const sparseApi = fleet && apiSamples < observed
-  const coverageNote = [hints[coverage], sparseApi && 'API · ' + t.samples(apiSamples, observed)].filter(Boolean).join(' · ')
+  const hints = { none: selected === 'service' ? t.noRelaySamples : null, partial: t.partialCoverage,
+    unknown: t.unknownCoverage, complete: null, collecting: null }
+  const sparseApi = fleet && apiSamples < apiPeriods
+  const coverageNote = [hints[coverage], sparseApi && 'API · ' + t.samples(apiSamples, apiPeriods)].filter(Boolean).join(' · ')
 
   return <>
     <div className="trend-groups" data-scope={series.scope}>

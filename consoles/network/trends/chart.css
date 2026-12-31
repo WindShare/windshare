@@ -59,6 +59,7 @@
   transition: background-color .12s var(--ease);
 }
 .trend-columns label[data-current="true"] { background: var(--surface-muted); }
+.trend-columns label[data-pinned="true"] { box-shadow: inset 0 -2px var(--accent); }
 .trend-columns label[data-gap="true"]::after {
   content: "";
   position: absolute;

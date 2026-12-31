@@ -2,7 +2,7 @@ import { message, MessageError, type Message } from '../ui/locale'
 import { networkCopy } from './locales'
 import { request, RequestError, type FaultMessage, type RequestOptions } from '../ui/request'
 import { encode } from './identity'
-import type { HistoryRange, HistoryReport } from './trends/model'
+import type { Comparison, HistoryRange, HistoryReport } from './trends/model'
 import { derivePasswordVerifier, isValidLoginPassword, isValidNewPassword, normalizeUsername } from './auth/password'
 import type { AccountDetails, AccountPage, AccountSummary, Blocks, CommunitySnapshot, Discovery, Enrollment, MilestoneReview, NodeDetails, NodePage, NodeCommit, NodeReading, NodeReceipt, NodeSnapshot, FleetObservation, Overview, FleetAction, PolicyChange, PolicySnapshot, SettingsChanges, Snapshot, Target } from './model'
 
@@ -104,6 +104,8 @@ export class AuthorityClient {
     this.read<NodePage & Overview>('nodes', signal)
   history = (range: HistoryRange, node: string | undefined, signal: AbortSignal) =>
     this.read<HistoryReport>('history?range=' + range + (node ? '&node=' + encodeURIComponent(node) : ''), signal)
+  compareNodes = (range: HistoryRange, start: number, signal: AbortSignal) =>
+    this.read<Comparison>('history?range=' + range + '&start=' + start, signal)
   nodes = (after: string, signal: AbortSignal) =>
     this.read<NodePage & FleetObservation>('nodes?after=' + encodeURIComponent(after), signal)
   community = (signal: AbortSignal) =>

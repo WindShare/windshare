@@ -28,14 +28,17 @@ export function trendFormat(locale: Locale, range: Series['range']) {
   const minutes = new Intl.NumberFormat(locale, { style: 'unit', unit: 'minute', maximumFractionDigits: 1 })
   const seconds = new Intl.NumberFormat(locale, { style: 'unit', unit: 'second' })
 
+  function utilization(bps: number, capacityMbps: number) {
+    return formatRate(bps / BITS_PER_MEGABIT / capacityMbps * 100, locale) + '%'
+  }
+
   function value(key: Metric, n: number | bigint, capacity?: number) {
     if (typeof n === 'bigint') return number.format(n) + ' B'
     if (key === 'high') return n > 0 && n < SECONDS_PER_MINUTE ? seconds.format(n) : minutes.format(n / SECONDS_PER_MINUTE)
     if (key !== 'egress' && key !== 'average') return number.format(n)
     if (key === 'egress' && capacity) {
       const mbps = n / BITS_PER_MEGABIT
-      const percent = formatRate(mbps / capacity * 100, locale)
-      return formatRate(mbps, locale) + ' / ' + t.mbpsValue(capacity) + ' · ' + percent + '%'
+      return formatRate(mbps, locale) + ' / ' + t.mbpsValue(capacity) + ' · ' + utilization(n, capacity)
     }
     const rate = fleetRate(n, locale)
     return rate.value + ' ' + rate.unit
@@ -58,13 +61,17 @@ export function trendFormat(locale: Locale, range: Series['range']) {
 
   function sources({ coverage }: Point) {
     if (!coverage) return t.noRelaySamples
-    if (coverage.kind === 'period') return t.historyCoverage(coverage.complete, coverage.elapsed)
-    return t.relaySources(coverage.reporting, coverage.sampled, coverage.enabled)
+    if (coverage.kind === 'minute') return t.relaySources(coverage.reporting, coverage.sampled, coverage.enabled)
+    switch (coverage.state) {
+      case 'partial': return t.historyCoverage(coverage.complete, coverage.elapsed)
+      case 'collecting': return t.collectingMinutes(coverage.minutes)
+      case 'complete': return t.historyCoverage(coverage.minutes, coverage.minutes)
+    }
   }
 
   const intervals = { live: t.localMinute, hours: t.hourly, days: t.daily }
   return {
-    labels, peakLabels: t.peakWindows, value, time, sources,
+    labels, peakLabels: t.peakWindows, value, utilization, time, sources,
     tick: (point: Point) => tick.format((point.end ?? point.start) * MILLIS_PER_SECOND),
     interval: intervals[range],
   }

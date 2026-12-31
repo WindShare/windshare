@@ -6,8 +6,9 @@ import type { AuthorityClient } from '../api'
 import { Breakdown } from '../fleet/breakdown'
 import { useMonitor } from '../fleet/use-monitor'
 import { networkCopy } from '../locales'
-import type { Activity } from '../model'
-import { TrendChart } from './chart'
+import type { Activity, NodeDetails } from '../model'
+import { TrendChart, type ChartSelection } from './chart'
+import { NodeComparison } from './comparison'
 import { trendFormat } from './format'
 import type { HistoryRange, HistoryReport } from './model'
 import { historySeries, liveSeries, SECONDS_PER_MINUTE, summarize, type Group, type Series, type Summary } from './series'
@@ -44,6 +45,7 @@ function ScopeNote({ series, group, gaps }: { series: Series; group: Group; gaps
 }
 
 interface BoardProps {
+  selection?: ChartSelection
   series: Series
   summary: Summary
   selected: Group
@@ -51,7 +53,7 @@ interface BoardProps {
   children?: ReactNode
 }
 
-function Board({ series, summary, selected, choose, children }: BoardProps) {
+function Board({ series, summary, selected, choose, children, selection }: BoardProps) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
   const format = useMemo(() => trendFormat(locale, series.range), [locale, series.range])
@@ -60,7 +62,7 @@ function Board({ series, summary, selected, choose, children }: BoardProps) {
   return <>
     <SummaryStrip series={series} summary={summary} format={format} selected={selected} choose={choose} />
     {relayOnly && summary.coverage === 'none' ? <small role="status">{t.noRelaySamples}</small> : <div className="trend-detail">
-      <TrendChart series={series} summary={summary} group={selected} format={format}
+      <TrendChart series={series} summary={summary} group={selected} format={format} {...selection}
         title={selected === 'service' && series.scope === 'node' ? t.relayIncidents : t.trendGroups[selected]} />
       <ScopeNote series={series} group={selected} gaps={summary.coverage === 'partial'} />
       {selected === 'service' && children}
@@ -68,8 +70,9 @@ function Board({ series, summary, selected, choose, children }: BoardProps) {
   </>
 }
 
-function Historical({ api, range, node, group, choose }: {
+function Historical({ api, range, node, group, choose, selection }: {
   api: AuthorityClient; range: HistoryRange; node?: string; group: Group; choose: (group: Group) => void
+  selection?: ChartSelection
 }) {
   const t = useCopy(networkCopy)
   const [report, setReport] = useState<HistoryReport>()
@@ -86,14 +89,21 @@ function Historical({ api, range, node, group, choose }: {
     <ReadError error={error} retry={refresh} />
     {empty ? <small role="status">{t.historyEmpty}</small> : <>
       <Incidents summary={summary} range={t[range]} show={group === 'service' ? undefined : () => choose('service')} />
-      <Board series={series} summary={summary} selected={group} choose={choose} />
+      <Board series={series} summary={summary} selected={group} choose={choose} selection={selection} />
     </>}
     {!node && range === 'days' && !report.daily_relay_usage && <small>{t.usageUnavailable}</small>}
   </>
 }
 
-export function FleetTrends({ api, activity, currentRelays }: {
-  api: AuthorityClient; activity: Activity; currentRelays: number | null
+function NodeHistory({ api, range, node, start, initialGroup = 'bandwidth' }: {
+  api: AuthorityClient; range: HistoryRange; node: string; start?: number; initialGroup?: Group
+}) {
+  const [group, choose] = useState(initialGroup)
+  return <Historical key={range} range={range} node={node} api={api} group={group} choose={choose} selection={{ initialStart: start }} />
+}
+
+export function FleetTrends({ api, activity, nodes, currentRelays }: {
+  api: AuthorityClient; activity: Activity; nodes: NodeDetails[]; currentRelays: number | null
 }) {
   const t = useCopy(networkCopy)
   const [range, setRange] = useState<Range>('live')
@@ -118,16 +128,21 @@ export function FleetTrends({ api, activity, currentRelays }: {
         <ServiceTable report={activity} time={duration} />
         <small>{t.activityScope} {t.serverErrorScope}</small>
       </Board>
-    </> : <Historical key={range} range={range} api={api} group={group} choose={setGroup} />}
+    </> : <Historical key={range} range={range} api={api} group={group} choose={setGroup}
+      selection={group === 'growth' ? undefined : {
+        detail: (point, format, latest) => <NodeComparison api={api} range={range} group={group} nodes={nodes}
+          point={point} format={format} latest={latest}>
+          {(node, start) => <NodeHistory api={api} range={range} node={node} start={start} initialGroup={group} />}
+        </NodeComparison>,
+      }} />}
   </section>
 }
 
 export function NodeTrends({ api, node }: { api: AuthorityClient; node: string }) {
   const t = useCopy(networkCopy)
   const [range, setRange] = useState<HistoryRange>('hours')
-  const [group, setGroup] = useState<Group>('bandwidth')
   return <Breakdown className="node-trends" title={t.history} coverage={t.hours + ' · ' + t.days} summary={null}>
     <Ranges options={['hours', 'days']} range={range} select={setRange} />
-    <Historical key={range} range={range} node={node} api={api} group={group} choose={setGroup} />
+    <NodeHistory range={range} node={node} api={api} />
   </Breakdown>
 }

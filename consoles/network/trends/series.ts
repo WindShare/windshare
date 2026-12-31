@@ -6,7 +6,7 @@ const SECONDS_PER_DAY = 86_400
 
 type Coverage =
   | { kind: 'minute'; reporting: number; sampled: number; enabled: number | null }
-  | { kind: 'period'; complete: number; elapsed: number }
+  | ({ kind: 'period' } & Exclude<Period['coverage'], { state: 'none' }>)
 
 type Values = {
   egress?: number
@@ -43,7 +43,7 @@ export type Series = {
 }
 
 export function incomplete(coverage: Coverage) {
-  if (coverage.kind === 'period') return coverage.complete < coverage.elapsed
+  if (coverage.kind === 'period') return coverage.state === 'partial'
   return coverage.sampled < coverage.reporting
     || (coverage.enabled !== null && coverage.reporting !== coverage.enabled)
 }
@@ -85,27 +85,35 @@ function nodePeak(relay: Period['relay']): Point['nodePeak'] {
   }
 }
 
+export function historyPoint({ start, coverage, relay, api }: Period, scope: Series['scope']): Point {
+  const traffic = relay?.traffic
+  const peak = scope === 'node' ? nodePeak(relay) : undefined
+  return {
+    start, nodePeak: peak, api: scope === 'fleet' ? api : undefined,
+    coverage: coverage.state === 'none' ? undefined : { kind: 'period', ...coverage },
+    values: {
+      ...apiValues(scope === 'fleet' ? api : null),
+      egress: peak?.bps ?? traffic?.peak_egress_bps, average: traffic?.average_egress_bps,
+      volume: traffic ? BigInt(traffic.egress_bytes) : undefined,
+      sessions: relay?.peak_active_sessions, shares: relay?.peak_resident_shares,
+      high: traffic?.high_load_seconds, refusals: traffic?.admission_refusals, pools: relay?.full_pool_samples ?? undefined,
+    },
+  }
+}
+
 export function historySeries(report: HistoryReport, range: HistoryRange, scope: Series['scope']): Series {
   // Accounting days can arrive in reverse order and skip dates that aren't available.
   const usage = new Map(report.daily_relay_usage?.map(day => [day.day * SECONDS_PER_DAY, day]))
   return {
     range, scope,
-    points: report.periods.map(({ start, relay, api }) => {
-      const day = scope === 'fleet' && range === 'days' ? usage.get(start) : undefined
-      const traffic = relay?.traffic
-      const peak = scope === 'node' ? nodePeak(relay) : undefined
-      return {
-        start, nodePeak: peak, api: scope === 'fleet' ? api : undefined,
-        coverage: relay ? { kind: 'period', complete: relay.complete_minutes, elapsed: relay.elapsed_minutes } : undefined,
-        values: {
-          ...apiValues(scope === 'fleet' ? api : null),
-          egress: peak?.bps ?? traffic?.peak_egress_bps, average: traffic?.average_egress_bps,
-          volume: traffic ? BigInt(traffic.egress_bytes) : undefined,
-          sessions: relay?.peak_active_sessions, shares: relay?.peak_resident_shares,
-          high: traffic?.high_load_seconds, refusals: traffic?.admission_refusals, pools: relay?.full_pool_samples ?? undefined,
-          recorded: day ? BigInt(day.bytes) : undefined, active: day?.accounts,
-        },
+    points: report.periods.map(period => {
+      const point = historyPoint(period, scope)
+      const day = scope === 'fleet' && range === 'days' ? usage.get(period.start) : undefined
+      if (day) {
+        point.values.recorded = BigInt(day.bytes)
+        point.values.active = day.accounts
       }
+      return point
     }),
   }
 }
@@ -113,11 +121,13 @@ export function historySeries(report: HistoryReport, range: HistoryRange, scope:
 const peaks = ['egress', 'sessions', 'shares'] as const
 const counters = ['requests', 'errors', 'limited', 'refusals', 'pools', 'created', 'high'] as const
 
-function relayCoverage(observed: Point[]): 'none' | 'partial' | 'unknown' | 'complete' {
+function relayCoverage(observed: Point[]): 'none' | 'partial' | 'unknown' | 'collecting' | 'complete' {
+  // The first minute can be collecting without any heartbeat, even in an API-only deployment.
+  if (!observed.some(point => point.values.sessions !== undefined)) return 'none'
   const reports = observed.flatMap(point => point.coverage ?? [])
-  if (!reports.length) return 'none'
   if (reports.length < observed.length || reports.some(incomplete)) return 'partial'
   if (reports.some(report => report.kind === 'minute' && report.enabled === null)) return 'unknown'
+  if (reports.some(report => report.kind === 'period' && report.state === 'collecting')) return 'collecting'
   return 'complete'
 }
 
@@ -139,13 +149,26 @@ function accumulate(totals: Totals, values: Values) {
   }
 }
 
+export function samplesFor(points: Series['points'], metric: Metric) {
+  let samples = 0
+  let expected = 0
+  for (const point of points) {
+    if (!point) continue
+    const { coverage, values } = point
+    if (values[metric] !== undefined) samples++
+    else if (coverage?.kind === 'period' && coverage.state === 'collecting' && !coverage.minutes) continue
+    expected++
+  }
+  return { samples, expected }
+}
+
 export function summarize({ points }: Series) {
   const observed = points.filter(point => point !== null)
   const values: Totals = {}
   for (const point of observed) accumulate(values, point.values)
-  const apiSamples = observed.filter(point => point.values.requests !== undefined).length
+  const { samples: apiSamples, expected: apiPeriods } = samplesFor(observed, 'requests')
   const peakWindow = observed.find(point => point.nodePeak && point.nodePeak.bps === values.egress)?.nodePeak?.window
-  return { values, peakWindow, coverage: relayCoverage(observed), observed: observed.length, apiSamples }
+  return { values, peakWindow, coverage: relayCoverage(observed), observed: observed.length, apiSamples, apiPeriods }
 }
 
 export type Summary = ReturnType<typeof summarize>

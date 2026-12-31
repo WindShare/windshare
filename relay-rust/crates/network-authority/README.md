@@ -66,9 +66,9 @@ The authority serves the signed head at `/.well-known/windshare-network`. A tran
 
 **Drain** stops fresh relay registrations while existing shares can resume and accept receivers. **Disable** withdraws all advertised services. **Remove** retires a disabled node and retains its policy version and permanent alias. Disable and removal require a fresh confirmation of the current policy and zero resident shares, or an explicit early cutoff. Activate can restore a Canary, draining or disabled node. STUN-only nodes always refuse new relay registrations.
 
-**Nodes** shows 15 minutes of activity, reset on Durable Object restart. **Relay trends** sums each relay’s latest sessions, resident shares and valid average rate per rolling minute of receipts. A share counts once per host. Refusals include all valid intervals. Dashed lines mean missing samples. **Service API** excludes admin traffic and edge rejections. New accounts exclude retries and recovery.
+**Overview** shows 15 minutes of activity, reset on Durable Object restart. Each rolling minute sums the latest sessions, resident shares and valid average rate per relay. A share counts once per host. Refusals include all valid intervals. **Service API** excludes admin traffic and edge rejections. New accounts exclude retries and recovery.
 
-**History** shows 24 UTC hours or 30 UTC days by receipt time. Select a period in **API & incidents** for requests, errors and 429s by service. Older requests may be unclassified. Open minutes can be lost on restart.
+**Network trends** groups receipts into 24 UTC hours or 30 UTC days. Select a period and expand **Compare nodes** to rank reporting relays or open one relay’s history. **API & incidents** groups requests, errors and 429s by service. Older requests may be unclassified. Only finished minutes count toward coverage. Open samples can be lost on restart.
 
 A relay peak shows the highest observed 5-second or heartbeat average and the capacity at that time. Fleet peaks use concurrent minute totals of heartbeat averages. High load counts heartbeat intervals averaging above 80% of capacity. Egress includes anonymous WebSocket writes. Pool saturation and refusals are independent.
 
