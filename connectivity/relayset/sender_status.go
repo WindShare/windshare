@@ -67,7 +67,7 @@ func (s *Sender) Status() SenderStatus {
 
 func (s *Sender) statusLocked() SenderStatus {
 	availability := SenderAvailability{Total: uint32(len(s.routes)), EverReady: s.everReady}
-	var blocked, proxyAuth, proxyCertificate uint32
+	var blocked, quota, proxyAuth, proxyCertificate uint32
 	var firstAttempt bool
 	for _, route := range s.routes {
 		switch {
@@ -77,6 +77,8 @@ func (s *Sender) statusLocked() SenderStatus {
 			availability.Available++
 		case route.state == RegistrationNeedsUserAuthorization:
 			blocked++
+		case route.state == RegistrationWaitingSource:
+			quota++
 		case route.state == RegistrationProxyAuth:
 			proxyAuth++
 		case route.state == RegistrationProxyCertificate:
@@ -99,7 +101,7 @@ func (s *Sender) statusLocked() SenderStatus {
 	}
 	if blocked > 0 {
 		switch {
-		case blocked == remaining && s.cancelDiscovery == nil:
+		case blocked+quota == remaining && s.cancelDiscovery == nil:
 			status.Authorization = AuthorizationRequired
 		case !firstAttempt || s.lastAuthorization == AuthorizationOptional:
 			// Let a fresh handshake win silently. Once offered, keep login
@@ -118,7 +120,7 @@ func (s *Sender) statusLocked() SenderStatus {
 func (a *NetworkAdmissions) startupRetryAt(routes map[string]routeRegistration) time.Time {
 	var earliest time.Time
 	for url, route := range routes {
-		if route.terminal || route.state == RegistrationNeedsUserAuthorization {
+		if route.terminal || route.state == RegistrationNeedsUserAuthorization || route.state == RegistrationWaitingSource {
 			continue
 		}
 		if !route.canYield() {
@@ -128,6 +130,9 @@ func (a *NetworkAdmissions) startupRetryAt(routes map[string]routeRegistration) 
 		until := a.deadline(candidate)
 		if !until.After(a.clock.Now()) {
 			return time.Time{}
+		}
+		if route.retryAt.After(until) {
+			until = route.retryAt
 		}
 		if earliest.IsZero() || until.Before(earliest) {
 			earliest = until
@@ -148,15 +153,32 @@ func (s *Sender) setRegistration(url string, registration routeRegistration) {
 func (s *Sender) setRegistrationLocked(url string, registration routeRegistration) func() {
 	if f := s.startup; f != nil {
 		if previous, ok := f.suspended[url]; ok {
-			// A retry clock can expire while its substitute is handshaking.
-			// Keep the transition local until the route wins a slot again.
-			registration.attemptFailed = previous.attemptFailed || registration.state.reportsFailedAttempt()
-			f.suspended[url] = registration
-			return nil
+			return s.updateSuspendedLocked(url, previous, registration)
 		}
 	}
 	notifyFallback, _ := s.transitionRegistrationLocked(url, registration, false)
 	return notifyFallback
+}
+
+// A source release or an early wake can change the winner without any
+// transition on the selected endpoints. While the admission gate is closed,
+// retain a real deadline so simultaneous timers keep the plan's tie-break.
+func (s *Sender) updateSuspendedLocked(url string, previous, next routeRegistration) func() {
+	if next.state == RegistrationPending {
+		next.retryAt = s.admissions.clock.Now()
+		if !previous.retryAt.IsZero() && previous.retryAt.Before(next.retryAt) {
+			next.retryAt = previous.retryAt
+		}
+	}
+	next.attemptFailed = previous.attemptFailed || next.state.reportsFailedAttempt()
+	if !s.startupOpenLocked() || previous == next {
+		return nil
+	}
+	s.startup.suspended[url] = next
+	notify := s.advanceWaveLocked("", false)
+	s.releaseIdleStartupLocked()
+	s.publishStatusLocked()
+	return notify
 }
 
 func (s *Sender) transitionRegistrationLocked(url string, registration routeRegistration, shareIncompatible bool) (func(), bool) {
@@ -184,7 +206,7 @@ func (s *Sender) transitionRegistrationLocked(url string, registration routeRegi
 			retired = true
 		}
 	}
-	s.publishStatusLocked()
+	s.settleStartupLocked()
 	return notifyFallback, retired
 }
 

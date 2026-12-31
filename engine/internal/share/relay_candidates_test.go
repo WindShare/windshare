@@ -33,6 +33,12 @@ func TestNativeSourceReservationFollowsEachAttempt(t *testing.T) {
 		t.Fatal("waiting for capacity lost the original wake signal")
 	}
 	close(changed)
+	checkDone := make(chan struct{})
+	next = relayprofile.SourceReservation{CheckDone: checkDone}
+	if check := reserve(); check.CheckDone != checkDone || check.Changed != nil {
+		t.Fatal("a pending source check became an unbounded quota wait")
+	}
+	close(checkDone)
 	failure := errors.New("verification failed")
 	next = relayprofile.SourceReservation{Failure: failure, RetryAfter: time.Minute}
 	if retry := reserve(); retry.Failure != failure || retry.RetryAfter != time.Minute {

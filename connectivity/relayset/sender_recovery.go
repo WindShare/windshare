@@ -91,6 +91,12 @@ func (lifecycle *SenderLifecycle) recoverRegistration(caller, recovery context.C
 		if err := lifecycle.waitForServerRetry(caller, recovery); err != nil {
 			return err
 		}
+		// End both local and server waits before acquiring a permit. A
+		// standby must never mistake a new handshake for its old backoff.
+		if !lifecycle.serverRetryAt.IsZero() || lifecycle.generation == 0 && number > 1 {
+			lifecycle.serverRetryAt = time.Time{}
+			lifecycle.reportRegistration(RegistrationPending)
+		}
 		event := Attempt{
 			ShareInstance: lifecycle.config.Fresh.ShareInstance, Number: number, State: AttemptStarted,
 			Generation: lifecycle.generation, Slow: schedule.slow, Resume: lifecycle.resumeNext,
@@ -265,10 +271,6 @@ func (lifecycle *SenderLifecycle) waitForServerRetry(caller, recovery context.Co
 		}
 		remaining := lifecycle.serverRetryAt.Sub(lifecycle.config.Clock.Now())
 		if remaining <= 0 {
-			if !lifecycle.serverRetryAt.IsZero() {
-				lifecycle.serverRetryAt = time.Time{}
-				lifecycle.reportRegistration(RegistrationPending)
-			}
 			return nil
 		}
 		if err := lifecycle.config.Clock.Wait(recovery, remaining, nil); err != nil {

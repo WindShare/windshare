@@ -46,7 +46,7 @@ func (s *registrationSource) reserve() relayprofile.SourceReservation {
 	if s.key.generation != generation {
 		scope := Scope{Origin: s.origin, Generation: generation}
 		host, wait := s.observeLocked(scope)
-		if wait.Changed != nil || wait.Failure != nil {
+		if wait.CheckDone != nil || wait.Failure != nil {
 			return wait
 		}
 		if p.sink.Enabled() {
@@ -106,7 +106,7 @@ func (s *registrationSource) observeLocked(scope Scope) (hostObservation, relayp
 		// authorizes the original binding without repopulating the catalog.
 		return check.host, relayprofile.SourceReservation{}
 	default:
-		return hostObservation{}, relayprofile.SourceReservation{Changed: check.done}
+		return hostObservation{}, relayprofile.SourceReservation{CheckDone: check.done}
 	}
 }
 

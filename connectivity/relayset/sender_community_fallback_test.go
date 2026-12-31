@@ -367,10 +367,15 @@ func TestFullNetworkPreservesLoginAfterCommunityAttempt(t *testing.T) {
 					synctest.Wait()
 				}
 				want := []string{"a"}
-				if outcome == "unverified" || outcome == "deferred" {
+				action := AuthorizationRequired
+				switch outcome {
+				case "unverified", "deferred":
 					want = append(want, "b")
+				case "retrying":
+					action = AuthorizationOptional
+					want = append(want, "peer")
 				}
-				if set.Status().Authorization != AuthorizationRequired || !slices.Equal(set.Registrations().Candidates, want) {
+				if set.Status().Authorization != action || !slices.Equal(set.Registrations().Candidates, want) {
 					t.Fatalf("status=%+v registrations=%+v", set.Status(), set.Registrations())
 				}
 				a.publish(RegistrationAvailable)

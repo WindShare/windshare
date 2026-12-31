@@ -227,18 +227,34 @@ func (a *NetworkAdmissions) BindCommunity(c relayplan.Candidate) {
 	a.states = append(a.states, admissionState{softUntil: c.CooldownUntil})
 }
 
-// A displaced registration keeps its retry clock and resume authority. Its
-// deadline expiring cannot by itself grant another slot in the startup wave.
-func (a *NetworkAdmissions) setStandby(url string, standby bool) bool {
+// A deadline may expire between the sender's snapshot and Begin. Claim the
+// whole substitution or leave it alone. A permit won by Begin is irrevocable.
+func (a *NetworkAdmissions) suspend(urls []string) bool {
+	if len(urls) == 0 {
+		return true
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, url := range urls {
+		_, index := a.routeLocked(url)
+		if index < 0 || a.states[index].admitted || a.states[index].eligible {
+			return false
+		}
+	}
+	for _, url := range urls {
+		_, index := a.routeLocked(url)
+		a.states[index].standby = true
+	}
+	a.notify()
+	return true
+}
+
+func (a *NetworkAdmissions) resume(url string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	_, index := a.routeLocked(url)
-	if index < 0 || a.states[index].admitted || a.states[index].eligible {
-		return false
-	}
-	a.states[index].standby = standby
+	a.states[index].standby = false
 	a.notify()
-	return true
 }
 
 func (c admissionControl) Begin(ctx context.Context, onDeferred func(time.Time)) (AttemptPermit, error) {

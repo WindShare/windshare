@@ -73,13 +73,13 @@ func TestRegistrationRebindsFromPublicIPToDelegatedSite(t *testing.T) {
 	wait := sibling()
 	old()
 	other := first()
-	if wait.Changed == nil || wait.Changed != other.Changed || wait.Release != nil || other.Release != nil || a.probes.Load() != 1 {
+	if wait.CheckDone == nil || wait.CheckDone != other.CheckDone || wait.Release != nil || other.Release != nil || a.probes.Load() != 1 {
 		t.Fatal("recovery skipped the shared foreground probe budget")
 	}
 	for range cap(p.verifyProbes) {
 		<-p.verifyProbes
 	}
-	<-wait.Changed
+	<-wait.CheckDone
 	blocked := first()
 	if blocked.Release != nil || blocked.Changed == nil || blocked.Failure != nil {
 		t.Fatal("previous public IP bypassed the current site limit")
@@ -120,15 +120,15 @@ func TestPublishedBindingSurvivesEvictionAndIgnoresSupersededProbe(t *testing.T)
 	old := reserve()
 	scope.Generation++
 	current := reserve()
-	if old.Changed == nil || current.Changed == nil || old.Changed == current.Changed {
+	if old.CheckDone == nil || current.CheckDone == nil || old.CheckDone == current.CheckDone {
 		t.Fatal("second egress change reused an obsolete check")
 	}
 	for range cap(p.verifyProbes) {
 		<-p.verifyProbes
 	}
-	<-current.Changed
+	<-current.CheckDone
 	defer holdSource(t, reserve)()
-	<-old.Changed
+	<-old.CheckDone
 	defer holdSource(t, reserve)()
 	if len(p.peers) != 0 || len(p.registrations.active) != 1 {
 		t.Fatal("recovery resurrected discovery or duplicated a reservation")
@@ -159,10 +159,10 @@ func TestPublishedBindingRejectsReplacementSigningKey(t *testing.T) {
 	}
 	fresh := prepareSource(t, p, &scope, node)
 	check := reserve()
-	if check.Changed == nil || check.Release != nil {
+	if check.CheckDone == nil || check.Release != nil {
 		t.Fatal("old route borrowed a replacement's proof")
 	}
-	<-check.Changed
+	<-check.CheckDone
 	if failed := reserve(); failed.Failure == nil || failed.RetryAfter <= 0 || failed.Release != nil {
 		t.Fatalf("failed check must back off without a slot: %+v", failed)
 	}

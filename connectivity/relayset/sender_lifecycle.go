@@ -131,10 +131,11 @@ const (
 	RegistrationWaitingAuthorization
 	// A cold verification has no lifecycle or admission gate to suspend yet.
 	registrationProbeDeferred
-	// A shared deadline or source reservation can delay even the first dial.
+	// A shared deadline or an outstanding check can delay even the first dial.
 	RegistrationDeferred
+	// Unlike a bounded check, local quota may never become available.
 	RegistrationWaitingSource
-	// Keep a new server deadline observable during a sequence of retries.
+	// Both waits end at RegistrationPending before a fresh handshake.
 	RegistrationRetrying
 	RegistrationRetryAfter
 	RegistrationProxyAuth

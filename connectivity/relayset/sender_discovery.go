@@ -35,7 +35,9 @@ func (s *Sender) applyDiscoveryLocked(f *startupFallback, c relayplan.Candidate,
 		return nil
 	}
 	if len(f.active) < f.limit {
-		return s.startAlternativeLocked(f, "", c.URL, FallbackReasonDiscovery)
+		before := f.active
+		s.commitWaveLocked(f, []string{c.URL}, nil)
+		return f.notification(FallbackReasonDiscovery, before, []string{c.URL})
 	}
 	return s.offerStandbysLocked(f, []relayplan.Candidate{c})
 }
@@ -97,10 +99,7 @@ func (s *Sender) applyStandbysLocked(f *startupFallback, peers []relayplan.Candi
 // same rules as a verified result from the captured refresh.
 func (s *Sender) offerStandbysLocked(f *startupFallback, verified []relayplan.Candidate) func() {
 	f.addStandbys(verified)
-	if notify, advanced := s.advanceWaveLocked("", false); advanced {
-		return notify
-	}
-	return s.communityFallbackLocked(f)
+	return s.advanceWaveLocked("", false)
 }
 
 func (s *Sender) acceptReferralLocked(f *startupFallback, c relayplan.Candidate) bool {
@@ -126,6 +125,6 @@ func (s *Sender) finishDiscoveryLocked() {
 	s.cancelDiscovery()
 	s.cancelDiscovery = nil
 	s.releaseIdleStartupLocked()
+	s.settleStartupLocked()
 	s.finishPendingLocked()
-	s.publishStatusLocked()
 }

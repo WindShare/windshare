@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"iter"
 	"slices"
 	"testing"
@@ -18,18 +19,22 @@ import (
 )
 
 const (
-	officialRelay  = "https://official.example"
-	communityRelay = "https://community.example"
+	officialRelay   = "https://official.example"
+	communityRelay  = "https://community.example"
+	rejectedStandby = "https://rejected.example"
 )
 
 func TestShareAuthorizationWaitsForCurrentCommunityRound(t *testing.T) {
-	for _, outcome := range []string{"verified", "throttled", "exhausted", "stopped"} {
+	for _, outcome := range []string{"verified", "throttled", "standby refused", "exhausted", "stopped"} {
 		t.Run(outcome, func(t *testing.T) {
 			source := filesystem.ShareSource([]string{t.TempDir()})
 			synctest.Test(t, func(t *testing.T) {
 				round := communityRound{proofs: make(chan relayplan.Candidate, 1)}
-				if outcome == "throttled" {
+				if outcome == "throttled" || outcome == "standby refused" {
 					round.peer = &retryingPeer{ready: make(chan struct{})}
+				}
+				if outcome == "standby refused" {
+					round.refused = make(chan struct{})
 				}
 				app, err := engine.New(engine.Config{Share: engine.ShareDependencies{
 					PollNetwork: func(ctx context.Context, _ func()) { <-ctx.Done() },
@@ -63,11 +68,18 @@ func TestShareAuthorizationWaitsForCurrentCommunityRound(t *testing.T) {
 					t.Fatalf("early authorization: startup=%v state=%v action=%v", snapshot.Startup, snapshot.State, snapshot.Authorization)
 				}
 				switch outcome {
-				case "verified", "throttled":
+				case "verified", "throttled", "standby refused":
 					round.proofs <- relayplan.Candidate{URL: communityRelay, Identity: communityRelay, Source: relayplan.Community, Verified: true}
 					if round.peer != nil {
 						synctest.Wait()
 						round.peer.retryThenPublish(t, task)
+					}
+					if round.refused != nil {
+						select {
+						case <-round.refused:
+						default:
+							t.Fatal("standby was never attempted alongside the first peer's retry")
+						}
 					}
 				case "exhausted":
 					close(round.proofs)
@@ -101,6 +113,7 @@ func TestShareAuthorizationWaitsForCurrentCommunityRound(t *testing.T) {
 
 type communityRound struct {
 	proofs     chan relayplan.Candidate
+	refused    chan struct{}
 	peer       *retryingPeer
 	admissions *relayset.NetworkAdmissions
 }
@@ -115,7 +128,13 @@ func (round communityRound) standbys(ctx context.Context) iter.Seq[[]relayplan.C
 		case peer, ok := <-round.proofs:
 			if ok {
 				round.admissions.BindCommunity(peer)
-				yield([]relayplan.Candidate{peer})
+				peers := []relayplan.Candidate{peer}
+				if round.refused != nil {
+					standby := relayplan.Candidate{URL: rejectedStandby, Identity: rejectedStandby, Source: relayplan.Community, Verified: true}
+					round.admissions.BindCommunity(standby)
+					peers = append(peers, standby)
+				}
+				yield(peers)
 			}
 		}
 	}
@@ -130,6 +149,10 @@ func (round communityRound) relays(ctx context.Context, _ []relayprofile.Registr
 		return time.Time{}
 	})
 	dial := func(_ context.Context, url string) (relayset.SenderEndpoint, error) {
+		if url == rejectedStandby {
+			close(round.refused)
+			return nil, errors.New("registration refused")
+		}
 		if url == officialRelay {
 			return startupEndpoint{relayset.RegistrationNeedsUserAuthorization}, nil
 		}

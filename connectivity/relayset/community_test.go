@@ -334,15 +334,11 @@ func TestCommunityAuthBypassRotatesAcrossFailedStandbys(t *testing.T) {
 		"global": {endpoint: newEndpoint(), ready: make(chan struct{}), observed: make(chan struct{})},
 		"comm1":  {endpoint: newEndpoint(), ready: make(chan struct{}), observed: make(chan struct{})},
 	}
-	comm1Canceled := make(chan struct{})
 	comm2Dialed := make(chan struct{})
 	fallbacks := make(chan Fallback, 4)
 	set, err := NewPlannedSender(t.Context(), plan, func(ctx context.Context, url string) (SenderEndpoint, error) {
 		switch url {
-		case "cn", "global":
-			return pending[url], nil
-		case "comm1":
-			context.AfterFunc(ctx, func() { close(comm1Canceled) })
+		case "cn", "global", "comm1":
 			return pending[url], nil
 		case "comm2":
 			close(comm2Dialed)
@@ -363,13 +359,12 @@ func TestCommunityAuthBypassRotatesAcrossFailedStandbys(t *testing.T) {
 	}
 	waitValue(t, pending["comm1"].observed)
 	pending["comm1"].publish(RegistrationRetrying)
-	waitValue(t, comm1Canceled)
 	waitValue(t, comm2Dialed)
 	if err := set.WaitReady(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if set.ReadyRelayURL() != "comm-ip" || set.Status().Authorization != NoAuthorizationAction ||
-		!slices.Equal(set.Registrations().Candidates, []string{"cn", "comm-ip", "global"}) ||
+		!slices.Equal(set.Registrations().Candidates, []string{"cn", "comm-ip", "comm1", "global"}) ||
 		!slices.Equal(set.Registrations().Rejected, []string{"comm2"}) {
 		t.Fatal(set.Status(), set.Registrations())
 	}
@@ -477,8 +472,10 @@ func TestNeedsUserAuthorizationReportsRequiredOnlyAfterCommunityStandbysExhauste
 	comm2Dialed := make(chan struct{})
 	set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
 		switch url {
-		case "cn1", "global1", "comm1":
+		case "cn1", "global1":
 			return pending[url], nil
+		case "comm1":
+			return rejectingRegistration{pending[url]}, nil
 		case "comm2":
 			close(comm2Dialed)
 			return nil, errors.New("community rejected")
@@ -507,10 +504,11 @@ func TestNeedsUserAuthorizationReportsRequiredOnlyAfterCommunityStandbysExhauste
 	if set.Status().Authorization != NoAuthorizationAction {
 		t.Fatal("prompted for authorization while comm1 was pending")
 	}
-	// A retrying first probe must be retired when replaced so it cannot suppress
-	// AuthorizationRequired once the final community standby fails terminally.
+	// The blocked official pair only becomes mandatory after both
+	// independent community routes fail terminally.
 	pending["comm1"].publish(RegistrationRetrying)
 	waitValue(t, comm2Dialed)
+	close(pending["comm1"].ready)
 	waitValue(t, authRequired)
 	if set.Status().Authorization != AuthorizationRequired || !slices.Equal(set.Registrations().Candidates, []string{"cn1", "global1"}) {
 		t.Fatal(set.Status(), set.Registrations())

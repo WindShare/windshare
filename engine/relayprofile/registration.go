@@ -20,11 +20,12 @@ type AuthorizationSource interface {
 // ReserveSource is nonblocking even when a network change needs a fresh proof.
 type ReserveSource func() SourceReservation
 
-// A held source stays reserved until the connection retires. Otherwise the
-// caller waits for Changed or retries a failed check after RetryAfter.
+// A held source stays reserved until the connection retires. Quota changes
+// can be unbounded, unlike a shared proof or a timed verification retry.
 type SourceReservation struct {
 	Release    func()
 	Changed    <-chan struct{}
+	CheckDone  <-chan struct{}
 	Failure    error
 	RetryAfter time.Duration
 }

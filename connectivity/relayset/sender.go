@@ -18,6 +18,8 @@ const MaximumEndpoints = 8
 
 var ErrConfig = errors.New("invalid sender relay set configuration")
 
+var errSourceCapacity = errors.New("community relay source capacity unavailable")
+
 // RegistrationFailure retains endpoint identity across the aggregate readiness
 // result, so applications can recover the rejected authority without parsing text.
 type RegistrationFailure struct {
@@ -196,6 +198,28 @@ func (s *Sender) finishRegistration(url string, err error) (bool, func()) {
 // shutdown should reopen candidate selection or ask for account setup.
 func (s *Sender) startupOpenLocked() bool {
 	return !s.everReady && s.firstReady == "" && !s.frozen && !s.stopping && s.ctx.Err() == nil
+}
+
+// A quota notification may depend on an unrelated share ending. Keep
+// listening while another route or this round's discovery can make progress,
+// but never strand the caller waiting for that unrelated share to close.
+func (s *Sender) settleStartupLocked() {
+	defer s.publishStatusLocked()
+	if !s.startupOpenLocked() || s.cancelDiscovery != nil {
+		return
+	}
+	for _, reg := range s.routes {
+		if !reg.terminal && reg.state != RegistrationWaitingSource {
+			return
+		}
+	}
+	for url, reg := range s.routes {
+		if !reg.terminal {
+			s.registrationErrors = append(s.registrationErrors, &RegistrationFailure{URL: url, Cause: errSourceCapacity})
+			s.retireRouteLocked(url)
+		}
+	}
+	s.endStartupLocked()
 }
 
 func (s *Sender) endStartupLocked() {

@@ -38,10 +38,6 @@ type startupFallback struct {
 	observe      func(Fallback)
 	discover     func(context.Context) (relayplan.Candidate, bool)
 	standbys     func(context.Context) iter.Seq[[]relayplan.Candidate]
-
-	// A verified peer borrowing a login-blocked slot gets a first attempt
-	// before prompting. Its backoff must not hide the user's way forward.
-	authorizationProbe string
 }
 
 type SenderStartup struct {
@@ -124,17 +120,11 @@ func (s *Sender) advanceStartupLocked(url string, registration routeRegistration
 		return nil
 	}
 	defer s.releaseIdleStartupLocked()
-	var notify func()
-	var advanced bool
-	if registration.canYield() {
-		notify, advanced = s.advanceWaveLocked(url, allowZoneSubstitute)
-	} else if !registration.waitingAuthorization() {
+	if !registration.canYield() && !registration.waitingAuthorization() && !registration.retryInFlight() {
 		return nil
 	}
-	if !advanced {
-		notify = s.communityFallbackLocked(f)
-	}
-	if f.standbys != nil && s.cancelDiscovery == nil && s.needsCommunityReserveLocked(f, url) {
+	notify := s.advanceWaveLocked(url, allowZoneSubstitute && registration.canYield())
+	if !registration.retryInFlight() && f.standbys != nil && s.cancelDiscovery == nil && s.needsCommunityReserveLocked(f, url) {
 		s.lookupStandbysLocked(f)
 	}
 	return notify
@@ -147,52 +137,50 @@ func (s *Sender) releaseIdleStartupLocked() {
 }
 
 func (f *startupFallback) hasPendingWork() bool {
-	return len(f.standbyWaves) > 0 || f.authorizationProbe != "" || f.standbys != nil
+	return len(f.standbyWaves) > 0 || f.standbys != nil
 }
 
-func (s *Sender) advanceWaveLocked(url string, allowZoneSubstitute bool) (func(), bool) {
+func (s *Sender) advanceWaveLocked(url string, allowZoneSubstitute bool) func() {
 	f := s.startup
 	if allowZoneSubstitute {
-		if replacement := s.zoneSubstituteLocked(f, url); replacement != "" {
-			s.replaceActiveLocked(f, url, replacement)
-			return f.notification(FallbackReasonZoneSubstitute, []string{url}, []string{replacement}), true
+		if replacement := s.zoneSubstituteLocked(f, url); replacement != "" && s.commitWaveLocked(f, []string{replacement}, []string{url}) {
+			return f.notification(FallbackReasonZoneSubstitute, []string{url}, []string{replacement})
 		}
-	}
-	added, retired := s.takeNextWaveLocked(f, url)
-	if len(added) == 0 {
-		return nil, false
 	}
 	// Recheck spare capacity under the same lock. A slow registration in
 	// the new wave may not produce another transition for a long time.
 	var notifications []func()
-	for len(added) > 0 {
+	for len(f.standbyWaves) > 0 {
+		added, retired, reason := s.nextWaveLocked(f, url)
 		active := f.active
-		s.startWaveLocked(f, added, retired)
-		if notify := f.notification(FallbackReasonWaveFallback, active, added); notify != nil {
+		if len(added) == 0 || !s.commitWaveLocked(f, added, retired) {
+			break
+		}
+		if notify := f.notification(reason, active, added); notify != nil {
 			notifications = append(notifications, notify)
 		}
-		added, retired = s.takeNextWaveLocked(f, "")
+		url = ""
 	}
 	if len(notifications) == 0 {
-		return nil, true
+		return nil
 	}
 	return func() {
 		for _, notify := range notifications {
 			notify()
 		}
-	}, true
+	}
 }
 
-func (s *Sender) takeNextWaveLocked(f *startupFallback, failed string) (added, retired []string) {
+func (s *Sender) nextWaveLocked(f *startupFallback, failed string) (added, retired []string, reason FallbackReason) {
 	if len(f.active) == 0 {
 		// An automatic plan can have only configured routes in its first wave.
 		for _, reg := range s.routes {
 			if !reg.canYield() {
-				return nil, nil
+				return nil, nil, ""
 			}
 		}
 	}
-	for i, wave := range f.standbyWaves {
+	for _, wave := range f.standbyWaves {
 		slots := f.fallbackSlots(failed, wave[0], s.routes)
 		if slots == 0 {
 			break
@@ -203,18 +191,13 @@ func (s *Sender) takeNextWaveLocked(f *startupFallback, failed string) (added, r
 			// if a later refusal extends one of the selected deadlines.
 			continue
 		}
-		if len(added) == len(wave) {
-			f.standbyWaves = slices.Delete(f.standbyWaves, i, i+1)
-		} else {
-			f.standbyWaves[i] = slices.DeleteFunc(wave, func(url string) bool { return slices.Contains(added, url) })
-		}
-		return added, retired
+		return added, retired, FallbackReasonWaveFallback
 	}
-	return nil, nil
+	return s.communityFallbackLocked(f)
 }
 
-// When all active routes yield, the next wave may replace them. While a
-// handshake is in progress only terminal or unused slots are available.
+// First attempts keep wave order, with limited parallelism for independent
+// tiers. In-flight retries keep their slot through the election below.
 func (f *startupFallback) fallbackSlots(failed, next string, registrations map[string]routeRegistration) int {
 	spare := f.limit
 	parallel := false
@@ -224,12 +207,10 @@ func (f *startupFallback) fallbackSlots(failed, next string, registrations map[s
 			continue
 		}
 		spare--
-		if reg.canYield() {
+		if reg.canYield() || reg.retryInFlight() {
 			continue
 		}
-		// A retry keeps its own slot but cannot regain first-attempt
-		// priority over a standby that fits alongside it.
-		if !reg.retryInFlight() && !canRaceFallback(f.routes[failed], f.routes[url], f.routes[next]) {
+		if !canRaceFallback(f.routes[failed], f.routes[url], f.routes[next]) {
 			return 0
 		}
 		parallel = true
@@ -321,12 +302,16 @@ func (s *Sender) selectWaveLocked(f *startupFallback, wave []string) (added, ret
 	for _, url := range wave {
 		order = append(order, s.startupChoiceLocked(f, url))
 	}
+	return selectStartupChoices(order, f.limit)
+}
+
+func selectStartupChoices(order []startupChoice, limit int) (added, retired []string) {
 	slices.SortStableFunc(order, compareStartupChoices)
 	for i, choice := range order {
 		switch {
-		case i < f.limit && !choice.active:
+		case i < limit && !choice.active:
 			added = append(added, choice.url)
-		case i >= f.limit && choice.active:
+		case i >= limit && choice.active:
 			retired = append(retired, choice.url)
 		}
 	}
@@ -343,214 +328,164 @@ func (s *Sender) startupDeadline(c relayplan.Candidate) time.Time {
 	return time.Time{}
 }
 
-func (s *Sender) startWaveLocked(f *startupFallback, added, retired []string) {
+// The only transition from standby to the link set. Parking a lifecycle
+// preserves its delivery history, STOP ownership and existing wake source.
+func (s *Sender) commitWaveLocked(f *startupFallback, added, retired []string) bool {
+	if s.admissions != nil && !s.admissions.suspend(retired) {
+		return false
+	}
+	f.removeStandbys(added)
 	for _, url := range retired {
-		s.yieldRouteLocked(f, url)
-	}
-	for _, standby := range added {
-		s.activateRouteLocked(f, standby)
-	}
-	if f.hasPendingWork() || s.cancelDiscovery != nil {
-		var retained []string
-		for _, url := range f.active {
-			if _, ok := s.routes[url]; ok {
-				retained = append(retained, url)
-			}
+		reg := s.routes[url]
+		if s.admissions == nil || reg.terminal || reg.waitingAuthorization() || reg.state == registrationProbeDeferred {
+			s.retireRouteLocked(url)
+			continue
 		}
-		f.active = slices.Concat(retained, added)
+		if f.suspended == nil {
+			f.suspended = make(map[string]routeRegistration)
+		}
+		f.suspended[url] = reg
+		delete(s.routes, url)
+		f.standbyWaves = append(f.standbyWaves, []string{url})
 	}
+	// Preserve plan order when replacing a zone or borrowing a login slot.
+	active := make([]string, 0, f.limit)
+	remaining := added
+	for _, url := range f.active {
+		if _, ok := s.routes[url]; ok {
+			active = append(active, url)
+		} else if len(remaining) > 0 {
+			active = append(active, remaining[0])
+			remaining = remaining[1:]
+		}
+	}
+	active = append(active, remaining...)
+	f.active = active
+	for _, url := range added {
+		if reg, ok := f.suspended[url]; ok {
+			delete(f.suspended, url)
+			s.routes[url] = reg
+			s.admissions.resume(url)
+		} else {
+			s.startLocked(url, f.dial)
+		}
+	}
+	return true
 }
 
-// Selection owns wave slots. The endpoint owns the lifetime of a registration,
-// including any ambiguous delivery and the eventual STOP. Never start a second
-// lifecycle for the same identity just because a faster route took its slot.
-func (s *Sender) yieldRouteLocked(f *startupFallback, url string) {
-	reg := s.routes[url]
-	waiting := reg.state.reportsFailedAttempt() || reg.state == RegistrationDeferred
-	if !waiting || reg.terminal || s.admissions == nil || !s.admissions.setStandby(url, true) {
-		s.retireRouteLocked(url)
-		return
+func (f *startupFallback) removeStandbys(added []string) {
+	for i, wave := range f.standbyWaves {
+		f.standbyWaves[i] = slices.DeleteFunc(wave, func(url string) bool {
+			return slices.Contains(added, url)
+		})
 	}
-	if f.suspended == nil {
-		f.suspended = make(map[string]routeRegistration)
-	}
-	f.suspended[url] = reg
-	delete(s.routes, url)
-	c := f.routes[url]
-	c.ServerRetryAt = s.startupDeadline(c)
-	f.routes[url] = c
-	f.standbyWaves = append(f.standbyWaves, []string{url})
+	f.standbyWaves = slices.DeleteFunc(f.standbyWaves, func(wave []string) bool { return len(wave) == 0 })
 }
 
-func (s *Sender) activateRouteLocked(f *startupFallback, url string) {
-	if reg, ok := f.suspended[url]; ok {
-		delete(f.suspended, url)
-		s.routes[url] = reg
-		s.admissions.setStandby(url, false)
-		return
-	}
-	s.startLocked(url, f.dial)
-}
-
-// Replace a failed active official zone while another route is still starting.
-// The replacement is frozen into the link only if it was selected before
-// admission. Official canaries and server-backoff routes stay reserved for
-// standby waves until active routes fail.
+// A same-zone substitution can precede the next wave, but only for a
+// fresh, dialable official alternate. Displaced waits keep their priority.
 func (s *Sender) zoneSubstituteLocked(f *startupFallback, failed string) string {
 	c := f.routes[failed]
 	if c.Source != relayplan.Official || c.Canary || c.Zone == "" {
 		return ""
 	}
-	return f.takeStandby(func(other relayplan.Candidate) bool {
-		return other.Source == relayplan.Official && !other.Canary && other.Zone == c.Zone && s.startupDeadline(other).IsZero()
-	})
-}
-
-func (f *startupFallback) takeStandby(match func(relayplan.Candidate) bool) string {
-	for i, wave := range f.standbyWaves {
-		j := slices.IndexFunc(wave, func(url string) bool {
-			_, paused := f.suspended[url]
-			return !paused && match(f.routes[url])
-		})
-		if j < 0 {
-			continue
+	for _, wave := range f.standbyWaves {
+		for _, url := range wave {
+			other := f.routes[url]
+			if other.Source == relayplan.Official && !other.Canary && other.Zone == c.Zone && s.startupChoiceLocked(f, url).priority == tryStandby {
+				return url
+			}
 		}
-		next := wave[j]
-		f.standbyWaves[i] = slices.Delete(wave, j, j+1)
-		if len(f.standbyWaves[i]) == 0 {
-			f.standbyWaves = slices.Delete(f.standbyWaves, i, i+1)
-		}
-		return next
 	}
 	return ""
 }
 
-// Discovery and registration changes can arrive in either order. Resolve the
-// same standby choice before publishing any user-action status to the CLI.
-func (s *Sender) communityFallbackLocked(f *startupFallback) func() {
-	if len(f.standbyWaves) == 0 && f.authorizationProbe == "" {
-		return nil
-	}
+// A shared official authorization wait permits one new community attempt
+// at a time. Only redundant login slots can be lent to verified peers.
+func (f *startupFallback) communityOpportunity(registrations map[string]routeRegistration) (reason FallbackReason, borrow bool) {
 	var waiting, needsUser int
-	var officialPending bool
-	var replace string
+	var officialPending, community bool
 	for _, url := range f.active {
-		route := s.routes[url]
-		if f.routes[url].Source == relayplan.Community {
-			if !route.canYield() {
-				return nil
+		reg := registrations[url]
+		switch {
+		case f.routes[url].Source == relayplan.Community:
+			community = true
+			if !reg.canYield() && !reg.retryInFlight() {
+				return "", false
 			}
-			// Prefer retiring a terminal probe if multiple community routes are active.
-			if replace == "" || route.terminal {
-				replace = url
-			}
-			continue
-		}
-		if route.waitingAuthorization() {
+		case reg.waitingAuthorization():
 			waiting++
-			if route.state == RegistrationNeedsUserAuthorization {
+			if reg.state == RegistrationNeedsUserAuthorization {
 				needsUser++
 			}
-			continue
-		}
-		if !route.canYield() {
+		case !reg.canYield() && !reg.retryInFlight():
 			officialPending = true
 		}
 	}
-	if !officialPending && waiting > 0 {
-		return s.communityDuringAuthorizationLocked(f, replace, waiting, needsUser)
+	switch {
+	case waiting > 0 && !officialPending:
+		return FallbackReasonOfficialAuthWait, needsUser == f.limit && needsUser > 1
+	case officialPending && !community && len(f.active) == f.limit:
+		// A verified supplement can replace a failed official while its
+		// sibling is still handshaking, without starting a cold probe.
+		return FallbackReasonDiscovery, false
+	default:
+		return "", false
 	}
-	// A verified supplement can use a yielded official slot while the
-	// other handshake continues. A second peer must wait for its wave.
-	if replace != "" || len(f.active) < f.limit {
-		return nil
-	}
-	replace = s.failedOfficialToRetireLocked(f)
-	if replace == "" {
-		return nil
-	}
-	next := s.takeVerifiedCommunityLocked(f)
-	if next == "" {
-		return nil
-	}
-	return s.startAlternativeLocked(f, replace, next, FallbackReasonDiscovery)
 }
 
-func (s *Sender) communityDuringAuthorizationLocked(f *startupFallback, replace string, waiting, needsUser int) func() {
-	if needsUser == f.limit && needsUser > 1 {
-		// All slots are blocked on the same user action. Preserve the
-		// highest-ranked paths so login can still resume this share.
-		return s.probeBeforeLoginLocked(f, f.active[len(f.active)-1])
+func (s *Sender) communityFallbackLocked(f *startupFallback) (added, retired []string, reason FallbackReason) {
+	reason, borrow := f.communityOpportunity(s.routes)
+	if reason == "" {
+		return nil, nil, ""
 	}
-	if replace != "" && replace == f.authorizationProbe && needsUser == waiting {
-		return s.probeBeforeLoginLocked(f, replace)
-	}
-	if replace == "" && len(f.active) >= f.limit {
-		replace = s.failedOfficialToRetireLocked(f)
-		if replace == "" {
-			return nil
+	var best startupChoice
+	for _, wave := range f.standbyWaves {
+		for _, url := range wave {
+			c := f.routes[url]
+			if c.Source != relayplan.Community || (borrow || reason == FallbackReasonDiscovery) && !c.Verified {
+				continue
+			}
+			choice := s.startupChoiceLocked(f, url)
+			if choice.priority != tryStandby && (reason != FallbackReasonOfficialAuthWait || !s.loginRetryLocked(f, choice)) {
+				continue
+			}
+			if best.url == "" || compareStartupChoices(choice, best) < 0 {
+				best = choice
+			}
 		}
 	}
-	next := f.takeStandby(func(c relayplan.Candidate) bool {
-		return c.Source == relayplan.Community && s.startupDeadline(c).IsZero()
-	})
-	if next == "" {
-		return nil
+	if best.url == "" {
+		return nil, nil, ""
 	}
-	return s.startAlternativeLocked(f, replace, next, FallbackReasonOfficialAuthWait)
+	if borrow {
+		// Retain the highest-ranked official routes for a concurrent login.
+		return []string{best.url}, []string{f.active[len(f.active)-1]}, reason
+	}
+	added, retired = s.selectWaveLocked(f, []string{best.url})
+	return added, retired, reason
 }
 
-func (s *Sender) takeVerifiedCommunityLocked(f *startupFallback) string {
-	return f.takeStandby(func(c relayplan.Candidate) bool {
-		return c.Source == relayplan.Community && c.Verified && s.startupDeadline(c).IsZero()
-	})
-}
-
-func (s *Sender) probeBeforeLoginLocked(f *startupFallback, replace string) func() {
-	next := s.takeVerifiedCommunityLocked(f)
-	if next != "" {
-		f.authorizationProbe = next
-		return s.startAlternativeLocked(f, replace, next, FallbackReasonOfficialAuthWait)
+// A cached cooldown alone must not turn a login prompt into an idle wait.
+// Once this share is already retrying, an earlier verified deadline can
+// shorten that wait. A displaced lifecycle always keeps its own retry.
+func (s *Sender) loginRetryLocked(f *startupFallback, candidate startupChoice) bool {
+	if candidate.priority != awaitRetry {
+		return false
 	}
-	if replace == f.authorizationProbe {
-		f.authorizationProbe = ""
-		if !s.routes[replace].terminal && s.routes[replace].canYield() {
-			s.retireRouteLocked(replace)
-			f.dropActive(replace)
-		}
+	if _, paused := f.suspended[candidate.url]; paused {
+		return true
 	}
-	return nil
-}
-
-func (s *Sender) startAlternativeLocked(f *startupFallback, replace, next string, reason FallbackReason) func() {
-	before := slices.Clone(f.active)
-	if replace != "" {
-		s.replaceActiveLocked(f, replace, next)
-	} else {
-		f.active = append(f.active, next)
-		s.activateRouteLocked(f, next)
+	if !f.routes[candidate.url].Verified {
+		return false
 	}
-	return f.notification(reason, before, []string{next})
-}
-
-func (s *Sender) failedOfficialToRetireLocked(f *startupFallback) string {
 	for _, url := range f.active {
-		if s.routes[url].terminal {
-			return url
+		current := s.startupChoiceLocked(f, url)
+		if current.priority == awaitRetry && compareStartupChoices(candidate, current) < 0 {
+			return true
 		}
 	}
-	for _, url := range slices.Backward(f.active) {
-		if s.routes[url].canYield() {
-			return url
-		}
-	}
-	return ""
-}
-
-func (s *Sender) replaceActiveLocked(f *startupFallback, old, next string) {
-	s.yieldRouteLocked(f, old)
-	f.active[slices.Index(f.active, old)] = next
-	s.activateRouteLocked(f, next)
+	return false
 }
 
 func (f *startupFallback) dropActive(url string) {
@@ -560,9 +495,6 @@ func (f *startupFallback) dropActive(url string) {
 }
 
 func (s *Sender) retireRouteLocked(url string) {
-	if f := s.startup; f != nil && f.authorizationProbe == url {
-		f.authorizationProbe = ""
-	}
 	delete(s.routes, url)
 	if cancel := s.cancelRoute[url]; cancel != nil {
 		cancel()

@@ -102,12 +102,12 @@ type dialAdmission struct {
 	releaseSource  func()
 }
 
-// A source is either held through connection retirement, waiting for capacity
-// or a shared check, or backing off after a failed check. Only a dial can
-// change registration delivery or consume a handshake attempt.
+// A shared check has a bounded lifetime. Capacity (Changed) may never
+// return, so it cannot be the only reason to keep an unpublished share open.
 type SourceReservation struct {
 	Release    func()
 	Changed    <-chan struct{}
+	CheckDone  <-chan struct{}
 	Failure    error
 	RetryAfter time.Duration
 }
@@ -147,24 +147,34 @@ func (lifecycle *SenderLifecycle) waitForSource(ctx context.Context, source Sour
 		lifecycle.setTerminalError(source.Failure)
 		return source.Failure
 	}
-	if lifecycle.generation == 0 {
-		lifecycle.reportRegistration(RegistrationWaitingSource)
-	} else if err := lifecycle.markRetrying(proxy, time.Time{}); err != nil {
-		return err
+	if lifecycle.generation != 0 {
+		if err := lifecycle.markRetrying(proxy, time.Time{}); err != nil {
+			return err
+		}
 	}
 	if source.Failure != nil {
-		delay := lifecycle.retryDelay(senderRelayRetryInitial, proxy.waitingForRepair())
-		return lifecycle.config.Clock.Wait(ctx, max(delay, source.RetryAfter), lifecycle.wake)
+		delay := max(lifecycle.retryDelay(senderRelayRetryInitial, proxy.waitingForRepair()), source.RetryAfter)
+		if lifecycle.generation == 0 {
+			lifecycle.reportUpdate(RegistrationUpdate{State: RegistrationDeferred, RetryAt: lifecycle.config.Clock.Now().Add(delay)})
+		}
+		return lifecycle.config.Clock.Wait(ctx, delay, lifecycle.wake)
 	}
-	if source.Changed == nil {
+	changed, state := source.Changed, RegistrationWaitingSource
+	if source.CheckDone != nil {
+		changed, state = source.CheckDone, RegistrationDeferred
+	}
+	if changed == nil {
 		return ErrConfig
+	}
+	if lifecycle.generation == 0 {
+		lifecycle.reportRegistration(state)
 	}
 	// Another egress may have capacity even if no connection on the previous
 	// one has closed. Reacquire the dial permit to recheck shared deadlines.
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-source.Changed:
+	case <-changed:
 	case <-lifecycle.wake:
 	}
 	return nil
