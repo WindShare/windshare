@@ -126,6 +126,7 @@ export const en = {
   totalRequests: 'Total requests',
   clientRequests: 'Client requests',
   liveSummary: 'Back to live totals',
+  resumeFollowing: 'Resume auto-follow',
   pinnedMinute: 'Pinned',
   nodeStatus: 'Current nodes',
   affectedNodes: (count: number) => `${number.format(count)} ${count === 1 ? 'node' : 'nodes'}`,

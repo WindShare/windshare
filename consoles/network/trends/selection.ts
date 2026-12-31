@@ -3,7 +3,7 @@ import type { ApiIssue } from './api-summary'
 import type { ComparisonState } from './comparison'
 import type { Highlight } from './highlights'
 import type { Activity, LastOperationError } from './model'
-import { liveSeries, selectedIndex, type Group, type Series } from './series'
+import { isLiveRelayTrend, liveSeries, selectedIndex, type Group, type Series } from './series'
 
 export type Inspection = Highlight
 
@@ -50,15 +50,18 @@ export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
 
   // Never apply an expired shortcut to the newest comparison.
   function resolve(series: Series) {
-    const { group, start } = selection
-    const index = selectedIndex(series.points, start)
-    const point = series.points[index]
+    const { group } = selection
     const liveService = series.range === 'live' && group === 'service'
+    // Keep the relay pin for switching back. Only an explicit API inspection
+    // should replace the live service summary with a single minute.
+    const start = liveService && selection.kind !== 'source' ? undefined : selection.start
+    const index = selectedIndex(series, group, start)
+    const point = series.points[index]
+    const liveRelay = isLiveRelayTrend(series, group)
     const retired = start !== undefined && point?.start !== start
-    const selected = selection.kind === 'source' && !retired
-    const pinned = liveService && selected
-    const checked = liveService && !pinned ? undefined : index
-    const issue = selected ? selection.issue : undefined
+    const pinned = (liveService || liveRelay) && start !== undefined && !retired
+    const resume = pinned ? () => focus(initial(group)) : undefined
+    const issue = selection.kind === 'source' && !retired ? selection.issue : undefined
     const expired = selection.comparison.kind === 'highlight' && retired
     const comparison: ComparisonState = expired ? { kind: 'collapsed' } : selection.comparison
     function compare(next: ComparisonState) {
@@ -66,10 +69,10 @@ export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
     }
     function pin(start: number) {
       if (liveService) return select(service(start))
-      const followLatest = series.points.at(-1)?.start === start
+      const followLatest = !liveRelay && series.points.at(-1)?.start === start
       select({ kind: 'metric', group, start: followLatest ? undefined : start, comparison })
     }
-    return { pinned, checked, point, issue, comparison, compare, pin }
+    return { index, point, issue, comparison, compare, pin, resume }
   }
 
   // Wait for the selected range and period to commit before moving focus.

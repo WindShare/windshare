@@ -3,7 +3,7 @@ import { Bytes } from '../../ui/layout'
 import { useCopy } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import type { TrendFormat } from './format'
-import { metrics, partialGroup, samplesFor, selectedIndex, type Group, type Metric, type Series, type Summary } from './series'
+import { isLiveRelayTrend, metrics, partialGroup, samplesFor, type Group, type Metric, type Series, type Summary } from './series'
 import './chart.css'
 
 const MIN_BAR_PERCENT = 5
@@ -13,20 +13,23 @@ function scale(key: Metric) {
   return key === 'average' || key === 'recorded' ? pairedScale[key] : key
 }
 
-function describe(series: Series, group: Group, format: TrendFormat, missing: string) {
+function describe(series: Series, group: Group, format: TrendFormat, missing: string, collecting: string) {
   const rows = metrics(series, group)
+  const liveRelay = isLiveRelayTrend(series, group)
   // Compare paired rates and volumes directly. Independent scales keep rare errors visible.
   const maxima = new Map<Metric, number>()
   for (const key of rows) {
     const peak = Math.max(...series.points.map(point => Number(point?.values[key] ?? 0)))
     maxima.set(scale(key), Math.max(maxima.get(scale(key)) ?? 0, peak))
   }
-  return series.points.map(point => {
+  return series.points.map((point, index) => {
     if (!point) return null
     const sources = format.detail(point, group)
     const partial = partialGroup(point, group)
     const time = format.time(point)
-    const description = [time, sources]
+    const open = liveRelay && index === series.points.length - 1
+    const tick = open ? format.tick(point) + ' · ' + collecting : format.tick(point)
+    const description = [time, open && collecting, sources]
     const bars = rows.map(key => {
       const label = key === 'egress' && point.nodePeak ? format.peakLabels[point.nodePeak.window] : format.labels[key]
       const n = point.values[key]
@@ -35,7 +38,7 @@ function describe(series: Series, group: Group, format: TrendFormat, missing: st
       const height = n ? Math.max(MIN_BAR_PERCENT, 100 * Number(n) / (maxima.get(scale(key)) ?? 1)) : 0
       return { key, label, height, n, text }
     })
-    return { start: point.start, time, sources, partial, bars, tick: format.tick(point), description: description.filter(Boolean).join(', ') }
+    return { start: point.start, time, sources, partial, bars, tick, description: description.filter(Boolean).join(', ') }
   })
 }
 
@@ -69,26 +72,30 @@ export function TrendTotals({ series, summary, group, format }: {
 }
 
 interface ChartProps {
-  checked: number | undefined
+  index: number
   pin: (start: number) => void
+  resume?: () => void
   series: Series
   group: Group
   format: TrendFormat
   title: string
 }
 
-export function TrendChart({ series, group, format, title, checked, pin }: ChartProps) {
+export function TrendChart({ series, group, format, title, index: selected, pin, resume }: ChartProps) {
   const t = useCopy(networkCopy)
   const radio = useId()
-  const columns = useMemo(() => describe(series, group, format, t.noSample), [series, group, format, t.noSample])
+  const columns = useMemo(() => describe(series, group, format, t.noSample, t.collectingMinutes), [series, group, format, t])
   // Scrubbing previews the bars only. All tables read the board's selected period.
   const [hovered, hover] = useState<number | null>(null)
-  const latest = selectedIndex(series.points)
   const preview = hovered === null ? -1 : columns.findIndex(column => column?.start === hovered)
-  const current = preview < 0 ? checked ?? latest : preview
+  const current = preview < 0 ? selected : preview
   const point = columns[current]
   const liveService = series.range === 'live' && group === 'service'
-  const pinVisible = series.range !== 'live' || liveService
+  const checked = liveService && !resume ? undefined : selected
+  // Clicking the automatically checked radio also pins its time. Native
+  // change events only fire when a different radio is chosen.
+  const following = !resume && isLiveRelayTrend(series, group) ? selected : undefined
+  const pinVisible = series.range !== 'live' || liveService || !!resume
   if (!point) {
     return <small role="status">{t.historyEmpty}</small>
   }
@@ -112,7 +119,9 @@ export function TrendChart({ series, group, format, title, checked, pin }: Chart
   return <>
     <div className="trend-chart" data-group={group} data-rows={point.bars.length}>
       <div className="trend-heading">
-        <span>{format.interval}</span>
+        <span className="minute-selection">{format.interval}
+          {!liveService && resume && <button type="button" className="quiet" onClick={resume}>{t.resumeFollowing}</button>}
+        </span>
         {point.sources && <span className="trend-sources" data-gap={point.partial}>{point.sources}</span>}
         <strong>{pinVisible && preview >= 0 && current !== checked && t.preview + ' · '}{point.time}</strong>
       </div>
@@ -123,7 +132,8 @@ export function TrendChart({ series, group, format, title, checked, pin }: Chart
           ? <label key={column.start} data-current={index === current} data-gap={column.partial} data-pinned={pinVisible && index === checked}
             onPointerMove={event => { if (event.pointerType === 'mouse') hover(column.start) }}>
             <input type="radio" name={radio} className="sr-only" aria-label={column.description}
-              checked={index === checked} onChange={() => select(index)} />
+              checked={index === checked} onChange={() => select(index)}
+              onClick={index === following ? () => select(index) : undefined} />
             {column.bars.map(({ key, n, height }) => <svg key={key} aria-hidden="true" data-metric={key}>
               {height ? <rect y={100 - height + '%'} width="100%" height={height + '%'} rx="2" />
                 : <line x2="100%" y1="100%" y2="100%" data-missing={n === undefined} />}

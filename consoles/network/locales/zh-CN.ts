@@ -125,6 +125,7 @@ export const zhCN = {
   totalRequests: '请求总数',
   clientRequests: '用户业务请求',
   liveSummary: '返回实时汇总',
+  resumeFollowing: '恢复自动跟随',
   pinnedMinute: '已固定',
   nodeStatus: '当前节点',
   affectedNodes: (count: number) => `${number.format(count)} 台`,

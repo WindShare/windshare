@@ -95,7 +95,7 @@ function Board({ series, summary, board, view }: BoardProps) {
   const t = networkCopy[locale]
   const format = useMemo(() => trendFormat(locale, series.range), [locale, series.range])
   const { group: selected, choose, inspectService } = board
-  const { pinned, checked, point, issue, comparison, compare, pin } = board.resolve(series)
+  const { index, point, issue, comparison, compare, pin, resume } = board.resolve(series)
   const details = useRef<HTMLDivElement>(null)
   const sourceRow = useRef<HTMLTableRowElement>(null)
   useLayoutEffect(() => { board.reveal(sourceRow.current ?? details.current) }, [board, point])
@@ -114,12 +114,11 @@ function Board({ series, summary, board, view }: BoardProps) {
     {hasData && point && <TrendTotals series={series} summary={summary} group={selected} format={format} />}
     {!hasData || !point ? <small role="status">{empty}</small> : <div className="trend-detail" ref={details} tabIndex={-1}>
       {service && summary.api && <RequestSummary api={summary.api} range={series.range} format={format} inspect={inspectService} />}
-      <TrendChart series={series} group={selected} format={format} checked={checked} pin={pin}
+      <TrendChart series={series} group={selected} format={format} index={index} pin={pin} resume={resume}
         title={service && series.scope === 'node' ? t.relayIncidents : t.trendGroups[selected]} />
       {view.kind !== 'live' && selected !== 'growth' && <PeriodDetails view={view} point={point} format={format}
         group={selected} comparison={comparison} change={compare} period={periodState(series.points, point)} />}
-      {service && <ServiceDetails view={view} point={point} issue={issue} ref={sourceRow} format={format}
-        resume={pinned ? () => board.inspectLatest('service') : undefined} />}
+      {service && <ServiceDetails view={view} point={point} issue={issue} ref={sourceRow} format={format} resume={resume} />}
       <ScopeNote series={series} group={selected} gaps={gaps} />
     </div>}
   </>

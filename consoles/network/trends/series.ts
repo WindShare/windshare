@@ -256,11 +256,24 @@ export function summarize({ points }: Series) {
 export type Summary = ReturnType<typeof summarize>
 export type Group = 'bandwidth' | 'load' | 'growth' | 'service'
 
-export function selectedIndex(points: Series['points'], start?: number) {
+export function isLiveRelayTrend(series: Series, group: Group) {
+  return series.range === 'live' && (group === 'bandwidth' || group === 'load')
+}
+
+export function selectedIndex(series: Series, group: Group, start?: number) {
+  const { points } = series
   const index = start === undefined ? -1 : points.findIndex(point => point?.start === start)
   if (index >= 0) return index
-  // A cold instance can have closed samples without an open minute.
-  let latest = points.length - 1
+  // The final UTC slot is still collecting, even when empty. A closed minute
+  // may be missing reports, but its measured values (including zero) still count.
+  const last = points.length - 1
+  if (isLiveRelayTrend(series, group)) {
+    const metric = group === 'bandwidth' ? 'egress' : 'sessions'
+    for (let i = last - 1; i >= 0; i--) {
+      if (points[i]?.values[metric] !== undefined) return i
+    }
+  }
+  let latest = last
   while (latest >= 0 && !points[latest]) latest--
   return latest
 }

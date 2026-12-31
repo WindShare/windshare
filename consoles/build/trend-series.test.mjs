@@ -181,11 +181,45 @@ test('quiet hours require verified collection and measured relay counters, inclu
   assert.equal(check({ ...quiet, relay: null, api: null, coverage: fleetCoverage(60, 0, 0, 1) }), 'partial')
 })
 
-test('a fresh minute without a heartbeat keeps the most recent live sample selected', () => {
-  const points = [null, { start: 60 }, { start: 120 }, null]
-  assert.equal(selectedIndex(points), 2)
-  assert.equal(selectedIndex(points, 60), 1)
-  assert.equal(selectedIndex([null]), -1)
+test('live relay trends follow closed minutes while incidents and peaks include the open minute', () => {
+  const sample = (start, count) => ({
+    ...minute, first_second: start, last_second: start + 59,
+    relay: { reporting_relays: count, active_sessions: count * 5, resident_shares: count * 4,
+      intervals: { sampled_relays: count, egress_bps: count * 10_000_000, admission_refusals: 0 } },
+  })
+  const open = { ...sample(120, 1), last_second: 123, ...apiTotals(1, 1) }
+  open.relay.intervals.admission_refusals = 1
+  const series = liveSeries({ minutes: [sample(60, 20), open] }, 20)
+  assert.equal(series.points[selectedIndex(series, 'bandwidth')].values.egress, 200_000_000)
+  assert.equal(selectedIndex(series, 'load'), 0)
+  assert.equal(selectedIndex(series, 'service'), 1)
+  assert.equal(selectedIndex(series, 'growth'), 1)
+  assert.equal(selectedIndex(series, 'bandwidth', 120), 1)
+  const summary = summarize(series)
+  assert.equal(summary.api.errors[0].peak.start, 120)
+  assert.equal(summary.values.refusals, 1)
+
+  const next = liveSeries({ minutes: [sample(120, 18), sample(180, 19), sample(240, 20)] }, 20)
+  assert.equal(selectedIndex(next, 'load', 120), 0)
+  assert.equal(selectedIndex(next, 'load', 60), 1)
+  assert.equal(selectedIndex(next, 'bandwidth'), 1)
+  assert.equal(partialGroup(next.points[1], 'bandwidth'), true)
+  assert.equal(summarize(next).values.egress, 200_000_000)
+})
+
+test('live defaults distinguish idle relays, missing intervals, API-only minutes and startup', () => {
+  const idle = { ...minute, first_second: 0, last_second: 59,
+    relay: { ...minute.relay, intervals: { sampled_relays: 2, egress_bps: 0, admission_refusals: 0 } } }
+  const heartbeat = { ...minute, first_second: 60, last_second: 119 }
+  const api = { ...minute, first_second: 120, last_second: 179, relay: undefined }
+  const live = (...minutes) => liveSeries({ minutes }, 2)
+  const series = live(idle, heartbeat, api, null)
+  assert.equal(selectedIndex(series, 'bandwidth'), 0)
+  assert.equal(selectedIndex(series, 'load'), 1)
+  assert.equal(selectedIndex(series, 'service'), 2)
+  assert.equal(selectedIndex(live(null, idle), 'bandwidth'), 1)
+  assert.equal(selectedIndex(live(idle, null), 'bandwidth'), 0)
+  assert.equal(selectedIndex(live(null), 'load'), -1)
 })
 
 test('node ranking sorts measured timeouts ahead of partial samples and keeps unknowns last', () => {
@@ -270,10 +304,11 @@ test('peaks are independent, skip gaps and prefer the newest equally busy UTC pe
   }
   assert.deepEqual(peaks([null, { start: 0, values: {} }, points[3]]), [])
   const start = peaks(points).find(item => item.metric === 'high').peak.start
-  assert.equal(selectedIndex(points, start), 1)
-  assert.equal(selectedIndex(points.slice(1), start), 0)
-  assert.equal(selectedIndex(points.slice(2), start), 1)
-  assert.equal(selectedIndex(points), 3)
+  const hours = points => ({ range: 'hours', scope: 'fleet', points })
+  assert.equal(selectedIndex(hours(points), 'load', start), 1)
+  assert.equal(selectedIndex(hours(points.slice(1)), 'load', start), 0)
+  assert.equal(selectedIndex(hours(points.slice(2)), 'load', start), 1)
+  assert.equal(selectedIndex(hours(points), 'load'), 3)
 })
 
 test('high load uses summed node seconds, independent of peak throughput and session count', () => {
