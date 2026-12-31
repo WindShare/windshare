@@ -191,6 +191,8 @@ test('quiet hours require verified collection and measured relay counters, inclu
   assert.equal(check(open), 'empty')
   assert.equal(check({ ...open, api }), 'partial')
   assert.equal(check(quiet, open), 'complete')
+  assert.equal(check(quiet, { ...open, coverage: fleetCoverage(0, 0, 0, null) }), 'complete')
+  assert.equal(check({ ...quiet, coverage: fleetCoverage(60, 60, 60, null) }), 'partial')
   const lost = { ...open, observation: collection(60, 60) }
   assert.equal(check(lost), 'empty')
   assert.equal(check(quiet, lost), 'partial')

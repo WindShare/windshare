@@ -84,9 +84,10 @@ function incidentGap(point: Point) {
   // A relay may be absent from the roster for the entire hour. Only
   // require its counters for closed minutes when it was expected.
   if (coverage?.kind !== 'period') return values.sessions !== undefined
-  return coverage.observed_minutes > 0 &&
-    (values.pools === undefined || values.high === undefined || values.refusals === undefined ||
-      !point.listener || point.listener.partial)
+  if (!coverage.observed_minutes) return false
+  if (coverage.scope === 'fleet' && coverage.timed_out_nodes === null) return true
+  return values.pools === undefined || values.high === undefined || values.refusals === undefined ||
+    !point.listener || point.listener.partial
 }
 
 export function incidentCoverage(points: Series['points']) {
