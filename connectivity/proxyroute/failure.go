@@ -12,16 +12,31 @@ import (
 	"github.com/windshare/windshare/core/diagnostics"
 )
 
-// CanceledBeforeSendError proves the destination request was never sent.
-// A cancellation cause can describe another route or contain private details.
-// Preserve identity checks without exposing it to proxy diagnosis via Unwrap.
-type CanceledBeforeSendError struct{ cause error }
+type submissionKey struct{}
+type submissionID byte
 
-func (e *CanceledBeforeSendError) Error() string {
-	return "request canceled before sending to destination"
+// TrackSubmission scopes evidence of a canceled send to one HTTP exchange.
+// A caller may use a previous exchange's error as the next cancellation cause.
+func TrackSubmission(ctx context.Context) context.Context {
+	// Distinct pointers to zero-sized values can compare equal.
+	return context.WithValue(ctx, submissionKey{}, new(submissionID))
 }
 
-func (e *CanceledBeforeSendError) Is(target error) bool {
+func CanceledBeforeSend(ctx context.Context, err error) bool {
+	canceled, ok := errors.AsType[*requestCancellation](err)
+	return ok && canceled.unsent != nil && canceled.unsent == ctx.Value(submissionKey{})
+}
+
+// A cancellation cause can describe another route or contain private details.
+// Preserve identity checks without exposing it to proxy diagnosis via Unwrap.
+type requestCancellation struct {
+	cause  error
+	unsent *submissionID
+}
+
+func (e *requestCancellation) Error() string { return context.Canceled.Error() }
+
+func (e *requestCancellation) Is(target error) bool {
 	return target == context.Canceled || errors.Is(e.cause, target)
 }
 

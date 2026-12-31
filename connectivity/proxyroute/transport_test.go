@@ -56,25 +56,49 @@ func TestCONNECTCancellation(t *testing.T) {
 	// A cancellation can carry an error from a different attempt. It cannot
 	// establish that this request's proxy failed.
 	other := &net.OpError{Op: "proxyconnect", Err: errors.New("private cause")}
-	for _, cause := range []error{context.Canceled, other} {
+	for _, tc := range []struct {
+		cause    error
+		tunneled bool
+	}{
+		{context.Canceled, false},
+		{other, false},
+		{other, true},
+	} {
 		synctest.Test(t, func(t *testing.T) {
-			ctx, cancel := context.WithCancelCause(t.Context())
+			ctx, cancel := context.WithCancelCause(TrackSubmission(t.Context()))
 			defer cancel(nil)
 			release := make(chan struct{})
 			defer close(release)
-			proxy := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var proxy *httptest.Server
+			proxy = httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodConnect {
 					t.Errorf("unexpected request: %s", r.Method)
 				}
-				cancel(cause)
+				if tc.tunneled {
+					conn, _, err := http.NewResponseController(w).Hijack()
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					defer conn.Close()
+					_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\n\r\n")
+					if _, err := http.ReadRequest(bufio.NewReader(tls.Server(conn, proxy.TLS))); err != nil {
+						t.Error(err)
+						return
+					}
+				}
+				cancel(tc.cause)
 				<-release
 			}))
 			tr := NewTransport(proxy.Client().Transport.(*http.Transport).Clone(), time.Second)
 			defer tr.CloseIdleConnections()
 			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://example.com", nil)
 			_, err := tr.RoundTrip(Bind(req, &url.URL{Scheme: "http", Host: "proxy.example:8080"}))
-			if !errors.Is(err, context.Canceled) || !errors.Is(err, cause) || strings.Contains(err.Error(), "private cause") {
+			if !errors.Is(err, context.Canceled) || !errors.Is(err, tc.cause) || strings.Contains(err.Error(), "private cause") {
 				t.Fatalf("lost or exposed cancellation cause: %v", err)
+			}
+			if CanceledBeforeSend(ctx, err) == tc.tunneled || CanceledBeforeSend(TrackSubmission(ctx), err) {
+				t.Fatalf("wrong submission evidence for tunneled=%t: %v", tc.tunneled, err)
 			}
 			if OnlyFailure(err) != nil || ConnectFailure(err) != nil || SharedFailure([]error{Rejection(http.StatusBadGateway), err}) != nil {
 				t.Fatalf("cancellation blamed the proxy: %v", err)

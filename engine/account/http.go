@@ -99,6 +99,7 @@ func (service *Service) callWithTimeout(ctx context.Context, route, bearer strin
 	}
 	requestContext, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	requestContext = proxyroute.TrackSubmission(requestContext)
 	request, err := http.NewRequestWithContext(requestContext, http.MethodPost,
 		strings.TrimRight(service.config.URL, "/")+route, bytes.NewReader(data))
 	if err != nil {
@@ -113,10 +114,13 @@ func (service *Service) callWithTimeout(ctx context.Context, route, bearer strin
 	}
 	response, err := service.config.Client.Do(request)
 	if err != nil {
-		// Cancellation alone leaves a write uncertain. Only the transport
-		// can prove the request never reached the authority.
-		if canceled, ok := errors.AsType[*proxyroute.CanceledBeforeSendError](err); ok {
-			return canceled
+		if requestCanceled(requestContext, err) {
+			// The caller's cause can itself be a proxy failure, a response
+			// error or a stale account. None describes this authority call.
+			if proxyroute.CanceledBeforeSend(requestContext, err) {
+				return context.Canceled
+			}
+			return Unconfirmed.failure(context.Canceled)
 		}
 		failed := &requestFailure{cause: err}
 		switch describeConnectionIssue(err) {
@@ -129,6 +133,9 @@ func (service *Service) callWithTimeout(ctx context.Context, route, bearer strin
 	defer response.Body.Close()
 	data, err = io.ReadAll(io.LimitReader(response.Body, serviceauthority.MaximumResponseBytes+1))
 	if err != nil {
+		if requestCanceled(requestContext, err) {
+			return Unconfirmed.failure(context.Canceled)
+		}
 		return Unconfirmed.failure(&requestFailure{cause: err})
 	}
 	if len(data) > serviceauthority.MaximumResponseBytes {
@@ -141,6 +148,11 @@ func (service *Service) callWithTimeout(ctx context.Context, route, bearer strin
 		return Unconfirmed.failure(fmt.Errorf("%w: %w", serviceauthority.ErrFormat, err))
 	}
 	return nil
+}
+
+func requestCanceled(ctx context.Context, err error) bool {
+	return errors.Is(ctx.Err(), context.Canceled) &&
+		(errors.Is(err, context.Canceled) || errors.Is(err, context.Cause(ctx)))
 }
 
 func decodeAuthorityFault(route string, status int, data []byte) error {
