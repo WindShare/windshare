@@ -65,14 +65,14 @@
 .api-requests > span, .api-requests > strong { text-wrap: balance; overflow-wrap: anywhere; }
 .api-requests span strong { margin-inline-start: .15rem; color: var(--ink); }
 .api-requests .api-errors { color: var(--error-ink); }
-.api-requests .api-limited { color: var(--warning-ink); }
+.trend-totals .limit-peak { font-size: .8rem; font-weight: 520; min-height: 2rem; padding: .2rem .4rem; }
 .trend-totals .api-sources { gap: .5rem 1.5rem; }
 .trend-totals .api-requests > strong { font-size: inherit; }
 .activity-table caption { text-align: start; padding-block: .2rem .55rem; color: var(--ink); font-size: .84rem; font-weight: 590; }
 .activity-table td { font-variant-numeric: tabular-nums; }
 .activity-table [data-detail="false"] { background: var(--surface-muted); font-weight: 600; }
 .activity-table [data-detail="true"] th { padding-inline-start: 1.6rem; font-weight: 460; color: var(--muted); }
-.activity-table td[data-limited="true"] { color: var(--warning-ink); font-weight: 610; }
+.activity-table tr[data-selected="true"] { background: var(--accent-surface); box-shadow: inset .2rem 0 var(--accent); }
 .trend-alert {
   display: flex;
   align-items: center;
@@ -116,8 +116,12 @@
 }
 .trend-highlights button:enabled:hover { border-color: currentColor; background: var(--tint); }
 .trend-highlights strong { margin-inline-start: .25rem; font-weight: 660; }
+.error-total { display: flex; flex-wrap: wrap; align-items: baseline; gap: .2rem .5rem; }
+.error-total > span:first-child { width: 100%; }
+.error-total .error-origin { color: var(--muted); font-weight: 460; }
+.error-total strong { margin-inline-start: 0; font-size: .92rem; }
 .gap-count { white-space: nowrap; }
-.highlight-time { display: flex; align-items: center; gap: .45rem; font-size: .75rem; font-weight: 460; }
+.highlight-time { display: flex; align-items: center; flex-wrap: wrap; gap: .1rem .35rem; font-size: .75rem; font-weight: 460; }
 .highlight-time .icon { margin-inline-start: auto; }
 .trend-highlights button:only-child {
   display: flex; flex-wrap: wrap; justify-content: space-between; column-gap: .75rem;
@@ -148,5 +152,6 @@
   .trend-toolbar .trend-ranges button { flex: 1; padding-inline: .2rem; min-height: 2.2rem; }
 }
 @media (pointer: coarse) {
-  .trend-ranges button, .trend-toolbar .trend-ranges button, .trend-alert, .trend-highlights button { min-height: 2.75rem; }
+  .trend-ranges button, .trend-toolbar .trend-ranges button, .trend-alert, .trend-highlights button,
+  .trend-totals .limit-peak { min-height: 2.75rem; }
 }

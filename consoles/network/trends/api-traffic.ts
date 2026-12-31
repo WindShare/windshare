@@ -1,13 +1,13 @@
 import type { Activity, ApiCounts, ApiPeriod, RequestCounts, Service } from './model'
 
 const apiSources = ['client', 'nodes', 'unclassified'] as const
-type Source = typeof apiSources[number]
+export type ApiSource = typeof apiSources[number]
 
 // Background ticket refreshes count as client calls, so this cannot measure active users.
 const sourceByService = {
   registration: 'client', login: 'client', tickets: 'client', accounts: 'client', devices: 'client',
   nodes: 'nodes',
-} as const satisfies Record<Service, Exclude<Source, 'unclassified'>>
+} as const satisfies Record<Service, Exclude<ApiSource, 'unclassified'>>
 
 export type TrafficCounts = RequestCounts | ApiCounts
 
@@ -26,7 +26,7 @@ function add(sum: TrafficCounts, row: TrafficCounts) {
   }
 }
 
-export type ApiTraffic = Record<Source, TrafficCounts>
+export type ApiTraffic = Record<ApiSource, TrafficCounts>
 
 // Only named rows establish attribution. A single UTC period may contain
 // both legacy totals and new rows, so subtracting nodes would inflate client traffic.
@@ -49,6 +49,12 @@ export function observedSources(traffic: ApiTraffic) {
   // Unattributed traffic makes an empty group unknown, not a measured zero.
   return apiSources.filter(source => traffic[source].requests > 0 ||
     (source !== 'unclassified' && !traffic.unclassified.requests))
+}
+
+// Only handler failures and 5xx responses are service incidents. A 429
+// can be an expected business restriction such as a nickname cooldown.
+export function failedSources(traffic: ApiTraffic) {
+  return apiSources.filter(source => traffic[source].server_errors > 0)
 }
 
 export function serverErrorRatio({ server_errors, requests }: ApiCounts) {

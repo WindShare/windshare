@@ -17,8 +17,9 @@ export function activityDuration({ covered_seconds, window_seconds }: Activity, 
     : t.activityWindow(window_seconds / SECONDS_PER_MINUTE)
 }
 
-export function errorCount(counts: ApiCounts, locale: Locale) {
-  const count = counts.server_errors.toLocaleString(locale)
+export function errorCount(counts: ApiCounts, locale: Locale, display: 'count' | 'fraction' = 'count') {
+  const errors = counts.server_errors.toLocaleString(locale)
+  const count = display === 'fraction' ? errors + '/' + counts.requests.toLocaleString(locale) : errors
   const rate = serverErrorRatio(counts)
   if (!rate) return count
   const minimum = 1 / (100 * 10 ** PERCENT_DIGITS)

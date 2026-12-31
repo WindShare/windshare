@@ -1,13 +1,12 @@
 import { useRef, useState } from 'react'
+import type { ApiSource } from './api-traffic'
 import type { ComparisonState } from './comparison'
 import type { Highlight } from './highlights'
 import type { Group, Series } from './series'
 
-type Selection = {
-  group: Group
-  start?: number
-  comparison: ComparisonState
-}
+type Selection =
+  | { group: Group; start?: number; comparison: ComparisonState; apiSource?: never }
+  | { group: 'service'; start: number; comparison: { kind: 'collapsed' }; apiSource: ApiSource }
 
 function initial(group: Group, start?: number): Selection {
   return { group, start, comparison: { kind: 'collapsed' } }
@@ -21,7 +20,7 @@ export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
     // Manual comparisons follow the operator. A shortcut's ranking only
     // makes sense for its own metric and would obscure service details.
     if (next === selection.group) return
-    select(selection.comparison.kind === 'highlight'
+    select(selection.comparison.kind === 'highlight' || selection.apiSource
       ? initial(next, selection.start) : { ...selection, group: next })
   }
 
@@ -30,19 +29,25 @@ export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
     select(next)
   }
 
-  function jump({ group, peak, sort }: Highlight) {
+  function inspectSource(apiSource: ApiSource, start: number) {
+    focus({ group: 'service', start, comparison: { kind: 'collapsed' }, apiSource })
+  }
+
+  function jump(highlight: Highlight) {
+    const { group, peak, sort } = highlight
+    if (highlight.metric === 'errors') return inspectSource(highlight.source, peak.start)
     focus({ group, start: peak.start, comparison: sort ? { kind: 'highlight', sort } : { kind: 'collapsed' } })
   }
 
   // Wait for the selected range and period to commit before moving focus.
-  function reveal(target: HTMLDivElement | null) {
+  function reveal(target: HTMLElement | null) {
     if (!target || !focusFrom.current) return
     const source = focusFrom.current
     focusFrom.current = null
     if (document.activeElement !== source) return
     target.focus({ preventScroll: true })
     const { top, bottom } = target.getBoundingClientRect()
-    if (top < 0 || bottom > window.innerHeight) target.scrollIntoView({ block: 'start' })
+    if (top < 0 || bottom > window.innerHeight) target.scrollIntoView({ block: selection.apiSource ? 'center' : 'start' })
   }
 
   function reset() {
@@ -50,10 +55,10 @@ export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
     select(initial(selection.group))
   }
 
-  return { ...selection, reveal, choose, jump, reset,
+  return { ...selection, reveal, choose, jump, reset, inspectSource,
     inspectLatest: (group: Group) => focus(initial(group)),
-    pin: (start: number | undefined, comparison: ComparisonState) => select({ ...selection, start, comparison }),
-    compare: (comparison: ComparisonState) => select({ ...selection, comparison }),
+    pin: (start: number | undefined, comparison: ComparisonState) => select({ group: selection.group, start, comparison }),
+    compare: (comparison: ComparisonState) => select({ group: selection.group, start: selection.start, comparison }),
   }
 }
 

@@ -7,6 +7,13 @@ import { ApiRequests } from '../trends/services'
 import type { CurrentHealth } from './health'
 import { AdmissionRatio } from './zone-coverage'
 
+const tones = {
+  normal: 'success', idle: 'success', expired: 'error', noPrimary: 'error',
+  apiErrors: 'error', clientErrors: 'error', reportErrors: 'error',
+  delivery: 'warning', expiring: 'warning', stale: 'warning', overdue: 'warning', pressure: 'warning', highEgress: 'warning',
+  refusals: 'neutral', syncing: 'neutral', publishing: 'neutral', incomplete: 'neutral', noRelays: 'neutral',
+} satisfies Record<CurrentHealth['status'], string>
+
 export function HealthSummary({ health, activity, inspectApi }: {
   health: CurrentHealth; activity: Activity; inspectApi: () => void
 }) {
@@ -15,7 +22,7 @@ export function HealthSummary({ health, activity, inspectApi }: {
   const { status, regions, api } = health
 
   return <div className="health-summary">
-    <strong className="health-state" data-status={status} role="status">{t.networkHealth[status]}</strong>
+    <strong className="health-state" data-tone={tones[status]} role="status">{t.networkHealth[status]}</strong>
     {regions.length > 0 && <div className="health-regions" title={t.admissionScope}>
       <span>{t.admittingRelays}</span>
       {regions.map(({ zone, primary }) =>

@@ -2,29 +2,41 @@ import { useMemo } from 'react'
 import { Icon } from '../../ui/Icon'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
-import { trendFormat, type TrendFormat } from './format'
-import type { Highlight, IncidentSource } from './highlights'
-import { incidentKeys, primaryIncident, type Incident } from './incidents'
+import type { ConnectionRefusals } from '../model'
+import { apiTraffic, failedSources } from './api-traffic'
+import { errorCount, trendFormat, type TrendFormat } from './format'
+import type { Highlight } from './highlights'
+import { primaryIncident, relayIncidents, type RelayIncident } from './incidents'
+import type { Activity } from './model'
 import { collectionGap, incomplete, type Group, type Metric, type Series, type Summary } from './series'
 import type { HistoryData } from './use-history'
 
-function IncidentTotal({ metric, values, source }: { metric: Incident; values: Summary['values']; source?: IncidentSource }) {
+function IncidentTotal({ metric, values, reason }: {
+  metric: RelayIncident; values: Summary['values']; reason?: keyof ConnectionRefusals
+}) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
-  const labels = { errors: t.serverErrors, limited: t.limited + ' (429)', refusals: t.admissionRefusals,
-    connectionRefusals: t.listenerRefusals, pools: t.fullPools }
-  const scope = { errors: t.serverErrorScope, connectionRefusals: t.refusalScope, refusals: t.refusalScope, limited: '', pools: '' }
-  return <span title={scope[metric] || undefined}>
+  const labels = { refusals: t.admissionRefusals, connectionRefusals: t.listenerRefusals, pools: t.fullPools }
+  return <span title={metric === 'pools' ? undefined : t.refusalScope}>
     {labels[metric]} <strong>{values[metric]?.toLocaleString(locale)}</strong>
-    {source && ' · ' + ('service' in source ? t.apiGroups[source.service] : t.refusalKinds[source.reason])}
+    {reason && ' · ' + t.refusalKinds[reason]}
   </span>
 }
 
 function HighlightTotal({ highlight, values, fleet, format }: {
   highlight: Highlight; values: Summary['values']; fleet: boolean; format: TrendFormat
 }) {
-  const t = useCopy(networkCopy)
+  const { locale } = useLocale()
+  const t = networkCopy[locale]
   const { metric } = highlight
+  if (metric === 'errors') {
+    const { source, service, rangeCounts } = highlight
+    return <span className="error-total" title={t.serverErrorScope}>
+      <span>{t.apiSources[source]} · {t.serverErrors}</span>
+      <strong>{errorCount(rangeCounts, locale, 'fraction')}</strong>
+      {service && <span className="error-origin">{t.errorOrigin(t.apiGroups[service])}</span>}
+    </span>
+  }
   if (metric === 'missing') {
     const { gap } = highlight
     if (gap.scope === 'fleet') return <span title={t.fleetGapScope}>
@@ -37,23 +49,32 @@ function HighlightTotal({ highlight, values, fleet, format }: {
       {!single && ' · ' + t.gapTotal + ' ' + format.value('gapMinutes', gap.totalMinutes)}
     </span>
   }
-  if (metric !== 'high') return <IncidentTotal metric={metric} values={values} source={highlight.source} />
+  if (metric !== 'high') return <IncidentTotal metric={metric} values={values} reason={highlight.reason} />
   return <span title={fleet ? t.fleetLoad : t.nodeHighLoad}>
     {fleet ? t.fleetHighTotal : t.nodeHighTotal} <strong>{format.value(metric, values.high!)}</strong>
   </span>
 }
 
-export function LiveIncidents({ summary, range, show }: { summary: Summary; range: string; show?: () => void }) {
+export function LiveIncidents({ summary, activity, range, show }: {
+  summary: Summary; activity: Activity; range: string; show?: () => void
+}) {
+  const { locale } = useLocale()
+  const t = networkCopy[locale]
   const { values } = summary
-  const active = incidentKeys.filter(key => values[key])
-  if (!active.length) return null
+  const active = relayIncidents.filter(key => values[key])
+  const traffic = apiTraffic(activity)
+  const errors = failedSources(traffic)
+  if (!active.length && !errors.length) return null
   const totals = <>
     <Icon name="alert" size={16} />
     <span>{range}</span>
+    {errors.map(source => <span key={source} title={t.serverErrorScope}>
+      {t.apiSources[source]} · {t.serverErrors} <strong>{errorCount(traffic[source], locale, 'fraction')}</strong>
+    </span>)}
     {active.map(key => <IncidentTotal key={key} metric={key} values={values} />)}
   </>
-  if (!show) return <div className="trend-alert" data-error={!!values.errors}>{totals}</div>
-  return <button type="button" className="trend-alert" data-error={!!values.errors} onClick={show}>
+  if (!show) return <div className="trend-alert" data-error={!!errors.length}>{totals}</div>
+  return <button type="button" className="trend-alert" data-error={!!errors.length} onClick={show}>
     {totals}<Icon name="right" size={16} />
   </button>
 }
@@ -70,11 +91,14 @@ export function HistoryHighlights({ data, jump }: {
     {highlights.map(highlight => {
       const { metric, peak } = highlight
       const run = metric === 'missing' && highlight.gap.scope === 'node' && highlight.gap.longest
-      return <button key={metric} type="button" data-metric={metric}
+      const key = metric === 'errors' ? metric + '-' + highlight.source : metric
+      const label = metric === 'errors' ? t.peakPeriod + ' ' + highlight.peakCounts.server_errors.toLocaleString(locale) + ' · ' : t.peakPeriod + ' '
+      return <button key={key} type="button" data-metric={metric}
         data-isolated={metric === 'missing' && highlight.isolated} onClick={() => jump(highlight)}>
         <HighlightTotal highlight={highlight} values={summary.values} fleet={series.scope === 'fleet'} format={format} />
         <span className="highlight-time" title={run ? undefined : format.time(peak) + ' UTC'}>
-          {run ? format.gapRange(run) : t.peakPeriod + ' ' + format.peak(peak)} UTC <Icon name="right" size={14} />
+          {run ? format.gapRange(run) : label + format.peak(peak)} UTC
+          <Icon name="right" size={14} />
         </span>
       </button>
     })}

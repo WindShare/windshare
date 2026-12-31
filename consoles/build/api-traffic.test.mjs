@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { apiTraffic, clientServices, observedSources, serverErrorRatio } from '../network/trends/api-traffic.ts'
+import { historyHighlights } from '../network/trends/highlights.ts'
+import { historySeries, summarize } from '../network/trends/series.ts'
 
 function counts(requests, server_errors = 0, rate_limited = 0) {
   return { requests, server_errors, rate_limited }
@@ -57,4 +59,51 @@ test('idle clients have no rate and legacy totals cannot prove a group was idle'
   assert.equal(serverErrorRatio(idle.client), undefined)
   assert.deepEqual(observedSources(apiTraffic([nodes, legacy])), ['nodes', 'unclassified'])
   assert.deepEqual(observedSources(apiTraffic([legacy])), ['unclassified'])
+})
+
+function period(start, services, unclassified = null) {
+  const total = counts(0)
+  for (const row of [...services, unclassified]) {
+    if (row) for (const key of Object.keys(total)) total[key] += row[key]
+  }
+  return { start, api: { ...total, services, unclassified, accounts_created: 0 } }
+}
+
+test('client and node errors have independent peaks, samples and range denominators', () => {
+  const login = period(3600, [{ service: 'login', ...counts(1, 1) }])
+  const reports = period(7200, [{ service: 'nodes', ...counts(1000, 2) }])
+  for (const periods of [[login, reports], [reports, login]]) {
+    const issues = historyHighlights(historySeries({ periods }, 'hours', 'fleet'))
+    assert.deepEqual(issues.map(item => [item.source, item.peak.start, item.service, serverErrorRatio(item.rangeCounts)]),
+      [['client', 3600, 'login', 1], ['nodes', 7200, undefined, 0.002]])
+    assert.deepEqual(issues.map(item => item.peakCounts), [counts(1, 1), counts(1000, 2)])
+  }
+})
+
+test('simultaneous errors and older totals remain separate even across a mixed UTC day', () => {
+  const first = period(0, [{ service: 'login', ...counts(10, 3) }])
+  const second = period(86400, [
+    { service: 'login', ...counts(5, 1) }, { service: 'registration', ...counts(10, 2) },
+    { service: 'nodes', ...counts(500, 4) },
+  ], counts(120, 6))
+  const series = historySeries({ periods: [second, first] }, 'days', 'fleet')
+  const issues = historyHighlights(series)
+  assert.deepEqual(issues.map(item => item.source), ['client', 'nodes', 'unclassified'])
+  assert.deepEqual(issues.map(item => item.peak.start), [86400, 86400, 86400])
+  assert.deepEqual(issues.map(item => item.rangeCounts), [counts(25, 6), counts(500, 4), counts(120, 6)])
+  assert.deepEqual(issues[0].peakCounts, counts(15, 3))
+  assert.equal(issues[0].service, undefined)
+  assert.equal(summarize(series).values.errors, 16)
+})
+
+test('restrictions retain per-source peaks without producing service incidents', () => {
+  const first = period(0, [{ service: 'accounts', ...counts(7, 0, 4) }])
+  const second = period(3600, [{ service: 'nodes', ...counts(15, 0, 5) }], counts(2, 0, 1))
+  const series = historySeries({ periods: [first, second] }, 'hours', 'fleet')
+  const { api, values } = summarize(series)
+  assert.equal(values.limited, 10)
+  assert.deepEqual(historyHighlights(series), [])
+  assert.equal(api.limits.client.peak.start, 0)
+  assert.equal(api.limits.nodes.peak.start, 3600)
+  assert.equal(api.limits.unclassified.counts.rate_limited, 1)
 })

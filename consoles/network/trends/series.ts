@@ -1,5 +1,6 @@
 import { rankedRefusals } from '../fleet/refusals.ts'
-import { incidentKeys, relayIncidents } from './incidents.ts'
+import { apiHistory } from './api-history.ts'
+import { relayIncidents } from './incidents.ts'
 import type { Activity, ApiCounts, CollectionMinutes, HistoryRange, HistoryReport, Period, RefusalTotals, Reporting } from './model'
 
 const SECONDS_PER_DAY = 86_400
@@ -170,7 +171,8 @@ export function historySeries(report: HistoryReport, range: HistoryRange, scope:
 }
 
 const peaks = ['egress', 'sessions', 'shares'] as const
-const counters = ['requests', ...incidentKeys, 'created', 'high', 'gapMinutes'] as const
+const apiMetrics = ['requests', 'errors', 'limited'] as const
+const counters = [...apiMetrics, ...relayIncidents, 'created', 'high', 'gapMinutes'] as const
 
 function relayCoverage(observed: Point[]): 'none' | 'partial' | 'unknown' | 'collecting' | 'complete' {
   const reports = observed.flatMap(point => point.coverage ?? [])
@@ -230,7 +232,7 @@ export function summarize({ points }: Series) {
     }
   }
   const peakWindow = observed.find(point => point.nodePeak && point.nodePeak.bps === values.egress)?.nodePeak?.window
-  return { values, peakWindow, coverage: relayCoverage(observed), observed: observed.length, apiCoverage }
+  return { values, peakWindow, coverage: relayCoverage(observed), observed: observed.length, apiCoverage, api: apiHistory(observed) }
 }
 
 export type Summary = ReturnType<typeof summarize>
@@ -245,7 +247,7 @@ const liveMetrics: Record<Group, Metric[]> = {
   bandwidth: ['egress'],
   load: ['sessions', 'shares'],
   growth: ['created'],
-  service: ['requests', 'errors', 'limited', 'refusals'],
+  service: [...apiMetrics, 'refusals'],
 }
 
 const nodeMetrics: Record<Group, Metric[]> = {
@@ -258,7 +260,7 @@ const nodeMetrics: Record<Group, Metric[]> = {
 const hourlyMetrics: Record<Group, Metric[]> = {
   ...nodeMetrics,
   growth: liveMetrics.growth,
-  service: ['requests', ...incidentKeys],
+  service: [...apiMetrics, ...relayIncidents],
 }
 
 const dailyMetrics: Record<Group, Metric[]> = {

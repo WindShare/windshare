@@ -15,6 +15,11 @@ function collection(expected, lost = 0, unknown = 0) {
   return { expected, collected: expected - lost - unknown, lost, unknown }
 }
 
+function legacyApi(requests, server_errors = 0, rate_limited = 0) {
+  const unclassified = { requests, server_errors, rate_limited }
+  return { ...unclassified, accounts_created: 0, services: [], unclassified }
+}
+
 function fleetCoverage(expected, heartbeats = expected, sampled = heartbeats, affected = 0) {
   return { scope: 'fleet', collection: collection(expected), heartbeat_minutes: heartbeats, sampled_minutes: sampled, affected_nodes: affected }
 }
@@ -59,7 +64,7 @@ test('startup, missing rates and idle relays have distinct observation semantics
 
 test('UTC days join sparse usage by date and preserve exact counters without adding daily users or averaging averages', () => {
   const day = 86400
-  const api = { requests: 5, server_errors: 1, rate_limited: 2, accounts_created: 1 }
+  const api = { ...legacyApi(5, 1, 2), accounts_created: 1 }
   const relay = {
     peak_active_sessions: 6, peak_resident_shares: 4, full_pool_samples: 2,
     traffic: { peak_egress_bps: 50, average_egress_bps: 21, high_load_seconds: 30, admission_refusals: 3, egress_bytes: '9007199254740993' },
@@ -89,7 +94,7 @@ test('UTC days join sparse usage by date and preserve exact counters without add
 })
 
 test('an open UTC boundary contributes values without creating a missing observation', () => {
-  const complete = { start: 0, coverage: fleetCoverage(60), api_coverage: collection(60), api: { requests: 8 }, relay: { peak_active_sessions: 1 } }
+  const complete = { start: 0, coverage: fleetCoverage(60), api_coverage: collection(60), api: legacyApi(8), relay: { peak_active_sessions: 1 } }
   const open = { start: 3600, coverage: fleetCoverage(0), api_coverage: collection(0), api: null, relay: null }
   const summary = current => summarize(historySeries({ periods: [complete, current] }, 'hours', 'fleet'))
   assert.equal(summary(open).coverage, 'collecting')
@@ -103,7 +108,7 @@ test('an open UTC boundary contributes values without creating a missing observa
 })
 
 test('partial API minutes, collector losses and confirmed relay gaps stay independent', () => {
-  const period = { start: 0, api: { requests: 3, server_errors: 0, accounts_created: 0 }, api_coverage: collection(60, 1, 3),
+  const period = { start: 0, api: legacyApi(3), api_coverage: collection(60, 1, 3),
     coverage: fleetCoverage(12), relay: { peak_active_sessions: 0 } }
   const series = historySeries({ periods: [period] }, 'hours', 'fleet')
   const [point] = series.points
@@ -128,7 +133,7 @@ test('hourly incidents retain overnight peaks across the UTC daily reset', () =>
   const midnight = 24 * hour
   const period = (start, errors) => ({
     start, api_coverage: collection(60), relay: null, coverage: null,
-    api: { requests: 120, server_errors: errors, rate_limited: 0, accounts_created: 0 },
+    api: legacyApi(120, errors),
   })
   const yesterday = period(midnight - 5 * hour, 12)
   const today = period(midnight, 0)
@@ -199,7 +204,7 @@ test('fleet gaps rank confirmed wall minutes, then distinct nodes, then the late
 
 test('only an isolated one-node minute yields priority to other incidents', () => {
   const gap = (start, nodes) => ({ start, coverage: fleetCoverage(60, 59, 59, nodes) })
-  const errors = { start: 0, api: { server_errors: 3 } }
+  const errors = { start: 0, api: legacyApi(3, 3) }
   const highlights = (...periods) => historyHighlights(historySeries({ periods: [errors, ...periods] }, 'hours', 'fleet'))
   const single = highlights(gap(3600, 1))
   assert.deepEqual(single.map(item => item.metric), ['errors', 'missing'])
@@ -242,8 +247,8 @@ test('rank uses capacity at the winning peak, exact bytes and missing-last order
 
 test('peaks are independent, skip gaps and prefer the newest equally busy UTC period', () => {
   const points = [
-    { start: 0, values: { high: 1500, errors: 3, limited: 0, refusals: 10 } },
-    { start: 3600, values: { high: 1500, errors: 3, limited: 0, refusals: 1, pools: 2 } },
+    { start: 0, api: legacyApi(3, 3), values: { high: 1500, errors: 3, limited: 0, refusals: 10 } },
+    { start: 3600, api: legacyApi(3, 3), values: { high: 1500, errors: 3, limited: 0, refusals: 1, pools: 2 } },
     { start: 7200, values: { high: 600, pools: 8 } },
     { start: 10800, values: { high: 0 } },
   ]
@@ -321,7 +326,7 @@ test('listener-only incidents select and rank the right period without increasin
   assert.equal(peak.peak.start, 3600)
   assert.equal(peak.group, 'service')
   assert.equal(peak.metric, 'connectionRefusals')
-  assert.deepEqual(peak.source, { reason: 'controls' })
+  assert.equal(peak.reason, 'controls')
   assert.equal(primaryIncident(peak.peak.values), peak.metric)
   assert.equal(primaryIncident(summarize(series).values), peak.metric)
   assert.equal(hasIncident('connectionRefusals', peak.peak), true)
@@ -341,19 +346,6 @@ test('listener-only incidents select and rank the right period without increasin
   const mixed = period(10800, 0)
   mixed.relay.traffic.connection_refusals.public = { count: 2, sampled_seconds: 60 }
   const all = historySeries({ periods: [...periods, mixed] }, 'hours', 'fleet')
-  assert.equal(historyHighlights(all)[0].source, undefined)
+  assert.equal(historyHighlights(all)[0].reason, undefined)
   assert.equal(summarize(all).values.connectionRefusals, 6)
-})
-
-test('range totals only name an API service when every observed incident is attributed to it', () => {
-  const period = (start, service, errors, unclassified = 0) => ({
-    start, api: { server_errors: errors + unclassified, rate_limited: 1,
-      services: [{ service, server_errors: errors, rate_limited: 1 }] },
-  })
-  const peak = period(0, 'login', 6)
-  const sources = other => historyHighlights(historySeries({ periods: [peak, other] }, 'hours', 'fleet')).map(h => h.source)
-  const login = { service: 'login' }
-  assert.deepEqual(sources(period(3600, 'login', 2)), [login, login])
-  assert.deepEqual(sources(period(3600, 'login', 2, 1)), [undefined, login])
-  assert.deepEqual(sources(period(3600, 'registration', 1)), [undefined, undefined])
 })

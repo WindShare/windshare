@@ -63,7 +63,6 @@ function PeriodDetails({ view, point, format, group, latest, comparison, change 
       group={group} point={point} format={format} state={comparison} change={change} latest={latest}>
       {(node, start) => <NodeHistory api={view.api} range={view.range} node={node} start={start} initialGroup={group} />}
     </NodeComparison>}
-    {group === 'service' && point.api !== undefined && <ServiceTable report={point.api} time={time} />}
   </>
 }
 
@@ -82,7 +81,8 @@ function Board({ series, summary, board, view }: BoardProps) {
   const checked = selectedIndex(series.points, pinned)
   const point = series.points[checked]
   const details = useRef<HTMLDivElement>(null)
-  useLayoutEffect(() => { board.reveal(details.current) }, [board, point])
+  const sourceRow = useRef<HTMLTableRowElement>(null)
+  useLayoutEffect(() => { board.reveal(sourceRow.current ?? details.current) }, [board, point])
   // Falling back to the newest period must not turn an expired peak into a live comparison.
   const expired = board.comparison.kind === 'highlight' && pinned !== undefined && point?.start !== pinned
   const comparison: ComparisonState = expired ? { kind: 'collapsed' } : board.comparison
@@ -98,15 +98,19 @@ function Board({ series, summary, board, view }: BoardProps) {
   const empty = relayOnly && summary.coverage === 'none' ? t.noRelaySamples : t.historyEmpty
   return <>
     {view.kind === 'live' &&
-      <LiveIncidents summary={summary} range={view.duration} show={service ? undefined : () => choose('service')} />}
+      <LiveIncidents summary={summary} activity={view.activity} range={view.duration} show={service ? undefined : () => choose('service')} />}
     <SummaryStrip series={series} summary={summary} format={format} selected={selected} choose={choose} />
     {hasData && point && <TrendTotals series={series} summary={summary} group={selected} format={format} />}
     {!hasData || !point ? <small role="status">{empty}</small> : <div className="trend-detail" ref={details} tabIndex={-1}>
-      {service && view.kind === 'fleet' && <HistoricalRequests series={series} />}
+      {service && view.kind === 'fleet' && summary.api && <HistoricalRequests api={summary.api} range={view.range}
+        format={format} inspect={board.inspectSource} />}
       <TrendChart series={series} group={selected} format={format} checked={checked} pin={start => board.pin(start, comparison)}
         title={service && series.scope === 'node' ? t.relayIncidents : t.trendGroups[selected]} />
       {view.kind !== 'live' && selected !== 'growth' && <PeriodDetails view={view} point={point} format={format}
         group={selected} comparison={comparison} change={board.compare} latest={checked === series.points.length - 1} />}
+      {service && view.kind === 'fleet' && point.api !== undefined &&
+        <ServiceTable report={point.api} time={format.time(point) + ' UTC'} ref={sourceRow}
+          selected={point.start === pinned ? board.apiSource : undefined} />}
       <ScopeNote series={series} group={selected} gaps={gaps} />
       {service && view.kind === 'live' && <>
         <ServiceTable report={view.activity} time={view.duration} />

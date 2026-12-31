@@ -75,15 +75,15 @@
 .trend-chart[data-rows="1"] .trend-columns rect { rx: 4px; }
 .trend-columns rect { transition: opacity .12s var(--ease); }
 .trend-columns [data-metric="errors"] { fill: var(--danger); }
-.trend-columns :is([data-metric="limited"], [data-metric="refusals"], [data-metric="connectionRefusals"], [data-metric="high"], [data-metric="pools"], [data-metric="gapMinutes"]) { fill: var(--sand-ink); }
-.trend-columns :is([data-metric="average"], [data-metric="shares"], [data-metric="created"], [data-metric="recorded"]) { fill: var(--lilac-ink); }
+.trend-columns :is([data-metric="refusals"], [data-metric="connectionRefusals"], [data-metric="high"], [data-metric="pools"], [data-metric="gapMinutes"]) { fill: var(--sand-ink); }
+.trend-columns :is([data-metric="limited"], [data-metric="average"], [data-metric="shares"], [data-metric="created"], [data-metric="recorded"]) { fill: var(--lilac-ink); }
 .trend-columns line { stroke: var(--line); stroke-width: 4; }
 .trend-columns line[data-missing="true"] { stroke: var(--control-border); stroke-dasharray: 3 3; }
 .trend-missing { background: var(--surface-hover); }
 .trend-missing:has(+ label) { border-inline-end: 1px dashed var(--control-border); }
 .trend-missing:first-child { border-radius: .4rem 0 0 .4rem; }
 .trend-values [data-metric="errors"][data-positive="true"] { color: var(--error-ink); }
-.trend-values :is([data-metric="refusals"], [data-metric="connectionRefusals"], [data-metric="pools"], [data-metric="limited"])[data-positive="true"] { color: var(--warning-ink); }
+.trend-values :is([data-metric="refusals"], [data-metric="connectionRefusals"], [data-metric="pools"])[data-positive="true"] { color: var(--warning-ink); }
 
 @media (width > 46rem) {
   /* Keep the same period under the pointer when a rate and its capacity

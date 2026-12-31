@@ -58,22 +58,45 @@ test('health requires comparable intervals and a current, complete roster', () =
   ]) assert.equal(overview(changes).status, 'incomplete')
 })
 
-test('known issues survive partial sampling, while admission availability remains regional', () => {
-  for (const api of [{ server_errors: 1 }, { rate_limited: 1 }]) {
-    for (const service of ['login', 'nodes']) {
-      const result = overview({ api: { ...api, service }, coverage: 10, complete: false })
-      assert.equal(result.status, 'attention')
-    }
+test('restrictions never certify a fault or mask a known failure, even during startup', () => {
+  for (const service of ['accounts', 'login', 'nodes']) {
+    const api = { service, rate_limited: 1 }
+    const result = overview({ api })
+    assert.equal(result.status, service === 'nodes' ? 'idle' : 'normal')
+    assert.equal(result.api[service === 'nodes' ? 'nodes' : 'client'].rate_limited, 1)
+    assert.equal(overview({ api, coverage: 10, complete: false }).status, 'incomplete')
+    assert.equal(overview({ api: { ...api, server_errors: 1 }, coverage: 10, complete: false }).status,
+      service === 'nodes' ? 'reportErrors' : 'clientErrors')
   }
+  const counts = { requests: 3, server_errors: 1, rate_limited: 0, challenges: 0, other_4xx: 0 }
+  const services = ['login', 'nodes'].map(service => ({ service, ...counts }))
+  const activity = { total: { ...counts, requests: 6, server_errors: 2 }, services, covered_seconds: 900, window_seconds: 900 }
+  assert.equal(overview({ activity }).status, 'apiErrors')
+})
+
+test('only a complete roster can establish a regional admission gap', () => {
   const cn = { key: 'cn', zone: 'cn', ...idleRelay }
-  for (const issue of [
-    { stale: true }, { state: 'canary' }, { state: 'draining' }, { breakdown: { ...idleRelay.breakdown, controls: 1 } },
-  ]) {
-    assert.equal(overview({ relays: [node(idleRelay), node({ ...cn, ...issue })], listed: ['relay', 'cn'] }).status, 'attention')
+  for (const issue of [{ state: 'canary' }, { state: 'draining' }, { admission: 'disabled' }]) {
+    const regional = { relays: [node(idleRelay), node({ ...cn, ...issue })], listed: ['relay', 'cn'] }
+    assert.equal(overview(regional).status, 'noPrimary')
+    assert.equal(overview({ ...regional, complete: false }).status, 'incomplete')
+    assert.equal(overview({ ...regional, api: { rate_limited: 1 } }).status, 'noPrimary')
   }
-  assert.equal(overview({ listed: [] }).status, 'attention')
-  assert.equal(overview({ head: { kv_delivery: { state: 'failed' } } }).status, 'attention')
-  assert.equal(overview({ directory: { validity: 'current', expiring_certificates: { directory: null, ticket: 12 } } }).status, 'attention')
+  assert.equal(overview({ listed: [] }).status, 'noPrimary')
+  assert.equal(overview({ relays: [node({ stale: true })] }).status, 'overdue')
+  assert.deepEqual(overview({ stale: true }).regions, [])
+})
+
+test('health distinguishes capacity evidence, refusal counters and directory lifecycle', () => {
+  const status = changes => overview({ relays: [node({ ...idleRelay, ...changes })] }).status
+  assert.equal(status({ bps: 180_000_000 }), 'highEgress')
+  assert.equal(status({ breakdown: { ...idleRelay.breakdown, controls: 1 } }), 'refusals')
+  assert.equal(status({ load: { connections: { ...connections, receivers: { ...pool, in_use: 16 } } } }), 'pressure')
+  assert.equal(overview({ head: { kv_delivery: { state: 'failed' } } }).status, 'delivery')
+  assert.equal(overview({ head: { kv_delivery: { state: 'pending' } } }).status, 'publishing')
+  const directory = { validity: 'current', expiring_certificates: { directory: null, ticket: 12 } }
+  assert.equal(overview({ directory }).status, 'expiring')
+  assert.equal(overview({ directory: { ...directory, validity: 'expired' } }).status, 'expired')
 })
 
 test('only fresh relays contribute load, including draining and dual-role nodes', () => {

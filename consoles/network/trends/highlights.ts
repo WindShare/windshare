@@ -1,23 +1,20 @@
 import { SECONDS_PER_MINUTE } from '../duration.ts'
 import type { ConnectionRefusals } from '../model'
-import { incidentKeys } from './incidents.ts'
-import type { HeartbeatGap, Service } from './model'
+import type { ApiSource } from './api-traffic'
+import { relayIncidents } from './incidents.ts'
+import type { ApiCounts, HeartbeatGap, Service } from './model'
 import type { Column, Sort } from './ranking'
 import { summarize, type Group, type Point, type Series } from './series.ts'
 
-const highlightKeys = [...incidentKeys, 'high'] as const
+const highlightKeys = [...relayIncidents, 'high'] as const
 type Metric = typeof highlightKeys[number]
 
-const destinations: Record<Metric, { group: Group; column: Column | null }> = {
-  errors: { group: 'service', column: null },
-  limited: { group: 'service', column: null },
+const destinations: Record<Metric, { group: Group; column: Column }> = {
   refusals: { group: 'service', column: 'refusals' },
   connectionRefusals: { group: 'service', column: 'connectionRefusals' },
   pools: { group: 'service', column: 'pools' },
   high: { group: 'load', column: 'high' },
 }
-
-export type IncidentSource = { service: Service } | { reason: keyof ConnectionRefusals }
 
 type Destination = {
   peak: Point
@@ -32,22 +29,20 @@ type GapHighlight = Destination & {
     | { scope: 'node'; minutes: number; longest: HeartbeatGap; totalMinutes: number }
 }
 
-export type Highlight = GapHighlight | (Destination & { metric: Metric; source?: IncidentSource })
+type ApiHighlight = Destination & {
+  metric: 'errors'
+  source: ApiSource
+  rangeCounts: ApiCounts
+  peakCounts: ApiCounts
+  service?: Service
+}
 
-// A badge labels the whole range. The peak's busiest source cannot
-// account for other services or unclassified events in quieter hours.
-function soleSource(points: Series['points'], key: Metric, peak: Point): IncidentSource | undefined {
-  if (key === 'connectionRefusals') {
-    const reason = peak.listener?.active[0]?.kind
-    if (reason && points.every(point => !point?.values[key] ||
-      (point.listener?.active.length === 1 && point.listener.active[0].kind === reason))) return { reason }
-  }
-  if (key === 'errors' || key === 'limited') {
-    const field = key === 'errors' ? 'server_errors' : 'rate_limited'
-    const service = peak.api?.services?.find(row => row[field])?.service
-    if (service && points.every(point => !point?.values[key] ||
-      point.api?.services?.some(row => row.service === service && row[field] === point.values[key]))) return { service }
-  }
+export type Highlight = GapHighlight | ApiHighlight | (Destination & { metric: Metric; reason?: keyof ConnectionRefusals })
+
+function soleRefusalReason(points: Series['points'], peak: Point) {
+  const reason = peak.listener?.active[0]?.kind
+  if (reason && points.every(point => !point?.values.connectionRefusals ||
+    (point.listener?.active.length === 1 && point.listener.active[0].kind === reason))) return reason
 }
 
 function affectedNodes({ coverage }: Point) {
@@ -102,13 +97,18 @@ function gapHighlight({ scope, points, longestGap }: Series, totalMinutes: numbe
 export function historyHighlights(series: Series, summary = summarize(series)): Highlight[] {
   const { range, scope, points } = series
   if (range === 'live') return []
-  const highlights: Highlight[] = []
+  const { api } = summary
+  const highlights: Highlight[] = api ? api.errors.map(({ peak, source, counts }) => ({
+    metric: 'errors', group: 'service', peak, source, peakCounts: counts, rangeCounts: api.totals[source],
+    service: source === 'client' ? api.clientErrorOrigin : undefined,
+  })) : []
   for (const metric of highlightKeys) {
     const peak = peakPeriod(points, metric)
     if (!peak) continue
     const { group, column } = destinations[metric]
-    const sort = scope === 'fleet' && column ? { column, direction: 'descending' as const } : undefined
-    highlights.push({ metric, peak, group, sort, source: soleSource(points, metric, peak) })
+    const sort = scope === 'fleet' ? { column, direction: 'descending' as const } : undefined
+    const reason = metric === 'connectionRefusals' ? soleRefusalReason(points, peak) : undefined
+    highlights.push({ metric, peak, group, sort, reason })
   }
   const minutes = summary.values.gapMinutes
   const gap = minutes && gapHighlight(series, minutes)

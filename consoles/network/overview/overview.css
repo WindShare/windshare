@@ -24,8 +24,9 @@
   content: ""; width: .55rem; height: .55rem; border-radius: 50%; background: currentColor;
   box-shadow: 0 0 0 .24rem color-mix(in srgb, currentColor 12%, transparent);
 }
-.health-state:is([data-status="normal"], [data-status="idle"]) { color: var(--success-ink); }
-.health-state:is([data-status="attention"], [data-status="stale"]),
+.health-state[data-tone="success"] { color: var(--success-ink); }
+.health-state[data-tone="error"] { color: var(--error-ink); }
+.health-state[data-tone="warning"],
 .health-regions [data-gap="true"] { color: var(--warning-ink); }
 .health-regions { gap: .35rem 1rem; }
 .health-regions span { white-space: nowrap; }
@@ -37,7 +38,7 @@
 }
 .health-api > span:first-child { white-space: nowrap; }
 .health-api strong { font-weight: 610; }
-.health-api .api-sources:has(.api-errors, .api-limited) { display: grid; }
+.health-api .api-sources:has(.api-errors) { display: grid; }
 .overview-empty, .current-issues, .daily-accounts { display: flex; align-items: center; flex-wrap: wrap; }
 .overview-empty { padding: var(--pad); gap: 1rem; justify-content: space-between; }
 .overview-empty p { font-size: .86rem; margin-top: .25rem; }
