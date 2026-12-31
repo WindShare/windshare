@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/netip"
 	"slices"
 	"strings"
@@ -73,7 +74,8 @@ func TestDoctorRedactionPreservesEvidenceWithoutHostIdentifiers(t *testing.T) {
 	network := networkdoctor.Report{Active: true, RelayScope: networkdoctor.SavedAndInitialOfficial,
 		Addresses: []networkdoctor.Address{{Index: 4444, IP: ip, Interface: private, DefaultRoute: true}},
 		Checks: []networkdoctor.Check{{Kind: networkdoctor.STUN, Local: stunLocal, Target: private, Status: networkdoctor.Passed, DurationMS: 14},
-			{Kind: networkdoctor.Relay, Source: networkdoctor.SavedRelay, ProfileNumber: 2, Target: private, Status: networkdoctor.Failed, Reason: networkdoctor.TimedOut}}}
+			{Kind: networkdoctor.Relay, Source: networkdoctor.SavedRelay, ProfileNumber: 2, Target: private, Status: networkdoctor.Failed, Reason: networkdoctor.TimedOut},
+			{Kind: networkdoctor.Relay, Source: networkdoctor.OfficialRelay, Target: private, Status: networkdoctor.Failed, Reason: networkdoctor.ProxyAuth, ProxyStatus: http.StatusProxyAuthRequired}}}
 	rules := &platformsetup.Report{Executable: private, Preference: platformsetup.Preference{Executable: private},
 		InspectionError: private, PreferenceError: private, Findings: []platformsetup.Finding{{
 			Network: platformsetup.Network{Interface: private}, Rules: []platformsetup.Rule{{Name: private, Restrictions: private}},
@@ -108,10 +110,15 @@ func TestDoctorRedactionPreservesEvidenceWithoutHostIdentifiers(t *testing.T) {
 			n := result.Network
 			if !result.Redacted || result.InspectionError == "" || result.PreferenceError == "" ||
 				n.RelayScope != network.RelayScope || len(n.Addresses) != 1 || !n.Addresses[0].DefaultRoute ||
-				len(n.Checks) != 2 || n.Checks[0].Family != "IPv6" || n.Checks[0].DurationMS != 14 ||
+				len(n.Checks) != 3 || n.Checks[0].Family != "IPv6" || n.Checks[0].DurationMS != 14 ||
 				n.Checks[1].ProfileNumber != 2 || n.Checks[1].Reason != networkdoctor.TimedOut {
 				t.Fatalf("lost diagnostic evidence: %+v", result)
 			}
+			if c := n.Checks[2]; c.Reason != "proxy_auth" || c.ProxyStatus != http.StatusProxyAuthRequired || c.HTTPStatus != 0 {
+				t.Fatalf("lost proxy attribution: %+v", c)
+			}
+		} else if !strings.Contains(all, "407") || !strings.Contains(all, "proxy") || !strings.Contains(all, "credentials") {
+			t.Fatal("missing proxy authentication guidance")
 		}
 	}
 	if network.Checks[0].Target != private || rules.Findings[0].Rules[0].Name != private || rules.Findings[0].Network.Interface != private {
@@ -128,6 +135,7 @@ func TestDoctorExitStatusPreservesIndependentChecks(t *testing.T) {
 		{networkdoctor.InspectionError, networkdoctor.TrustStateInvalid, command.ExitFailure},
 		{networkdoctor.InspectionError, networkdoctor.TrustStateUnreadable, command.ExitFailure},
 		{networkdoctor.Failed, networkdoctor.DirectoryRefreshFailed, command.ExitOK},
+		{networkdoctor.Failed, networkdoctor.ProxyAuth, command.ExitOK},
 	} {
 		var output bytes.Buffer
 		runner := Runner{JSONOutput: &output, Diagnose: func(context.Context, bool) networkdoctor.Report {

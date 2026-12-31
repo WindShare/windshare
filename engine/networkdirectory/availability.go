@@ -3,6 +3,7 @@ package networkdirectory
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/windshare/windshare/core/nodedirectory"
@@ -39,6 +40,16 @@ func (err *UnavailableError) Error() string {
 }
 func (err *UnavailableError) Unwrap() error        { return err.Cause }
 func (err *UnavailableError) Is(target error) bool { return target == ErrUnavailable }
+
+// MirrorFailures excludes the directory's expiry sentinel from the individual
+// attempts. A local trust failure must never be attributed to a mirror.
+func (err *UnavailableError) MirrorFailures() []error {
+	if err == nil || (err.Reason != SnapshotUnavailable && err.Reason != RefreshFailed) {
+		return nil
+	}
+	attempts, _ := errors.AsType[MirrorFailures](err.Cause)
+	return slices.Clone(attempts)
+}
 
 func blocked(reason BlockingReason, cause error) *UnavailableError {
 	if previous, ok := errors.AsType[*UnavailableError](cause); ok {

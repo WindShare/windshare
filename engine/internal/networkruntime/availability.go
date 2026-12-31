@@ -30,18 +30,8 @@ func ProxyReason(problem proxyroute.Problem) networkdirectory.BlockingReason {
 	}
 }
 
-// The directory also reports snapshot expiry. Only its independent mirror
-// attempts can implicate the proxy, and trust errors must retain precedence.
-func directoryProxy(blocked *networkdirectory.UnavailableError) *proxyroute.Failure {
-	if blocked == nil || blocked.Reason != networkdirectory.SnapshotUnavailable {
-		return nil
-	}
-	attempts, _ := errors.AsType[networkdirectory.MirrorFailures](blocked.Cause)
-	return proxyroute.SharedFailure(attempts)
-}
-
 func directoryBlock(blocked *networkdirectory.UnavailableError) *networkdirectory.UnavailableError {
-	if proxy := directoryProxy(blocked); proxy != nil {
+	if proxy := proxyroute.SharedFailure(blocked.MirrorFailures()); proxy != nil {
 		return &networkdirectory.UnavailableError{Reason: ProxyReason(proxy.Problem), Cause: proxy, RetryAt: blocked.RetryAt}
 	}
 	return blocked
@@ -55,7 +45,7 @@ func proxyBlock(failure *proxyroute.Failure, directoryErr error) *networkdirecto
 		return nil
 	}
 	if blocked != nil && blocked.Reason != networkdirectory.Unprovisioned {
-		if other := directoryProxy(blocked); other == nil || other.Problem != failure.Problem {
+		if other := proxyroute.SharedFailure(blocked.MirrorFailures()); other == nil || other.Problem != failure.Problem {
 			return nil
 		}
 	}

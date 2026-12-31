@@ -135,7 +135,7 @@ func TestRelayFailureDoesNotFollowRedirect(t *testing.T) {
 		http.Redirect(w, r, "/other", http.StatusFound)
 	}))
 	defer server.Close()
-	got := probeRelay(t.Context(), relayTarget{address: server.URL})
+	got := probeRelay(t.Context(), relayTarget{address: server.URL}, server.Client().Transport)
 	if got.Status != Failed || got.Reason != WebSocketRejected || got.HTTPStatus != http.StatusFound || calls.Load() != 1 {
 		t.Fatal(got, calls.Load())
 	}

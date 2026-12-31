@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
@@ -27,7 +28,7 @@ func (p probePlan) run(ctx context.Context, plan socketPlan, snapshotErr error) 
 	relays := make([]Check, len(p.relays))
 	var wg sync.WaitGroup
 	for i, candidate := range p.relays {
-		wg.Go(func() { relays[i] = probeRelay(ctx, candidate) })
+		wg.Go(func() { relays[i] = probeRelay(ctx, candidate, proxyroute.DefaultTransport()) })
 	}
 	var results []Check
 	if snapshotErr != nil {
@@ -187,20 +188,23 @@ func probeSTUNServer(ctx context.Context, mux hoststun.Binding, local netip.Addr
 	return check
 }
 
-func probeRelay(ctx context.Context, target relayTarget) Check {
+func probeRelay(ctx context.Context, target relayTarget, transport http.RoundTripper) Check {
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, hoststun.Timeout)
 	defer cancel()
 	var mu sync.Mutex
 	var stage string
-	err := relayv2.ProbeWebSocket(ctx, target.address, proxyroute.DefaultTransport(), func(event relayv2.DialStage) {
+	err := relayv2.ProbeWebSocket(ctx, target.address, transport, func(event relayv2.DialStage) {
 		if event.Failure != nil {
 			mu.Lock()
 			stage = event.Stage
 			mu.Unlock()
 		}
 	})
-	check := result(Relay, err)
+	mu.Lock()
+	failedStage := stage
+	mu.Unlock()
+	check := relayResult(err, failedStage)
 	check.Source, check.ProfileNumber = target.source, target.profileNumber
 	check.DurationMS = time.Since(started).Milliseconds()
 	// An endpoint can contain a signed path or query. Never echo either, or
@@ -208,25 +212,36 @@ func probeRelay(ctx context.Context, target relayTarget) Check {
 	if u, err := url.Parse(target.address); err == nil {
 		check.Target = u.Host
 	}
-	if check.Reason == Unreachable {
-		if dial, ok := errors.AsType[*relayv2.WebSocketDialError](err); ok && dial.StatusCode != 0 {
-			check.HTTPStatus = dial.StatusCode
-			check.Reason = WebSocketRejected
-			if _, ok := errors.AsType[*relayv2.WebSocketRouteError](err); ok {
-				check.Reason = WebSocketRouteMissing
-			}
-		} else {
-			mu.Lock()
-			switch stage {
-			case "tcp":
-				check.Reason = TCPFailed
-			case "tls":
-				check.Reason = TLSFailed
-			default:
-				check.Reason = WebSocketFailed
-			}
-			mu.Unlock()
+	return check
+}
+
+func relayResult(err error, stage string) Check {
+	check := result(Relay, err)
+	if check.Reason != Unreachable {
+		return check
+	}
+	// Both hops can fail TLS or return 407. Only the transport knows whether
+	// the failure occurred before the tunnel reached the relay.
+	if proxy := proxyroute.OnlyFailure(err); proxy != nil {
+		check.Reason = Reason(proxy.Problem)
+		check.ProxyStatus = proxy.Status
+		return check
+	}
+	if dial, ok := errors.AsType[*relayv2.WebSocketDialError](err); ok && dial.StatusCode != 0 {
+		check.HTTPStatus = dial.StatusCode
+		check.Reason = WebSocketRejected
+		if _, ok := errors.AsType[*relayv2.WebSocketRouteError](err); ok {
+			check.Reason = WebSocketRouteMissing
 		}
+		return check
+	}
+	switch stage {
+	case "tcp":
+		check.Reason = TCPFailed
+	case "tls":
+		check.Reason = TLSFailed
+	default:
+		check.Reason = WebSocketFailed
 	}
 	return check
 }
