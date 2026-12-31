@@ -1,11 +1,6 @@
-.account-quota { padding: 0 var(--pad); }
-.account-quota summary { padding-block: 1rem; cursor: pointer; font-size: .95rem; font-weight: 570; }
-.account-quota summary::marker { color: var(--muted); }
-.account-quota summary:hover { color: var(--accent); }
-.account-quota summary:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 .account-quota dl {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(min(12rem, 100%), 1fr));
-  gap: 1.25rem; padding-block: 1rem; border-top: 1px solid var(--line);
+  gap: 1.25rem; padding-block: .5rem;
 }
 .account-quota dt, .account-quota dd, .account-quota small { font-size: .82rem; color: var(--muted); }
 .account-quota dd { margin-block-start: .4rem; }
@@ -18,4 +13,3 @@
 .account-quota progress::-webkit-progress-value { background: var(--success-ink); }
 .account-quota progress::-moz-progress-bar { background: var(--success-ink); }
 .account-quota [data-exceeded="true"] strong, .account-quota [data-exceeded="true"] small { color: var(--error-ink); }
-.account-quota > small, .account-quota > .actions { display: block; padding-block-end: 1rem; }

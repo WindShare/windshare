@@ -68,7 +68,7 @@ The authority serves the signed head at `/.well-known/windshare-network`. A tran
 
 **Overview** shows current load, incidents over 24 UTC hours and UTC-day totals. New accounts exclude retries and recovery.
 
-**Node capacity** ranks up to three relays by peak utilization over those hours, using capacity at sample time. Select a relay to inspect that hour. A burst alone adds no high-load time. A dash means no valid heartbeat interval.
+**Node load** ranks up to three relays by time above 80% over those hours, breaking ties by peak utilization at the sampled capacity. Select a relay to inspect its peak hour. A burst alone adds no high-load time. A dash means no valid heartbeat interval.
 
 **Live** covers 15 UTC minutes including the open minute. Closed samples survive a restart. Missing minutes stay blank. An API failure stays red for one minute, then amber until two later successes on the same operation or expiry from the window. Select an error or a 429 peak to inspect service counts in local time. Admin traffic and edge rejections are excluded.
 

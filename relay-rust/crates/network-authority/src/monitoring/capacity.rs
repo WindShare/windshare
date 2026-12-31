@@ -80,7 +80,9 @@ impl Ranking {
     }
     pub fn report(self) -> Option<Summary> {
         let mut leaders: Vec<_> = self.0.into_values().collect();
-        leaders.sort_by(|a, b| b.peak.utilization(a.peak));
+        // Rank the whole window before truncating. A brief burst must not
+        // displace a relay that spent hours near capacity.
+        leaders.sort_by(|a, b| b.cmp_load(a));
         leaders.truncate(MAX_LEADERS);
         (!leaders.is_empty()).then_some(Summary { leaders })
     }
@@ -96,4 +98,15 @@ struct Leader {
     alias: Option<String>,
     peak: Peak,
     high_load_seconds: Option<u64>,
+}
+
+impl Leader {
+    fn cmp_load(&self, other: &Self) -> Ordering {
+        // A burst without a usable interval can still rank by peak.
+        // Only the ordering treats missing time like zero.
+        self.high_load_seconds
+            .unwrap_or_default()
+            .cmp(&other.high_load_seconds.unwrap_or_default())
+            .then_with(|| self.peak.utilization(other.peak))
+    }
 }

@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { DateStamp } from '../../ui/layout'
 import { useLocale } from '../../ui/use-locale'
 import type { AuthorityClient } from '../api'
+import { Breakdown } from '../fleet/breakdown'
 import { useMonitor } from '../fleet/use-monitor'
 import { networkCopy } from '../locales'
 import type { Quota } from '../trends/model'
@@ -48,9 +49,7 @@ function Usage({ api }: { api: AuthorityClient }) {
 
 export function AccountQuota({ api }: { api: AuthorityClient }) {
   const { locale } = useLocale()
-  const [open, setOpen] = useState(false)
-  return <details className="panel account-quota" onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>{networkCopy[locale].quota.title}</summary>
-    {open && <Usage api={api} />}
-  </details>
+  return <Breakdown className="account-quota" title={networkCopy[locale].quota.title} summary={null}>
+    <Usage api={api} />
+  </Breakdown>
 }

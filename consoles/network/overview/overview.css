@@ -99,29 +99,16 @@
   .overview-history[data-capacity="true"] .today dd { font-size: 1.18rem; }
   .overview-history[data-capacity="true"] .node-capacity { border-inline-start: 1px solid var(--line); }
 }
-.overview-details { display: grid; grid-template-columns: minmax(0, 2fr) minmax(19rem, 1fr); gap: var(--spacing); align-items: start; }
-.overview-details > :only-child { grid-column: 1/-1; }
-.zone-coverage { padding: var(--pad); display: grid; gap: .9rem; }
-.zone-coverage .section-title > span { color: var(--muted); }
+.overview-details .fleet-breakdown { --inset: var(--pad); }
+.overview-details .breakdown-title strong { font-size: .94rem; }
+.overview-details .breakdown-body small { font-size: .78rem; }
 .zone-coverage .sender-usage { color: var(--ink); font-weight: 580; }
-.zone-body { min-width: 0; display: grid; gap: .85rem; }
-.zone-body small { font-size: .78rem; }
 .zone-table :is(th, td) { padding: .65rem .45rem; }
-.daily-summary { padding-top: var(--pad); font-size: .86rem; }
-.daily-summary > :not(details) { margin-inline: var(--pad); }
-.daily-summary dl { display: grid; grid-template-columns: 1fr auto; gap: .55rem; margin-block: 1rem; }
-.daily-summary dd, .daily-accounts strong { text-align: end; font-weight: 610; }
-.daily-summary > small { display: block; margin-bottom: .85rem; }
-.daily-accounts { justify-content: space-between; padding-block: .8rem; border-top: 1px solid var(--line); }
+.daily-accounts { justify-content: space-between; padding-block: .35rem; }
 .daily-accounts a { color: var(--muted); text-decoration: none; }
 .daily-accounts a:hover { color: var(--accent); text-decoration: underline; }
-.daily-summary .usage-table :is(th, td) { padding-inline: .2rem; font-size: .78rem; }
-.daily-summary .usage-table th:first-child, .daily-summary .usage-table td:last-child { width: auto; }
 .overview .activity-directory { border-top: 0; padding-top: 0; font-size: .78rem; }
 
-@media (max-width: 68rem) {
-  .overview-details { grid-template-columns: minmax(0, 1fr); }
-}
 @media (width > 54rem) {
   .incident-actions { margin-inline-end: -.65rem; }
   .incident-shortcuts button + button, .incident-shortcuts + .incident-toggle { position: relative; }
@@ -139,8 +126,11 @@
   .incident-shortcuts { order: 1; flex: 1 1 100%; margin-inline-end: -.65rem; }
   .incident-actions button.quiet { min-height: 2.75rem; }
 }
+@media (max-width: 52rem) {
+  .overview-details summary > span:not(.breakdown-title) { grid-column: 1 / -1; }
+}
 @media (max-width: 46rem) {
-  .zone-body .zone-table :is(th, td) { padding: .35rem .1rem; }
+  .zone-coverage .zone-table :is(th, td) { padding: .35rem .1rem; }
 }
 @media (max-width: 44rem) {
   .hourly-incidents .trend-highlights { width: 100%; grid-template-columns: minmax(0, 1fr); }

@@ -5,7 +5,6 @@ import { networkCopy } from '../locales'
 import type { Overview } from '../model'
 import type { DailyRelayUsage } from '../trends/model'
 import { Breakdown } from '../fleet/breakdown'
-import { MissingMetric } from '../fleet/metrics'
 
 function UsageHistory({ days }: { days: DailyRelayUsage[] }) {
   const { locale } = useLocale()
@@ -38,20 +37,15 @@ export function RelayUsage({ snapshot }: { snapshot: Overview }) {
   const t = networkCopy[locale]
   const { daily_relay_usage: days, account_count, activity } = snapshot
   const { day, usage } = dailyUsageAt(days, activity.sampled_at)
-  const missing = <MissingMetric label={t.usageUnavailable} />
-  return <section className="panel daily-summary">
-    <div className="section-title">
-      <h2>{t.relayUsage}</h2><small><time dateTime={utcDate(day)}>{utcDate(day)}</time> UTC</small>
-    </div>
-    <dl>
-      <dt>{t.recordedBytes}</dt><dd>{usage ? <Bytes value={usage.bytes} /> : missing}</dd>
-    </dl>
-    {!usage && <small>{days?.length === 0 ? t.usagePending : t.usageUnavailable}</small>}
+  const recorded = usage
+    ? <span><time dateTime={utcDate(day)}>{utcDate(day)}</time> UTC · {t.recordedBytes} <strong><Bytes value={usage.bytes} /></strong></span>
+    : <span>{days?.length === 0 ? t.usagePending : t.usageUnavailable}</span>
+  return <Breakdown className="relay-usage" title={t.relayUsage} coverage={<small>{t.usageHistory}</small>} summary={recorded}>
     <div className="daily-accounts"><a href="#accounts">{t.registeredAccounts}</a>
       <strong>{account_count.toLocaleString(locale)}</strong></div>
-    {days && days.length > 0 && <Breakdown className="relay-usage" title={t.usageHistory} summary={null}>
+    {days && days.length > 0 && <>
       <UsageHistory days={days} />
       <small>{t.relayUsageScope}</small>
-    </Breakdown>}
-  </section>
+    </>}
+  </Breakdown>
 }

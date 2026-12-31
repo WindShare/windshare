@@ -1,10 +1,10 @@
 .node-capacity {
   display: grid; align-items: center;
-  grid-template-columns: minmax(0, 1fr) auto minmax(6.5rem, 1fr) auto auto 1rem;
+  grid-template-columns: minmax(0, 1.4fr) auto minmax(6.5rem, 1fr) auto 1rem;
   column-gap: clamp(.7rem, 1.25vw, 1rem); border-top: 1px solid var(--line);
   padding: 1rem var(--pad) .65rem; align-content: start;
 }
-.capacity-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: .25rem .65rem; grid-column: span 2; }
+.capacity-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: .25rem .65rem; }
 .capacity-heading:only-child { grid-column: 1 / -1; }
 .node-capacity .capacity-heading h2 { font-size: .96rem; }
 .capacity-label, .capacity-heading small { color: var(--muted); font-size: .78rem; }
@@ -19,27 +19,24 @@
 .node-capacity > button:hover :is(.capacity-name, .icon) { color: var(--accent); }
 .node-capacity > button strong { font-weight: 600; }
 .capacity-name { text-align: start; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.capacity-hour { font-size: .76rem; color: var(--muted); }
+.capacity-duration { white-space: nowrap; }
 .capacity-peak, .capacity-rate { display: flex; align-items: center; justify-content: space-between; gap: .6rem; }
 .capacity-peak svg { width: 100%; min-width: 0; height: .34rem; background: var(--surface-muted); border-radius: 1rem; fill: var(--accent); }
-.capacity-peak strong { min-width: 3.2rem; }
-.capacity-rate > span, .capacity-duration > span:first-child { color: var(--muted); }
+.capacity-peak > :last-child { min-width: 3.2rem; }
+.capacity-rate > span { color: var(--muted); }
 .node-capacity > button .icon { justify-self: end; color: var(--muted); }
 
 @media (max-width: 54rem) {
   .node-capacity { grid-template-columns: minmax(0, 1fr) auto 1rem; column-gap: .6rem; }
-  .capacity-heading { grid-column: 1 / -1; }
-  .capacity-label, .capacity-hour { display: none; }
+  .capacity-label { align-self: baseline; }
+  .capacity-label + .capacity-label { display: none; }
   .node-capacity > button.quiet { row-gap: .2rem; padding-block: .6rem; }
-  .capacity-peak { gap: .5rem; }
+  .capacity-peak { grid-area: 2 / 2; justify-content: end; gap: .5rem; }
   .capacity-peak svg { width: 4rem; }
   .capacity-rate, .capacity-duration { font-size: .78rem; }
-  .capacity-rate { text-align: start; display: block; }
-  .capacity-duration .sr-only:first-child { position: static; width: auto; height: auto; clip-path: none; white-space: normal; }
+  .capacity-rate { grid-area: 2 / 1; text-align: start; display: block; }
   .node-capacity > button .icon { grid-area: 1 / 3 / 3 / 4; }
 }
 @media (max-width: 27rem) {
   .capacity-peak svg { display: none; }
-  .capacity-peak { justify-content: end; }
-  .capacity-duration { max-width: 8rem; }
 }

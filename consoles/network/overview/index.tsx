@@ -72,11 +72,11 @@ export function FleetOverview({ fleet, hourly }: { fleet: Fleet; hourly: History
       {hourly.data && <NodeCapacity data={hourly.data} nodes={node_page.entries} api={fleet.api} />}
     </div>
     <FleetTrends trends={trends} hourly={hourly} api={fleet.api} nodes={node_page.entries} />
-    <div className="overview-details">
+    <div className="panel overview-details">
       {summary.relays > 0 && <ZoneCoverage summary={summary} complete={complete} />}
       <RelayUsage snapshot={snapshot} />
+      <AccountQuota api={fleet.api} />
     </div>
-    <AccountQuota api={fleet.api} />
     <DirectoryActivity directory={directory} head={head} />
   </div>
 }

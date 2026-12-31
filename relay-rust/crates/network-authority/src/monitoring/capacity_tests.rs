@@ -120,6 +120,35 @@ fn peak_ratio_survives_resize_and_duration_includes_hours_outside_the_leaders() 
 }
 
 #[test]
+fn accumulated_high_load_outranks_bursts_before_the_cutoff() {
+    const BYTES_PER_PERCENT: u64 = 1_000_000 * MINUTE / 8 / 100;
+    let mut history = collector();
+    let mut store = Memory::default();
+    for (offset, id, percent, peak) in [
+        (0, 1, 85, None),
+        (0, 2, 95, None),
+        (0, 3, 100, None),
+        (0, 4, 10, Some(1_200_000)),
+        (HOUR, 1, 85, None),
+    ] {
+        let at = MIDNIGHT + offset;
+        let mut sample = relay(id, at, 1, Some(percent * BYTES_PER_PERCENT));
+        sample.peak_5s_egress_bps = peak;
+        history.record(&store, at, sample.into());
+    }
+    let now = MIDNIGHT + HOUR;
+    let live = summary(&history, &store, now);
+    let rows = live["leaders"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for (row, (id, seconds)) in rows.iter().zip([(1, 2 * MINUTE), (3, MINUTE), (2, MINUTE)]) {
+        assert_eq!(row["node_key"], URL_SAFE_NO_PAD.encode([id; 32]));
+        assert_eq!(row["high_load_seconds"], seconds);
+    }
+    commit(&mut history, &mut store, now);
+    assert_eq!(summary(&collector(), &store, now + MINUTE), live);
+}
+
+#[test]
 fn missing_intervals_are_distinct_from_zero() {
     let mut history = collector();
     let store = Memory::default();
