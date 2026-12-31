@@ -1,10 +1,11 @@
 import { apiTraffic, clientServices, observedSources, type ApiSource } from './api-traffic.ts'
-import type { ApiCounts, ApiPeriod } from './model'
+import type { ApiCounts, ApiReport } from './model'
 import type { Point } from './series'
 
 type Sample = { peak: Point; counts: ApiCounts }
+export type ApiIssue = { source: ApiSource; counter: 'server_errors' | 'rate_limited' }
 
-function busiest(previous: Sample | undefined, sample: Sample, field: 'server_errors' | 'rate_limited') {
+function busiest(previous: Sample | undefined, sample: Sample, field: ApiIssue['counter']) {
   const value = sample.counts[field]
   if (!value) return previous
   if (!previous) return sample
@@ -12,14 +13,14 @@ function busiest(previous: Sample | undefined, sample: Sample, field: 'server_er
   return difference > 0 ? sample : previous
 }
 
-// A single label may describe the whole range only if all failures in
-// this source came from that service, including outside the peak period.
-function errorOrigin(reports: ApiPeriod[]) {
-  const affected = new Set(reports.flatMap(clientServices).filter(row => row.server_errors).map(row => row.service))
+// Only attribute an entire range or selected period to one service
+// when it accounts for every occurrence of this particular outcome.
+export function clientOrigin(reports: ApiReport[], counter: ApiIssue['counter']) {
+  const affected = new Set(reports.flatMap(clientServices).filter(row => row[counter]).map(row => row.service))
   return affected.size === 1 ? [...affected][0] : undefined
 }
 
-export function apiHistory(points: Point[]) {
+export function apiSummary(points: Point[]) {
   const periods = points.flatMap(peak => peak.api ? [{ peak, report: peak.api, traffic: apiTraffic([peak.api]) }] : [])
   if (!periods.length) return
   const reports = periods.map(period => period.report)
@@ -35,7 +36,7 @@ export function apiHistory(points: Point[]) {
     }
     if (error) errors.push({ source, ...error })
   }
-  return { totals, errors, limits, clientErrorOrigin: errorOrigin(reports) }
+  return { totals, errors, limits, clientErrorOrigin: clientOrigin(reports, 'server_errors') }
 }
 
-export type ApiHistory = NonNullable<ReturnType<typeof apiHistory>>
+export type ApiSummary = NonNullable<ReturnType<typeof apiSummary>>

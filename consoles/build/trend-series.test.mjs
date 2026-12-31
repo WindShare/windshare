@@ -8,6 +8,7 @@ import { hasIncident, rank } from '../network/trends/ranking.ts'
 
 const minute = {
   first_second: 1, last_second: 60, requests: 1, server_errors: 0, rate_limited: 0, accounts_created: 0,
+  services: [{ service: 'nodes', requests: 1, server_errors: 0, rate_limited: 0, challenges: 0, other_4xx: 0 }],
   relay: { reporting_relays: 2, active_sessions: 4, resident_shares: 8, intervals: null },
 }
 

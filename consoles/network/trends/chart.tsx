@@ -69,8 +69,8 @@ export function TrendTotals({ series, summary, group, format }: {
 }
 
 interface ChartProps {
-  checked: number
-  pin: (start?: number) => void
+  checked: number | undefined
+  pin: (start: number) => void
   series: Series
   group: Group
   format: TrendFormat
@@ -85,14 +85,18 @@ export function TrendChart({ series, group, format, title, checked, pin }: Chart
   const [hovered, hover] = useState<number | null>(null)
   const latest = columns.length - 1
   const preview = hovered === null ? -1 : columns.findIndex(column => column?.start === hovered)
-  const current = preview < 0 ? checked : preview
+  const current = preview < 0 ? checked ?? latest : preview
   const point = columns[current]
+  const liveService = series.range === 'live' && group === 'service'
+  const pinVisible = series.range !== 'live' || liveService
+  const snapshot = liveService && checked !== undefined ? series.points[latest]?.end : undefined
   if (!point) {
     return <small role="status">{t.historyEmpty}</small>
   }
 
   function select(index: number) {
-    pin(index === latest ? undefined : columns[index]?.start)
+    const column = columns[index]
+    if (column) pin(column.start)
     hover(null)
   }
   function scrub(event: PointerEvent<HTMLDivElement>) {
@@ -109,15 +113,15 @@ export function TrendChart({ series, group, format, title, checked, pin }: Chart
   return <>
     <div className="trend-chart" data-group={group} data-rows={point.bars.length}>
       <div className="trend-heading">
-        <span>{format.interval}</span>
+        <span>{format.interval}{snapshot !== undefined && ' · ' + format.snapshot(snapshot)}</span>
         {point.sources && <span className="trend-sources" data-gap={point.partial}>{point.sources}</span>}
-        <strong>{current !== checked && series.range !== 'live' && t.preview + ' · '}{point.time}</strong>
+        <strong>{pinVisible && preview >= 0 && current !== checked && t.preview + ' · '}{point.time}</strong>
       </div>
       <div className="trend-labels">{point.bars.map(bar => <span key={bar.key}>{bar.label}</span>)}</div>
       <div className="trend-columns" role="radiogroup" aria-label={title + ' · ' + format.interval}
         onPointerMove={scrub} onPointerUp={scrub} onPointerLeave={() => hover(null)} onPointerCancel={() => hover(null)}>
         {columns.map((column, index) => column
-          ? <label key={column.start} data-current={index === current} data-gap={column.partial} data-pinned={series.range !== 'live' && index === checked}
+          ? <label key={column.start} data-current={index === current} data-gap={column.partial} data-pinned={pinVisible && index === checked}
             onPointerMove={event => { if (event.pointerType === 'mouse') hover(column.start) }}>
             <input type="radio" name={radio} className="sr-only" aria-label={column.description}
               checked={index === checked} onChange={() => select(index)} />

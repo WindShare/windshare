@@ -3,11 +3,10 @@ import { Icon } from '../../ui/Icon'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import type { ConnectionRefusals } from '../model'
-import { apiTraffic, failedSources } from './api-traffic'
+import type { ApiIssue } from './api-summary'
 import { errorCount, trendFormat, type TrendFormat } from './format'
-import type { Highlight } from './highlights'
-import { primaryIncident, relayIncidents, type RelayIncident } from './incidents'
-import type { Activity } from './model'
+import { peakPeriod, type Highlight } from './highlights'
+import { primaryIncident, type RelayIncident } from './incidents'
 import { collectionGap, incomplete, type Group, type Metric, type Series, type Summary } from './series'
 import type { HistoryData } from './use-history'
 
@@ -55,28 +54,33 @@ function HighlightTotal({ highlight, values, fleet, format }: {
   </span>
 }
 
-export function LiveIncidents({ summary, activity, range, show }: {
-  summary: Summary; activity: Activity; range: string; show?: () => void
+export function LiveIncidents({ summary, series, range, format, inspect }: {
+  summary: Summary; series: Series; range: string; format: TrendFormat; inspect: (start: number, issue?: ApiIssue) => void
 }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
-  const { values } = summary
-  const active = relayIncidents.filter(key => values[key])
-  const traffic = apiTraffic(activity)
-  const errors = failedSources(traffic)
-  if (!active.length && !errors.length) return null
-  const totals = <>
-    <Icon name="alert" size={16} />
+  const { values, api } = summary
+  const refusal = peakPeriod(series.points, 'refusals')
+  if (!api?.errors.length && !refusal) return null
+  return <div className="trend-alert">
     <span>{range}</span>
-    {errors.map(source => <span key={source} title={t.serverErrorScope}>
-      {t.apiSources[source]} · {t.serverErrors} <strong>{errorCount(traffic[source], locale, 'fraction')}</strong>
-    </span>)}
-    {active.map(key => <IncidentTotal key={key} metric={key} values={values} />)}
-  </>
-  if (!show) return <div className="trend-alert" data-error={!!errors.length}>{totals}</div>
-  return <button type="button" className="trend-alert" data-error={!!errors.length} onClick={show}>
-    {totals}<Icon name="right" size={16} />
-  </button>
+    {api?.errors.map(({ source, peak }) => {
+      const service = source === 'client' && api.clientErrorOrigin
+      return <button type="button" key={source} data-error="true"
+        onClick={() => inspect(peak.start, { source, counter: 'server_errors' })}>
+        <span title={t.serverErrorScope}>
+          {t.apiSources[source]} · {t.serverErrors}
+          {' '}<strong>{errorCount(api.totals[source], locale, 'fraction')}</strong>
+        </span>
+        {service && <span>{t.errorOrigin(t.apiGroups[service])}</span>}
+        <span>{t.peakPeriod} {format.peak(peak)}</span><Icon name="right" size={14} />
+      </button>
+    })}
+    {refusal && <button type="button" onClick={() => inspect(refusal.start)}>
+      <IncidentTotal metric="refusals" values={values} />
+      <span>{t.peakPeriod} {format.peak(refusal)}</span><Icon name="right" size={14} />
+    </button>}
+  </div>
 }
 
 export function HistoryHighlights({ data, jump }: {

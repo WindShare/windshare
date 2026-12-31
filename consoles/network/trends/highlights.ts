@@ -49,7 +49,7 @@ function affectedNodes({ coverage }: Point) {
 
 // Fleet time counts overlapping timeouts once within each period.
 // Distinct relays describe the impact of that period and cannot be added.
-function peakPeriod(points: Series['points'], key: Metric | 'timeoutSeconds') {
+export function peakPeriod(points: Series['points'], key: Metric | 'timeoutSeconds') {
   let peak: Point | undefined
   for (const point of points) {
     const value = point?.values[key]

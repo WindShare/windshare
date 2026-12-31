@@ -35,6 +35,7 @@ export function trendFormat(locale: Locale, range: Series['range']) {
     egress: live ? t.zoneEgress : t.peakEgress, average: t.averageEgress, volume: t.egressBytes, recorded: t.recordedBytes,
     sessions: live ? t.zoneSessions : t.peakSessions, shares: live ? t.residentShares : t.peakShares, high: t.highLoad,
     created: t.accountsCreated, active: t.activeAccounts, requests: t.totalRequests, errors: t.serverErrors,
+    clientRequests: t.clientRequests, nodeRequests: t.apiSources.nodes,
     limited: t.limited + ' · 429', refusals: t.admissionRefusals, connectionRefusals: t.listenerRefusals,
     pools: t.fullPools, timeoutSeconds: t.timeoutDuration,
   }
@@ -64,8 +65,9 @@ export function trendFormat(locale: Locale, range: Series['range']) {
   const tick = new Intl.DateTimeFormat(locale, range === 'days'
     ? { timeZone: 'UTC', month: 'short', day: 'numeric' }
     : { timeZone: live ? undefined : 'UTC', timeStyle: 'short', hourCycle: 'h23' })
-  const dateTime = live ? stamp : new Intl.DateTimeFormat(locale, {
-    timeZone: 'UTC', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  const dateTime = new Intl.DateTimeFormat(locale, {
+    timeZone: live ? undefined : 'UTC', month: 'numeric', day: 'numeric',
+    hour: '2-digit', minute: '2-digit', second: live ? '2-digit' : undefined, hourCycle: 'h23',
   })
   const peak = range === 'hours' ? dateTime : stamp
   const clock = new Intl.DateTimeFormat(locale, { timeZone: 'UTC', timeStyle: 'medium', hourCycle: 'h23' })
@@ -129,6 +131,7 @@ export function trendFormat(locale: Locale, range: Series['range']) {
     gapRange: ({ start, end }: TimeSpan) => dateTime.formatRange(start * MILLIS_PER_SECOND, end * MILLIS_PER_SECOND),
     tick: (point: Point) => tick.format((point.end ?? point.start) * MILLIS_PER_SECOND),
     peak: (point: Point) => peak.format(point.start * MILLIS_PER_SECOND),
+    snapshot: (at: number) => t.pinnedSnapshot(dateTime.format(at * MILLIS_PER_SECOND)),
     interval: intervals[range],
   }
 }

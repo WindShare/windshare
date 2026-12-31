@@ -1,4 +1,4 @@
-import type { Activity, ApiCounts, ApiPeriod, RequestCounts, Service } from './model'
+import type { ApiCounts, ApiReport, RequestCounts, Service } from './model'
 
 const apiSources = ['client', 'nodes', 'unclassified'] as const
 export type ApiSource = typeof apiSources[number]
@@ -30,9 +30,8 @@ export type ApiTraffic = Record<ApiSource, TrafficCounts>
 
 // Only named rows establish attribution. A single UTC period may contain
 // both legacy totals and new rows, so subtracting nodes would inflate client traffic.
-export function apiTraffic(input: Activity | readonly ApiPeriod[]): ApiTraffic {
-  const live = 'total' in input
-  const reports = live ? [input] : input
+export function apiTraffic(reports: readonly ApiReport[]): ApiTraffic {
+  const live = reports.every(report => !('unclassified' in report))
   const traffic = { client: empty(live), nodes: empty(live), unclassified: empty(false) }
   for (const report of reports) {
     for (const row of report.services) add(traffic[sourceByService[row.service]], row)
@@ -41,7 +40,7 @@ export function apiTraffic(input: Activity | readonly ApiPeriod[]): ApiTraffic {
   return traffic
 }
 
-export function clientServices(report: Activity | ApiPeriod) {
+export function clientServices(report: ApiReport) {
   return report.services.filter(row => sourceByService[row.service] === 'client' && row.requests > 0)
 }
 

@@ -68,7 +68,9 @@ The authority serves the signed head at `/.well-known/windshare-network`. A tran
 
 **Overview** shows current load and UTC-day totals. Select a **Today** incident to inspect that day’s service breakdown or node ranking. New accounts exclude retries and recovery.
 
-The live 15-minute window resets on Durable Object restart. Each minute sums the latest sessions, resident shares and valid average rate per relay. A share counts once per host. Refusals include all valid intervals. **Service API** excludes admin traffic and edge rejections.
+The live 15-minute window resets on Durable Object restart. Each minute sums the latest sessions, resident shares and valid average rate per relay. A share counts once per host. Refusals include all valid intervals.
+
+**Service API** excludes admin traffic and edge rejections. Select a minute or a source’s error or 429 peak to pin the live chart and service counts in local time. **Back to live totals** returns to the rolling window.
 
 **Network trends** covers 24 UTC hours or 30 UTC days. Highlights open the busiest period (latest on ties). API errors and 429s show services. Heartbeat timeouts, high load, refusals and full pools rank nodes.
 

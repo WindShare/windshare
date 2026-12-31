@@ -1,9 +1,10 @@
 import { SECONDS_PER_DAY } from '../duration.ts'
 import { rankedRefusals } from '../fleet/refusals.ts'
-import { apiHistory } from './api-history.ts'
+import { apiSummary } from './api-summary.ts'
+import { apiTraffic } from './api-traffic.ts'
 import { relayIncidents } from './incidents.ts'
 import { observationGaps, type ObservationGap } from './collection/observation.ts'
-import type { Activity, ApiCounts, CollectionMinutes, HistoryRange, HistoryReport, Period, RefusalTotals, Reporting } from './model'
+import type { Activity, ActivityMinute, ApiCounts, CollectionMinutes, HistoryRange, HistoryReport, Period, RefusalTotals, Reporting } from './model'
 
 type Coverage =
   | { kind: 'minute'; reporting: number; sampled: number; enabled: number | null }
@@ -19,6 +20,8 @@ type Values = {
   high?: number
   timeoutSeconds?: number
   requests?: number
+  clientRequests?: number
+  nodeRequests?: number
   errors?: number
   limited?: number
   refusals?: number
@@ -32,7 +35,7 @@ export type Metric = keyof Values
 export type Point = {
   start: number
   end?: number
-  api?: Period['api']
+  api?: ActivityMinute | Period['api']
   apiCoverage?: CollectionMinutes
   listener?: ReturnType<typeof rankedRefusals> & { partial: boolean }
   coverage?: Coverage
@@ -100,11 +103,13 @@ export function liveSeries(activity: Activity, enabled: number | null): Series {
       if (!minute) return null
       const relay = minute.relay
       const intervals = relay?.intervals
+      const { client, nodes } = apiTraffic([minute])
       return {
-        start: minute.first_second, end: minute.last_second,
+        start: minute.first_second, end: minute.last_second, api: minute,
         coverage: relay && { kind: 'minute', reporting: relay.reporting_relays, sampled: intervals?.sampled_relays ?? 0, enabled },
         values: {
           ...apiValues(minute),
+          clientRequests: client.requests, nodeRequests: nodes.requests,
           sessions: relay?.active_sessions, shares: relay?.resident_shares,
           egress: intervals?.egress_bps, refusals: intervals?.admission_refusals,
         },
@@ -176,7 +181,7 @@ export function historySeries(report: HistoryReport, range: HistoryRange, scope:
 
 const peaks = ['egress', 'sessions', 'shares'] as const
 const apiMetrics = ['requests', 'errors', 'limited'] as const
-const counters = [...apiMetrics, ...relayIncidents, 'created', 'high', 'timeoutSeconds'] as const
+const counters = [...apiMetrics, 'clientRequests', 'nodeRequests', ...relayIncidents, 'created', 'high', 'timeoutSeconds'] as const
 
 function relayCoverage(observed: Point[]): 'none' | 'partial' | 'unknown' | 'collecting' | 'complete' {
   const reports = observed.flatMap(point => point.coverage ?? [])
@@ -236,7 +241,7 @@ export function summarize({ points }: Series) {
     }
   }
   const peakWindow = observed.find(point => point.nodePeak && point.nodePeak.bps === values.egress)?.nodePeak?.window
-  return { values, peakWindow, coverage: relayCoverage(observed), observed: observed.length, apiCoverage, api: apiHistory(observed) }
+  return { values, peakWindow, coverage: relayCoverage(observed), observed: observed.length, apiCoverage, api: apiSummary(observed) }
 }
 
 export type Summary = ReturnType<typeof summarize>
@@ -251,7 +256,7 @@ const liveMetrics: Record<Group, Metric[]> = {
   bandwidth: ['egress'],
   load: ['sessions', 'shares'],
   growth: ['created'],
-  service: [...apiMetrics, 'refusals'],
+  service: ['clientRequests', 'nodeRequests', 'errors', 'limited', 'refusals'],
 }
 
 const nodeMetrics: Record<Group, Metric[]> = {

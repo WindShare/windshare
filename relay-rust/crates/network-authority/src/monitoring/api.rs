@@ -64,6 +64,30 @@ pub(super) struct Breakdown {
 }
 
 impl Breakdown {
+    pub fn add(&mut self, other: &Self) {
+        self.accounts_created = self.accounts_created.saturating_add(other.accounts_created);
+        for (sum, counts) in self.services.iter_mut().zip(&other.services) {
+            if counts.requests > 0 {
+                sum.add(*counts);
+            }
+        }
+    }
+
+    pub fn total(&self) -> Counts {
+        let mut total = Counts::default();
+        for counts in self.services {
+            total.add(counts);
+        }
+        total
+    }
+
+    pub fn rows(&self) -> [ServiceReport<Counts>; SERVICES.len()] {
+        SERVICES.map(|service| ServiceReport {
+            service,
+            counts: self.counts(service),
+        })
+    }
+
     pub fn counts(&self, service: Service) -> Counts {
         self.services[service as usize]
     }
@@ -88,7 +112,7 @@ impl Breakdown {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct ServiceReport<T> {
     pub service: Service,
     #[serde(flatten)]

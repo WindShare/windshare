@@ -103,6 +103,7 @@ test('the local Worker preserves account and node policy across signed reports a
   assert.equal(consoleState.activity.minutes.length, 15);
   assert.equal(consoleState.activity.minutes.at(-1).last_second, consoleState.activity.sampled_at);
   assert.equal(consoleState.activity.minutes.at(-1).requests, 0);
+  assert.deepEqual(consoleState.activity.minutes.at(-1).services, []);
   assert.ok(consoleState.activity.covered_seconds < consoleState.activity.window_seconds);
   assert.deepEqual(consoleState.blocks, { version: 0, shares: [], accounts: [] });
   assert.equal(consoleState.restrictions, undefined);
@@ -223,6 +224,13 @@ test('the local Worker preserves account and node policy across signed reports a
   assert.deepEqual(Object.fromEntries(fleet.activity.services.map(row => [row.service, row.requests])), {
     registration: 2, login: 1, tickets: 1, accounts: 1, devices: 0, nodes: 1,
   });
+  for (const { service, ...counts } of fleet.activity.services) {
+    const rows = minutes.flatMap(minute => minute.services).filter(row => row.service === service);
+    assert.ok(rows.every(row => row.requests > 0));
+    for (const [key, count] of Object.entries(counts)) {
+      assert.equal(rows.reduce((sum, row) => sum + row[key], 0), count, service + '.' + key);
+    }
+  }
   assert.equal(fleet.account_count, consoleState.account_count + 1);
   assert(fleet.directory.keys.includes(encodedNodeKey));
   assert.deepEqual(fleet.entries.find(entry => entry.spec.node_key === encodedNodeKey).report.load, initialLoad);

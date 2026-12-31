@@ -73,27 +73,32 @@
 .activity-table [data-detail="false"] { background: var(--surface-muted); font-weight: 600; }
 .activity-table [data-detail="true"] th { padding-inline-start: 1.6rem; font-weight: 460; color: var(--muted); }
 .activity-table tr[data-selected="true"] { background: var(--accent-surface); box-shadow: inset .2rem 0 var(--accent); }
-.trend-alert {
+.trend-alert, .minute-selection {
   display: flex;
   align-items: center;
-  justify-content: start;
-  gap: .35rem 1rem;
+  gap: .45rem .7rem;
   flex-wrap: wrap;
-  padding: .6rem .8rem;
-  border: 1px solid transparent;
-  border-radius: .6rem;
-  min-height: 2.35rem;
+  font-size: .82rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.minute-selection { justify-content: space-between; }
+.minute-selection strong { font-weight: 570; color: var(--ink); }
+.minute-selection .quiet { font-size: inherit; min-height: 2rem; padding: .25rem .55rem; color: var(--accent); }
+.trend-alert button {
+  --tint: var(--warning-surface);
+  flex-wrap: wrap;
+  gap: .25rem .65rem;
+  padding: .5rem .7rem;
   line-height: 1.35;
-  background: var(--warning-surface);
+  background: var(--tint);
   color: var(--warning-ink);
   font-weight: 500;
-  font-size: .82rem;
+  font-size: inherit;
 }
-.trend-alert[data-error="true"] { background: var(--error-surface); color: var(--error-ink); }
-.trend-alert:enabled:hover { border-color: currentColor; background: var(--warning-surface); }
-.trend-alert[data-error="true"]:enabled:hover { background: var(--error-surface); }
-.trend-alert strong { margin-inline-start: .22rem; font-variant-numeric: tabular-nums; }
-.trend-alert .icon:last-child { margin-inline-start: auto; }
+.trend-alert button[data-error="true"] { --tint: var(--error-surface); color: var(--error-ink); }
+.trend-alert button:enabled:hover { border-color: currentColor; background: var(--tint); }
+.trend-alert strong { margin-inline-start: .3rem; }
 .trend-highlights { display: flex; flex-wrap: wrap; gap: .5rem; }
 .trend-highlights button {
   --tint: var(--warning-surface);
@@ -141,7 +146,8 @@
   .trend-groups button { padding: .55rem .65rem; }
   .trend-preview svg { display: none; }
   .trend-preview strong { display: block; }
-  .trend-alert { gap: .35rem .65rem; }
+  .trend-alert button { width: 100%; justify-content: start; text-align: start; }
+  .trend-alert .icon { margin-inline-start: auto; }
   .trend-highlights { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .trend-highlights button { padding: .5rem .6rem; }
   .trend-highlights button:last-child:nth-child(odd) {
@@ -152,6 +158,6 @@
   .trend-toolbar .trend-ranges button { flex: 1; padding-inline: .2rem; min-height: 2.2rem; }
 }
 @media (pointer: coarse) {
-  .trend-ranges button, .trend-toolbar .trend-ranges button, .trend-alert, .trend-highlights button,
+  .trend-ranges button, .trend-toolbar .trend-ranges button, .trend-alert button, .minute-selection .quiet, .trend-highlights button,
   .trend-totals .limit-peak { min-height: 2.75rem; }
 }

@@ -18,20 +18,21 @@ interface RelayMinute {
     admission_refusals: number
   } | null
 }
-export interface ActivityMinute extends ApiCounts {
+interface LiveApi {
+  accounts_created: number
+  services: (RequestCounts & { service: Service })[]
+}
+export interface ActivityMinute extends LiveApi, RequestCounts {
   relay?: RelayMinute
   first_second: number
   last_second: number
-  accounts_created: number
 }
-export interface Activity {
+export interface Activity extends LiveApi {
   sampled_at: number
   minutes: (ActivityMinute | null)[]
   window_seconds: number
   covered_seconds: number
-  accounts_created: number
   total: RequestCounts
-  services: (RequestCounts & { service: Service })[]
 }
 export interface DailyRelayUsage {
   day: number
@@ -64,6 +65,8 @@ export interface ApiPeriod extends ApiCounts {
   services: (ApiCounts & { service: Service })[]
   unclassified: ApiCounts | null
 }
+
+export type ApiReport = LiveApi | ApiPeriod
 
 interface SampledCount {
   count: number

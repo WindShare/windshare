@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import type { ApiSource } from './api-traffic'
+import type { ApiIssue } from './api-summary'
 import type { ComparisonState } from './comparison'
 import type { Highlight } from './highlights'
 import type { ObservationGap } from './collection/observation'
@@ -10,11 +10,18 @@ export type Inspection = Highlight | ObservationGap
 
 type Selection =
   | { kind: 'metric'; group: Group; start?: number; comparison: ComparisonState }
-  | { kind: 'source'; group: 'service'; start: number; comparison: { kind: 'collapsed' }; source: ApiSource }
+  | { kind: 'minute'; group: 'service'; start: number; snapshot: Series; issue?: ApiIssue; comparison: { kind: 'collapsed' } }
+  | { kind: 'source'; group: 'service'; start: number; comparison: { kind: 'collapsed' }; issue: ApiIssue }
   | { kind: 'gap'; group: 'load'; start: number; comparison: ComparisonState; reason: GapKind; since: number }
 
 function initial(group: Group, start?: number): Selection {
   return { kind: 'metric', group, start, comparison: { kind: 'collapsed' } }
+}
+
+// A live poll re-partitions every minute, even with one second of jitter.
+// Keep just the inspected chart and its rows together until the operator leaves it.
+function minute(snapshot: Series, start: number, issue?: ApiIssue): Selection {
+  return { kind: 'minute', group: 'service', snapshot, start, issue, comparison: { kind: 'collapsed' } }
 }
 
 export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
@@ -25,6 +32,7 @@ export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
     // Manual comparisons follow the operator. A shortcut's ranking only
     // makes sense for its own metric and would obscure service details.
     if (next === selection.group) return
+    if (selection.kind === 'minute') return select(initial(next))
     select(selection.kind !== 'metric' || selection.comparison.kind === 'highlight'
       ? initial(next, selection.start) : { ...selection, group: next })
   }
@@ -34,8 +42,8 @@ export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
     select(next)
   }
 
-  function inspectSource(source: ApiSource, start: number) {
-    focus({ kind: 'source', group: 'service', start, comparison: { kind: 'collapsed' }, source })
+  function inspectSource(start: number, issue: ApiIssue) {
+    focus({ kind: 'source', group: 'service', start, comparison: { kind: 'collapsed' }, issue })
   }
 
   function jump(target: Inspection) {
@@ -44,18 +52,22 @@ export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
         comparison: { kind: 'highlight', sort: { column: 'sessions', direction: 'descending' } } })
     }
     const { group, peak, sort } = target
-    if (target.metric === 'errors') return inspectSource(target.source, peak.start)
+    if (target.metric === 'errors') return inspectSource(peak.start, { source: target.source, counter: 'server_errors' })
     focus({ kind: 'metric', group, start: peak.start, comparison: sort ? { kind: 'highlight', sort } : { kind: 'collapsed' } })
   }
 
   // Polls can extend a gap, replace the longest one, or retire the pinned
   // period. Never apply an expired shortcut to the newest comparison.
-  function resolve(series: Series) {
+  function resolve(latest: Series) {
+    const pinned = selection.kind === 'minute'
+    const series = pinned ? selection.snapshot : latest
     const { group, start } = selection
-    const checked = selectedIndex(series.points, start)
-    const point = series.points[checked]
+    const index = selectedIndex(series.points, start)
+    const point = series.points[index]
+    const liveService = series.range === 'live' && group === 'service'
+    const checked = liveService && !pinned ? undefined : index
     const retired = start !== undefined && point?.start !== start
-    const source = selection.kind === 'source' && !retired ? selection.source : undefined
+    const issue = (selection.kind === 'source' || pinned) && !retired ? selection.issue : undefined
     const gap = selection.kind === 'gap' && !retired
       ? series.gaps?.find(item => item.kind === selection.reason && item.span.start === selection.since)
       : undefined
@@ -65,10 +77,15 @@ export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
       select(selection.kind === 'gap' && gap ? { ...selection, comparison: next }
         : { kind: 'metric', group, start: retired ? undefined : start, comparison: next })
     }
-    function pin(start?: number) {
-      select({ kind: 'metric', group, start, comparison })
+    function pin(start: number) {
+      if (liveService) return select(minute(series, start))
+      const followLatest = series.points.at(-1)?.start === start
+      select({ kind: 'metric', group, start: followLatest ? undefined : start, comparison })
     }
-    return { checked, point, source, gap, comparison, compare, pin }
+    const inspectMinute = (start: number, issue?: ApiIssue) => focus(minute(latest, start, issue))
+    return { series, pinned, checked, point, issue, gap, comparison, compare, pin,
+      inspectMinute, inspectSource: liveService ? inspectMinute : inspectSource,
+    }
   }
 
   // Wait for the selected range and period to commit before moving focus.
@@ -76,10 +93,10 @@ export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
     if (!target || !focusFrom.current) return
     const source = focusFrom.current
     focusFrom.current = null
-    if (document.activeElement !== source) return
+    if (document.activeElement !== source && (source.isConnected || document.activeElement !== document.body)) return
     target.focus({ preventScroll: true })
     const { top, bottom } = target.getBoundingClientRect()
-    if (top < 0 || bottom > window.innerHeight) target.scrollIntoView({ block: selection.kind === 'source' ? 'center' : 'start' })
+    if (top < 0 || bottom > window.innerHeight) target.scrollIntoView({ block: 'issue' in selection && selection.issue ? 'center' : 'start' })
   }
 
   function reset() {
@@ -87,7 +104,7 @@ export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
     select(initial(selection.group))
   }
 
-  return { group: selection.group, resolve, reveal, choose, jump, reset, inspectSource,
+  return { group: selection.group, resolve, reveal, choose, jump, reset,
     inspectLatest: (group: Group) => focus(initial(group)),
     selectGapPeriod: (start: number) => {
       if (selection.kind === 'gap') select({ ...selection, start })

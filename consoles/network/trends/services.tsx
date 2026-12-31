@@ -3,10 +3,10 @@ import { Icon } from '../../ui/Icon'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { RefusalBreakdown } from '../fleet/metrics'
 import { networkCopy } from '../locales'
-import type { ApiHistory } from './api-history'
+import { clientOrigin, type ApiIssue, type ApiSummary } from './api-summary'
 import { apiTraffic, clientServices, observedSources, type ApiSource, type ApiTraffic, type TrafficCounts } from './api-traffic'
 import { errorCount, type TrendFormat } from './format'
-import type { Activity, ApiPeriod, HistoryRange } from './model'
+import type { Activity, ActivityMinute, ApiPeriod, HistoryRange, Service } from './model'
 import type { Point } from './series'
 
 export function ApiRequests({ traffic }: { traffic: ApiTraffic }) {
@@ -25,18 +25,19 @@ export function ApiRequests({ traffic }: { traffic: ApiTraffic }) {
   })}</span>
 }
 
-export function HistoricalRequests({ api, range, format, inspect }: {
-  api: ApiHistory; range: HistoryRange; format: TrendFormat; inspect: (source: ApiSource, start: number) => void
+export function RequestSummary({ api, range, format, inspect }: {
+  api: ApiSummary; range: HistoryRange | 'live'; format: TrendFormat; inspect: (start: number, issue: ApiIssue) => void
 }) {
   const t = useCopy(networkCopy)
+  const live = range === 'live'
+  if (live && !Object.values(api.limits).some(Boolean)) return null
   return <div className="trend-totals">
-    <span>{t[range]}</span>
-    <ApiRequests traffic={api.totals} />
+    {!live && <><span>{t[range]}</span><ApiRequests traffic={api.totals} /></>}
     {observedSources(api.totals).map(source => {
       const sample = api.limits[source]
       return sample && <button key={source} type="button" className="quiet limit-peak"
-        onClick={() => inspect(source, sample.peak.start)}>
-        {t.apiSources[source]} · 429 {t.peakPeriod} · {format.peak(sample.peak)} UTC <Icon name="right" size={14} />
+        onClick={() => inspect(sample.peak.start, { source, counter: 'rate_limited' })}>
+        {t.apiSources[source]} · 429 {t.peakPeriod} · {format.peak(sample.peak)}{!live && ' UTC'} <Icon name="right" size={14} />
       </button>
     })}
   </div>
@@ -53,16 +54,23 @@ export function ListenerCounts({ point, time }: { point: Point; time: string }) 
   </div>
 }
 
-export function ServiceTable({ report, time, ref, selected }: {
-  report: Activity | ApiPeriod | null; time: string; ref?: Ref<HTMLTableRowElement>; selected?: ApiSource
+export function ServiceTable({ report, time, ref, selected, resume }: {
+  report: Activity | ActivityMinute | ApiPeriod | null; time: string; ref?: Ref<HTMLTableRowElement>; selected?: ApiIssue
+  resume?: () => void
 }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
   if (!report) return <small>{t.noApiSample}</small>
-  const live = 'total' in report
-  if (live && !report.total.requests) return <small>{t.noRequests}</small>
-  const traffic = apiTraffic(live ? report : [report])
+  const live = !('unclassified' in report)
+  const title = resume ? <span className="minute-selection">
+    <strong>{t.serviceActivity} · {t.pinnedMinute} · {time}</strong>
+    <button type="button" className="quiet" onClick={resume}>{t.liveSummary}</button>
+  </span> : t.serviceActivity + ' · ' + time
+  const total = 'total' in report ? report.total : report
+  if (live && !total.requests) return <>{title}<small role="status">{t.noRequests}</small></>
+  const traffic = apiTraffic([report])
   const clients = clientServices(report)
+  const origin = selected?.source === 'client' && clientOrigin([report], selected.counter)
   const labels = {
     requests: t.requests, server_errors: t.serverErrors, rate_limited: t.limited + ' (429)',
     challenges: t.challenges + ' (428)', other_4xx: t.other4xx,
@@ -72,9 +80,11 @@ export function ServiceTable({ report, time, ref, selected }: {
       {text}
     </td>
   }
-  function row(label: string, counts: TrafficCounts, source?: ApiSource) {
-    const focused = !!source && source === selected
-    return <tr key={label} data-detail={!source} data-selected={focused}
+  function row(counts: TrafficCounts & ({ service: Service } | { source: ApiSource })) {
+    const detail = 'service' in counts
+    const label = detail ? t.apiGroups[counts.service] : t.apiSources[counts.source]
+    const focused = detail ? counts.service === origin : !origin && counts.source === selected?.source
+    return <tr key={label} data-detail={detail} data-selected={focused}
       ref={focused ? ref : undefined} tabIndex={focused ? -1 : undefined}>
       <th scope="row">{label}</th>
       {cell('requests', counts.requests)}
@@ -85,7 +95,7 @@ export function ServiceTable({ report, time, ref, selected }: {
   }
 
   return <table className="breakdown-table activity-table">
-    <caption>{t.serviceActivity} · {time}</caption>
+    <caption>{title}</caption>
     <thead><tr>
       <th scope="col">{t.apiGroup}</th>
       <th scope="col">{labels.requests}</th>
@@ -94,8 +104,8 @@ export function ServiceTable({ report, time, ref, selected }: {
       {live && <><th scope="col">{labels.challenges}</th><th scope="col">{labels.other_4xx}</th></>}
     </tr></thead>
     {observedSources(traffic).map(source => <tbody key={source}>
-      {row(t.apiSources[source], traffic[source], source)}
-      {source === 'client' && clients.map(service => row(t.apiGroups[service.service], service))}
+      {row({ ...traffic[source], source })}
+      {source === 'client' && clients.map(row)}
     </tbody>)}
   </table>
 }

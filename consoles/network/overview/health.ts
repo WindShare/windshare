@@ -24,7 +24,7 @@ function publicationHealth(directory: Publication, head: DirectoryRevision) {
 export function currentHealth({ summary, complete, stale, activity, directory, head }: Observation) {
   const { counts, intervals, relays, zones, rows } = summary
   const publicationIssue = publicationHealth(directory, head)
-  const api = apiTraffic(activity)
+  const api = apiTraffic([activity])
   const failures = failedSources(api)
   // A page boundary can hide the only accepting relay in a region.
   const regions = complete && !stale ? zones.filter(zone => zone.relays > 0) : []

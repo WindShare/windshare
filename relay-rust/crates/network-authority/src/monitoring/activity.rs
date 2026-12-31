@@ -22,34 +22,16 @@ struct Bucket {
     api: Breakdown,
 }
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize)]
+#[derive(Default, Debug, PartialEq, Eq, Serialize)]
 struct Minute {
     first_second: u64,
     last_second: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     relay: Option<FleetMinute>,
-    requests: u32,
-    server_errors: u32,
-    rate_limited: u32,
+    #[serde(flatten)]
+    total: Counts,
     accounts_created: u32,
-}
-
-impl Bucket {
-    fn accumulate_into(&self, minute: &mut Minute, services: &mut [ServiceReport<Counts>]) {
-        minute.accounts_created = minute
-            .accounts_created
-            .saturating_add(self.api.accounts_created);
-        for row in services {
-            let counts = self.api.counts(row.service);
-            if counts.requests == 0 {
-                continue;
-            }
-            row.counts.add(counts);
-            minute.requests = minute.requests.saturating_add(counts.requests);
-            minute.server_errors = minute.server_errors.saturating_add(counts.server_errors);
-            minute.rate_limited = minute.rate_limited.saturating_add(counts.rate_limited);
-        }
-    }
+    services: Vec<ServiceReport<Counts>>,
 }
 
 #[derive(Serialize)]
@@ -96,49 +78,51 @@ impl Activity {
     }
 
     pub fn report(&self, now: u64) -> Report {
-        let mut report = Report {
-            sampled_at: now,
-            window_seconds: WINDOW_SECONDS,
-            covered_seconds: now
-                .saturating_sub(self.started_at)
-                .min(WINDOW_SECONDS as u64),
-            accounts_created: 0,
-            total: Counts::default(),
-            services: SERVICES.map(|service| ServiceReport {
-                service,
-                counts: Counts::default(),
-            }),
-            minutes: [None; WINDOW_MINUTES],
-        };
+        let covered_seconds = now
+            .saturating_sub(self.started_at)
+            .min(WINDOW_SECONDS as u64);
+        let mut window = Breakdown::default();
+        let mut minutes = [const { None }; WINDOW_MINUTES];
         // Anchoring to the sample keeps each bar aligned with the rolling totals.
         // Both endpoints count: a request can complete in the startup second.
-        let ages = (0..=report.covered_seconds).step_by(SECONDS_PER_MINUTE);
-        for (slot, age) in report.minutes.iter_mut().rev().zip(ages) {
+        let ages = (0..=covered_seconds).step_by(SECONDS_PER_MINUTE);
+        for (slot, age) in minutes.iter_mut().rev().zip(ages) {
             let last_second = now - age;
             let first_second = last_second
                 .saturating_sub(SECONDS_PER_MINUTE as u64 - 1)
-                .max(now - report.covered_seconds);
-            let mut minute = Minute {
-                first_second,
-                last_second,
-                ..Minute::default()
-            };
+                .max(now - covered_seconds);
+            let mut minute = Breakdown::default();
             for second in first_second..=last_second {
                 let bucket = &self.buckets[bucket_index(second)];
                 if bucket.second == second {
-                    bucket.accumulate_into(&mut minute, &mut report.services);
+                    minute.add(&bucket.api);
                 }
             }
-            report.accounts_created = report
-                .accounts_created
-                .saturating_add(minute.accounts_created);
-            *slot = Some(minute);
+            window.add(&minute);
+            *slot = Some(Minute {
+                first_second,
+                last_second,
+                relay: None,
+                total: minute.total(),
+                accounts_created: minute.accounts_created,
+                // Idle minutes still carry an empty list, distinct from a pre-start slot.
+                services: minute
+                    .rows()
+                    .into_iter()
+                    .filter(|row| row.counts.requests > 0)
+                    .collect(),
+            });
         }
-        self.relays.summarize(&mut report.minutes);
-        for row in &report.services {
-            report.total.add(row.counts);
+        self.relays.summarize(&mut minutes);
+        Report {
+            sampled_at: now,
+            window_seconds: WINDOW_SECONDS,
+            covered_seconds,
+            accounts_created: window.accounts_created,
+            total: window.total(),
+            services: window.rows(),
+            minutes,
         }
-        report
     }
 }
 

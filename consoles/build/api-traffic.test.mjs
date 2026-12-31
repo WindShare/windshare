@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { clientOrigin } from '../network/trends/api-summary.ts'
 import { apiTraffic, clientServices, observedSources, serverErrorRatio } from '../network/trends/api-traffic.ts'
 import { historyHighlights } from '../network/trends/highlights.ts'
-import { historySeries, summarize } from '../network/trends/series.ts'
+import { historySeries, liveSeries, summarize } from '../network/trends/series.ts'
 
 function counts(requests, server_errors = 0, rate_limited = 0) {
   return { requests, server_errors, rate_limited }
@@ -13,9 +14,9 @@ function live(service, requests, errors = 0, limited = 0, challenges = 0, other_
 }
 
 test('a failed login stays at 100% alongside fifteen successful node reports', () => {
-  const traffic = apiTraffic({
+  const traffic = apiTraffic([{
     total: counts(16, 1), services: [live('nodes', 15), live('login', 1, 1)],
-  })
+  }])
   assert.equal(serverErrorRatio(traffic.client), 1)
   assert.equal(serverErrorRatio(traffic.nodes), 0)
   assert.deepEqual(observedSources(traffic), ['client', 'nodes'])
@@ -30,7 +31,7 @@ test('live client totals preserve challenge, client error and throttle counters 
       live('nodes', 300, 2, 2, 0, 1),
     ],
   }
-  const traffic = apiTraffic(report)
+  const traffic = apiTraffic([report])
   assert.deepEqual(traffic.client, { ...counts(27, 1, 3), challenges: 4, other_4xx: 10 })
   assert.deepEqual(traffic.nodes, { ...counts(300, 2, 2), challenges: 0, other_4xx: 1 })
   assert.deepEqual(clientServices(report), report.services.slice(0, -1))
@@ -68,6 +69,55 @@ function period(start, services, unclassified = null) {
   }
   return { start, api: { ...total, services, unclassified, accounts_created: 0 } }
 }
+
+function minute(start, ...services) {
+  const { api } = period(start, services)
+  const total = { challenges: 0, other_4xx: 0 }
+  for (const row of services) {
+    total.challenges += row.challenges
+    total.other_4xx += row.other_4xx
+  }
+  return { first_second: start, last_second: start + 59, requests: api.requests, server_errors: api.server_errors,
+    rate_limited: api.rate_limited, accounts_created: 0, services, ...total }
+}
+
+test('swapping live failures moves the source peaks while all combined totals remain unchanged', () => {
+  const failure = (start, client) => minute(start, live('login', 1, Number(client)), live('nodes', 15, Number(!client)))
+  const samples = reversed => liveSeries({ minutes: [null, failure(101, !reversed), minute(161), failure(221, reversed)] }, 1)
+  const series = samples(false)
+  const first = summarize(series)
+  const second = summarize(samples(true))
+  assert.deepEqual(first.values, second.values)
+  assert.deepEqual(first.api.totals, second.api.totals)
+  assert.deepEqual(first.api.errors.map(({ source, peak }) => [source, peak.start]), [['client', 101], ['nodes', 221]])
+  assert.deepEqual(second.api.errors.map(({ source, peak }) => [source, peak.start]), [['client', 221], ['nodes', 101]])
+  assert.equal(first.api.clientErrorOrigin, 'login')
+  assert.equal(serverErrorRatio(first.api.errors[0].counts), 1)
+  assert.equal(series.points[0], null)
+  assert.equal(series.points[1].values.clientRequests, 1)
+  assert.equal(series.points[1].values.nodeRequests, 15)
+  assert.equal(series.points[2].values.clientRequests, 0)
+  assert.deepEqual(series.points[2].api.services, [])
+})
+
+test('live restrictions keep separate peaks and minute-only details without raising failures', () => {
+  const minutes = [minute(60, live('registration', 5, 0, 2, 3)), minute(120, live('nodes', 8, 0, 6)),
+    minute(180, live('login', 9, 0, 2, 0, 7))]
+  const { api } = summarize(liveSeries({ minutes }, 0))
+  assert.deepEqual(api.errors, [])
+  assert.equal(api.limits.client.peak.start, 180)
+  assert.equal(api.limits.nodes.peak.start, 120)
+  assert.deepEqual(clientServices(api.limits.client.peak.api), [live('login', 9, 0, 2, 0, 7)])
+  assert.deepEqual(api.totals.client, { ...counts(14, 0, 4), challenges: 3, other_4xx: 7 })
+})
+
+test('a minute attributes each outcome independently and keeps shared errors at source level', () => {
+  const point = minute(60, live('registration', 5, 0, 2), live('login', 3, 1), live('nodes', 9, 1, 1))
+  assert.equal(clientOrigin([point], 'server_errors'), 'login')
+  assert.equal(clientOrigin([point], 'rate_limited'), 'registration')
+  point.services.push(live('tickets', 4, 1))
+  assert.equal(clientOrigin([point], 'server_errors'), undefined)
+})
 
 test('client and node errors have independent peaks, samples and range denominators', () => {
   const login = period(3600, [{ service: 'login', ...counts(1, 1) }])

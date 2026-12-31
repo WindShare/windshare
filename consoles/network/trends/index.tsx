@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef } from 'react'
+import { useLayoutEffect, useMemo, useRef, type Ref } from 'react'
 import { Icon } from '../../ui/Icon'
 import { DateStamp, ReadError } from '../../ui/layout'
 import { useCopy, useLocale } from '../../ui/use-locale'
@@ -7,6 +7,7 @@ import { SECONDS_PER_MINUTE } from '../duration'
 import { Breakdown } from '../fleet/breakdown'
 import { networkCopy } from '../locales'
 import type { NodeDetails } from '../model'
+import type { ApiIssue } from './api-summary'
 import { TrendChart, TrendTotals } from './chart'
 import { GapContext, GapLinks } from './collection/gaps'
 import { NodeComparison, type ComparisonState } from './comparison'
@@ -15,7 +16,7 @@ import type { Activity, HistoryRange } from './model'
 import { useTrendRange, useTrendSelection, type FleetTrendNavigation, type TrendSelection } from './selection'
 import { liveSeries, metrics, partialGroup, summarize,
   type Group, type Point, type Series, type Summary } from './series'
-import { HistoricalRequests, ListenerCounts, ServiceTable } from './services'
+import { ListenerCounts, RequestSummary, ServiceTable } from './services'
 import { HistoryHighlights, LiveIncidents, SummaryStrip } from './summary'
 import { useHistory, type HistoryResource } from './use-history'
 import './trends.css'
@@ -74,12 +75,22 @@ interface BoardProps {
   board: TrendSelection
 }
 
+function ServiceDetails({ view, point, issue, ref, format, resume }: {
+  view: BoardProps['view']; point: Point; issue?: ApiIssue; ref: Ref<HTMLTableRowElement>; format: TrendFormat
+  resume?: () => void
+}) {
+  if (view.kind === 'live' && !resume) return <ServiceTable report={view.activity} time={view.duration} />
+  if (point.api === undefined) return null
+  const time = format.time(point) + (view.kind === 'live' ? '' : ' UTC')
+  return <ServiceTable report={point.api} ref={ref} selected={issue} time={time} resume={resume} />
+}
+
 function Board({ series, summary, board, view }: BoardProps) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
   const format = useMemo(() => trendFormat(locale, series.range), [locale, series.range])
   const { group: selected, choose } = board
-  const { checked, point, source, gap, comparison, compare, pin } = board.resolve(series)
+  const { series: chart, pinned, checked, point, issue, gap, comparison, compare, pin, inspectMinute, inspectSource } = board.resolve(series)
   const details = useRef<HTMLDivElement>(null)
   const sourceRow = useRef<HTMLTableRowElement>(null)
   useLayoutEffect(() => { board.reveal(sourceRow.current ?? details.current) }, [board, point])
@@ -95,24 +106,20 @@ function Board({ series, summary, board, view }: BoardProps) {
   const empty = relayOnly && summary.coverage === 'none' ? t.noRelaySamples : t.historyEmpty
   return <>
     {view.kind === 'live' &&
-      <LiveIncidents summary={summary} activity={view.activity} range={view.duration} show={service ? undefined : () => choose('service')} />}
+      <LiveIncidents summary={summary} series={series} range={view.duration} format={format} inspect={inspectMinute} />}
     <SummaryStrip series={series} summary={summary} format={format} selected={selected} choose={choose} />
     {hasData && point && <TrendTotals series={series} summary={summary} group={selected} format={format} />}
     {!hasData || !point ? <small role="status">{empty}</small> : <div className="trend-detail" ref={details} tabIndex={-1}>
-      {service && view.kind === 'fleet' && summary.api && <HistoricalRequests api={summary.api} range={view.range}
-        format={format} inspect={board.inspectSource} />}
+      {service && summary.api && <RequestSummary api={summary.api} range={series.range} format={format} inspect={inspectSource} />}
       {gap && <GapContext gap={gap} format={format} selected={point.start} select={board.selectGapPeriod} />}
-      <TrendChart series={series} group={selected} format={format} checked={checked} pin={pin}
+      <TrendChart series={chart} group={selected} format={format} checked={checked} pin={pin}
         title={service && series.scope === 'node' ? t.relayIncidents : t.trendGroups[selected]} />
       {view.kind !== 'live' && selected !== 'growth' && <PeriodDetails view={view} point={point} format={format}
         group={selected} comparison={comparison} change={compare} latest={checked === series.points.length - 1} />}
-      {service && view.kind === 'fleet' && point.api !== undefined &&
-        <ServiceTable report={point.api} time={format.time(point) + ' UTC'} ref={sourceRow} selected={source} />}
+      {service && <ServiceDetails view={view} point={point} issue={issue} ref={sourceRow} format={format}
+        resume={pinned ? () => board.inspectLatest('service') : undefined} />}
       <ScopeNote series={series} group={selected} gaps={gaps} />
-      {service && view.kind === 'live' && <>
-        <ServiceTable report={view.activity} time={view.duration} />
-        <small>{t.activityScope} {t.serverErrorScope}</small>
-      </>}
+      {service && view.kind === 'live' && <small>{t.activityScope} {t.serverErrorScope}</small>}
     </div>}
   </>
 }
