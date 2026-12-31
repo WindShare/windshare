@@ -14,7 +14,7 @@ import type { Activity, HistoryRange } from './model'
 import { useTrendRange, useTrendSelection, type FleetTrendNavigation, type TrendSelection } from './selection'
 import { liveSeries, metrics, partialGroup, selectedIndex, summarize,
   type Group, type Point, type Series, type Summary } from './series'
-import { ListenerCounts, ServiceTable } from './services'
+import { HistoricalRequests, ListenerCounts, ServiceTable } from './services'
 import { HistoryHighlights, LiveIncidents, SummaryStrip } from './summary'
 import { useHistory, type HistoryResource } from './use-history'
 import './trends.css'
@@ -102,6 +102,7 @@ function Board({ series, summary, board, view }: BoardProps) {
     <SummaryStrip series={series} summary={summary} format={format} selected={selected} choose={choose} />
     {hasData && point && <TrendTotals series={series} summary={summary} group={selected} format={format} />}
     {!hasData || !point ? <small role="status">{empty}</small> : <div className="trend-detail" ref={details} tabIndex={-1}>
+      {service && view.kind === 'fleet' && <HistoricalRequests series={series} />}
       <TrendChart series={series} group={selected} format={format} checked={checked} pin={start => board.pin(start, comparison)}
         title={service && series.scope === 'node' ? t.relayIncidents : t.trendGroups[selected]} />
       {view.kind !== 'live' && selected !== 'growth' && <PeriodDetails view={view} point={point} format={format}

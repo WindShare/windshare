@@ -4,7 +4,7 @@ export interface ApiCounts {
   server_errors: number
   rate_limited: number
 }
-interface RequestCounts extends ApiCounts {
+export interface RequestCounts extends ApiCounts {
   challenges: number
   other_4xx: number
 }

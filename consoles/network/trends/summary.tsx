@@ -2,7 +2,7 @@ import { useMemo } from 'react'
 import { Icon } from '../../ui/Icon'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
-import { errorRate, trendFormat, type TrendFormat } from './format'
+import { trendFormat, type TrendFormat } from './format'
 import type { Highlight, IncidentSource } from './highlights'
 import { incidentKeys, primaryIncident, type Incident } from './incidents'
 import { collectionGap, incomplete, type Group, type Metric, type Series, type Summary } from './series'
@@ -16,7 +16,6 @@ function IncidentTotal({ metric, values, source }: { metric: Incident; values: S
   const scope = { errors: t.serverErrorScope, connectionRefusals: t.refusalScope, refusals: t.refusalScope, limited: '', pools: '' }
   return <span title={scope[metric] || undefined}>
     {labels[metric]} <strong>{values[metric]?.toLocaleString(locale)}</strong>
-    {metric === 'errors' && values.errors && values.requests ? ' (' + errorRate(values.errors, values.requests, locale) + ')' : null}
     {source && ' · ' + ('service' in source ? t.apiGroups[source.service] : t.refusalKinds[source.reason])}
   </span>
 }
@@ -114,7 +113,7 @@ export function SummaryStrip({ series, summary, selected, choose, format }: {
     { group: 'load', metric: 'sessions', label: t.peakSessions },
   ]
   if (fleet) cards.push(
-    { group: 'service', metric: 'requests', label: t.requests },
+    { group: 'service', metric: 'requests', label: t.totalRequests },
     { group: 'growth', metric: 'created', label: t.accountsCreated },
   )
   else {

@@ -3,7 +3,8 @@ import { durationFormat, SECONDS_PER_MINUTE } from '../duration'
 import { fleetRate, formatRate } from '../fleet/egress'
 import { BITS_PER_MEGABIT } from '../fleet/health'
 import { networkCopy } from '../locales'
-import type { Activity, CollectionMinutes, HeartbeatGap } from './model'
+import { serverErrorRatio } from './api-traffic'
+import type { Activity, ApiCounts, CollectionMinutes, HeartbeatGap } from './model'
 import { collectionGap, incomplete, type Group, type Metric, type Point, type Series } from './series'
 
 const MILLIS_PER_SECOND = 1000
@@ -16,12 +17,14 @@ export function activityDuration({ covered_seconds, window_seconds }: Activity, 
     : t.activityWindow(window_seconds / SECONDS_PER_MINUTE)
 }
 
-export function errorRate(errors: number, requests: number, locale: Locale) {
-  const rate = errors / requests
+export function errorCount(counts: ApiCounts, locale: Locale) {
+  const count = counts.server_errors.toLocaleString(locale)
+  const rate = serverErrorRatio(counts)
+  if (!rate) return count
   const minimum = 1 / (100 * 10 ** PERCENT_DIGITS)
   const tiny = rate > 0 && rate < minimum
   const percent = (tiny ? minimum : rate).toLocaleString(locale, { style: 'percent', maximumFractionDigits: PERCENT_DIGITS })
-  return tiny ? '<' + percent : percent
+  return count + ' (' + (tiny ? '<' : '') + percent + ')'
 }
 
 export function trendFormat(locale: Locale, range: Series['range']) {
@@ -30,7 +33,7 @@ export function trendFormat(locale: Locale, range: Series['range']) {
   const labels = {
     egress: live ? t.zoneEgress : t.peakEgress, average: t.averageEgress, volume: t.egressBytes, recorded: t.recordedBytes,
     sessions: live ? t.zoneSessions : t.peakSessions, shares: live ? t.residentShares : t.peakShares, high: t.highLoad,
-    created: t.accountsCreated, active: t.activeAccounts, requests: t.requests, errors: t.serverErrors,
+    created: t.accountsCreated, active: t.activeAccounts, requests: t.totalRequests, errors: t.serverErrors,
     limited: t.limited + ' · 429', refusals: t.admissionRefusals, connectionRefusals: t.listenerRefusals,
     pools: t.fullPools, gapMinutes: t.missingTime,
   }

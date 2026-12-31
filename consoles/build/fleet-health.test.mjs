@@ -27,20 +27,29 @@ const idleRelay = {
 
 function overview({ relays = [node(idleRelay)], listed = ['relay'], api = {}, coverage = 900, ...changes } = {}) {
   const directory = { validity: 'current', expiring_certificates: { directory: null, ticket: null } }
-  const total = { requests: 100, server_errors: 0, rate_limited: 0, ...api }
+  const { service = 'login', ...counts } = api
+  const total = { requests: 100, server_errors: 0, rate_limited: 0, challenges: 0, other_4xx: 0, ...counts }
   return currentHealth({
     summary: summarizeNodes(relays, listed), complete: true, stale: false, directory,
     head: { kv_delivery: { state: 'delivered' } },
-    activity: { total, covered_seconds: coverage, window_seconds: 900 }, ...changes,
+    activity: { total, services: [{ service, ...total }], covered_seconds: coverage, window_seconds: 900 }, ...changes,
   })
 }
 
-test('health requires observed business traffic, comparable intervals and a current, complete roster', () => {
+test('a complete quiet window confirms node health without inferring client traffic', () => {
+  const idle = overview({ api: { service: 'nodes', requests: 15 } })
+  assert.equal(idle.status, 'idle')
+  assert.equal(idle.api.client.requests, 0)
+  assert.equal(idle.api.nodes.requests, 15)
+  assert.equal(overview({ api: { service: 'nodes' }, coverage: 12 }).status, 'incomplete')
+  assert.equal(overview({ api: { other_4xx: 100 } }).status, 'normal')
+  assert.equal(overview({ api: { challenges: 100 } }).status, 'normal')
+})
+
+test('health requires comparable intervals and a current, complete roster', () => {
   assert.equal(overview().status, 'normal')
-  assert.equal(overview({ api: { requests: 0 } }).api, 'idle')
-  assert.equal(overview({ coverage: 12 }).api, 'collecting')
   assert.equal(overview({ stale: true }).status, 'stale')
-  assert.equal(overview({ stale: true }).api, 'stale')
+  assert.equal(overview({ stale: true, api: { server_errors: 1 } }).status, 'stale')
   assert.deepEqual(overview({ complete: false }).regions, [])
   assert.equal(overview({ relays: [] }).status, 'noRelays')
   for (const changes of [
@@ -51,9 +60,10 @@ test('health requires observed business traffic, comparable intervals and a curr
 
 test('known issues survive partial sampling, while admission availability remains regional', () => {
   for (const api of [{ server_errors: 1 }, { rate_limited: 1 }]) {
-    const result = overview({ api, coverage: 10, complete: false })
-    assert.equal(result.api, 'incidents')
-    assert.equal(result.status, 'attention')
+    for (const service of ['login', 'nodes']) {
+      const result = overview({ api: { ...api, service }, coverage: 10, complete: false })
+      assert.equal(result.status, 'attention')
+    }
   }
   const cn = { key: 'cn', zone: 'cn', ...idleRelay }
   for (const issue of [

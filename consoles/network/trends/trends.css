@@ -60,8 +60,18 @@
 .trend-refusals { display: flex; flex-wrap: wrap; align-items: baseline; gap: .3rem 1rem; font-size: .82rem; }
 .trend-refusals strong { font-weight: 590; }
 .trend-refusals small { color: var(--warning-ink); }
+.api-sources, .api-requests { display: flex; flex-wrap: wrap; align-items: baseline; gap: .35rem 1rem; }
+.api-requests { column-gap: .5rem; }
+.api-requests > span, .api-requests > strong { text-wrap: balance; overflow-wrap: anywhere; }
+.api-requests span strong { margin-inline-start: .15rem; color: var(--ink); }
+.api-requests .api-errors { color: var(--error-ink); }
+.api-requests .api-limited { color: var(--warning-ink); }
+.trend-totals .api-sources { gap: .5rem 1.5rem; }
+.trend-totals .api-requests > strong { font-size: inherit; }
 .activity-table caption { text-align: start; padding-block: .2rem .55rem; color: var(--ink); font-size: .84rem; font-weight: 590; }
 .activity-table td { font-variant-numeric: tabular-nums; }
+.activity-table [data-detail="false"] { background: var(--surface-muted); font-weight: 600; }
+.activity-table [data-detail="true"] th { padding-inline-start: 1.6rem; font-weight: 460; color: var(--muted); }
 .activity-table td[data-limited="true"] { color: var(--warning-ink); font-weight: 610; }
 .trend-alert {
   display: flex;
@@ -118,6 +128,8 @@
 }
 @media (max-width: 46rem) {
   .activity-table caption { display: block; }
+  .activity-table tr { padding-inline: .55rem; }
+  .activity-table [data-detail="true"] th { padding-inline-start: .55rem; }
 }
 @media (max-width: 44rem) {
   .trend-groups[data-scope="node"] { grid-template-columns: minmax(0, 1fr); }

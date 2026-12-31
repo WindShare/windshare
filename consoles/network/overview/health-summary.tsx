@@ -3,6 +3,7 @@ import { useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import { activityDuration } from '../trends/format'
 import type { Activity } from '../trends/model'
+import { ApiRequests } from '../trends/services'
 import type { CurrentHealth } from './health'
 import { AdmissionRatio } from './zone-coverage'
 
@@ -12,7 +13,6 @@ export function HealthSummary({ health, activity, inspectApi }: {
   const { locale } = useLocale()
   const t = networkCopy[locale]
   const { status, regions, api } = health
-  const { server_errors, rate_limited } = activity.total
 
   return <div className="health-summary">
     <strong className="health-state" data-status={status} role="status">{t.networkHealth[status]}</strong>
@@ -25,11 +25,8 @@ export function HealthSummary({ health, activity, inspectApi }: {
         </span>)}
     </div>}
     <button type="button" className="quiet health-api" onClick={inspectApi}>
-      <span>API · {activityDuration(activity, locale)}</span>
-      {api === 'incidents' ? <>
-        {server_errors > 0 && <strong className="health-errors">{t.serverErrors} {server_errors.toLocaleString(locale)}</strong>}
-        {rate_limited > 0 && <strong className="health-limited">{t.limited} {rate_limited.toLocaleString(locale)}</strong>}
-      </> : <strong>{t.apiHealth[api]}</strong>}
+      <span>{t.apiRequests} · {activityDuration(activity, locale)}</span>
+      {status === 'stale' ? <strong>{t.apiStale}</strong> : <ApiRequests traffic={api} />}
       <Icon name="right" size={15} />
     </button>
   </div>
