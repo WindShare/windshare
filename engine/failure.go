@@ -13,6 +13,7 @@ import (
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/transfer"
@@ -375,6 +376,8 @@ func classifySentinelError(cause error) (Failure, bool) {
 		return Failure{Code: FailureCanceled}, true
 	case errors.Is(cause, context.DeadlineExceeded):
 		return Failure{Code: FailureDeadline}, true
+	case errors.Is(cause, link.ErrMalformedLink):
+		return Failure{Code: FailureCapabilityInvalid}, true
 	case errors.Is(cause, share.ErrInvalidChunkSize), errors.Is(cause, share.ErrConfiguration),
 		errors.Is(cause, relayprofile.ErrCandidatesRequired):
 		return Failure{Code: FailureInvalidInput}, true
