@@ -22,12 +22,12 @@ function describe(series: Series, group: Group, format: TrendFormat, missing: st
     const peak = Math.max(...series.points.map(point => Number(point?.values[key] ?? 0)))
     maxima.set(scale(key), Math.max(maxima.get(scale(key)) ?? 0, peak))
   }
-  return series.points.map((point, index) => {
+  return series.points.map(point => {
     if (!point) return null
     const sources = format.detail(point, group)
     const partial = partialGroup(point, group)
     const time = format.time(point)
-    const open = liveRelay && index === series.points.length - 1
+    const open = liveRelay && point.coverage?.kind === 'openMinute'
     const tick = open ? format.tick(point) + ' · ' + collecting : format.tick(point)
     const description = [time, open && collecting, sources]
     const bars = rows.map(key => {

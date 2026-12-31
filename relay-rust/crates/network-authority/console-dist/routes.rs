@@ -2,7 +2,7 @@
 match path {
     "/assets/device-Dg8HDaRA.js" => Some((include_str!("assets/device-Dg8HDaRA.js"), "text/javascript; charset=utf-8")),
     "/assets/index-9vcaBc1V.css" => Some((include_str!("assets/index-9vcaBc1V.css"), "text/css; charset=utf-8")),
-    "/assets/index-C1z42HwY.js" => Some((include_str!("assets/index-C1z42HwY.js"), "text/javascript; charset=utf-8")),
+    "/assets/index-C4D06lrS.js" => Some((include_str!("assets/index-C4D06lrS.js"), "text/javascript; charset=utf-8")),
     "/assets/password-ChZmNVAC.js" => Some((include_str!("assets/password-ChZmNVAC.js"), "text/javascript; charset=utf-8")),
     "/assets/password-DhnyVH5Y.css" => Some((include_str!("assets/password-DhnyVH5Y.css"), "text/css; charset=utf-8")),
     "/device" => Some((include_str!("device.html"), "text/html; charset=utf-8")),

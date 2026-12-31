@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { dailyUsageAt } from '../network/accounting-day.ts'
 import { historyHighlights } from '../network/trends/highlights.ts'
-import { historyPoint, historySeries, incidentCoverage, liveSeries, partialGroup, periodState, selectedIndex, summarize } from '../network/trends/series.ts'
+import { historyPoint, historySeries, incidentCoverage, liveSeries, partialGroup, periodState, samplesFor, selectedIndex, summarize } from '../network/trends/series.ts'
 import { primaryIncident } from '../network/trends/incidents.ts'
 import { hasIncident, rank } from '../network/trends/ranking.ts'
 
@@ -72,7 +72,32 @@ test('startup, missing rates and idle relays have distinct observation semantics
   assert.equal(complete.values.volume, undefined)
   assert.equal(summarize(liveSeries(activity, 3)).coverage, 'partial')
   assert.equal(summarize(liveSeries(activity, null)).coverage, 'unknown')
-  assert.equal(summarize(liveSeries({ minutes: [idle, { ...minute, relay: undefined }] }, 2)).coverage, 'partial')
+  assert.equal(summarize(liveSeries({ minutes: [idle] }, 2)).coverage, 'collecting')
+})
+
+test('only closed minutes can leave a relay coverage gap', () => {
+  const intervals = { sampled_relays: 2, egress_bps: 0, admission_refusals: 0 }
+  const full = { ...minute, first_second: 0, last_second: 59, relay: { ...minute.relay, intervals } }
+  const api = { ...apiTotals(1, 1), first_second: 60, last_second: 119 }
+  const live = (...minutes) => liveSeries({ minutes }, 2)
+  const one = { ...minute.relay, reporting_relays: 1, intervals: { ...intervals, sampled_relays: 1 } }
+  for (const [current, afterClose] of [
+    [api, 'partial'],
+    [{ ...api, relay: one }, 'partial'],
+    [{ ...api, relay: minute.relay }, 'partial'],
+    [{ ...api, relay: full.relay }, 'complete'],
+  ]) {
+    const series = live(full, current)
+    const summary = summarize(series)
+    assert.equal(summary.coverage, 'complete')
+    assert.equal(summary.values.errors, 1)
+    assert.equal(partialGroup(series.points[1], 'load'), false)
+    assert.deepEqual(samplesFor(series.points, 'shares'), { samples: 1, expected: 1 })
+    const next = live(full, current, null)
+    assert.equal(summarize(next).coverage, afterClose)
+  }
+  assert.deepEqual(samplesFor(live(full, api, null).points, 'shares'), { samples: 1, expected: 2 })
+  assert.equal(summarize(live(api, null)).coverage, 'none')
 })
 
 test('UTC days join sparse usage by date and preserve exact counters without adding daily users or averaging averages', () => {
@@ -197,6 +222,8 @@ test('live relay trends follow closed minutes while incidents and peaks include 
   assert.equal(selectedIndex(series, 'growth'), 1)
   assert.equal(selectedIndex(series, 'bandwidth', 120), 1)
   const summary = summarize(series)
+  assert.equal(summary.coverage, 'complete')
+  assert.equal(partialGroup(series.points[1], 'bandwidth'), false)
   assert.equal(summary.api.errors[0].peak.start, 120)
   assert.equal(summary.values.refusals, 1)
 

@@ -81,7 +81,7 @@ export function trendFormat(locale: Locale, range: Series['range']) {
 
   function sources({ coverage, values }: Point) {
     if (!coverage) return values.sessions === undefined ? t.noRelaySamples : t.noCoverage
-    if (coverage.kind === 'minute') return t.relaySources(coverage.reporting, coverage.sampled, coverage.enabled)
+    if (coverage.kind !== 'period') return t.relaySources(coverage.reporting, coverage.sampled, coverage.enabled)
     if (!coverage.observed_minutes) return t.collectingMinutes
     return t.historyCoverage(coverage.heartbeat_minutes, coverage.sampled_minutes, coverage.observed_minutes, coverage.scope)
   }
@@ -94,7 +94,7 @@ export function trendFormat(locale: Locale, range: Series['range']) {
     const { observation, coverage, values } = point
     let note
     if (observation && collectionGap(observation)) note = collection(observation)
-    else if (group !== 'growth' && coverage && incomplete(coverage)) note = sources(point)
+    else if (group !== 'growth' && coverage && (coverage.kind === 'openMinute' || incomplete(coverage))) note = sources(point)
     if (group === 'load' && coverage?.kind === 'period' && coverage.observed_minutes
       && values.timeoutSeconds === undefined && values.timedOutNodes === undefined) {
       return [note, t.unknownTimeout].filter(Boolean).join(' · ')

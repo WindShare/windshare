@@ -6,8 +6,10 @@ import { relayIncidents } from './incidents.ts'
 import type { Activity, ActivityMinute, ApiCounts, CollectionMinutes, HistoryRange, HistoryReport, Period, RefusalTotals, Reporting } from './model'
 
 type Coverage =
-  | { kind: 'minute'; reporting: number; sampled: number; enabled: number | null }
+  | { kind: 'openMinute' | 'closedMinute'; reporting: number; sampled: number; enabled: number | null }
   | ({ kind: 'period' } & Reporting)
+
+type CoverageStatus = 'none' | 'partial' | 'unknown' | 'collecting' | 'complete'
 
 type Values = {
   egress?: number
@@ -50,6 +52,7 @@ export type Series = {
 }
 
 export function incomplete(coverage: Coverage) {
+  if (coverage.kind === 'openMinute') return false
   if (coverage.kind === 'period') return coverage.sampled_minutes < coverage.observed_minutes
   return coverage.sampled < coverage.reporting
     || (coverage.enabled !== null && coverage.reporting !== coverage.enabled)
@@ -103,14 +106,18 @@ function apiValues(api: (ApiCounts & { accounts_created: number }) | null) {
 export function liveSeries(activity: Activity, enabled: number | null): Series {
   return {
     range: 'live', scope: 'fleet',
-    points: activity.minutes.map(minute => {
+    points: activity.minutes.map((minute, index, minutes) => {
       if (!minute) return null
       const relay = minute.relay
       const intervals = relay?.intervals
       const { client, nodes } = apiTraffic([minute])
       return {
         start: minute.first_second, end: minute.last_second, api: minute,
-        coverage: relay && { kind: 'minute', reporting: relay.reporting_relays, sampled: intervals?.sampled_relays ?? 0, enabled },
+        // Only the final UTC slot is open, even at :59. API traffic can precede the first heartbeat.
+        coverage: {
+          kind: index === minutes.length - 1 ? 'openMinute' : 'closedMinute',
+          reporting: relay?.reporting_relays ?? 0, sampled: intervals?.sampled_relays ?? 0, enabled,
+        },
         values: {
           ...apiValues(minute),
           clientRequests: client.requests, nodeRequests: nodes.requests,
@@ -192,13 +199,20 @@ export function missingClosedMinutes(minutes: readonly unknown[]) {
   return minutes.some((minute, index) => minute === null && index < minutes.length - 1)
 }
 
-function relayCoverage(observed: Point[], points: Series['points']): 'none' | 'partial' | 'unknown' | 'collecting' | 'complete' {
+function liveCoverage(points: Series['points']): CoverageStatus {
+  if (!points.some(point => point?.values.sessions !== undefined)) return 'none'
+  if (missingClosedMinutes(points)) return 'partial'
+  const closed = points.flatMap(point => point?.coverage?.kind === 'closedMinute' ? point.coverage : [])
+  if (!closed.length) return 'collecting'
+  if (closed.some(report => !report.reporting || incomplete(report))) return 'partial'
+  if (closed.some(report => report.enabled === null)) return 'unknown'
+  return 'complete'
+}
+
+function historyCoverage(observed: Point[]): CoverageStatus {
   const reports = observed.flatMap(point => point.coverage ?? [])
   if (reports.some(incomplete) || observed.some(point => collectionGap(point.observation))) return 'partial'
   if (!observed.some(point => point.values.sessions !== undefined)) return 'none'
-  if (missingClosedMinutes(points)) return 'partial'
-  if (reports.some(report => report.kind === 'minute') && reports.length < observed.length) return 'partial'
-  if (reports.some(report => report.kind === 'minute' && report.enabled === null)) return 'unknown'
   if (reports.some(report => report.kind === 'period' && !report.observed_minutes)) return 'collecting'
   return 'complete'
 }
@@ -225,7 +239,7 @@ export function samplesFor(points: Series['points'], metric: Metric) {
   let samples = 0
   let expected = 0
   for (const point of points) {
-    if (!point) continue
+    if (!point || point.coverage?.kind === 'openMinute') continue
     const { coverage, values } = point
     if (values[metric] !== undefined) samples++
     else if (coverage?.kind === 'period' && !coverage.observed_minutes) continue
@@ -236,8 +250,8 @@ export function samplesFor(points: Series['points'], metric: Metric) {
   return { samples, expected }
 }
 
-export function summarize({ points }: Series) {
-  const observed = points.filter(point => point !== null)
+export function summarize(series: Series) {
+  const observed = series.points.filter(point => point !== null)
   const values: Totals = {}
   const observation: CollectionMinutes = { expected: 0, collected: 0 }
   for (const point of observed) {
@@ -249,7 +263,8 @@ export function summarize({ points }: Series) {
     }
   }
   const peakWindow = observed.find(point => point.nodePeak && point.nodePeak.bps === values.egress)?.nodePeak?.window
-  return { values, peakWindow, coverage: relayCoverage(observed, points), observed: observed.length, observation, api: apiSummary(observed) }
+  const coverage = series.range === 'live' ? liveCoverage(series.points) : historyCoverage(observed)
+  return { values, peakWindow, coverage, observed: observed.length, observation, api: apiSummary(observed) }
 }
 
 export type Summary = ReturnType<typeof summarize>
@@ -263,13 +278,13 @@ export function selectedIndex(series: Series, group: Group, start?: number) {
   const { points } = series
   const index = start === undefined ? -1 : points.findIndex(point => point?.start === start)
   if (index >= 0) return index
-  // The final UTC slot is still collecting, even when empty. A closed minute
-  // may be missing reports, but its measured values (including zero) still count.
+  // A closed minute may be missing reports, but its measured values (including zero) still count.
   const last = points.length - 1
   if (isLiveRelayTrend(series, group)) {
     const metric = group === 'bandwidth' ? 'egress' : 'sessions'
-    for (let i = last - 1; i >= 0; i--) {
-      if (points[i]?.values[metric] !== undefined) return i
+    for (let i = last; i >= 0; i--) {
+      const point = points[i]
+      if (point?.coverage?.kind === 'closedMinute' && point.values[metric] !== undefined) return i
     }
   }
   let latest = last
