@@ -10,6 +10,7 @@ mod edge;
 mod endpoint;
 mod fetch;
 mod fleet;
+mod history;
 mod limits;
 mod mail;
 mod maintenance;
@@ -75,6 +76,7 @@ struct Instance {
     observations: fleet::Observations,
     work_issuance: RefCell<WorkIssuance>,
     activity: RefCell<Activity>,
+    history: RefCell<crate::monitoring::History>,
 }
 
 impl Instance {
@@ -93,7 +95,7 @@ impl Instance {
 
 #[durable_object]
 pub struct NetworkAuthority {
-    state: State,
+    state: Rc<State>,
     env: Env,
     mailer: std::result::Result<mail::VerificationMailer, MailDisabled>,
     registration_sends: crate::RegistrationSends,
@@ -242,7 +244,7 @@ impl DurableObject for NetworkAuthority {
     fn new(state: State, env: Env) -> Self {
         telemetry::install(&env);
         Self {
-            state,
+            state: Rc::new(state),
             mailer: mail::VerificationMailer::from_env(&env),
             env,
             registration_sends: crate::RegistrationSends::default(),
@@ -252,6 +254,7 @@ impl DurableObject for NetworkAuthority {
                 observations: fleet::Observations::default(),
                 work_issuance: RefCell::default(),
                 activity: RefCell::new(Activity::new(now_seconds())),
+                history: RefCell::default(),
             }),
             schema_ready: Cell::new(false),
             delivery: Rc::default(),
@@ -271,10 +274,12 @@ impl DurableObject for NetworkAuthority {
                 Ok(Reply::Standard(response)) => Outcome::Response(response.status_code()),
                 Err(_) => Outcome::HandlerError,
             };
+            let now = now_seconds();
             self.instance
                 .activity
                 .borrow_mut()
-                .record(now_seconds(), service, outcome);
+                .record(now, service, outcome);
+            self.record_history(now, outcome);
         }
         result.map(|reply| match reply {
             Reply::Standard(response)

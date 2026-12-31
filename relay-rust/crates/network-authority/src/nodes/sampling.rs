@@ -18,6 +18,7 @@ pub struct RelaySample {
     pub capacity_mbps: u32,
     pub active_sessions: u64,
     pub resident_shares: u64,
+    pub pool_full: Option<bool>,
     pub interval: Option<LoadInterval>,
 }
 
@@ -59,9 +60,22 @@ impl Observation {
             capacity_mbps: capacity_mbps?,
             active_sessions: heartbeat.load.active_sessions,
             resident_shares: heartbeat.load.resident_shares,
+            pool_full: heartbeat.load.connections.as_deref().map(pool_full),
             interval,
         })
     }
+}
+
+// A refusal can also mean a per-source or reserved-capacity limit. Only a
+// physical ceiling observed at the heartbeat counts as a full pool.
+fn pool_full(load: &ConnectionLoad) -> bool {
+    [load.senders, load.receivers, load.controls]
+        .iter()
+        .any(|pool| pool.limit != 0 && pool.in_use >= pool.limit)
+        || load.public.is_some_and(|pool| {
+            (pool.limit != 0 && pool.senders.saturating_add(pool.receivers) >= pool.limit)
+                || (pool.sender_limit != 0 && pool.senders >= pool.sender_limit)
+        })
 }
 
 impl NodeHeartbeat {

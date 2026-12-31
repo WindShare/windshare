@@ -68,7 +68,9 @@ The authority serves the signed head at `/.well-known/windshare-network`. A tran
 
 **Nodes** shows 15 minutes of activity, reset on Durable Object restart. Expand **Relay trends** for sessions, egress and refusals by heartbeat receipt minute. Rates are interval averages. Dashed lines mean missing samples. **Service API** excludes admin traffic and edge rejections. New accounts exclude retries and recovery.
 
-**Official relay usage** shows recorded bytes and distinct accounts with nonzero usage for up to seven UTC days. Late reports update the original day. Totals survive restarts and exclude direct and anonymous traffic. Existing ledgers start with the first fully tracked day.
+**History** shows 24 UTC hours or 30 UTC days for the fleet or one relay. Each valid interval belongs to its receipt minute. Fleet peaks use concurrent minute totals. High load sums relay time above 80% of capacity. Egress includes anonymous WebSocket writes. A full pool is a heartbeat observation, independent of refusals. Open minutes can be lost on restart.
+
+**Official relay usage** shows seven UTC days, with up to 30 days in **History**. It counts recorded bytes and distinct accounts with positive charges, excluding direct and anonymous traffic. Late reports update the original day. Pruned days are unavailable.
 
 Visible node views refresh every minute and flag heartbeats older than three minutes. After a node change, the console rechecks pending KV delivery after about 3 seconds and, if still pending, once more 10 seconds later. **Active relays accepting shares** counts listed Active relays whose latest fresh heartbeat confirms the current admission policy. Zone totals include draining relays. Expand for Canaries and load. **Recent refusals** sums rejections between each relay’s last two valid heartbeats. **Pool pressure** indicates current occupancy at a limit. For binary updates, follow the [host upgrade procedure](../../../deploy/network/operations.md#official-node-upgrades).
 

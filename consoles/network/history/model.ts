@@ -1,0 +1,34 @@
+import type { DailyRelayUsage } from '../model'
+
+export type HistoryRange = 'hours' | 'days'
+
+export interface HistoryReport {
+  periods: Period[]
+  daily_relay_usage: DailyRelayUsage[] | null
+}
+
+export interface Period {
+  start: number
+  api: {
+    requests: number
+    rate_limited: number
+    server_errors: number
+    accounts_created: number
+  } | null
+  relay: {
+    complete_minutes: number
+    elapsed_minutes: number
+    peak_active_sessions: number
+    peak_resident_shares: number
+    full_pool_samples: number | null
+    traffic: {
+      egress_bytes: string
+      peak_egress_bps: number
+      peak_capacity_mbps: number | null
+      average_egress_bps: number
+      high_load_seconds: number
+      sampled_seconds: number
+      admission_refusals: number
+    } | null
+  } | null
+}

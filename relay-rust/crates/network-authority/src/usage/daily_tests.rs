@@ -87,10 +87,12 @@ fn reporting_window_follows_authority_time_without_discarding_skewed_charges() {
     let oldest = usage_batch(&authority, &node, account, 2, 2, 3, 13);
     reply(&mut authority, &oldest);
     let before = authority.store.put_count;
-    let expired = usage_batch(&authority, &node, account, 3, 3, 2, 19);
-    reply(&mut authority, &expired);
+    let delayed = usage_batch(&authority, &node, account, 3, 3, 2, 19);
+    reply(&mut authority, &delayed);
     assert_eq!(authority.daily_usage_bytes(&account, 2).unwrap(), 19);
-    assert_eq!(authority.store.put_count - before, 2);
+    assert_eq!(authority.store.put_count - before, 3);
+    let history = crate::usage::daily::history(&authority.store, midnight).unwrap();
+    assert_eq!(history.iter().find(|row| row.day == 2).unwrap().bytes, "19");
     let days = report(&authority.store, midnight - 1).unwrap();
     assert_eq!((days[0].day, days[6].day), (9, 3));
     assert_eq!(days[6].bytes, "13");
@@ -103,7 +105,36 @@ fn reporting_window_follows_authority_time_without_discarding_skewed_charges() {
             .iter()
             .all(|d| d.accounts == 0)
     );
-    assert_eq!(authority.store.put_count - before, 2);
+    assert_eq!(authority.store.put_count - before, 3);
+}
+
+#[test]
+fn longer_history_does_not_backfill_pruned_days_as_zero() {
+    let mut authority = fixture();
+    let node = SigningKey::from_bytes(&[7; 32]);
+    authority.seed_node(node.verifying_key().to_bytes(), Zone::Global, "relay");
+    let account = authority.register("a", registration(1)).unwrap().account;
+    authority
+        .store
+        .put("relay-usage/daily", r#"{"complete_from":0,"days":{}}"#)
+        .unwrap();
+    let now = 20 * DAY_SECONDS;
+    authority.environment.now = now;
+    initialize(&mut authority.store, now).unwrap();
+    let days = crate::usage::daily::history(&authority.store, now).unwrap();
+    assert_eq!(days.len(), 7);
+    let batch = usage_batch(&authority, &node, account, 1, 1, 20, 1);
+    reply(&mut authority, &batch);
+    let store = authority.store;
+    let days = crate::usage::daily::history(&store, now + DAY_SECONDS).unwrap();
+    assert_eq!(days.len(), 8);
+    assert_eq!(days[1].bytes, "1");
+    assert_eq!(
+        crate::usage::daily::history(&store, now + 30 * DAY_SECONDS)
+            .unwrap()
+            .len(),
+        30
+    );
 }
 
 #[test]
@@ -116,6 +147,29 @@ fn existing_ledger_without_a_window_does_not_claim_known_zeros() {
     let days = report(&store, now + DAY_SECONDS).unwrap();
     assert_eq!(days.len(), 1);
     assert_eq!((days[0].day, days[0].accounts), (11, 0));
+}
+
+#[test]
+fn broken_daily_totals_cannot_reject_a_charge_or_erase_other_days() {
+    let mut authority = fixture();
+    let node = SigningKey::from_bytes(&[8; 32]);
+    authority.seed_node(node.verifying_key().to_bytes(), Zone::Global, "relay");
+    let account = authority.register("a", registration(1)).unwrap().account;
+    let day = 12;
+    authority.environment.now = day * DAY_SECONDS;
+    let raw = format!(
+        r#"{{"complete_from":0,"days":{{"11":{{"bytes":7,"accounts":1}},"12":{{"bytes":{},"accounts":1}}}}}}"#,
+        u128::MAX
+    );
+    authority.store.put("relay-usage/daily", &raw).unwrap();
+    for seq in 1..=2 {
+        let charge = usage_batch(&authority, &node, account, seq, u64::from(seq), day, 9);
+        reply(&mut authority, &charge);
+    }
+    assert_eq!(authority.daily_usage_bytes(&account, day).unwrap(), 18);
+    let days = report(&authority.store, authority.environment.now).unwrap();
+    assert!(!days.iter().any(|row| row.day == day));
+    assert_eq!(days[0].bytes, "7");
 }
 
 #[test]

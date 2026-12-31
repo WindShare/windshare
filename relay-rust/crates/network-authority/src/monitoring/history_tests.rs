@@ -1,0 +1,209 @@
+use super::*;
+use crate::monitoring::{History, Outcome, Range};
+
+const MIDNIGHT: u64 = 50 * DAY_SECONDS;
+
+fn relay(node: u8, at: u64, sessions: u64, bytes: Option<u64>) -> RelaySample {
+    RelaySample {
+        node: [node; 32],
+        reported_at: at,
+        created_at: at - 30,
+        capacity_mbps: 1,
+        active_sessions: sessions,
+        resident_shares: sessions + 1,
+        pool_full: None,
+        interval: bytes.map(|egress_bytes| LoadInterval {
+            egress_bytes,
+            seconds: NonZeroU64::new(60).unwrap(),
+            admission_refusals: 2,
+            connection_refusals: None,
+        }),
+    }
+}
+
+fn commit(history: &mut History, store: &mut Memory, start: u64) {
+    history.persist(store, start).unwrap();
+    history.finish(start, true);
+}
+
+#[test]
+fn crossing_midnight_uses_receipt_time_and_preserves_idle_and_missing_samples() {
+    let mut authority = fixture();
+    authority.seed_node([1; 32], Zone::Global, "relay");
+    let store = &mut authority.store;
+    let mut history = History::default();
+    let before = relay(1, MIDNIGHT - 1, 5, None);
+    let after = relay(1, MIDNIGHT + 1, 0, Some(0));
+    for sample in [before, after] {
+        let start = history
+            .record(sample.reported_at, Outcome::RelayStatus(sample))
+            .unwrap();
+        commit(&mut history, store, start);
+    }
+    for range in [Range::Days, Range::Hours] {
+        let mut rows = History::default()
+            .report(store, MIDNIGHT + 2, range, Some(&[1; 32]))
+            .unwrap();
+        let idle = rows.pop().unwrap().relay.unwrap();
+        assert_eq!(idle.complete_minutes, 1);
+        assert_eq!(idle.full_pool_samples, None);
+        let traffic = idle.traffic.unwrap();
+        assert_eq!(traffic.egress_bytes, "0");
+        assert_eq!(traffic.peak_egress_bps, 0);
+        assert_eq!(traffic.peak_capacity_mbps, Some(1));
+        let missing = rows.pop().unwrap().relay.unwrap();
+        assert_eq!(missing.peak_active_sessions, 5);
+        assert!(missing.traffic.is_none());
+        assert!(rows.pop().unwrap().relay.is_none());
+    }
+}
+
+#[test]
+fn node_rates_weight_seconds_and_retain_capacity_at_peak() {
+    let mut store = Memory::default();
+    let mut history = History::default();
+    let mut first = relay(1, MIDNIGHT, 9, Some(6_000_000));
+    first.pool_full = Some(false);
+    let mut burst = relay(1, MIDNIGHT + 30, 3, Some(4_500_000));
+    burst.interval.as_mut().unwrap().seconds = NonZeroU64::new(30).unwrap();
+    burst.pool_full = Some(true);
+    let mut resized = relay(1, MIDNIGHT + 90, 1, Some(7_500_000));
+    resized.capacity_mbps = 2;
+    for sample in [first, burst, resized] {
+        history.record(sample.reported_at, Outcome::RelayStatus(sample));
+    }
+    commit(&mut history, &mut store, MIDNIGHT);
+    let mut rows = history
+        .report(&store, MIDNIGHT + 90, Range::Hours, Some(&[1; 32]))
+        .unwrap();
+    let node = rows.pop().unwrap().relay.unwrap();
+    assert_eq!(node.peak_active_sessions, 9);
+    assert_eq!(node.full_pool_samples, Some(1));
+    let traffic = node.traffic.unwrap();
+    assert_eq!(traffic.peak_egress_bps, 1_200_000);
+    assert_eq!(traffic.peak_capacity_mbps, Some(1));
+    assert_eq!(traffic.average_egress_bps, 960_000);
+    assert_eq!(traffic.sampled_seconds, 150);
+    assert_eq!(traffic.high_load_seconds, 30);
+    assert_eq!(traffic.admission_refusals, 6);
+}
+
+#[test]
+fn fleet_peak_combines_contemporaneous_gauges_and_keeps_all_deltas() {
+    let mut authority = fixture();
+    for id in [1, 2] {
+        authority.seed_node([id; 32], Zone::Global, "relay");
+    }
+    let store = &mut authority.store;
+    let mut history = History::default();
+    for (node, offset, sessions, bytes) in [
+        (1, 0, 10, 900),
+        (1, 30, 2, 300),
+        (2, 40, 1, 300),
+        (1, 90, 1, 0),
+        (2, 100, 6, 750),
+    ] {
+        let sample = relay(node, MIDNIGHT + offset, sessions, Some(bytes));
+        history.record(sample.reported_at, Outcome::RelayStatus(sample));
+    }
+    let writes = store.put_count;
+    let now = MIDNIGHT + 110;
+    let pending = history.report(store, now, Range::Days, None).unwrap();
+    assert_eq!(store.put_count, writes);
+    commit(&mut history, store, MIDNIGHT);
+    commit(&mut history, store, MIDNIGHT + 60);
+    let mut rows = history.report(store, now, Range::Days, None).unwrap();
+    assert_eq!(
+        serde_json::to_value(&pending).unwrap(),
+        serde_json::to_value(&rows).unwrap()
+    );
+    let total = rows.pop().unwrap().relay.unwrap();
+    assert_eq!(total.peak_active_sessions, 7);
+    assert_eq!(total.peak_resident_shares, 9);
+    assert_eq!(total.complete_minutes, 2);
+    let traffic = total.traffic.unwrap();
+    assert_eq!(traffic.peak_egress_bps, 100);
+    assert_eq!(traffic.average_egress_bps, 90);
+    assert_eq!(traffic.egress_bytes, "2250");
+
+    authority.seed_node([3; 32], Zone::Global, "relay");
+    history.invalidate_roster();
+    history.record(
+        now + 60,
+        Outcome::RelayStatus(relay(2, now + 60, 1, Some(0))),
+    );
+    let mut rows = history
+        .report(&authority.store, now + 60, Range::Hours, None)
+        .unwrap();
+    let total = rows.pop().unwrap().relay.unwrap();
+    assert_eq!((total.complete_minutes, total.elapsed_minutes), (2, 3));
+}
+
+#[test]
+fn damaged_node_period_cannot_block_other_summaries_or_truncate_wide_totals() {
+    let mut store = Memory::default();
+    let mut history = History::default();
+    for node in [1, 2] {
+        history.record(
+            MIDNIGHT,
+            Outcome::RelayStatus(relay(node, MIDNIGHT, 1, Some(u64::MAX))),
+        );
+    }
+    commit(&mut history, &mut store, MIDNIGHT);
+    let node_key = URL_SAFE_NO_PAD.encode([1; 32]);
+    let (_, row) = store
+        .records
+        .iter_mut()
+        .find(|(id, _)| id.ends_with(&node_key))
+        .unwrap();
+    *row = "corrupt".into();
+    let now = MIDNIGHT + 60;
+    history.record(now, Outcome::RelayStatus(relay(1, now, 1, Some(10))));
+    commit(&mut history, &mut store, now);
+    let mut rows = history.report(&store, now, Range::Days, None).unwrap();
+    let fleet = rows.pop().unwrap().relay.unwrap();
+    assert_eq!(
+        fleet.traffic.unwrap().egress_bytes,
+        (u128::from(u64::MAX) * 2 + 10).to_string()
+    );
+}
+
+#[test]
+fn api_only_batch_survives_rollback_and_expires_without_heartbeats() {
+    let mut history = History::default();
+    let mut store = Memory::default();
+    let start = history.record(MIDNIGHT, Outcome::AccountCreated).unwrap();
+    for outcome in [
+        Outcome::Response(200),
+        Outcome::Response(429),
+        Outcome::Response(503),
+        Outcome::HandlerError,
+    ] {
+        assert_eq!(history.record(MIDNIGHT, outcome), None);
+    }
+    assert_eq!(store.put_count, 0);
+    history.persist(&mut store.clone(), start).unwrap();
+    commit(&mut history, &mut store, start);
+    assert_eq!(store.put_count, 2);
+    let mut rows = History::default()
+        .report(&store, MIDNIGHT, Range::Hours, None)
+        .unwrap();
+    assert_eq!(rows.len(), 24);
+    let row = rows.pop().unwrap();
+    assert_eq!(row.start, MIDNIGHT);
+    assert!(row.relay.is_none());
+    let api = row.api.unwrap();
+    assert_eq!(
+        (
+            api.requests,
+            api.accounts_created,
+            api.rate_limited,
+            api.server_errors
+        ),
+        (5, 1, 1, 2)
+    );
+    let later = start + 30 * DAY_SECONDS;
+    history.record(later, Outcome::Response(200));
+    commit(&mut history, &mut store, later);
+    assert_eq!(store.records.len(), 2);
+}

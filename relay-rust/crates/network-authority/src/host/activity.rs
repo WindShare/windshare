@@ -1,6 +1,7 @@
 #[path = "relay_history.rs"]
 mod relay_history;
 
+pub use crate::monitoring::Outcome;
 use relay_history::{RelayHistory, RelayMinute};
 use serde::Serialize;
 
@@ -31,14 +32,6 @@ const SERVICES: [Service; 6] = [
     Service::Devices,
     Service::Nodes,
 ];
-
-#[derive(Clone, Copy)]
-pub enum Outcome {
-    AccountCreated,
-    RelayStatus(crate::RelaySample),
-    Response(u16),
-    HandlerError,
-}
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize)]
 struct Counts {

@@ -146,7 +146,12 @@ impl NetworkAuthority {
             PostCommitReconcile::OnCommitPending | PostCommitReconcile::None => {}
         }
         match result {
-            Ok(value) => Response::from_json(&value),
+            Ok(value) => {
+                if matches!(route, Route::Enroll | Route::Manage) {
+                    self.instance.history.borrow().invalidate_roster();
+                }
+                Response::from_json(&value)
+            }
             Err(error) => error.downcast_ref::<Fault>().map_or_else(
                 || {
                     tracing::error!(event="fleet_command_failed",%error);

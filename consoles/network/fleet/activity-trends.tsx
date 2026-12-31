@@ -1,4 +1,4 @@
-import { useId, useMemo, useState, type PointerEvent } from 'react'
+import { useId, useMemo, useState, type PointerEvent, type ReactNode } from 'react'
 import type { Locale } from '../../ui/locale'
 import { useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
@@ -64,7 +64,7 @@ function describeMinutes(minutes: Activity['minutes'], kind: Kind, locale: Local
     const sources = kind === 'relay' && minute.relay
       ? t.relaySources(minute.relay.reporting_relays, minute.relay.intervals?.sampled_relays ?? 0) : ''
     const values = bars.map(bar => bar.label + ' ' + (bar.value ?? t.noSample))
-    return { range, bars, sources, description: [range, ...values, sources].filter(Boolean).join(', ') }
+    return { range, bars, sources: kind === 'relay' ? sources : undefined, description: [range, ...values, sources].filter(Boolean).join(', ') }
   })
 }
 
@@ -79,9 +79,26 @@ function TrendBar({ metric, height }: { metric: string; height: number | null })
 export function ActivityTrends({ minutes, kind }: Pick<Activity, 'minutes'> & { kind: Kind }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
-  const group = useId()
   const columns = useMemo(() => describeMinutes(minutes, kind, locale), [minutes, kind, locale])
   const title = kind === 'relay' ? t.relayTrends : t.serviceActivity
+  return <TrendGrid title={title} interval={t.perMinute} columns={columns} />
+}
+
+export interface TrendColumn {
+  range: string
+  tick?: string
+  sources?: string
+  partial?: boolean
+  description: string
+  bars: { key: string; label: string; value: ReactNode; height: number | null }[]
+}
+
+export function TrendGrid({ columns, title, interval }: {
+  columns: (TrendColumn | null)[]; title: string; interval: string
+}) {
+  const { locale } = useLocale()
+  const t = networkCopy[locale]
+  const group = useId()
   const latest = columns.length - 1
   const [selected, setSelected] = useState(latest)
   const [hovered, setHovered] = useState<number | null>(null)
@@ -102,15 +119,15 @@ export function ActivityTrends({ minutes, kind }: Pick<Activity, 'minutes'> & { 
 
   return <div className="activity-trends">
     <div className="trend-heading">
-      <span>{t.perMinute}</span>
-      {kind === 'relay' && <span className="trend-sources">{minute.sources || t.noSample}</span>}
+      <span>{interval}</span>
+      {minute.sources !== undefined && <span className="trend-sources" data-gap={minute.partial}>{minute.sources || t.noSample}</span>}
       <span>{minute.range}</span>
     </div>
     <div className="trend-labels">{minute.bars.map(bar => <span key={bar.key}>{bar.label}</span>)}</div>
-    <div className="trend-columns" role="radiogroup" aria-label={title + ' · ' + t.perMinute}
+    <div className="trend-columns" role="radiogroup" aria-label={title + ' · ' + interval}
       onPointerMove={scrub} onPointerLeave={() => setHovered(null)}>
       {columns.map((column, index) => column
-        ? <label key={index} data-current={index === current}
+        ? <label key={index} data-current={index === current} data-gap={column.partial}
           onPointerEnter={event => { if (event.pointerType === 'mouse') setHovered(index) }}>
           <input type="radio" name={group} className="sr-only" aria-label={column.description}
             checked={index === checked} onChange={() => { setSelected(index); setHovered(null) }} />
@@ -122,5 +139,8 @@ export function ActivityTrends({ minutes, kind }: Pick<Activity, 'minutes'> & { 
     <div className="trend-values">{minute.bars.map(bar =>
       <strong key={bar.key} data-errors={bar.key === 'server_errors' && !!bar.height}
         data-refusals={bar.key === 'refusals' && !!bar.height}>{bar.value ?? '—'}</strong>)}</div>
+    {minute.tick && <div className="trend-ticks" aria-hidden="true">
+      <span>{columns[0]?.tick}</span><span>{columns[Math.floor(latest / 2)]?.tick}</span><span>{columns[latest]?.tick}</span>
+    </div>}
   </div>
 }

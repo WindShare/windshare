@@ -3,6 +3,8 @@ import { Icon, type IconName } from '../../ui/Icon'
 import { Badge, DateStamp } from '../../ui/layout'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
+import type { AuthorityClient } from '../api'
+import { History } from '../history'
 import type { DirectoryRevision, LoadInterval, FleetSnapshot } from '../model'
 import type { FleetSummary, NodeIssue } from './health'
 import { FleetEgress, MissingMetric, SenderUsage } from './metrics'
@@ -47,8 +49,8 @@ export function NodeFilters({ summary, selected, select }: {
   </div>
 }
 
-export function FleetOverview({ summary, snapshot, head }: {
-  summary: FleetSummary; snapshot: FleetSnapshot; head: DirectoryRevision
+export function FleetOverview({ summary, snapshot, head, api }: {
+  summary: FleetSummary; snapshot: FleetSnapshot; head: DirectoryRevision; api: AuthorityClient
 }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
@@ -96,6 +98,7 @@ export function FleetOverview({ summary, snapshot, head }: {
       <RelayActivity activity={activity} relays={relays} />
       <ServiceActivity activity={activity} directory={directory} head={head} />
       <RelayUsage days={snapshot.daily_relay_usage} />
+      <History api={api} />
     </div>
   </>
 }

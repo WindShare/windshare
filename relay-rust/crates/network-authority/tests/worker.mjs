@@ -183,6 +183,20 @@ test('the local Worker preserves account and node policy across signed reports a
   assert.ok(fleet.daily_relay_usage.every(row => row.accounts === 0 && row.bytes === '0'));
   assert.equal(fleet.activity.accounts_created, 1, 'a registration retry must not count twice');
   assert.equal(fleet.activity.total.requests, 6);
+  const history = '/v1/admin/history?range=';
+  await call(history + 'hours', undefined, { method: 'GET', status: 403 });
+  await call(history + 'week', undefined, { ...adminGet, status: 400 });
+  await call(history + 'days&node=invalid', undefined, { ...adminGet, status: 400 });
+  const { value: hourly } = await call(history + 'hours', undefined, adminGet);
+  assert.equal(hourly.periods.length, 24);
+  assert.equal(hourly.periods.reduce((n, p) => n + (p.api?.accounts_created ?? 0), 0), 1);
+  assert.equal(hourly.periods.reduce((n, p) => n + (p.api?.requests ?? 0), 0), 6);
+  assert.equal(hourly.periods.find(p => p.relay).relay.traffic, null);
+  const { value: daily } = await call(history + 'days&node=' + encodedNodeKey, undefined, adminGet);
+  assert.equal(daily.periods.length, 30);
+  assert.equal(daily.daily_relay_usage, null);
+  assert.ok(daily.periods.every(p => !p.api));
+  assert.equal(daily.periods.find(p => p.relay).relay.peak_active_sessions, 0);
   const minutes = fleet.activity.minutes.filter(Boolean);
   assert.deepEqual(minutes.flatMap(minute => minute.relay ?? []), [
     { reporting_relays: 1, active_sessions: 0, intervals: null },

@@ -92,6 +92,12 @@ impl Node {
         self.state
     }
 
+    pub(crate) fn reporting_capacity(&self) -> Option<u32> {
+        // Draining relays can still carry existing sessions.
+        (self.state != NodeState::Disabled && self.spec.roles.contains(&Role::Relay))
+            .then_some(self.spec.capacity_mbps)
+    }
+
     pub const fn status(&self) -> Option<Status> {
         match self.state {
             NodeState::Canary => Some(Status::Canary),

@@ -68,6 +68,28 @@ fn corrupt_interval() -> Value {
 }
 
 #[test]
+fn full_pool_samples_require_observed_occupancy_at_a_hard_limit() {
+    let (mut auth, _, node) = draining_relay();
+    let mut pools = pool_snapshot();
+    let mut sample = |connections: Option<ConnectionLoad>| {
+        auth.environment.now += REPORT_INTERVAL_SECONDS;
+        let load = Load {
+            connections: connections.map(Box::new),
+            ..status_load(2, 0)
+        };
+        let signed = sign_load(&auth, &node, 2, auth.environment.now, load, None);
+        auth.usage(&signed).unwrap().relay.unwrap().pool_full
+    };
+    assert_eq!(sample(None), None);
+    assert_eq!(sample(Some(pools)), Some(true));
+    pools.public = None;
+    pools.senders.refusals += 10;
+    assert_eq!(sample(Some(pools)), Some(false));
+    pools.controls.in_use = pools.controls.limit;
+    assert_eq!(sample(Some(pools)), Some(true));
+}
+
+#[test]
 fn committed_samples_keep_exact_bytes_and_the_capacity_at_receipt() {
     let (mut auth, admin, node) = draining_relay();
     let id = node.verifying_key().to_bytes();

@@ -3,7 +3,6 @@ pub mod daily;
 use crate::{
     Authority, Environment, Fault, Node, NodeHeartbeat, RelaySample, Store,
     accounts::DailyUsageRecord,
-    fleet::{NodeState, topology::Role},
     store::{key, load, save},
 };
 use anyhow::{Result, anyhow, ensure};
@@ -250,10 +249,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         let reporter = if let Some(enrolled) = load::<Node>(&self.store, &key("node", &node))? {
             ReportingNode::Enrolled {
                 policy: enrolled.policy(),
-                // Draining relays can still carry existing sessions.
-                relay_capacity_mbps: (enrolled.state() != NodeState::Disabled
-                    && enrolled.spec.roles.contains(&Role::Relay))
-                .then_some(enrolled.spec.capacity_mbps),
+                relay_capacity_mbps: enrolled.reporting_capacity(),
             }
         } else {
             let policy =
@@ -499,7 +495,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 );
             }
         }
-        let summary_days = totals.apply(&mut self.store)?;
+        let summary_days = totals.publish(&mut self.store);
         // Keep a single per-node cursor so delayed head-of-line retries stay
         // idempotent without accumulating unbounded per-batch rows.
         save(&mut self.store, &cursor_key, &cursor)?;

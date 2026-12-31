@@ -12,6 +12,8 @@ pub(crate) mod endpoints;
 pub mod fleet;
 mod governance;
 mod model;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod monitoring;
 mod nodes;
 mod password;
 mod profile;

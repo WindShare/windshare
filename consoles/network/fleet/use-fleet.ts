@@ -99,7 +99,7 @@ function useList(api: AuthorityClient, incoming: FleetSnapshot, watching: boolea
   }
 
   return {
-    ...observation, cache, lastManaged, feedback, enrolled, managed, observed, policySaved: save,
+    ...observation, api, cache, lastManaged, feedback, enrolled, managed, observed, policySaved: save,
     loadMore, loading: paging.busy, pagingError: paging.feedback,
   }
 }

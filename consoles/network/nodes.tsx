@@ -7,6 +7,7 @@ import { directoryHead, visibleFleet } from './fleet/cache'
 import type { Fleet } from './fleet/use-fleet'
 import type { NodeView } from './fleet/use-node'
 import { FleetControls } from './fleet/operations'
+import { History } from './history'
 import { DirectoryBadges } from './fleet/service'
 import { MissingMetric, NodeEgress, RefusalBreakdown, SenderUsage } from './fleet/metrics'
 import { useAction } from '../ui/activity'
@@ -148,7 +149,7 @@ export function Nodes({ fleet, detail }: { fleet: Fleet; detail?: NodeView }) {
     </div>
     {nodes.length > 0 && enroll}</div>
     {error && <StaleSnapshot />}
-    <FleetOverview summary={summary} snapshot={snapshot} head={head} />
+    <FleetOverview summary={summary} snapshot={snapshot} head={head} api={fleet.api} />
     {nodes.length === 0 ? <div className="panel"><EmptyState icon="network" title={t.noNodes}>
       <p>{t.registerHint}</p>{enroll}</EmptyState></div>
       : <><div>
@@ -254,6 +255,7 @@ function NodeDetail({ node, directory, api, policySaved, managed }: NodeDetailPr
           {node.anonymous ? t.requireAccount : t.allowAnonymous}</button></div>}
       <Notice feedback={action.feedback} />
     </section></div>
+    {hasRelay && <div className="panel"><History api={api} node={id} /></div>}
     <FleetControls node={node} api={api} managed={managed} />
   </>
 }

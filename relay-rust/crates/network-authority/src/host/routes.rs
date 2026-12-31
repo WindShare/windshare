@@ -19,6 +19,7 @@ pub struct Context {
     admin_after: Option<String>,
     account_query: Option<String>,
     known_block_version: Option<String>,
+    history: Option<super::history::Query>,
     pub(super) method: Method,
     pub(super) source: String,
     pub(super) bearer: String,
@@ -62,6 +63,14 @@ impl Context {
         };
         Ok(Self {
             path,
+            history: if endpoint == Endpoint::Admin(Admin::History) {
+                Some(super::history::Query {
+                    range: parameter("range")?,
+                    node: parameter("node")?,
+                })
+            } else {
+                None
+            },
             known_block_version,
             admin_after,
             account_query,
@@ -323,6 +332,13 @@ fn admin_routes(
             instance.add_metrics(&mut value, &authority.store);
             value
         }
+        Admin::History => {
+            authority.require_admin(&session)?;
+            instance.history_report(
+                &authority.store,
+                context.history.as_ref().ok_or(Fault::Invalid)?,
+            )?
+        }
         Admin::VerifyPublicMail => {
             let input: ConfirmEmail = parse(bytes)?;
             serde_json::to_value(authority.confirm_public_mail(
@@ -425,7 +441,7 @@ fn admin_nodes(
     Ok(page)
 }
 
-fn node_key(text: &str) -> Result<[u8; 32]> {
+pub(super) fn node_key(text: &str) -> Result<[u8; 32]> {
     if text.len() != 43 {
         return Err(Fault::Invalid.into());
     }

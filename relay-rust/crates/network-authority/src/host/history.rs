@@ -1,0 +1,102 @@
+use super::{
+    Instance, NetworkAuthority, now_seconds, routes,
+    storage::{self, Database},
+};
+use crate::{
+    Fault,
+    monitoring::{MINUTE, Outcome, Range},
+};
+use anyhow::Result;
+use serde_json::{Value, json};
+use std::rc::Rc;
+use wasm_bindgen::prelude::wasm_bindgen;
+
+const RETRY_MS: u32 = 5_000;
+const MILLIS_PER_SECOND: u64 = 1_000;
+
+// Workers returns object timer handles, incompatible with worker::Delay.
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = scheduler, js_name = wait)]
+    fn wait_ms(delay: u32) -> js_sys::Promise;
+}
+
+pub(super) struct Query {
+    pub range: Option<String>,
+    pub node: Option<String>,
+}
+
+impl NetworkAuthority {
+    pub(super) fn record_history(&self, now: u64, outcome: Outcome) {
+        let Some(start) = self.instance.history.borrow_mut().record(now, outcome) else {
+            return;
+        };
+        let state = Rc::clone(&self.state);
+        let instance = Rc::clone(&self.instance);
+        // One timer per nonempty minute, independent of node traffic and the
+        // directory mirror's durable alarm. Eviction can lose an open batch.
+        self.state.wait_until(async move {
+            let deadline = (start + MINUTE) * MILLIS_PER_SECOND;
+            let delay = deadline.saturating_sub(worker::Date::now().as_millis());
+            if js_sys::futures::JsFuture::from(wait_ms(u32::try_from(delay).unwrap_or_default()))
+                .await
+                .is_err()
+            {
+                tracing::warn!(event = "monitor_timer_failed", start);
+                instance.history.borrow_mut().finish(start, false);
+                return;
+            }
+            for attempt in 1..=2 {
+                let pending = Rc::clone(&instance);
+                let mut database = Database::new(&state);
+                let result = storage::transaction(&state, move || {
+                    pending.history.borrow().persist(&mut database, start)
+                });
+                match result {
+                    Ok(()) => {
+                        instance.history.borrow_mut().finish(start, true);
+                        tracing::debug!(event = "monitor_minute_committed", start, attempt);
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::warn!(event = "monitor_minute_failed", start, attempt, %error);
+                        if attempt == 1
+                            && js_sys::futures::JsFuture::from(wait_ms(RETRY_MS))
+                                .await
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            instance.history.borrow_mut().finish(start, false);
+        });
+    }
+}
+
+impl Instance {
+    pub(super) fn history_report(&self, store: &Database, query: &Query) -> Result<Value> {
+        let range = match query.range.as_deref() {
+            Some("hours") => Range::Hours,
+            Some("days") => Range::Days,
+            _ => return Err(Fault::Invalid.into()),
+        };
+        let node = query.node.as_deref().map(routes::node_key).transpose()?;
+        let now = now_seconds();
+        let rows = self
+            .history
+            .borrow()
+            .report(store, now, range, node.as_ref())?;
+        let usage = if node.is_none() && matches!(range, Range::Days) {
+            crate::usage::daily::history(store, now)
+                .inspect_err(|error| {
+                    tracing::warn!(event = "relay_usage_unavailable", %error, now);
+                })
+                .ok()
+        } else {
+            None
+        };
+        Ok(json!({ "periods": rows, "daily_relay_usage": usage }))
+    }
+}

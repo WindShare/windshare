@@ -48,6 +48,7 @@ pub(super) enum Admin {
     Logout,
     Password,
     Console,
+    History,
     VerifyPublicMail,
     Settings,
     Accounts,
@@ -121,6 +122,7 @@ impl Endpoint {
             (Method::Post, "/v1/admin/logout") => Self::Admin(Admin::Logout),
             (Method::Post, "/v1/admin/password") => Self::Admin(Admin::Password),
             (Method::Get, "/v1/admin/console") => Self::Admin(Admin::Console),
+            (Method::Get, "/v1/admin/history") => Self::Admin(Admin::History),
             (Method::Post, "/v1/admin/public-mail/verify") => Self::Admin(Admin::VerifyPublicMail),
             (Method::Patch, "/v1/admin/settings") => Self::Admin(Admin::Settings),
             (Method::Get, "/v1/admin/community") => Self::Community,
@@ -178,6 +180,7 @@ impl Endpoint {
             Self::Admin(
                 Admin::Password
                 | Admin::Console
+                | Admin::History
                 | Admin::VerifyPublicMail
                 | Admin::Settings
                 | Admin::Accounts
@@ -229,6 +232,7 @@ impl Endpoint {
             Self::Admin(Admin::Logout) => "admin_logout",
             Self::Admin(Admin::Password) => "admin_change_password",
             Self::Admin(Admin::Console) => "admin_console",
+            Self::Admin(Admin::History) => "admin_history",
             Self::Admin(Admin::VerifyPublicMail) => "admin_verify_public_mail",
             Self::Admin(Admin::Settings) => "admin_update_settings",
             Self::Admin(Admin::Accounts) => "admin_list_accounts",
