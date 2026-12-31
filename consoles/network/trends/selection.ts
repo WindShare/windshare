@@ -25,9 +25,13 @@ export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
       ? initial(next, selection.start) : { ...selection, group: next })
   }
 
-  function jump({ group, peak, sort }: Highlight) {
+  function focus(next: Selection) {
     focusFrom.current = document.activeElement
-    select({ group, start: peak.start, comparison: sort ? { kind: 'highlight', sort } : { kind: 'collapsed' } })
+    select(next)
+  }
+
+  function jump({ group, peak, sort }: Highlight) {
+    focus({ group, start: peak.start, comparison: sort ? { kind: 'highlight', sort } : { kind: 'collapsed' } })
   }
 
   // Wait for the selected range and period to commit before moving focus.
@@ -47,6 +51,7 @@ export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
   }
 
   return { ...selection, reveal, choose, jump, reset,
+    inspectLatest: (group: Group) => focus(initial(group)),
     pin: (start: number | undefined, comparison: ComparisonState) => select({ ...selection, start, comparison }),
     compare: (comparison: ComparisonState) => select({ ...selection, comparison }),
   }
@@ -75,7 +80,12 @@ export function useFleetTrends() {
     trends.board.jump(highlight)
   }
 
-  return { ...trends, inspectHour }
+  function inspectApi() {
+    trends.setRange('live')
+    trends.board.inspectLatest('service')
+  }
+
+  return { ...trends, inspectHour, inspectApi }
 }
 
 export type FleetTrendNavigation = ReturnType<typeof useFleetTrends>

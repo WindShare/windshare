@@ -10,8 +10,9 @@ import { networkCopy } from '../locales'
 import type { NodeDetails } from '../model'
 import { nodeHref } from '../navigation/routes'
 import type { TrendFormat } from './format'
+import { primaryIncident } from './incidents'
 import type { Comparison, HistoryRange } from './model'
-import { columns as allColumns, rank, type Column, type Sort } from './ranking'
+import { columns as allColumns, hasIncident, rank, type Column, type Sort } from './ranking'
 import { historyPoint, incomplete, type Group, type Point } from './series'
 import './comparison.css'
 
@@ -75,8 +76,10 @@ function Table({ report, nodes, format, sort, change, inspect }: TableProps & { 
     point: historyPoint(period, 'node'),
   })).sort((a, b) => rank(a.point, b.point, sort) || (a.alias ?? a.id).localeCompare(b.alias ?? b.id))
   if (!rows.length) return <small role="status">{t.noRelaySamples}</small>
-  const gaps = sort.column === 'gapMinutes' || rows.some(row => row.point.values.gapMinutes)
-  const columns = allColumns.filter(column => gaps || column !== 'gapMinutes')
+  const columns = allColumns.filter(column => {
+    if (column !== 'gapMinutes' && column !== 'connectionRefusals') return true
+    return sort.column === column || rows.some(row => row.point.values[column])
+  })
   const reversed = sort.direction === 'ascending' ? 'descending' : 'ascending'
   function select(column: Column) {
     change({ column, direction: sort.column === column ? reversed : 'descending' })
@@ -110,7 +113,7 @@ function Table({ report, nodes, format, sort, change, inspect }: TableProps & { 
           </>}
         </th>
         {columns.map(key => <td key={key} data-label={labels[key]} data-metric={key}
-          data-incident={(key === 'refusals' || key === 'pools' || key === 'gapMinutes') && !!point.values[key]}>
+          data-incident={hasIncident(key, point)}>
           <MetricValue column={key} point={point} format={format} />
         </td>)}
       </tr>)}</tbody>
@@ -143,7 +146,7 @@ function PeriodNodes({ api, range, start, latest, ...table }: Query & TableProps
 function preferredColumn(group: Group, point: Point): Column {
   if (point.values.gapMinutes && point.values.sessions === undefined) return 'gapMinutes'
   if (group === 'load') return 'high'
-  if (group === 'service') return !point.values.refusals && point.values.pools ? 'pools' : 'refusals'
+  if (group === 'service') return primaryIncident(point.values)
   return 'utilization'
 }
 

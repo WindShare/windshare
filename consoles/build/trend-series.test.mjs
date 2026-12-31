@@ -3,7 +3,8 @@ import test from 'node:test'
 import { dailyUsageAt } from '../network/accounting-day.ts'
 import { historyHighlights } from '../network/trends/highlights.ts'
 import { historyPoint, historySeries, incidentCoverage, liveSeries, partialGroup, selectedIndex, summarize } from '../network/trends/series.ts'
-import { rank } from '../network/trends/ranking.ts'
+import { primaryIncident } from '../network/trends/incidents.ts'
+import { hasIncident, rank } from '../network/trends/ranking.ts'
 
 const minute = {
   first_second: 1, last_second: 60, requests: 1, server_errors: 0, rate_limited: 0, accounts_created: 0,
@@ -142,8 +143,9 @@ test('hourly incidents retain overnight peaks across the UTC daily reset', () =>
 
 test('quiet hours require verified collection and measured relay counters, including pool samples', () => {
   const api = { requests: 120, server_errors: 0, rate_limited: 0, accounts_created: 0 }
-  const relay = { peak_active_sessions: 0, full_pool_samples: 0,
-    traffic: { high_load_seconds: 0, admission_refusals: 0, egress_bytes: '0' } }
+  const listener = { sampled_seconds: 3600, senders: 0, receivers: 0, controls: 0 }
+  const traffic = { high_load_seconds: 0, admission_refusals: 0, egress_bytes: '0', sampled_seconds: 3600, connection_refusals: listener }
+  const relay = { peak_active_sessions: 0, full_pool_samples: 0, traffic }
   const quiet = { start: 0, api_coverage: collection(60), coverage: fleetCoverage(60), relay, api }
   const open = { start: 3600, api_coverage: collection(0), coverage: fleetCoverage(0), relay: null, api: null }
   const check = (...periods) => incidentCoverage(historySeries({ periods }, 'hours', 'fleet').points)
@@ -153,6 +155,9 @@ test('quiet hours require verified collection and measured relay counters, inclu
   assert.equal(check({ ...quiet, api_coverage: collection(60, 0, 1) }), 'partial')
   assert.equal(check({ ...quiet, coverage: fleetCoverage(60, 60, 59) }), 'partial')
   assert.equal(check({ ...quiet, relay: { ...relay, full_pool_samples: null } }), 'partial')
+  for (const connection_refusals of [undefined, { ...listener, sampled_seconds: 60 }]) {
+    assert.equal(check({ ...quiet, relay: { ...relay, traffic: { ...traffic, connection_refusals } } }), 'partial')
+  }
   assert.equal(check({ ...quiet, relay: null, api: null, coverage: fleetCoverage(60, 0, 0, 1) }), 'partial')
 })
 
@@ -246,10 +251,62 @@ test('optional listener categories keep unknown, partial and measured zero separ
   }, 'fleet')
   assert.equal(point().listener, undefined)
   assert.equal(point(counts).values.refusals, 3)
-  assert.equal(point(counts).listener.counts.public, undefined)
+  assert.equal(point(counts).listener.all.some(row => row.kind === 'public'), false)
   assert.equal(point(counts).listener.partial, false)
   assert.equal(point({ ...counts, sampled_seconds: 60 }).listener.partial, true)
   const partial = point({ ...counts, attempt_rate: { count: 0, sampled_seconds: 60 } })
-  assert.equal(partial.listener.counts.attempt_rate, 0)
+  assert.equal(partial.listener.all.find(row => row.kind === 'attempt_rate').count, 0)
   assert.equal(partial.listener.partial, true)
+})
+
+test('listener-only incidents select and rank the right period without increasing admissions', () => {
+  function period(start, controls, admissions = 0) {
+    const connection_refusals = controls === undefined ? undefined : {
+      sampled_seconds: 60, senders: 0, receivers: 0, controls,
+    }
+    return { start, relay: { traffic: { egress_bytes: '0', admission_refusals: admissions, sampled_seconds: 60, connection_refusals } } }
+  }
+  const periods = [period(0, 0), period(3600, 3), period(7200, 1)]
+  const series = historySeries({ periods }, 'hours', 'fleet')
+  const highlights = historyHighlights(series)
+  assert.equal(highlights.length, 1)
+  const [peak] = highlights
+  assert.equal(peak.peak.start, 3600)
+  assert.equal(peak.group, 'service')
+  assert.equal(peak.metric, 'connectionRefusals')
+  assert.deepEqual(peak.source, { reason: 'controls' })
+  assert.equal(primaryIncident(peak.peak.values), peak.metric)
+  assert.equal(primaryIncident(summarize(series).values), peak.metric)
+  assert.equal(hasIncident('connectionRefusals', peak.peak), true)
+  assert.equal(hasIncident('refusals', peak.peak), false)
+  assert.deepEqual(peak.sort, { column: peak.metric, direction: 'descending' })
+  const nodes = [undefined, 0, 1, 2].map(count => historyPoint(period(3600, count), 'node'))
+  nodes.sort((a, b) => rank(a, b, peak.sort))
+  assert.deepEqual(nodes.map(node => node.values.connectionRefusals), [2, 1, 0, undefined])
+  for (const scope of ['node', 'fleet']) {
+    const days = historySeries({ periods: [...periods, period(10800, 3, 3)] }, 'days', scope)
+    const { values } = summarize(days)
+    assert.equal(values.refusals, 3)
+    assert.equal(values.connectionRefusals, 7)
+    assert.deepEqual(historyHighlights(days).map(item => item.metric), ['refusals', 'connectionRefusals'])
+    assert.equal(historyHighlights(days)[1].peak.start, 10800)
+  }
+  const mixed = period(10800, 0)
+  mixed.relay.traffic.connection_refusals.public = { count: 2, sampled_seconds: 60 }
+  const all = historySeries({ periods: [...periods, mixed] }, 'hours', 'fleet')
+  assert.equal(historyHighlights(all)[0].source, undefined)
+  assert.equal(summarize(all).values.connectionRefusals, 6)
+})
+
+test('range totals only name an API service when every observed incident is attributed to it', () => {
+  const period = (start, service, errors, unclassified = 0) => ({
+    start, api: { server_errors: errors + unclassified, rate_limited: 1,
+      services: [{ service, server_errors: errors, rate_limited: 1 }] },
+  })
+  const peak = period(0, 'login', 6)
+  const sources = other => historyHighlights(historySeries({ periods: [peak, other] }, 'hours', 'fleet')).map(h => h.source)
+  const login = { service: 'login' }
+  assert.deepEqual(sources(period(3600, 'login', 2)), [login, login])
+  assert.deepEqual(sources(period(3600, 'login', 2, 1)), [undefined, login])
+  assert.deepEqual(sources(period(3600, 'registration', 1)), [undefined, undefined])
 })

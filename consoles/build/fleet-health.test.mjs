@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { nodeHealth, policyConfirmed, reportedPolicyVersion, summarizeNodes } from '../network/fleet/health.ts'
+import { currentHealth } from '../network/overview/health.ts'
 
 function node({
   key = 'relay', zone = 'global', state = 'active', admission = 'accepting', roles = ['relay'],
@@ -19,6 +20,51 @@ function node({
 
 const pool = { in_use: 1, limit: 20, standard_limit: 18, anonymous_limit: 16, refusals: 100 }
 const connections = { senders: pool, receivers: pool, controls: pool, attempt_rate_refusals: 50 }
+
+const idleRelay = {
+  bps: 0, load: { connections }, breakdown: { senders: 0, receivers: 0, controls: 0, attempt_rate: 0 },
+}
+
+function overview({ relays = [node(idleRelay)], listed = ['relay'], api = {}, coverage = 900, ...changes } = {}) {
+  const directory = { validity: 'current', expiring_certificates: { directory: null, ticket: null } }
+  const total = { requests: 100, server_errors: 0, rate_limited: 0, ...api }
+  return currentHealth({
+    summary: summarizeNodes(relays, listed), complete: true, stale: false, directory,
+    head: { kv_delivery: { state: 'delivered' } },
+    activity: { total, covered_seconds: coverage, window_seconds: 900 }, ...changes,
+  })
+}
+
+test('health requires observed business traffic, comparable intervals and a current, complete roster', () => {
+  assert.equal(overview().status, 'normal')
+  assert.equal(overview({ api: { requests: 0 } }).api, 'idle')
+  assert.equal(overview({ coverage: 12 }).api, 'collecting')
+  assert.equal(overview({ stale: true }).status, 'stale')
+  assert.equal(overview({ stale: true }).api, 'stale')
+  assert.deepEqual(overview({ complete: false }).regions, [])
+  assert.equal(overview({ relays: [] }).status, 'noRelays')
+  for (const changes of [
+    { api: { requests: 0 } }, { coverage: 0 }, { relays: [node()] }, { relays: [node({ load: null })] },
+    { complete: false, listed: [] }, { relays: [node({ ...idleRelay, breakdown: undefined })] },
+  ]) assert.equal(overview(changes).status, 'incomplete')
+})
+
+test('known issues survive partial sampling, while admission availability remains regional', () => {
+  for (const api of [{ server_errors: 1 }, { rate_limited: 1 }]) {
+    const result = overview({ api, coverage: 10, complete: false })
+    assert.equal(result.api, 'incidents')
+    assert.equal(result.status, 'attention')
+  }
+  const cn = { key: 'cn', zone: 'cn', ...idleRelay }
+  for (const issue of [
+    { stale: true }, { state: 'canary' }, { state: 'draining' }, { breakdown: { ...idleRelay.breakdown, controls: 1 } },
+  ]) {
+    assert.equal(overview({ relays: [node(idleRelay), node({ ...cn, ...issue })], listed: ['relay', 'cn'] }).status, 'attention')
+  }
+  assert.equal(overview({ listed: [] }).status, 'attention')
+  assert.equal(overview({ head: { kv_delivery: { state: 'failed' } } }).status, 'attention')
+  assert.equal(overview({ directory: { validity: 'current', expiring_certificates: { directory: null, ticket: 12 } } }).status, 'attention')
+})
 
 test('only fresh relays contribute load, including draining and dual-role nodes', () => {
   const summary = summarizeNodes([
@@ -227,6 +273,7 @@ test('connection categories can lead the total without inflating traffic or impl
     { kind: 'attempt_rate', count: 9 }, { kind: 'senders', count: 2 },
     { kind: 'receivers', count: 2 }, { kind: 'public', count: 1 },
   ])
+  assert.equal(row.connectionRefusals.total, 14)
   assert.deepEqual(row.issues, ['recentRefusals'])
   assert.ok(others.every(r => r.connectionRefusals === null))
   assert.equal(summary.counts.recentRefusals, 2)

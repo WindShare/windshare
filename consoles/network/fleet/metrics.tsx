@@ -1,6 +1,7 @@
 import { useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
-import { BITS_PER_MEGABIT, HIGH_UTILIZATION, type RefusalCount, type RelayEgress, type SenderSlots } from './health'
+import { BITS_PER_MEGABIT, HIGH_UTILIZATION, type RelayEgress, type SenderSlots } from './health'
+import type { RefusalCount } from './refusals'
 import { fleetRate, formatRate } from './egress'
 
 export function MissingMetric({ label }: { label: string }) {

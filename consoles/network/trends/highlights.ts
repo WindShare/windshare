@@ -1,8 +1,9 @@
+import type { ConnectionRefusals } from '../model'
+import { incidentKeys } from './incidents.ts'
+import type { Service } from './model'
 import type { Column, Sort } from './ranking'
 import type { Group, Point, Series } from './series'
 
-export const incidentKeys = ['errors', 'limited', 'refusals', 'pools'] as const
-export type Incident = typeof incidentKeys[number]
 const highlightKeys = ['missing', ...incidentKeys, 'high'] as const
 type Metric = typeof highlightKeys[number]
 
@@ -11,6 +12,7 @@ const destinations: Record<Metric, { group: Group; column: Column | null }> = {
   errors: { group: 'service', column: null },
   limited: { group: 'service', column: null },
   refusals: { group: 'service', column: 'refusals' },
+  connectionRefusals: { group: 'service', column: 'connectionRefusals' },
   pools: { group: 'service', column: 'pools' },
   high: { group: 'load', column: 'high' },
 }
@@ -18,8 +20,25 @@ const destinations: Record<Metric, { group: Group; column: Column | null }> = {
 export interface Highlight {
   metric: Metric
   peak: Point
+  source?: { service: Service } | { reason: keyof ConnectionRefusals }
   group: Group
   sort?: Sort
+}
+
+// A badge labels the whole range. The peak's busiest source cannot
+// account for other services or unclassified events in quieter hours.
+function soleSource(points: Series['points'], key: Metric, peak: Point): Highlight['source'] {
+  if (key === 'connectionRefusals') {
+    const reason = peak.listener?.active[0]?.kind
+    if (reason && points.every(point => !point?.values[key] ||
+      (point.listener?.active.length === 1 && point.listener.active[0].kind === reason))) return { reason }
+  }
+  if (key === 'errors' || key === 'limited') {
+    const field = key === 'errors' ? 'server_errors' : 'rate_limited'
+    const service = peak.api?.services?.find(row => row[field])?.service
+    if (service && points.every(point => !point?.values[key] ||
+      point.api?.services?.some(row => row.service === service && row[field] === point.values[key]))) return { service }
+  }
 }
 
 export function affectedNodes({ coverage }: Point) {
@@ -51,7 +70,7 @@ export function historyHighlights({ range, scope, points }: Series): Highlight[]
     if (!peak) continue
     const { group, column } = destinations[metric]
     const sort = scope === 'fleet' && column ? { column, direction: 'descending' as const } : undefined
-    highlights.push({ metric, peak, group, sort })
+    highlights.push({ metric, peak, group, sort, source: soleSource(points, metric, peak) })
   }
   return highlights
 }

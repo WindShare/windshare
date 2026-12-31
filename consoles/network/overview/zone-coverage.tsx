@@ -4,7 +4,7 @@ import { networkCopy } from '../locales'
 import type { AdmissionCounts, FleetSummary } from '../fleet/health'
 import { FleetEgress, MissingMetric, SenderUsage } from '../fleet/metrics'
 
-function AdmissionRatio({ counts }: { counts: AdmissionCounts }) {
+export function AdmissionRatio({ counts }: { counts: AdmissionCounts }) {
   const { locale } = useLocale()
   const { total, confirmed, missing } = counts
   if (!total) return <>{confirmed.toLocaleString(locale)}</>
@@ -23,7 +23,7 @@ export function ZoneCoverage({ summary, complete }: { summary: FleetSummary; com
   const t = networkCopy[locale]
   const { zones, senderSlots, relays } = summary
   const rows = zones.filter(zone => zone.relays > 0)
-  const columns = [t.zone, t.activeAdmissions, t.canaryAdmissions, t.senderSlots, t.zoneSessions, t.zoneEgress, t.zoneRefusals]
+  const columns = [t.zone, t.activeAdmissions, t.canaryAdmissions, t.senderSlots, t.zoneSessions, t.zoneEgress, t.admissionRefusals]
   return <section className="panel fleet-breakdown zone-coverage">
     <div className="section-title">
       <h2>{t.zoneStatus}</h2>

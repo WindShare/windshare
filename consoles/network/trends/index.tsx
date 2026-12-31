@@ -9,7 +9,7 @@ import { networkCopy } from '../locales'
 import type { NodeDetails } from '../model'
 import { TrendChart, TrendTotals } from './chart'
 import { NodeComparison, type ComparisonState } from './comparison'
-import { trendFormat, type TrendFormat } from './format'
+import { activityDuration, trendFormat, type TrendFormat } from './format'
 import type { Activity, HistoryRange } from './model'
 import { useTrendRange, useTrendSelection, type FleetTrendNavigation, type TrendSelection } from './selection'
 import { liveSeries, metrics, partialGroup, selectedIndex, summarize,
@@ -148,14 +148,14 @@ export function FleetTrends({ api, activity, nodes, currentRelays, trends, hourl
   trends: FleetTrendNavigation
   hourly: HistoryResource
 }) {
-  const t = useCopy(networkCopy)
+  const { locale } = useLocale()
+  const t = networkCopy[locale]
   const { range, setRange, board } = trends
   const series = useMemo(() => liveSeries(activity, currentRelays), [activity, currentRelays])
   const summary = useMemo(() => summarize(series), [series])
   const { covered_seconds, window_seconds } = activity
   const starting = covered_seconds < window_seconds
-  const duration = starting ? t.sinceStart(Math.floor(covered_seconds / SECONDS_PER_MINUTE), covered_seconds % SECONDS_PER_MINUTE)
-    : t.activityWindow(window_seconds / SECONDS_PER_MINUTE)
+  const duration = activityDuration(activity, locale)
 
   const view = { kind: 'fleet' as const, api, nodes }
   return <section className="panel fleet-breakdown trends" aria-label={t.networkTrends}>

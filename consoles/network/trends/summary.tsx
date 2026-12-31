@@ -3,17 +3,21 @@ import { Icon } from '../../ui/Icon'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import { errorRate, trendFormat, type TrendFormat } from './format'
-import { affectedNodes, incidentKeys, type Highlight, type Incident } from './highlights'
+import { affectedNodes, type Highlight } from './highlights'
+import { incidentKeys, primaryIncident, type Incident } from './incidents'
 import { collectionGap, incomplete, type Group, type Metric, type Series, type Summary } from './series'
 import type { HistoryData } from './use-history'
 
-function IncidentTotal({ metric, values }: { metric: Incident; values: Summary['values'] }) {
+function IncidentTotal({ metric, values, source }: { metric: Incident; values: Summary['values']; source?: Highlight['source'] }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
-  const labels = { errors: t.serverErrors, limited: t.limited + ' (429)', refusals: t.admissionRefusals, pools: t.fullPools }
-  return <span title={metric === 'errors' ? t.serverErrorScope : undefined}>
+  const labels = { errors: t.serverErrors, limited: t.limited + ' (429)', refusals: t.admissionRefusals,
+    connectionRefusals: t.listenerRefusals, pools: t.fullPools }
+  const scope = { errors: t.serverErrorScope, connectionRefusals: t.refusalScope, refusals: t.refusalScope, limited: '', pools: '' }
+  return <span title={scope[metric] || undefined}>
     {labels[metric]} <strong>{values[metric]?.toLocaleString(locale)}</strong>
     {metric === 'errors' && values.errors && values.requests ? ' (' + errorRate(values.errors, values.requests, locale) + ')' : null}
+    {source && ' · ' + ('service' in source ? t.apiGroups[source.service] : t.refusalKinds[source.reason])}
   </span>
 }
 
@@ -23,7 +27,7 @@ function HighlightTotal({ highlight, values, fleet, format }: {
   const t = useCopy(networkCopy)
   const { metric, peak } = highlight
   if (metric === 'missing') return <span title={t.missingScope}>{t.peakMissedReports(affectedNodes(peak))}</span>
-  if (metric !== 'high') return <IncidentTotal metric={metric} values={values} />
+  if (metric !== 'high') return <IncidentTotal metric={metric} values={values} source={highlight.source} />
   return <span title={fleet ? t.fleetLoad : t.nodeHighLoad}>
     {fleet ? t.fleetHighTotal : t.nodeHighTotal} <strong>{format.value(metric, values.high!)}</strong>
   </span>
@@ -100,7 +104,10 @@ export function SummaryStrip({ series, summary, selected, choose, format }: {
     { group: 'service', metric: 'requests', label: t.requests },
     { group: 'growth', metric: 'created', label: t.accountsCreated },
   )
-  else cards.push({ group: 'service', metric: 'refusals', label: t.admissionRefusals })
+  else {
+    const metric = primaryIncident(values)
+    cards.push({ group: 'service', metric, label: format.labels[metric] })
+  }
   const hints = { none: selected === 'service' ? t.noRelaySamples : null, partial: t.partialCoverage,
     unknown: t.unknownCoverage, complete: null, collecting: null }
   const sparseApi = collectionGap(apiCoverage)

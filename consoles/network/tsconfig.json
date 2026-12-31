@@ -1,1 +1,5 @@
-{ "extends": "../tsconfig.json", "include": ["**/*.ts", "**/*.tsx", "../ui"] }
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": { "allowImportingTsExtensions": true },
+  "include": ["**/*.ts", "**/*.tsx", "../ui"]
+}

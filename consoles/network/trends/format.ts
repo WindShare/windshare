@@ -3,11 +3,18 @@ import { durationFormat, SECONDS_PER_MINUTE } from '../duration'
 import { fleetRate, formatRate } from '../fleet/egress'
 import { BITS_PER_MEGABIT } from '../fleet/health'
 import { networkCopy } from '../locales'
-import type { CollectionMinutes } from './model'
+import type { Activity, CollectionMinutes } from './model'
 import { collectionGap, incomplete, type Group, type Metric, type Point, type Series } from './series'
 
 const MILLIS_PER_SECOND = 1000
 const PERCENT_DIGITS = 2
+
+export function activityDuration({ covered_seconds, window_seconds }: Activity, locale: Locale) {
+  const t = networkCopy[locale]
+  return covered_seconds < window_seconds
+    ? t.sinceStart(Math.floor(covered_seconds / SECONDS_PER_MINUTE), covered_seconds % SECONDS_PER_MINUTE)
+    : t.activityWindow(window_seconds / SECONDS_PER_MINUTE)
+}
 
 export function errorRate(errors: number, requests: number, locale: Locale) {
   const rate = errors / requests
@@ -24,7 +31,8 @@ export function trendFormat(locale: Locale, range: Series['range']) {
     egress: live ? t.zoneEgress : t.peakEgress, average: t.averageEgress, volume: t.egressBytes, recorded: t.recordedBytes,
     sessions: live ? t.zoneSessions : t.peakSessions, shares: live ? t.residentShares : t.peakShares, high: t.highLoad,
     created: t.accountsCreated, active: t.activeAccounts, requests: t.requests, errors: t.serverErrors,
-    limited: t.limited + ' · 429', refusals: t.admissionRefusals, pools: t.fullPools, gapMinutes: t.missingTime,
+    limited: t.limited + ' · 429', refusals: t.admissionRefusals, connectionRefusals: t.listenerRefusals,
+    pools: t.fullPools, gapMinutes: t.missingTime,
   }
   const number = new Intl.NumberFormat(locale)
   const duration = durationFormat(locale, 'narrow')

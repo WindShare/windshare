@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useMemo, type ReactNode } from 'react'
 import { Icon, type IconName } from '../../ui/Icon'
 import { Badge } from '../../ui/layout'
 import { useLocale } from '../../ui/use-locale'
@@ -13,17 +13,22 @@ import { FleetEgress, MissingMetric } from '../fleet/metrics'
 import { DirectoryActivity, PublicationStatus } from '../fleet/service'
 import { EnrollLink, FleetTitle } from '../fleet/status'
 import type { Fleet } from '../fleet/use-fleet'
+import { currentHealth } from './health'
+import { HealthSummary } from './health-summary'
 import { HourlyIncidents } from './hourly-incidents'
 import { RelayUsage } from './relay-usage'
 import { Today } from './today'
 import { ZoneCoverage } from './zone-coverage'
 import './overview.css'
 
-function CurrentMetrics({ summary, complete }: { summary: FleetSummary; complete: boolean }) {
+function CurrentMetrics({ summary, complete, missingCounters }: {
+  summary: FleetSummary; complete: boolean; missingCounters: boolean
+}) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
-  const { enabled, fresh, load, intervals, relays, zones } = summary
+  const { enabled, fresh, load, intervals, relays } = summary
   const reporting = load?.reportingRelays ?? 0
+  const sampled = intervals?.sampledRelays ?? 0
   const missing = <MissingMetric label={t.noRelayData} />
   const metrics: { icon: IconName; label: string; title?: string; value: ReactNode }[] = [
     { icon: 'server', label: t.healthyHeartbeats, title: t.heartbeatScope,
@@ -39,11 +44,9 @@ function CurrentMetrics({ summary, complete }: { summary: FleetSummary; complete
     </div>)}</dl>
     <div className="actions metric-coverage">
       {!complete && <a href="#nodes">{t.loadedOnly} <Icon name="right" size={14} /></a>}
-      {complete && !relays && <Badge>{t.noRelays}</Badge>}
-      {complete && zones.filter(zone => zone.relays > 0 && !zone.primary.confirmed).map(({ zone }) =>
-        <Badge key={zone} tone="warning">{t.zones[zone]} · {t.noPrimaryConfirmed}</Badge>)}
       {reporting < relays && <Badge>{t.relayCoverage(reporting, relays)}</Badge>}
-      {intervals && intervals.sampledRelays < reporting && <Badge>{t.egressCoverage(intervals.sampledRelays, relays)}</Badge>}
+      {sampled < reporting && <Badge>{t.egressCoverage(sampled, relays)}</Badge>}
+      {missingCounters && <Badge>{t.partialRefusals}</Badge>}
     </div>
     <CurrentIssues summary={summary} />
   </section>
@@ -52,24 +55,27 @@ function CurrentMetrics({ summary, complete }: { summary: FleetSummary; complete
 export function FleetOverview({ fleet, hourly }: { fleet: Fleet; hourly: HistoryResource }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
-  const { snapshot, listed } = visibleFleet(fleet.cache)
+  const trends = useFleetTrends()
+  const { snapshot, summary } = useMemo(() => {
+    const { snapshot, listed } = visibleFleet(fleet.cache)
+    return { snapshot, summary: summarizeNodes(snapshot.node_page.entries, listed) }
+  }, [fleet.cache])
   const head = directoryHead(fleet.cache)
   const { directory, activity, node_page } = snapshot
-  const trends = useFleetTrends()
   const complete = node_page.next_cursor === null
-  const summary = summarizeNodes(node_page.entries, listed)
-  const { directory: cert, ticket } = directory.expiring_certificates
-  const needsAttention = head.kv_delivery.state !== 'delivered' || directory.validity !== 'current'
-    || cert !== null || ticket !== null
+  const health = currentHealth({ summary, complete, activity, directory, head, stale: !!fleet.error || fleet.cache.invalidated })
 
   return <div className="view overview">
     <FleetTitle title={t.networkOverview} fleet={fleet} />
-    {needsAttention && <div className="actions fleet-meta"><PublicationStatus directory={directory} head={head} /></div>}
-    <div className="panel">
-      {summary.rows.length ? <CurrentMetrics summary={summary} complete={complete} />
+    <div className="panel overview-snapshot">
+      <HealthSummary health={health} activity={activity} inspectApi={trends.inspectApi} />
+      {health.publicationIssue && <div className="actions fleet-meta"><PublicationStatus directory={directory} head={head} /></div>}
+      {summary.rows.length ? <CurrentMetrics summary={summary} complete={complete} missingCounters={health.missingCounters} />
         : <div className="overview-empty">
           <div><h2>{t.noNodes}</h2><p>{t.registerHint}</p></div><EnrollLink />
         </div>}
+    </div>
+    <div className="panel">
       <HourlyIncidents history={hourly} inspect={trends.inspectHour} />
       <Today snapshot={snapshot} />
     </div>

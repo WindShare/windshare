@@ -1,6 +1,7 @@
 import type {
-  ConnectionLoad, ConnectionRefusals, LoadInterval, LoadReport, NodeBuild, NodeDetails, PoolLoad, PublicConnectionLoad, RelayNode, Zone,
+  ConnectionLoad, LoadInterval, LoadReport, NodeBuild, NodeDetails, PoolLoad, PublicConnectionLoad, RelayNode, Zone,
 } from '../model'
+import { rankedRefusals } from './refusals.ts'
 
 export function servesRelay(node: Pick<RelayNode, 'spec'>): boolean {
   return node.spec.roles.includes('relay')
@@ -19,18 +20,6 @@ function publicPoolUnderPressure(pool: PublicConnectionLoad): boolean {
 
 const pools = ['senders', 'receivers', 'controls'] as const
 type Pool = typeof pools[number] | 'public'
-
-const refusalKinds = [...pools, 'public', 'attempt_rate'] as const
-export type RefusalCount = { kind: keyof ConnectionRefusals; count: number | null }
-
-// A stable tie order keeps the leading categories consistent across refreshes.
-export function rankedRefusals(counts: ConnectionRefusals, includePublic = counts.public !== undefined) {
-  const all = refusalKinds
-    .filter(kind => kind !== 'public' || includePublic)
-    .map(kind => ({ kind, count: counts[kind] ?? null }))
-    .sort((a, b) => (b.count ?? -1) - (a.count ?? -1))
-  return { all, active: all.filter(r => r.count !== null && r.count > 0) }
-}
 
 function findLimitedPools(connections: ConnectionLoad, anonymous: boolean): Pool[] {
   const limitedPools: Pool[] = pools.filter(pool => poolUnderPressure(connections[pool], anonymous))
@@ -98,7 +87,7 @@ export function nodeHealth(node: NodeDetails): Health {
   if (limitedPools.length) issues.push('connectionPressure')
   // Either snapshot can see a refusal first. Only the independent admission
   // counter contributes to the fleet total.
-  if (interval && (interval.admission_refusals > 0 || connectionRefusals?.active.length)) issues.push('recentRefusals')
+  if (interval && (interval.admission_refusals > 0 || connectionRefusals?.total)) issues.push('recentRefusals')
   const policySynced = policyConfirmed(node)
   if (!policySynced) issues.push('policySyncPending')
   return { currentReport: node.report, policySynced, senderPool, interval, connectionRefusals, egress, issues, limitedPools }
