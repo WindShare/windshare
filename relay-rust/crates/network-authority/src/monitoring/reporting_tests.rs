@@ -5,39 +5,43 @@ use serde_json::json;
 const HOUR: u64 = 60 * MINUTE;
 
 #[test]
-fn longest_verified_gap_can_span_two_shorter_period_edges() {
+fn longest_timeout_can_span_two_shorter_period_edges() {
     let mut authority = fixture();
     let node = authority.seed_node([1; 32], Zone::Global, "relay");
     let store = &mut authority.store;
-    let first = MIDNIGHT - 6 * MINUTE;
+    let first = MIDNIGHT - 12 * MINUTE;
     roster::initialize(store, first).unwrap();
     let mut history = History::new(first);
     // Each local maximum lasts three minutes. The two-minute edges
     // touch across midnight, but uncollected minutes must break the run.
-    for offset in [0, 1, 2, 4, 5, 6, 7, 9, 10, 11] {
+    for offset in (0..6).chain(7..14).chain(15..21) {
         let at = first + offset * MINUTE;
         history.record(at, Outcome::AccountCreated);
         commit(&mut history, store, at);
     }
-    let now = first + 12 * MINUTE;
+    let now = first + 21 * MINUTE;
     let writes = store.put_count;
     for range in [Range::Hours, Range::Days] {
         let report = history.report(store, now, range, Some(&node.key)).unwrap();
         assert_eq!(
-            json!(report)["longest_gap"],
+            json!(report)["longest_timeout"],
             json!({
                 "start": MIDNIGHT - 2 * MINUTE, "end": MIDNIGHT + 2 * MINUTE,
             })
         );
         let current = report.periods.last().unwrap();
         assert_eq!(
-            json!(current.coverage)["longest_gap"],
+            current.coverage.as_ref().unwrap().timeout_seconds,
+            Some(5 * MINUTE)
+        );
+        assert_eq!(
+            json!(current.coverage)["longest_timeout"],
             json!({
                 "start": now - 3 * MINUTE, "end": now,
             })
         );
         let fleet = history.report(store, now, range, None).unwrap();
-        assert!(json!(fleet).get("longest_gap").is_none());
+        assert!(json!(fleet).get("longest_timeout").is_none());
     }
     assert_eq!(store.put_count, writes);
 }
@@ -52,10 +56,7 @@ fn damaged_lifetimes_do_not_block_metrics_or_backdate_a_repaired_roster() {
         .put(&key("monitor/closed/old", &relay_node.key), "damaged")
         .unwrap();
     let mut history = History::default();
-    history.record(
-        MIDNIGHT,
-        Outcome::RelayStatus(relay(1, MIDNIGHT, 1, Some(7))),
-    );
+    history.record(MIDNIGHT, Outcome::from(relay(1, MIDNIGHT, 1, Some(7))));
     commit(&mut history, store, MIDNIGHT);
     let next = MIDNIGHT + MINUTE;
     let earlier = history.today(store, next).unwrap();
@@ -64,7 +65,7 @@ fn damaged_lifetimes_do_not_block_metrics_or_backdate_a_repaired_roster() {
 
     roster::reconcile(store, next).unwrap();
     history.invalidate_roster();
-    history.record(next, Outcome::RelayStatus(relay(1, next, 2, Some(0))));
+    history.record(next, Outcome::from(relay(1, next, 2, Some(0))));
     commit(&mut history, store, next);
     let recovered = History::default().today(store, next + MINUTE).unwrap();
     let coverage = recovered.coverage.unwrap();
@@ -93,7 +94,7 @@ fn silent_unmeasurable_and_idle_relays_have_distinct_histories() {
     for minute in 0..60 {
         let at = MIDNIGHT + minute * MINUTE;
         for (id, bytes) in [(1, Some(0)), (2, None)] {
-            history.record(at, Outcome::RelayStatus(relay(id, at, 0, bytes)));
+            history.record(at, Outcome::from(relay(id, at, 0, bytes)));
         }
         commit(&mut history, store, at);
     }
@@ -119,16 +120,16 @@ fn silent_unmeasurable_and_idle_relays_have_distinct_histories() {
         assert!(node(2).relay.as_ref().unwrap().traffic.is_none());
         assert!(node(3).relay.is_none());
         assert_eq!(
-            json!(node(3))["coverage"]["longest_gap"],
-            json!({"start": MIDNIGHT, "end": now})
+            json!(node(3))["coverage"]["longest_timeout"],
+            json!({"start": MIDNIGHT + crate::nodes::REPORT_STALE_SECONDS, "end": now})
         );
     }
     let today = history.today(store, now).unwrap();
     assert_eq!(
         json!(today.coverage),
         json!({
-            "scope": "fleet", "affected_nodes": 1, "collection": {"expected": 60, "collected": 60, "lost": 0, "unknown": 0},
-            "heartbeat_minutes": 0, "sampled_minutes": 0
+            "scope": "fleet", "timed_out_nodes": 1, "collection": {"expected": 60, "collected": 60, "lost": 0, "unknown": 0},
+            "heartbeat_minutes": 0, "sampled_minutes": 0, "timeout_seconds": HOUR - crate::nodes::REPORT_STALE_SECONDS
         })
     );
 }
@@ -167,7 +168,7 @@ fn unobserved_silence_preserves_lifetimes_without_accusing_relays() {
         json!({
             "scope": "node", "alias": relay.spec.alias, "heartbeat_minutes": 0,
             "collection": {"expected": 3, "collected": 0, "lost": 0, "unknown": 3},
-            "sampled_minutes": 0, "longest_gap": null
+            "sampled_minutes": 0, "longest_timeout": null, "timeout_seconds": null
         })
     );
     assert!(
@@ -178,7 +179,7 @@ fn unobserved_silence_preserves_lifetimes_without_accusing_relays() {
     );
     let fleet = history.today(store, now).unwrap();
     assert!(fleet.api.is_none() && fleet.relay.is_none());
-    assert_eq!(json!(fleet.coverage)["affected_nodes"], 0);
+    assert_eq!(json!(fleet.coverage)["timed_out_nodes"], 0);
     let later = MIDNIGHT + 31 * DAY_SECONDS;
     let mut history = History::default();
     history.record(later, Outcome::AccountCreated);
@@ -187,7 +188,7 @@ fn unobserved_silence_preserves_lifetimes_without_accusing_relays() {
 }
 
 #[test]
-fn delayed_flush_uses_member_identity_and_clips_gaps_at_reactivation() {
+fn delayed_flush_does_not_bridge_reactivation_or_count_exact_deadlines() {
     let mut authority = fixture();
     let a = authority.seed_node([1; 32], Zone::Global, "relay");
     let b = authority.seed_node([2; 32], Zone::Global, "relay");
@@ -196,7 +197,7 @@ fn delayed_flush_uses_member_identity_and_clips_gaps_at_reactivation() {
     let mut history = History::default();
     for offset in [0, 2, 5] {
         let at = MIDNIGHT + offset * MINUTE;
-        history.record(at, Outcome::RelayStatus(relay(1, at, 0, Some(0))));
+        history.record(at, Outcome::from(relay(1, at, 0, Some(0))));
     }
     for offset in [1, 3, 4] {
         history.record(
@@ -205,10 +206,7 @@ fn delayed_flush_uses_member_identity_and_clips_gaps_at_reactivation() {
         );
     }
     // A report for a different key cannot make up for B in the previous minute.
-    history.record(
-        MIDNIGHT,
-        Outcome::RelayStatus(relay(3, MIDNIGHT, 0, Some(0))),
-    );
+    history.record(MIDNIGHT, Outcome::from(relay(3, MIDNIGHT, 0, Some(0))));
     store.delete(&key("node", &b.key)).unwrap();
     roster::reconcile(store, MIDNIGHT + 2 * MINUTE).unwrap();
     save(store, &key("node", &b.key), &b).unwrap();
@@ -225,27 +223,22 @@ fn delayed_flush_uses_member_identity_and_clips_gaps_at_reactivation() {
     assert_eq!(
         json!(today.coverage),
         json!({
-            "scope": "fleet", "affected_nodes": 2, "collection": {"expected": 6, "collected": 6, "lost": 0, "unknown": 0},
+            "scope": "fleet", "timed_out_nodes": 0, "timeout_seconds": 0,
+            "collection": {"expected": 6, "collected": 6, "lost": 0, "unknown": 0},
             "heartbeat_minutes": 1, "sampled_minutes": 1
         })
     );
     let nodes = history.compare(store, now, Range::Days, MIDNIGHT).unwrap();
     let gaps = json!(nodes[&b.spec.node_key].coverage);
     assert_eq!(gaps["collection"]["expected"], 4);
-    assert_eq!(
-        gaps["longest_gap"],
-        json!({"start": MIDNIGHT + 4 * MINUTE, "end": now})
-    );
+    assert!(gaps["longest_timeout"].is_null());
     let active = json!(nodes[&a.spec.node_key].coverage);
     assert_eq!(active["heartbeat_minutes"], 3);
-    assert_eq!(
-        active["longest_gap"],
-        json!({"start": MIDNIGHT + 3 * MINUTE, "end": now - MINUTE})
-    );
+    assert!(active["longest_timeout"].is_null());
     let detail = history
         .report(store, now, Range::Days, Some(&b.key))
         .unwrap();
-    assert_eq!(json!(detail.longest_gap), gaps["longest_gap"]);
+    assert_eq!(json!(detail.longest_timeout), gaps["longest_timeout"]);
     assert_eq!(
         json!(detail.periods.last().unwrap()),
         json!(nodes[&b.spec.node_key])

@@ -1,8 +1,7 @@
-import { SECONDS_PER_MINUTE } from '../duration.ts'
 import type { ConnectionRefusals } from '../model'
 import type { ApiSource } from './api-traffic'
 import { relayIncidents } from './incidents.ts'
-import type { ApiCounts, HeartbeatGap, Service } from './model'
+import type { ApiCounts, HeartbeatTimeout, Service } from './model'
 import type { Column, Sort } from './ranking'
 import { summarize, type Group, type Point, type Series } from './series.ts'
 
@@ -22,11 +21,10 @@ type Destination = {
   sort?: Sort
 }
 
-type GapHighlight = Destination & {
-  metric: 'missing'
-  isolated: boolean
-  gap: { scope: 'fleet'; minutes: number; affectedNodes: number }
-    | { scope: 'node'; minutes: number; longest: HeartbeatGap; totalMinutes: number }
+type TimeoutHighlight = Destination & {
+  metric: 'timeout'
+  timeout: { scope: 'fleet'; seconds: number; affectedNodes: number }
+    | { scope: 'node'; seconds: number; longest: HeartbeatTimeout; totalSeconds: number }
 }
 
 type ApiHighlight = Destination & {
@@ -37,7 +35,7 @@ type ApiHighlight = Destination & {
   service?: Service
 }
 
-export type Highlight = GapHighlight | ApiHighlight | (Destination & { metric: Metric; reason?: keyof ConnectionRefusals })
+export type Highlight = TimeoutHighlight | ApiHighlight | (Destination & { metric: Metric; reason?: keyof ConnectionRefusals })
 
 function soleRefusalReason(points: Series['points'], peak: Point) {
   const reason = peak.listener?.active[0]?.kind
@@ -46,12 +44,12 @@ function soleRefusalReason(points: Series['points'], peak: Point) {
 }
 
 function affectedNodes({ coverage }: Point) {
-  return coverage?.kind === 'period' && coverage.scope === 'fleet' ? coverage.affected_nodes : 0
+  return coverage?.kind === 'period' && coverage.scope === 'fleet' ? coverage.timed_out_nodes : 0
 }
 
-// Fleet minutes count wall time with at least one missed heartbeat.
+// Fleet time counts overlapping timeouts once within each period.
 // Distinct relays describe the impact of that period and cannot be added.
-function peakPeriod(points: Series['points'], key: Metric | 'gapMinutes') {
+function peakPeriod(points: Series['points'], key: Metric | 'timeoutSeconds') {
   let peak: Point | undefined
   for (const point of points) {
     const value = point?.values[key]
@@ -61,36 +59,34 @@ function peakPeriod(points: Series['points'], key: Metric | 'gapMinutes') {
       continue
     }
     const difference = value - peak.values[key]!
-      || (key === 'gapMinutes' ? affectedNodes(point) - affectedNodes(peak) : 0)
+      || (key === 'timeoutSeconds' ? affectedNodes(point) - affectedNodes(peak) : 0)
       || point.start - peak.start
     if (difference > 0) peak = point
   }
   return peak
 }
 
-function gapHighlight({ scope, points, longestGap }: Series, totalMinutes: number): GapHighlight | undefined {
+function timeoutHighlight({ scope, points, longestTimeout }: Series, totalSeconds: number): TimeoutHighlight | undefined {
   if (scope === 'fleet') {
-    const peak = peakPeriod(points, 'gapMinutes')
-    if (!peak?.values.gapMinutes) return
+    const peak = peakPeriod(points, 'timeoutSeconds')
+    if (!peak?.values.timeoutSeconds) return
     const affected = affectedNodes(peak)
     return {
-      metric: 'missing', group: 'load', peak, sort: { column: 'gapMinutes', direction: 'descending' },
-      gap: { scope, minutes: peak.values.gapMinutes, affectedNodes: affected },
-      isolated: totalMinutes === 1 && affected === 1,
+      metric: 'timeout', group: 'load', peak, sort: { column: 'timeoutSeconds', direction: 'descending' },
+      timeout: { scope, seconds: peak.values.timeoutSeconds, affectedNodes: affected },
     }
   }
-  if (!longestGap) return
+  if (!longestTimeout) return
   // A run can span multiple periods. Pin its start, even if that period
-  // also has a longer local gap or the report is ordered newest first.
+  // also has a longer local timeout or the report is ordered newest first.
   let peak: Point | undefined
   for (const point of points) {
-    if (point && point.start <= longestGap.start && (!peak || point.start > peak.start)) peak = point
+    if (point && point.start <= longestTimeout.start && (!peak || point.start > peak.start)) peak = point
   }
-  if (!peak?.values.gapMinutes) return
-  const minutes = (longestGap.end - longestGap.start) / SECONDS_PER_MINUTE
+  if (!peak?.values.timeoutSeconds) return
+  const seconds = longestTimeout.end - longestTimeout.start
   return {
-    metric: 'missing', group: 'load', peak, gap: { scope, minutes, longest: longestGap, totalMinutes },
-    isolated: totalMinutes === 1,
+    metric: 'timeout', group: 'load', peak, timeout: { scope, seconds, longest: longestTimeout, totalSeconds },
   }
 }
 
@@ -102,6 +98,8 @@ export function historyHighlights(series: Series, summary = summarize(series)): 
     metric: 'errors', group: 'service', peak, source, peakCounts: counts, rangeCounts: api.totals[source],
     service: source === 'client' ? api.clientErrorOrigin : undefined,
   })) : []
+  const timeout = summary.values.timeoutSeconds && timeoutHighlight(series, summary.values.timeoutSeconds)
+  if (timeout) highlights.push(timeout)
   for (const metric of highlightKeys) {
     const peak = peakPeriod(points, metric)
     if (!peak) continue
@@ -109,12 +107,6 @@ export function historyHighlights(series: Series, summary = summarize(series)): 
     const sort = scope === 'fleet' ? { column, direction: 'descending' as const } : undefined
     const reason = metric === 'connectionRefusals' ? soleRefusalReason(points, peak) : undefined
     highlights.push({ metric, peak, group, sort, reason })
-  }
-  const minutes = summary.values.gapMinutes
-  const gap = minutes && gapHighlight(series, minutes)
-  if (gap) {
-    if (gap.isolated) highlights.push(gap)
-    else highlights.unshift(gap)
   }
   return highlights
 }

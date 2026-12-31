@@ -37,16 +37,16 @@ function HighlightTotal({ highlight, values, fleet, format }: {
       {service && <span className="error-origin">{t.errorOrigin(t.apiGroups[service])}</span>}
     </span>
   }
-  if (metric === 'missing') {
-    const { gap } = highlight
-    if (gap.scope === 'fleet') return <span title={t.fleetGapScope}>
-      {format.fleetGap} <strong>{format.value('gapMinutes', gap.minutes)}</strong>
-      {' '}<span className="gap-count">· {t.affectedNodes(gap.affectedNodes)}</span>
+  if (metric === 'timeout') {
+    const { timeout } = highlight
+    if (timeout.scope === 'fleet') return <span title={t.fleetTimeoutScope}>
+      {format.fleetTimeout} <strong>{format.value('timeoutSeconds', timeout.seconds)}</strong>
+      {' '}<span className="timeout-count">· {t.affectedNodes(timeout.affectedNodes)}</span>
     </span>
-    const single = gap.minutes === gap.totalMinutes
-    return <span title={t.missingScope}>
-      {single ? t.heartbeatGap : t.longestGap} <strong>{format.value('gapMinutes', gap.minutes)}</strong>
-      {!single && ' · ' + t.gapTotal + ' ' + format.value('gapMinutes', gap.totalMinutes)}
+    const single = timeout.seconds === timeout.totalSeconds
+    return <span title={t.timeoutScope}>
+      {single ? t.heartbeatOverdue : t.longestTimeout} <strong>{format.value('timeoutSeconds', timeout.seconds)}</strong>
+      {!single && ' · ' + t.timeoutTotal + ' ' + format.value('timeoutSeconds', timeout.totalSeconds)}
     </span>
   }
   if (metric !== 'high') return <IncidentTotal metric={metric} values={values} reason={highlight.reason} />
@@ -90,14 +90,14 @@ export function HistoryHighlights({ data, jump }: {
   return <div className="trend-highlights" role="group" aria-label={t[series.range]}>
     {highlights.map(highlight => {
       const { metric, peak } = highlight
-      const run = metric === 'missing' && highlight.gap.scope === 'node' && highlight.gap.longest
+      const run = metric === 'timeout' && highlight.timeout.scope === 'node' && highlight.timeout.longest
       const key = metric === 'errors' ? metric + '-' + highlight.source : metric
       const label = metric === 'errors' ? t.peakPeriod + ' ' + highlight.peakCounts.server_errors.toLocaleString(locale) + ' · ' : t.peakPeriod + ' '
       return <button key={key} type="button" data-metric={metric}
-        data-isolated={metric === 'missing' && highlight.isolated} onClick={() => jump(highlight)}>
+        onClick={() => jump(highlight)}>
         <HighlightTotal highlight={highlight} values={summary.values} fleet={series.scope === 'fleet'} format={format} />
         <span className="highlight-time" title={run ? undefined : format.time(peak) + ' UTC'}>
-          {run ? format.gapRange(run) : label + format.peak(peak)} UTC
+          <span>{run ? format.timeoutRange(run) : label + format.peak(peak)}&nbsp;UTC</span>
           <Icon name="right" size={14} />
         </span>
       </button>

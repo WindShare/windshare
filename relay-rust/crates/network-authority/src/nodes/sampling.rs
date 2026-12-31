@@ -10,6 +10,30 @@ const MIN_SAMPLE_SECONDS: u64 = REPORT_INTERVAL_SECONDS / 2;
 // Allow one native report timeout (8 s) plus rounding of the two timestamps.
 const MAX_SAMPLE_DRIFT_SECONDS: u64 = 10;
 
+// Retries and out-of-order counters refresh live status but cannot contribute
+// gauges, peaks or traffic a second time.
+#[derive(Clone, Copy, Debug)]
+pub enum RelayReceipt {
+    Sample(RelaySample),
+    Liveness { node: [u8; 32], reported_at: u64 },
+}
+
+impl RelayReceipt {
+    pub fn identity(self) -> ([u8; 32], u64) {
+        match self {
+            Self::Sample(sample) => (sample.node, sample.reported_at),
+            Self::Liveness { node, reported_at } => (node, reported_at),
+        }
+    }
+
+    pub fn sample(self) -> Option<RelaySample> {
+        match self {
+            Self::Sample(sample) => Some(sample),
+            Self::Liveness { .. } => None,
+        }
+    }
+}
+
 /// Snapshot the enrolled capacity alongside the counters. Resizing the relay
 /// later must not change the interpretation of an earlier observation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,15 +71,19 @@ pub(super) enum Observation {
 }
 
 impl Observation {
-    pub(super) fn relay_sample(
+    pub(super) fn relay_receipt(
         self,
         node: [u8; 32],
         capacity_mbps: Option<u32>,
         heartbeat: &NodeHeartbeat,
         peak_5s_egress_bps: Option<u64>,
-    ) -> Option<RelaySample> {
+    ) -> Option<RelayReceipt> {
+        let capacity_mbps = capacity_mbps?;
         let Self::Accepted { interval } = self else {
-            return None;
+            return Some(RelayReceipt::Liveness {
+                node,
+                reported_at: heartbeat.reported_at,
+            });
         };
         // A completed window can straddle two statuses, so only the process
         // total bounds it. A bad gauge must not cost a usable heartbeat.
@@ -65,17 +93,17 @@ impl Observation {
                 NonZeroU64::new(EGRESS_WINDOW_SECONDS).unwrap(),
             )
         });
-        Some(RelaySample {
+        Some(RelayReceipt::Sample(RelaySample {
             node,
             created_at: heartbeat.created_at,
             reported_at: heartbeat.reported_at,
-            capacity_mbps: capacity_mbps?,
+            capacity_mbps,
             active_sessions: heartbeat.load.active_sessions,
             resident_shares: heartbeat.load.resident_shares,
             peak_5s_egress_bps,
             pool_full: heartbeat.load.connections.as_deref().map(pool_full),
             interval,
-        })
+        }))
     }
 }
 

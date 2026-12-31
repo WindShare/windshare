@@ -40,7 +40,7 @@ pub use governance::{
 pub use model::*;
 pub use nodes::{
     ConnectionRefusals, IntervalReport, LoadInterval, Node, NodeDetails, NodeHeartbeat,
-    NodeLoadReport, NodePage, NodePolicyChange, RelaySample, Zone,
+    NodeLoadReport, NodePage, NodePolicyChange, RelayReceipt, RelaySample, Zone,
 };
 pub use password::{PASSWORD_SALT_BYTES, PasswordVerifier, PepperRing, StoredPassword};
 pub use profile::{EmailVerification, Mailbox};

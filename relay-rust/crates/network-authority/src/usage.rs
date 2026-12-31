@@ -1,7 +1,7 @@
 pub mod daily;
 
 use crate::{
-    Authority, Environment, Fault, Node, NodeHeartbeat, RelaySample, Store,
+    Authority, Environment, Fault, Node, NodeHeartbeat, RelayReceipt, Store,
     accounts::DailyUsageRecord,
     store::{key, load, save},
 };
@@ -24,11 +24,11 @@ use windshare_relay_access::{
     },
 };
 
-/// Only the signed reply goes on the wire. Publish the sample after storage commits.
+/// Only the signed reply goes on the wire. Publish the receipt after storage commits.
 #[derive(Debug)]
 pub struct UsageOutcome {
     pub reply: SignedReply,
-    pub relay: Option<RelaySample>,
+    pub relay: Option<RelayReceipt>,
 }
 
 enum ReportingNode {

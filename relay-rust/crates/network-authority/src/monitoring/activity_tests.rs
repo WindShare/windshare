@@ -166,7 +166,7 @@ fn relay(node: u8, at: u64, sessions: u64, shares: u64, deltas: Option<(u64, u64
 }
 
 fn observe(activity: &mut Activity, sample: RelaySample) {
-    activity.record(sample.reported_at, Outcome::RelayStatus(sample));
+    activity.record(sample.reported_at, Outcome::from(sample));
 }
 
 fn latest(activity: &Activity, now: u64) -> Minute {

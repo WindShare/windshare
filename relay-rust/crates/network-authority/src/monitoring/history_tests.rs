@@ -3,6 +3,8 @@ use super::*;
 mod collection;
 #[path = "reporting_tests.rs"]
 mod reporting;
+#[path = "timeout_tests.rs"]
+mod timeouts;
 use crate::monitoring::{Activity, History, MINUTE, NodePeak, Outcome, Range, Service, roster};
 
 const MIDNIGHT: u64 = 50 * DAY_SECONDS;
@@ -61,7 +63,7 @@ fn only_closed_minutes_decide_coverage_even_when_the_open_minute_has_a_rate() {
     );
     for minute in 0..10 {
         let at = MIDNIGHT + minute * MINUTE + 50;
-        history.record(at, Outcome::RelayStatus(relay(1, at, 1, Some(0))));
+        history.record(at, Outcome::from(relay(1, at, 1, Some(0))));
         if minute < 8 {
             commit(&mut history, store, MIDNIGHT + minute * MINUTE);
         }
@@ -69,7 +71,7 @@ fn only_closed_minutes_decide_coverage_even_when_the_open_minute_has_a_rate() {
     for offset in [605, 655] {
         if offset == 655 {
             let at = MIDNIGHT + 650;
-            history.record(at, Outcome::RelayStatus(relay(1, at, 2, Some(7))));
+            history.record(at, Outcome::from(relay(1, at, 2, Some(7))));
         }
         for node in [None, Some(&[1; 32])] {
             let row = read(&history, store, offset, node);
@@ -90,7 +92,7 @@ fn only_closed_minutes_decide_coverage_even_when_the_open_minute_has_a_rate() {
     }
     history.record(
         MIDNIGHT + 12 * MINUTE,
-        Outcome::RelayStatus(relay(1, MIDNIGHT + 12 * MINUTE, 3, Some(1))),
+        Outcome::from(relay(1, MIDNIGHT + 12 * MINUTE, 3, Some(1))),
     );
     for node in [None, Some(&[1; 32])] {
         let coverage = read(&history, store, 12 * MINUTE, node).coverage.unwrap();
@@ -104,11 +106,11 @@ fn only_closed_minutes_decide_coverage_even_when_the_open_minute_has_a_rate() {
         );
     }
     let late = MIDNIGHT + 11 * MINUTE;
-    history.record(late, Outcome::RelayStatus(relay(1, late, 1, Some(0))));
+    history.record(late, Outcome::from(relay(1, late, 1, Some(0))));
     commit(&mut history, store, MIDNIGHT + 12 * MINUTE);
     for minute in 13..60 {
         let at = MIDNIGHT + minute * MINUTE;
-        history.record(at, Outcome::RelayStatus(relay(1, at, 3, Some(1))));
+        history.record(at, Outcome::from(relay(1, at, 3, Some(1))));
         commit(&mut history, store, at);
     }
     let mut rows = history
@@ -141,7 +143,7 @@ fn comparison_reads_only_one_retained_bucket_and_merges_unflushed_nodes() {
         (1, MIDNIGHT + MINUTE, Some(8)),
         (3, MIDNIGHT + MINUTE, Some(0)),
     ] {
-        history.record(at, Outcome::RelayStatus(relay(id, at, 1, bytes)));
+        history.record(at, Outcome::from(relay(id, at, 1, bytes)));
     }
     commit(&mut history, &mut store, MIDNIGHT - MINUTE);
     commit(&mut history, &mut store, MIDNIGHT);
@@ -197,7 +199,7 @@ fn crossing_midnight_uses_receipt_time_and_preserves_idle_and_missing_samples() 
     let after = relay(1, MIDNIGHT + 1, 0, Some(0));
     for sample in [before, after] {
         let start = history
-            .record(sample.reported_at, Outcome::RelayStatus(sample))
+            .record(sample.reported_at, Outcome::from(sample))
             .unwrap();
         commit(&mut history, store, start);
     }
@@ -233,14 +235,14 @@ fn burst_keeps_its_own_capacity_without_inflating_duration_or_fleet_bandwidth() 
         let mut burst = relay(id, MIDNIGHT, 1, Some(125_000_000));
         burst.peak_5s_egress_bps = Some(200_000_000);
         burst.capacity_mbps = 200;
-        history.record(MIDNIGHT, Outcome::RelayStatus(burst));
+        history.record(MIDNIGHT, Outcome::from(burst));
     }
     commit(&mut history, &mut auth.store, MIDNIGHT);
     let now = MIDNIGHT + 60;
     let mut resized = relay(1, now, 1, Some(150_000_000));
     resized.capacity_mbps = 400;
     resized.peak_5s_egress_bps = Some(20_000_000);
-    history.record(now, Outcome::RelayStatus(resized));
+    history.record(now, Outcome::from(resized));
     commit(&mut history, &mut auth.store, now);
     for range in [Range::Hours, Range::Days] {
         let read = |node| {
@@ -279,7 +281,7 @@ fn early_heartbeats_keep_short_windows_separate_from_missing_deltas() {
     for (id, bps) in [(1, Some(500)), (1, Some(100)), (2, Some(0)), (3, None)] {
         let mut sample = relay(id, MIDNIGHT, 1, None);
         sample.peak_5s_egress_bps = bps;
-        history.record(MIDNIGHT, Outcome::RelayStatus(sample));
+        history.record(MIDNIGHT, Outcome::from(sample));
     }
     for (id, expected) in [(1, Some(500)), (2, Some(0)), (3, None)] {
         let mut rows = history
@@ -305,7 +307,7 @@ fn node_rates_weight_seconds_and_retain_capacity_at_peak() {
     let mut resized = relay(1, MIDNIGHT + 90, 1, Some(7_500_000));
     resized.capacity_mbps = 2;
     for sample in [first, burst, resized] {
-        history.record(sample.reported_at, Outcome::RelayStatus(sample));
+        history.record(sample.reported_at, Outcome::from(sample));
     }
     commit(&mut history, &mut store, MIDNIGHT);
     let mut rows = history
@@ -356,7 +358,7 @@ fn listener_deltas_keep_their_own_coverage_across_relays_and_flushes() {
         let interval = sample.interval.as_mut().unwrap();
         interval.seconds = NonZeroU64::new(30).unwrap();
         interval.connection_refusals = counters;
-        history.record(at, Outcome::RelayStatus(sample));
+        history.record(at, Outcome::from(sample));
     }
     commit(&mut history, &mut store, MIDNIGHT);
     let old = History::default()
@@ -419,7 +421,7 @@ fn fleet_peak_combines_contemporaneous_gauges_and_keeps_all_deltas() {
         (2, 100, 6, 750),
     ] {
         let sample = relay(node, MIDNIGHT + offset, sessions, Some(bytes));
-        history.record(sample.reported_at, Outcome::RelayStatus(sample));
+        history.record(sample.reported_at, Outcome::from(sample));
     }
     let writes = store.put_count;
     let now = MIDNIGHT + 120;
@@ -455,7 +457,7 @@ fn fleet_peak_combines_contemporaneous_gauges_and_keeps_all_deltas() {
     authority.seed_node([3; 32], Zone::Global, "relay");
     roster::reconcile(&mut authority.store, now).unwrap();
     history.invalidate_roster();
-    history.record(now, Outcome::RelayStatus(relay(2, now, 1, Some(0))));
+    history.record(now, Outcome::from(relay(2, now, 1, Some(0))));
     let mut rows = history
         .report(&authority.store, now + 60, Range::Hours, None)
         .unwrap()
@@ -487,7 +489,7 @@ fn gauges_without_an_interval_replace_only_their_own_relays_snapshot() {
             ..relay(1, MIDNIGHT + 50, 5, None)
         },
     ] {
-        history.record(sample.reported_at, Outcome::RelayStatus(sample));
+        history.record(sample.reported_at, Outcome::from(sample));
     }
     commit(&mut history, &mut authority.store, MIDNIGHT);
     let mut rows = history
@@ -520,7 +522,7 @@ fn damaged_node_period_cannot_block_other_summaries_or_truncate_wide_totals() {
     for node in [1, 2] {
         history.record(
             MIDNIGHT,
-            Outcome::RelayStatus(relay(node, MIDNIGHT, 1, Some(u64::MAX))),
+            Outcome::from(relay(node, MIDNIGHT, 1, Some(u64::MAX))),
         );
     }
     commit(&mut history, &mut store, MIDNIGHT);
@@ -532,7 +534,7 @@ fn damaged_node_period_cannot_block_other_summaries_or_truncate_wide_totals() {
         .unwrap();
     *row = "corrupt".into();
     let now = MIDNIGHT + 60;
-    history.record(now, Outcome::RelayStatus(relay(1, now, 1, Some(10))));
+    history.record(now, Outcome::from(relay(1, now, 1, Some(10))));
     commit(&mut history, &mut store, now);
     let mut rows = history
         .report(&store, now, Range::Days, None)
@@ -586,7 +588,7 @@ fn overview_projects_only_the_current_fleet_day_including_unflushed_minutes() {
         (MIDNIGHT + MINUTE, 7_500_000),
         (now, 15_000_000),
     ] {
-        history.record(at, Outcome::RelayStatus(relay(1, at, 2, Some(bytes))));
+        history.record(at, Outcome::from(relay(1, at, 2, Some(bytes))));
         history.record(at, Outcome::HandlerError(Service::Login));
     }
     commit(&mut history, store, MIDNIGHT - MINUTE);
@@ -684,7 +686,7 @@ fn service_counts_match_the_live_window_across_committed_and_open_minutes() {
         (
             now,
             [
-                Outcome::RelayStatus(relay(1, now, 0, None)),
+                Outcome::from(relay(1, now, 0, None)),
                 Outcome::Response(Service::Login, 428),
                 Outcome::HandlerError(Service::Tickets),
                 Outcome::Response(Service::Devices, 200),

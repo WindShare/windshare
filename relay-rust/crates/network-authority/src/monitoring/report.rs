@@ -5,8 +5,9 @@ use super::{
     collection::{Collection, CollectionMinutes, Minutes},
     decode_totals, read_totals, record_key,
     refusals::RefusalTotals,
-    reporting::{Coverage, Gap, Subject},
+    reporting::{Coverage, Subject},
     rollup::{Totals, Traffic},
+    timeouts::Timeout,
 };
 use crate::{Fault, Store, fleet::topology::public_key};
 use anyhow::{Result, ensure};
@@ -73,13 +74,13 @@ impl History {
                 )
             })
             .collect::<Result<_>>()?;
-        let longest_gap = match subject {
+        let longest_timeout = match subject {
             Subject::Fleet => None,
-            Subject::Node { gaps, .. } => gaps.longest,
+            Subject::Node { timeouts, .. } => timeouts.map(|t| t.longest),
         };
         Ok(Report {
             periods,
-            longest_gap,
+            longest_timeout,
         })
     }
 
@@ -98,7 +99,7 @@ impl History {
         } else {
             std::mem::take(&mut totals.collection)
         };
-        self.extend_collection(&mut collection, window.start, window.closed_end());
+        self.extend_collection(&mut collection, roster, window.start, window.closed_end());
         Ok(self.period(roster, window, subject, totals, &collection))
     }
 
@@ -144,7 +145,7 @@ impl History {
             }
         }
         let mut rows = BTreeMap::new();
-        self.extend_collection(&mut collection, start, window.closed_end());
+        self.extend_collection(&mut collection, &roster, start, window.closed_end());
         for (node, totals) in nodes {
             let period = self.period(
                 &roster,
@@ -198,7 +199,7 @@ impl History {
 pub struct Report {
     pub periods: Vec<Period>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub longest_gap: Option<Gap>,
+    pub longest_timeout: Option<Timeout>,
 }
 
 #[derive(Serialize)]

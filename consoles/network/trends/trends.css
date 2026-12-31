@@ -110,7 +110,7 @@
   overflow-wrap: anywhere;
 }
 .trend-highlights button[data-metric="errors"] { --tint: var(--error-surface); color: var(--error-ink); }
-.trend-highlights button[data-metric="high"], .trend-highlights button[data-isolated="true"] {
+.trend-highlights button[data-metric="high"] {
   --tint: var(--surface-muted);
   color: var(--ink);
 }
@@ -120,8 +120,8 @@
 .error-total > span:first-child { width: 100%; }
 .error-total .error-origin { color: var(--muted); font-weight: 460; }
 .error-total strong { margin-inline-start: 0; font-size: .92rem; }
-.gap-count { white-space: nowrap; }
-.highlight-time { display: flex; align-items: center; flex-wrap: wrap; gap: .1rem .35rem; font-size: .75rem; font-weight: 460; }
+.timeout-count { white-space: nowrap; }
+.highlight-time { display: flex; align-items: center; gap: .35rem; font-size: .75rem; font-weight: 460; text-wrap: balance; }
 .highlight-time .icon { margin-inline-start: auto; }
 .trend-highlights button:only-child {
   display: flex; flex-wrap: wrap; justify-content: space-between; column-gap: .75rem;

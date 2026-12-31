@@ -99,8 +99,14 @@ impl Traffic {
     }
 }
 
-#[derive(Default)]
 pub(super) struct RelayMinute {
+    pub first: u64,
+    pub last: u64,
+    load: Option<Load>,
+}
+
+#[derive(Default)]
+struct Load {
     window: RelayWindow,
     peak_active_sessions: u64,
     peak_resident_shares: u64,
@@ -109,11 +115,7 @@ pub(super) struct RelayMinute {
     traffic: Option<Traffic>,
 }
 
-impl RelayMinute {
-    pub(super) fn sampled(&self) -> bool {
-        self.traffic.is_some()
-    }
-
+impl Load {
     fn record(&mut self, sample: RelaySample) {
         self.window.append(sample.into());
         // Node peaks can occur at different times, even within a minute.
@@ -156,6 +158,14 @@ impl RelayMinute {
     }
 }
 
+impl RelayMinute {
+    pub(super) fn sampled(&self) -> bool {
+        self.load
+            .as_ref()
+            .is_some_and(|load| load.traffic.is_some())
+    }
+}
+
 #[derive(Default)]
 pub struct Minute {
     pub(super) api: Breakdown,
@@ -165,8 +175,20 @@ pub struct Minute {
 impl Minute {
     pub fn record(&mut self, outcome: Outcome) {
         self.api.record(outcome);
-        if let Outcome::RelayStatus(sample) = outcome {
-            self.relays.entry(sample.node).or_default().record(sample);
+        if let Outcome::RelayStatus(receipt) = outcome {
+            let (node, at) = receipt.identity();
+            let relay = self.relays.entry(node).or_insert(RelayMinute {
+                first: at,
+                last: at,
+                load: None,
+            });
+            // A delayed pair can land in one minute. The first receipt ends
+            // prior silence and the last starts the next freshness window.
+            relay.first = relay.first.min(at);
+            relay.last = relay.last.max(at);
+            if let Some(sample) = receipt.sample() {
+                relay.load.get_or_insert_default().record(sample);
+            }
         }
     }
 
@@ -179,7 +201,9 @@ impl Minute {
     ) {
         if let Some(node) = scope {
             if let Some(relay) = self.relays.get(node) {
-                into.add_node(relay);
+                if let Some(load) = &relay.load {
+                    into.add_node(load);
+                }
                 if closed.is_some_and(|roster| roster.expected(node, at)) {
                     into.receipts.observe(at, relay.sampled());
                 }
@@ -200,14 +224,14 @@ impl Totals {
         self.peak_resident_shares = self.peak_resident_shares.max(shares);
     }
 
-    fn add_pools(&mut self, other: &RelayMinute) {
+    fn add_pools(&mut self, other: &Load) {
         if let Some(full) = other.full_pool_samples {
             let total = self.full_pool_samples.get_or_insert(0);
             *total = total.saturating_add(full);
         }
     }
 
-    fn add_node(&mut self, other: &RelayMinute) {
+    fn add_node(&mut self, other: &Load) {
         if let Some(peak) = other.peak_5s {
             peak.record(&mut self.peak_5s);
         }
@@ -222,13 +246,17 @@ impl Totals {
 
     fn add_fleet(&mut self, minute: &Minute) {
         self.api.add(&minute.api);
-        if minute.relays.is_empty() {
-            return;
-        }
+        let loads = minute
+            .relays
+            .values()
+            .filter_map(|relay| relay.load.as_ref());
         let mut fleet = FleetMinute::default();
-        for relay in minute.relays.values() {
+        for relay in loads.clone() {
             fleet.add_relay(relay.window);
             self.add_pools(relay);
+        }
+        if fleet.reporting_relays == 0 {
+            return;
         }
         self.add_gauges(fleet.active_sessions, fleet.resident_shares);
         if let Some(rates) = fleet.intervals {
@@ -238,7 +266,7 @@ impl Totals {
                 .minute_bps_sum
                 .saturating_add(u128::from(rates.egress_bps));
             traffic.sampled_minutes = traffic.sampled_minutes.saturating_add(1);
-            for relay in minute.relays.values() {
+            for relay in loads {
                 if let Some(volume) = &relay.traffic {
                     traffic.add_volume(volume);
                 }

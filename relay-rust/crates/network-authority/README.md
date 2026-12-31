@@ -70,9 +70,9 @@ The authority serves the signed head at `/.well-known/windshare-network`. A tran
 
 The live 15-minute window resets on Durable Object restart. Each minute sums the latest sessions, resident shares and valid average rate per relay. A share counts once per host. Refusals include all valid intervals. **Service API** excludes admin traffic and edge rejections.
 
-**Network trends** covers 24 UTC hours or 30 UTC days. Highlights open the busiest period (latest on ties). API errors and 429s show services. Missing heartbeats, high load, refusals and full pools rank nodes.
+**Network trends** covers 24 UTC hours or 30 UTC days. Highlights open the busiest period (latest on ties). API errors and 429s show services. Heartbeat timeouts, high load, refusals and full pools rank nodes.
 
-API coverage counts closed UTC minutes. Relay coverage uses only minutes when the relay was expected, including Canary and draining nodes. A missing heartbeat requires a verified batch. **Compare nodes** shows the longest confirmed gap. Delayed reports can still cause gaps.
+Coverage counts closed UTC minutes when reporting was expected, including Canary and draining relays. Heartbeat timeouts count only the time beyond 180 seconds of verified silence. Collection gaps reset the clock. Overlapping timeouts count once across the fleet. **Compare nodes** shows each relay’s longest timeout.
 
 Failed writes retry with the next batch. The authority keeps five deferred minutes plus the open minute. Evicted batches are marked lost on recovery. Minutes without evidence, including restarts and older history, are unverified. Totals include available samples only.
 

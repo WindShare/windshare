@@ -4,7 +4,7 @@ import { fleetRate, formatRate } from '../fleet/egress'
 import { BITS_PER_MEGABIT } from '../fleet/health'
 import { networkCopy } from '../locales'
 import { serverErrorRatio } from './api-traffic'
-import type { Activity, ApiCounts, CollectionMinutes, HeartbeatGap } from './model'
+import type { Activity, ApiCounts, CollectionMinutes, HeartbeatTimeout } from './model'
 import { collectionGap, incomplete, type Group, type Metric, type Point, type Series } from './series'
 
 const MILLIS_PER_SECOND = 1000
@@ -36,11 +36,10 @@ export function trendFormat(locale: Locale, range: Series['range']) {
     sessions: live ? t.zoneSessions : t.peakSessions, shares: live ? t.residentShares : t.peakShares, high: t.highLoad,
     created: t.accountsCreated, active: t.activeAccounts, requests: t.totalRequests, errors: t.serverErrors,
     limited: t.limited + ' · 429', refusals: t.admissionRefusals, connectionRefusals: t.listenerRefusals,
-    pools: t.fullPools, gapMinutes: t.missingTime,
+    pools: t.fullPools, timeoutSeconds: t.timeoutDuration,
   }
   const number = new Intl.NumberFormat(locale)
   const duration = durationFormat(locale, 'narrow')
-  const minutes = new Intl.NumberFormat(locale, { style: 'unit', unit: 'minute', unitDisplay: 'narrow' })
 
   function utilization(bps: number, capacityMbps: number) {
     return formatRate(bps / BITS_PER_MEGABIT / capacityMbps * 100, locale) + '%'
@@ -48,8 +47,7 @@ export function trendFormat(locale: Locale, range: Series['range']) {
 
   function value(key: Metric, n: number | bigint, capacity?: number) {
     if (typeof n === 'bigint') return number.format(n) + ' B'
-    if (key === 'gapMinutes') return n ? duration(n * SECONDS_PER_MINUTE) : minutes.format(0)
-    if (key === 'high') return duration(n)
+    if (key === 'timeoutSeconds' || key === 'high') return duration(n)
     if (key !== 'egress' && key !== 'average') return number.format(n)
     if (key === 'egress' && capacity) {
       const mbps = n / BITS_PER_MEGABIT
@@ -70,14 +68,18 @@ export function trendFormat(locale: Locale, range: Series['range']) {
     timeZone: 'UTC', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
   })
   const peak = range === 'hours' ? dateTime : stamp
-  const clock = new Intl.DateTimeFormat(locale, { timeZone: 'UTC', timeStyle: 'short', hourCycle: 'h23' })
+  const clock = new Intl.DateTimeFormat(locale, { timeZone: 'UTC', timeStyle: 'medium', hourCycle: 'h23' })
+  const timeoutStamp = new Intl.DateTimeFormat(locale, {
+    timeZone: 'UTC', month: 'numeric', day: 'numeric',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  })
 
-  function gap({ coverage }: Point) {
-    if (coverage?.kind !== 'period' || coverage.scope !== 'node' || !coverage.longest_gap) return
-    const { start, end } = coverage.longest_gap
+  function timeout({ coverage }: Point) {
+    if (coverage?.kind !== 'period' || coverage.scope !== 'node' || !coverage.longest_timeout) return
+    const { start, end } = coverage.longest_timeout
     const from = clock.format(start * MILLIS_PER_SECOND)
     const to = clock.format(end * MILLIS_PER_SECOND)
-    return t.periodGap + ' ' + from + '–' + (to === '00:00' ? '24:00' : to) + ' UTC'
+    return t.periodTimeout + ' ' + from + '–' + (to === '00:00:00' ? '24:00:00' : to) + ' UTC'
   }
 
   function time({ start, end }: Point) {
@@ -111,7 +113,7 @@ export function trendFormat(locale: Locale, range: Series['range']) {
     const { apiCoverage, coverage } = point
     const api = apiCoverage && collectionGap(apiCoverage) ? apiCoverage : undefined
     if (group === 'growth') return api && apiCollection(api)
-    if (!api || (group !== 'service' && group !== 'today')) return [sources(point), gap(point)].filter(Boolean).join(' · ')
+    if (!api || (group !== 'service' && group !== 'today')) return [sources(point), timeout(point)].filter(Boolean).join(' · ')
     if (group === 'today' && (!coverage || !incomplete(coverage))) return apiCollection(api)
     const shared = coverage?.kind === 'period'
       && coverage.collection.lost === api.lost && coverage.collection.unknown === api.unknown
@@ -121,9 +123,9 @@ export function trendFormat(locale: Locale, range: Series['range']) {
 
   const intervals = { live: t.localMinute, hours: t.hourly, days: t.daily }
   return {
-    labels, peakLabels: t.peakWindows, value, utilization, time, sources, gap, detail,
-    fleetGap: range === 'days' ? t.dailyGap : t.hourlyGap,
-    gapRange: ({ start, end }: HeartbeatGap) => dateTime.formatRange(start * MILLIS_PER_SECOND, end * MILLIS_PER_SECOND),
+    labels, peakLabels: t.peakWindows, value, utilization, time, sources, timeout, detail, collection,
+    fleetTimeout: range === 'days' ? t.dailyTimeout : t.hourlyTimeout,
+    timeoutRange: ({ start, end }: HeartbeatTimeout) => timeoutStamp.formatRange(start * MILLIS_PER_SECOND, end * MILLIS_PER_SECOND),
     tick: (point: Point) => tick.format((point.end ?? point.start) * MILLIS_PER_SECOND),
     peak: (point: Point) => peak.format(point.start * MILLIS_PER_SECOND),
     interval: intervals[range],

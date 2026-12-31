@@ -75,7 +75,7 @@
 .trend-chart[data-rows="1"] .trend-columns rect { rx: 4px; }
 .trend-columns rect { transition: opacity .12s var(--ease); }
 .trend-columns [data-metric="errors"] { fill: var(--danger); }
-.trend-columns :is([data-metric="refusals"], [data-metric="connectionRefusals"], [data-metric="high"], [data-metric="pools"], [data-metric="gapMinutes"]) { fill: var(--sand-ink); }
+.trend-columns :is([data-metric="refusals"], [data-metric="connectionRefusals"], [data-metric="high"], [data-metric="pools"], [data-metric="timeoutSeconds"]) { fill: var(--sand-ink); }
 .trend-columns :is([data-metric="limited"], [data-metric="average"], [data-metric="shares"], [data-metric="created"], [data-metric="recorded"]) { fill: var(--lilac-ink); }
 .trend-columns line { stroke: var(--line); stroke-width: 4; }
 .trend-columns line[data-missing="true"] { stroke: var(--control-border); stroke-dasharray: 3 3; }

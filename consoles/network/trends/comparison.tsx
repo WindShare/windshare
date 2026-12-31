@@ -77,7 +77,7 @@ function Table({ report, nodes, format, sort, change, inspect }: TableProps & { 
   })).sort((a, b) => rank(a.point, b.point, sort) || (a.alias ?? a.id).localeCompare(b.alias ?? b.id))
   if (!rows.length) return <small role="status">{t.noRelaySamples}</small>
   const columns = allColumns.filter(column => {
-    if (column !== 'gapMinutes' && column !== 'connectionRefusals') return true
+    if (column !== 'timeoutSeconds' && column !== 'connectionRefusals') return true
     return sort.column === column || rows.some(row => row.point.values[column])
   })
   const reversed = sort.direction === 'ascending' ? 'descending' : 'ascending'
@@ -107,10 +107,8 @@ function Table({ report, nodes, format, sort, change, inspect }: TableProps & { 
           <button type="button" className="quiet" title={id} onClick={() => inspect({ id, alias, enrolled: aliases.has(id) })}>
             {alias ?? id.slice(0, 10) + '…'} <Icon name="right" size={15} />
           </button>
-          {point.coverage && incomplete(point.coverage) && <>
-            <small>{format.sources(point)}</small>
-            {!!point.values.gapMinutes && <small>{format.gap(point)}</small>}
-          </>}
+          {point.coverage && incomplete(point.coverage) && <small>{format.sources(point)}</small>}
+          {!!point.values.timeoutSeconds && <small>{format.timeout(point)}</small>}
         </th>
         {columns.map(key => <td key={key} data-label={labels[key]} data-metric={key}
           data-incident={hasIncident(key, point)}>
@@ -144,7 +142,7 @@ function PeriodNodes({ api, range, start, latest, ...table }: Query & TableProps
 }
 
 function preferredColumn(group: Group, point: Point): Column {
-  if (point.values.gapMinutes && point.values.sessions === undefined) return 'gapMinutes'
+  if (point.values.timeoutSeconds && point.values.sessions === undefined) return 'timeoutSeconds'
   if (group === 'load') return 'high'
   if (group === 'service') return primaryIncident(point.values)
   return 'utilization'
@@ -169,7 +167,7 @@ export function NodeComparison({ point, format, group, nodes, state, change, chi
   return <>
     <Breakdown className="comparison" title={t.compareNodes} coverage={format.time(point) + ' UTC'} summary={null}
       disclosure={{ open: state.kind !== 'collapsed', toggle }}>
-      {order.column === 'gapMinutes' && <small>{t.missingScope}</small>}
+      {order.column === 'timeoutSeconds' && <small>{t.timeoutScope}</small>}
       <PeriodNodes key={point.start + '/' + query.latest} start={point.start} {...query} nodes={nodes} format={format}
         sort={order} change={sort => change({ kind: 'expanded', sort })} inspect={relay => inspect({ ...relay, start: point.start })} />
     </Breakdown>

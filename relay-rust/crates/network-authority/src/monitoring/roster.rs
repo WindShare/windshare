@@ -140,6 +140,16 @@ impl Roster {
         })
     }
 
+    pub fn active(&self, at: u64) -> impl Iterator<Item = (&[u8; 32], u64)> {
+        self.0.iter().filter_map(move |(id, spans)| {
+            let span = spans
+                .iter()
+                .rev()
+                .find(|span| span.membership.since <= at)?;
+            (at < span.until).then_some((id, span.membership.since))
+        })
+    }
+
     pub fn during(
         &self,
         node: Option<&[u8; 32]>,

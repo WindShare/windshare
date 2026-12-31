@@ -17,7 +17,7 @@ type Values = {
   sessions?: number
   shares?: number
   high?: number
-  gapMinutes?: number
+  timeoutSeconds?: number
   requests?: number
   errors?: number
   limited?: number
@@ -43,7 +43,7 @@ export type Point = {
 export type Series = {
   range: 'live' | HistoryRange
   scope: 'fleet' | 'node'
-  longestGap?: HistoryReport['longest_gap']
+  longestTimeout?: HistoryReport['longest_timeout']
   // A null slot predates instance startup. A point without relay data can still have API activity.
   points: (Point | null)[]
 }
@@ -79,7 +79,8 @@ export function incidentCoverage(points: Series['points']) {
   const observed = points.filter(point => point !== null)
   // Even if every batch failed, the loss markers are actionable evidence.
   if (observed.some(point => point.apiCoverage?.lost)) return 'lost'
-  if (!observed.some(({ values }) => values.requests !== undefined || values.sessions !== undefined || values.gapMinutes)) {
+  if (observed.some(point => point.apiCoverage?.unknown)) return 'unknown'
+  if (!observed.some(({ values }) => values.requests !== undefined || values.sessions !== undefined || values.timeoutSeconds)) {
     return 'empty'
   }
   // An open minute can contribute incidents before coverage is known.
@@ -144,8 +145,9 @@ export function historyPoint({ start, coverage, relay, api, api_coverage }: Peri
       ...apiValues(scope === 'fleet' ? api : null),
       egress: peak?.bps ?? traffic?.peak_egress_bps, average: traffic?.average_egress_bps,
       volume: traffic ? BigInt(traffic.egress_bytes) : undefined,
-      // Without a verified minute even a zero gap would imply a measurement.
-      gapMinutes: coverage?.collection.collected ? coverage.collection.collected - coverage.heartbeat_minutes : undefined,
+      // A UTC minute boundary can separate receipts just 61 seconds apart.
+      // Only the collector knows how long each relay was actually overdue.
+      timeoutSeconds: coverage?.timeout_seconds ?? undefined,
       sessions: relay?.peak_active_sessions, shares: relay?.peak_resident_shares,
       high: traffic?.high_load_seconds, pools: relay?.full_pool_samples ?? undefined,
       refusals: traffic?.admission_refusals, connectionRefusals: listener?.total,
@@ -157,7 +159,7 @@ export function historySeries(report: HistoryReport, range: HistoryRange, scope:
   // Accounting days can arrive in reverse order and skip dates that aren't available.
   const usage = new Map(report.daily_relay_usage?.map(day => [day.day * SECONDS_PER_DAY, day]))
   return {
-    range, scope, longestGap: report.longest_gap,
+    range, scope, longestTimeout: report.longest_timeout,
     points: report.periods.map(period => {
       const point = historyPoint(period, scope)
       const day = scope === 'fleet' && range === 'days' ? usage.get(period.start) : undefined
@@ -172,7 +174,7 @@ export function historySeries(report: HistoryReport, range: HistoryRange, scope:
 
 const peaks = ['egress', 'sessions', 'shares'] as const
 const apiMetrics = ['requests', 'errors', 'limited'] as const
-const counters = [...apiMetrics, ...relayIncidents, 'created', 'high', 'gapMinutes'] as const
+const counters = [...apiMetrics, ...relayIncidents, 'created', 'high', 'timeoutSeconds'] as const
 
 function relayCoverage(observed: Point[]): 'none' | 'partial' | 'unknown' | 'collecting' | 'complete' {
   const reports = observed.flatMap(point => point.coverage ?? [])
@@ -270,8 +272,8 @@ const dailyMetrics: Record<Group, Metric[]> = {
 }
 
 export function metrics({ range, scope, points }: Series, group: Group): readonly Metric[] {
-  if (range !== 'live' && group === 'load' && points.some(point => point?.values.gapMinutes)) {
-    return points.some(point => point?.values.sessions !== undefined) ? [...nodeMetrics.load, 'gapMinutes'] : ['gapMinutes']
+  if (range !== 'live' && group === 'load' && points.some(point => point?.values.timeoutSeconds)) {
+    return points.some(point => point?.values.sessions !== undefined) ? [...nodeMetrics.load, 'timeoutSeconds'] : ['timeoutSeconds']
   }
   if (scope === 'node') return nodeMetrics[group]
   if (range === 'live') return liveMetrics[group]

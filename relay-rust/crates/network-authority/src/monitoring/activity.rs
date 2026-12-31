@@ -90,7 +90,7 @@ impl Activity {
             };
         }
         bucket.api.record(outcome);
-        if let Outcome::RelayStatus(sample) = outcome {
+        if let Outcome::RelayStatus(crate::RelayReceipt::Sample(sample)) = outcome {
             self.relays.record(sample);
         }
     }

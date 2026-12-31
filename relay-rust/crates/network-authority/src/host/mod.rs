@@ -292,7 +292,7 @@ impl DurableObject for NetworkAuthority {
         if let Some(service) = endpoint.service() {
             let outcome = match &result {
                 Ok(Reply::AccountCreated(_)) => Outcome::AccountCreated,
-                Ok(Reply::RelayStatus(_, sample)) => Outcome::RelayStatus(*sample),
+                Ok(Reply::RelayStatus(_, receipt)) => Outcome::RelayStatus(*receipt),
                 Ok(Reply::Standard(response)) => Outcome::Response(service, response.status_code()),
                 Err(_) => Outcome::HandlerError(service),
             };

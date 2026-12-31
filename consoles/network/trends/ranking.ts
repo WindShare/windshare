@@ -1,12 +1,12 @@
 import { relayIncidents } from './incidents.ts'
 import type { Point } from './series'
 
-export const columns = ['gapMinutes', 'utilization', 'high', 'volume', 'sessions', ...relayIncidents] as const
+export const columns = ['timeoutSeconds', 'utilization', 'high', 'volume', 'sessions', ...relayIncidents] as const
 export type Column = typeof columns[number]
 export type Sort = { column: Column; direction: 'ascending' | 'descending' }
 
 export function hasIncident(column: Column, point: Point) {
-  if (column === 'gapMinutes') return !!point.values.gapMinutes
+  if (column === 'timeoutSeconds') return !!point.values.timeoutSeconds
   return relayIncidents.some(key => column === key && !!point.values[key])
 }
 

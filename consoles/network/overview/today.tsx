@@ -11,7 +11,7 @@ import { historyPoint, partialGroup, type Point } from '../trends/series'
 function Coverage({ point, format }: { point: Point | null; format: TrendFormat }) {
   const t = useCopy(networkCopy)
   if (!point) return <small role="status">{t.todayUnavailable}</small>
-  if (partialGroup(point, 'service')) return <small data-gap="true">{format.detail(point, 'today')}</small>
+  if (partialGroup(point, 'service')) return <small data-gap={!!point.apiCoverage?.lost}>{format.detail(point, 'today')}</small>
   if (point.coverage?.kind === 'period' && !point.coverage.collection.expected) return <small>{t.collectingMinutes}</small>
   if (point.values.sessions === undefined) return <small>{t.noRelaySamples}</small>
   return null

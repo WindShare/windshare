@@ -1,4 +1,4 @@
-use crate::RelaySample;
+use crate::RelayReceipt;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -25,9 +25,15 @@ pub(super) const SERVICES: [Service; 6] = [
 #[derive(Clone, Copy)]
 pub enum Outcome {
     AccountCreated,
-    RelayStatus(RelaySample),
+    RelayStatus(RelayReceipt),
     Response(Service, u16),
     HandlerError(Service),
+}
+
+impl From<crate::RelaySample> for Outcome {
+    fn from(sample: crate::RelaySample) -> Self {
+        Self::RelayStatus(RelayReceipt::Sample(sample))
+    }
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize)]

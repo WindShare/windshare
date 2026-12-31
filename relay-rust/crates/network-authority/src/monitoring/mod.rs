@@ -8,6 +8,7 @@ mod report;
 mod reporting;
 mod rollup;
 pub mod roster;
+mod timeouts;
 
 use crate::{Store, store::key};
 pub use activity::Activity;
@@ -55,6 +56,7 @@ impl Range {
 #[derive(Default)]
 pub struct History {
     first_full_minute: u64,
+    clock: timeouts::Clock,
     pending: BTreeMap<u64, Minute>,
     lost: BTreeSet<u64>,
     roster: RefCell<Option<Rc<Roster>>>,
@@ -116,7 +118,7 @@ impl History {
     // midnight. The counters don't reveal when the bytes crossed the wire.
     pub fn record(&mut self, now: u64, outcome: Outcome) -> Option<u64> {
         let at = match outcome {
-            Outcome::RelayStatus(sample) => sample.reported_at,
+            Outcome::RelayStatus(receipt) => receipt.identity().1,
             _ => now,
         };
         let start = at / MINUTE * MINUTE;

@@ -1,4 +1,4 @@
-use super::MINUTE;
+use super::{MINUTE, timeouts::Timeouts};
 use serde::{Deserialize, Serialize};
 
 // Absolute half-open UTC runs usually cost one pair per period. Positions,
@@ -74,19 +74,6 @@ impl Minutes {
     pub fn since(&self, start: u64) -> Self {
         Self(self.during(start, u64::MAX).collect())
     }
-
-    pub fn gaps(&self, start: u64, end: u64, mut visit: impl FnMut(u64, u64)) {
-        let mut cursor = start;
-        for (from, to) in self.during(start, end) {
-            if from > cursor {
-                visit(cursor, from);
-            }
-            cursor = cursor.max(to);
-        }
-        if cursor < end {
-            visit(cursor, end);
-        }
-    }
 }
 
 // Fleet rows are the transaction's evidence for both API and node data.
@@ -97,6 +84,8 @@ pub(super) struct Collection {
     pub collected: Minutes,
     #[serde(default, skip_serializing_if = "Minutes::is_empty")]
     pub lost: Minutes,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeouts: Option<Timeouts>,
 }
 
 impl Collection {
@@ -104,15 +93,12 @@ impl Collection {
         self.collected.is_empty() && self.lost.is_empty()
     }
 
-    pub fn since(&self, start: u64) -> Self {
-        Self {
-            collected: self.collected.since(start),
-            lost: self.lost.clone(),
-        }
+    pub fn report(&self, expected: &Minutes) -> CollectionMinutes {
+        self.report_with(expected, &self.collected)
     }
 
-    pub fn report(&self, expected: &Minutes) -> CollectionMinutes {
-        let collected = self.collected.overlap(expected);
+    pub fn report_with(&self, expected: &Minutes, verified: &Minutes) -> CollectionMinutes {
+        let collected = verified.overlap(expected);
         let lost = self.lost.overlap(expected);
         let expected = expected.len();
         CollectionMinutes {

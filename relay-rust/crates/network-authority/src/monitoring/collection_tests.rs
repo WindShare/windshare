@@ -10,10 +10,7 @@ fn damaged_node_projection_starts_a_fresh_baseline_without_poisoning_fleet_data(
     let store = &mut authority.store;
     roster::initialize(store, MIDNIGHT).unwrap();
     let mut history = History::new(MIDNIGHT);
-    history.record(
-        MIDNIGHT,
-        Outcome::RelayStatus(relay(1, MIDNIGHT, 0, Some(0))),
-    );
+    history.record(MIDNIGHT, Outcome::from(relay(1, MIDNIGHT, 0, Some(0))));
     commit(&mut history, store, MIDNIGHT);
     let period = format!("monitor/d/{MIDNIGHT:020}");
     store.put(&key(&period, &node.key), "bad").unwrap();
@@ -26,18 +23,16 @@ fn damaged_node_projection_starts_a_fresh_baseline_without_poisoning_fleet_data(
     let second = MIDNIGHT + MINUTE;
     let damaged = read(store, second);
     assert_eq!(damaged["collection"]["unknown"], 1);
-    assert!(damaged["longest_gap"].is_null());
-    history.record(second, Outcome::RelayStatus(relay(1, second, 0, Some(0))));
+    assert!(damaged["longest_timeout"].is_null());
+    history.record(second, Outcome::from(relay(1, second, 0, Some(0))));
     history.record(second + MINUTE, Outcome::AccountCreated);
     commit(&mut history, store, second + MINUTE);
     let now = second + 2 * MINUTE;
     let repaired = read(store, now);
     assert_eq!(repaired["collection"]["unknown"], 1);
     assert_eq!(repaired["sampled_minutes"], 1);
-    assert_eq!(
-        repaired["longest_gap"],
-        json!({"start": second + MINUTE, "end": now})
-    );
+    assert!(repaired["longest_timeout"].is_null());
+    assert_eq!(repaired["timeout_seconds"], 0);
     assert_eq!(
         history
             .today(store, now)
@@ -51,7 +46,7 @@ fn damaged_node_projection_starts_a_fresh_baseline_without_poisoning_fleet_data(
     let missing_evidence = read(store, now);
     assert_eq!(missing_evidence["collection"]["unknown"], 3);
     assert_eq!(missing_evidence["heartbeat_minutes"], 0);
-    assert!(missing_evidence["longest_gap"].is_null());
+    assert!(missing_evidence["longest_timeout"].is_null());
 }
 
 #[test]
@@ -65,7 +60,7 @@ fn failed_transactions_are_retried_by_period_without_replaying_or_sealing_open_d
     let writes = store.put_count;
     let now = MIDNIGHT + 2 * MINUTE;
     for at in [first, MIDNIGHT, MIDNIGHT + MINUTE, now] {
-        history.record(at, Outcome::RelayStatus(relay(1, at, 0, Some(7))));
+        history.record(at, Outcome::from(relay(1, at, 0, Some(7))));
         history.record(at, Outcome::AccountCreated);
         // A successful transaction callback may still be rolled back by the host.
         if at <= MIDNIGHT {
@@ -114,7 +109,7 @@ fn dropped_batches_remain_distinct_from_empty_and_zero_after_recovery() {
     let count = 7;
     for i in 0..count {
         let at = first + i * MINUTE;
-        history.record(at, Outcome::RelayStatus(relay(1, at, 0, Some(0))));
+        history.record(at, Outcome::from(relay(1, at, 0, Some(0))));
     }
     let now = first + count * MINUTE;
     let pending = json!(history.report(store, now, Range::Days, None).unwrap());
@@ -137,13 +132,13 @@ fn dropped_batches_remain_distinct_from_empty_and_zero_after_recovery() {
         let fleet = json!(earlier.coverage);
         assert_eq!(fleet["collection"]["lost"], 1);
         assert_eq!(fleet["collection"]["unknown"], 0);
-        assert_eq!(fleet["affected_nodes"], 0);
+        assert_eq!(fleet["timed_out_nodes"], 0);
         let rows = history
             .compare(store, now, range, MIDNIGHT - width)
             .unwrap();
         let detail = json!(rows[&node.spec.node_key].coverage);
         assert_eq!(detail["collection"]["lost"], 1);
-        assert!(detail["longest_gap"].is_null());
+        assert!(detail["longest_timeout"].is_null());
     }
 }
 
@@ -154,35 +149,33 @@ fn restart_and_unproven_minutes_split_gaps_but_do_not_hide_confirmed_silence() {
     let store = &mut authority.store;
     roster::initialize(store, MIDNIGHT).unwrap();
     let mut history = History::new(MIDNIGHT);
-    history.record(
-        MIDNIGHT,
-        Outcome::RelayStatus(relay(1, MIDNIGHT, 1, Some(7))),
-    );
+    history.record(MIDNIGHT, Outcome::from(relay(1, MIDNIGHT, 1, Some(7))));
     // Eviction before commit, followed by a mid-minute startup.
     let restart = MIDNIGHT + MINUTE + 1;
     let mut history = History::new(restart);
     history.record(restart, Outcome::AccountCreated);
-    for i in [2, 3, 5] {
+    for i in [2, 3, 5, 6, 7, 8] {
         history.record(
             MIDNIGHT + i * MINUTE,
             Outcome::Response(Service::Login, 200),
         );
+        commit(&mut history, store, MIDNIGHT + i * MINUTE);
     }
-    let now = MIDNIGHT + 6 * MINUTE;
-    commit(&mut history, store, now - MINUTE);
+    let now = MIDNIGHT + 9 * MINUTE;
     let history = History::new(now);
     let today = history.today(store, now).unwrap();
     assert_eq!(today.api.unwrap().accounts_created, 1);
     assert_eq!(today.api_coverage.unwrap().unknown, 3);
     let fleet = json!(today.coverage);
-    assert_eq!(fleet["affected_nodes"], 1);
-    assert_eq!(fleet["collection"]["collected"], 3);
+    assert_eq!(fleet["timed_out_nodes"], 1);
+    assert_eq!(fleet["collection"]["collected"], 6);
+    assert_eq!(fleet["timeout_seconds"], MINUTE);
     let nodes = history.compare(store, now, Range::Days, MIDNIGHT).unwrap();
     let detail = json!(nodes[&node.spec.node_key].coverage);
     assert_eq!(detail["collection"]["unknown"], 3);
     assert_eq!(detail["collection"]["lost"], 0);
     assert_eq!(
-        detail["longest_gap"],
-        json!({"start": MIDNIGHT + 2 * MINUTE, "end": MIDNIGHT + 4 * MINUTE})
+        detail["longest_timeout"],
+        json!({"start": MIDNIGHT + 8 * MINUTE, "end": now})
     );
 }
