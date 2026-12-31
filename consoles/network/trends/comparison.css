@@ -26,10 +26,6 @@
 .comparison-table tbody small + small { color: var(--muted); }
 .comparison-table td { padding-inline: 1rem; }
 .comparison-table td[data-incident="true"] { color: var(--warning-ink); font-weight: 620; }
-.node-history-dialog { width: min(62rem, calc(100% - 1.5rem)); padding: 0; }
-.node-history-dialog .trends { --inset: clamp(.85rem, 2vw, 1.5rem); }
-.node-history-dialog header { gap: .5rem 1rem; }
-.node-history-dialog .secondary { min-height: 2.15rem; font-size: .82rem; }
 @container (max-width: 54rem) {
   .comparison-order {
     display: flex; gap: .5rem; position: sticky; top: 0; z-index: 1;

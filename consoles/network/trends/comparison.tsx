@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useState } from 'react'
 import { Icon } from '../../ui/Icon'
 import { Bytes, ReadError } from '../../ui/layout'
 import { useCopy } from '../../ui/use-locale'
@@ -8,41 +8,12 @@ import { MissingMetric } from '../fleet/metrics'
 import { useMonitor } from '../fleet/use-monitor'
 import { networkCopy } from '../locales'
 import type { NodeDetails } from '../model'
-import { nodeHref } from '../navigation/routes'
 import type { TrendFormat } from './format'
 import { primaryIncident } from './incidents'
-import type { Comparison, HistoryRange } from './model'
+import type { Comparison, HistoryRange, HistoryTarget } from './model'
 import { columns as allColumns, hasIncident, rank, type Column, type Sort } from './ranking'
 import { historyPoint, incomplete, type Group, type Point } from './series'
 import './comparison.css'
-
-type Relay = { id: string; alias?: string; enrolled: boolean }
-type Selected = Relay & { start: number }
-
-function HistoryDialog({ relay, close, children }: { relay: Relay; close: () => void; children: ReactNode }) {
-  const dialog = useRef<HTMLDialogElement>(null)
-  const title = useId()
-  const t = useCopy(networkCopy)
-  useLayoutEffect(() => {
-    const element = dialog.current!
-    element.showModal()
-    return () => element.close()
-  }, [])
-
-  return <dialog ref={dialog} className="node-history-dialog" aria-labelledby={title}
-    onCancel={close} onClick={event => { if (event.target === event.currentTarget) close() }}>
-    <div className="node-trends trends">
-      <header className="section-title">
-        <h2 id={title}>{relay.alias ?? relay.id} · {t.history}</h2>
-        <div className="actions">
-          {relay.enrolled && <a href={nodeHref(relay.id, null)}>{t.nodeDetails}</a>}
-          <button type="button" className="secondary" onClick={close}>{t.close}</button>
-        </div>
-      </header>
-      {children}
-    </div>
-  </dialog>
-}
 
 function MetricValue({ column, point, format }: { column: Column; point: Point; format: TrendFormat }) {
   const t = useCopy(networkCopy)
@@ -64,7 +35,7 @@ interface TableProps {
   format: TrendFormat
   sort: Sort
   change: (sort: Sort) => void
-  inspect: (relay: Relay) => void
+  inspect: (relay: HistoryTarget) => void
 }
 
 function Table({ report, nodes, format, sort, change, inspect }: TableProps & { report: Comparison }) {
@@ -104,7 +75,8 @@ function Table({ report, nodes, format, sort, change, inspect }: TableProps & { 
       </tr></thead>
       <tbody>{rows.map(({ id, alias, point }) => <tr key={id} data-silent={point.values.sessions === undefined}>
         <th scope="row">
-          <button type="button" className="quiet" title={id} onClick={() => inspect({ id, alias, enrolled: aliases.has(id) })}>
+          <button type="button" className="quiet" title={id}
+            onClick={() => inspect({ id, alias, enrolled: aliases.has(id), start: point.start })}>
             {alias ?? id.slice(0, 10) + '…'} <Icon name="right" size={15} />
           </button>
           {point.coverage && incomplete(point.coverage) && <small>{format.sources(point)}</small>}
@@ -152,27 +124,21 @@ export type ComparisonState =
   | { kind: 'collapsed' | 'expanded'; sort?: Sort }
   | { kind: 'highlight'; sort: Sort }
 
-export function NodeComparison({ point, format, group, nodes, state, change, children, ...query }: Query & {
+export function NodeComparison({ point, format, group, nodes, state, change, inspect, ...query }: Query & {
   point: Point; format: TrendFormat; group: Group; nodes: NodeDetails[]
   state: ComparisonState; change: (state: ComparisonState) => void
-  children: (node: string, start: number) => ReactNode
+  inspect: TableProps['inspect']
 }) {
   const t = useCopy(networkCopy)
-  const [selected, inspect] = useState<Selected>()
   const order = state.sort ?? { column: preferredColumn(group, point), direction: 'descending' }
   function toggle(open: boolean) {
     // Only an explicit sort should become a preference when the table is reopened.
     change({ kind: open ? 'expanded' : 'collapsed', sort: state.kind === 'highlight' ? undefined : state.sort })
   }
-  return <>
-    <Breakdown className="comparison" title={t.compareNodes} coverage={format.time(point) + ' UTC'} summary={null}
-      disclosure={{ open: state.kind !== 'collapsed', toggle }}>
-      {order.column === 'timeoutSeconds' && <small>{t.timeoutScope}</small>}
-      <PeriodNodes key={point.start + '/' + query.latest} start={point.start} {...query} nodes={nodes} format={format}
-        sort={order} change={sort => change({ kind: 'expanded', sort })} inspect={relay => inspect({ ...relay, start: point.start })} />
-    </Breakdown>
-    {selected && <HistoryDialog relay={selected} close={() => inspect(undefined)}>
-      {children(selected.id, selected.start)}
-    </HistoryDialog>}
-  </>
+  return <Breakdown className="comparison" title={t.compareNodes} coverage={format.time(point) + ' UTC'} summary={null}
+    disclosure={{ open: state.kind !== 'collapsed', toggle }}>
+    {order.column === 'timeoutSeconds' && <small>{t.timeoutScope}</small>}
+    <PeriodNodes key={point.start + '/' + query.latest} start={point.start} {...query} nodes={nodes} format={format}
+      sort={order} change={sort => change({ kind: 'expanded', sort })} inspect={inspect} />
+  </Breakdown>
 }

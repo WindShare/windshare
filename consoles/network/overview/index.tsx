@@ -13,6 +13,7 @@ import { FleetEgress, MissingMetric } from '../fleet/metrics'
 import { DirectoryActivity, PublicationStatus } from '../fleet/service'
 import { EnrollLink, FleetTitle } from '../fleet/status'
 import type { Fleet } from '../fleet/use-fleet'
+import { NodeCapacity } from './capacity'
 import { currentHealth } from './health'
 import { HealthSummary } from './health-summary'
 import { HourlyIncidents } from './hourly-incidents'
@@ -75,9 +76,10 @@ export function FleetOverview({ fleet, hourly }: { fleet: Fleet; hourly: History
           <div><h2>{t.noNodes}</h2><p>{t.registerHint}</p></div><EnrollLink />
         </div>}
     </div>
-    <div className="panel">
+    <div className="panel overview-history" data-capacity={!!hourly.data?.capacity}>
       <HourlyIncidents history={hourly} inspect={trends.inspectHour} />
       <Today snapshot={snapshot} />
+      {hourly.data && <NodeCapacity data={hourly.data} nodes={node_page.entries} api={fleet.api} />}
     </div>
     <FleetTrends trends={trends} hourly={hourly} api={fleet.api} nodes={node_page.entries} />
     <div className="overview-details">

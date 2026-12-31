@@ -79,7 +79,7 @@ impl History {
             let oldest = first.max(self.sealed_until / width * width);
             for start in (oldest..=through).step_by(usize::try_from(width)?) {
                 let end = (start + width).min(through + MINUTE);
-                self.write_period(store, prefix, start, end, &roster)?;
+                self.write_period(store, range, start, end, &roster)?;
             }
         }
         Ok(count)
@@ -88,11 +88,12 @@ impl History {
     fn write_period(
         &self,
         store: &mut impl Store,
-        prefix: &str,
+        range: Range,
         start: u64,
         end: u64,
         roster: &Roster,
     ) -> Result<()> {
+        let (prefix, _, _) = range.layout();
         let minutes = self.pending.range(start..end);
         let nodes: BTreeSet<_> = minutes.clone().flat_map(|(_, m)| m.relays.keys()).collect();
         for scope in std::iter::once(None).chain(nodes.into_iter().map(Some)) {
@@ -115,7 +116,7 @@ impl History {
             }
             for (&at, minute) in minutes.clone() {
                 let verified = (at >= self.clock.since).then_some(roster);
-                minute.project(scope, at, verified, &mut totals);
+                minute.project(range, scope, at, verified, &mut totals);
             }
             save(store, &id, &totals)?;
         }

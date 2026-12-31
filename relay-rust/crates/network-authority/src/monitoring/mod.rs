@@ -1,5 +1,6 @@
 mod activity;
 mod api;
+mod capacity;
 mod collection;
 mod fleet;
 mod flush;

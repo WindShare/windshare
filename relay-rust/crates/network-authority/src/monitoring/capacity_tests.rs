@@ -1,0 +1,153 @@
+use super::*;
+use serde_json::{Value, json};
+
+const HOUR: u64 = 60 * MINUTE;
+
+fn summary(history: &History, store: &Memory, now: u64) -> Value {
+    let report = history.report(store, now, Range::Hours, None).unwrap();
+    json!(report.capacity)
+}
+
+#[test]
+fn concurrent_bursts_keep_separate_peaks_and_never_change_fleet_rates() {
+    let mut auth = fixture();
+    let mut history = collector(MIDNIGHT);
+    for id in [1, 2] {
+        auth.seed_node([id; 32], Zone::Global, "relay");
+        let mut sample = relay(id, MIDNIGHT, 1, Some(125_000_000));
+        sample.peak_5s_egress_bps = Some(200_000_000);
+        sample.capacity_mbps = 200;
+        history.record(MIDNIGHT, sample.into());
+    }
+    let store = &mut auth.store;
+    roster::initialize(store, MIDNIGHT).unwrap();
+    let live = summary(&history, store, MIDNIGHT);
+    assert_eq!(live["partial"], false);
+    let rows = live["leaders"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (id, row) in [1, 2].into_iter().zip(rows) {
+        assert_eq!(row["alias"], format!("n{id:02x}{id:02x}"));
+        assert_eq!(row["node_key"], URL_SAFE_NO_PAD.encode([id; 32]));
+        assert_eq!(row["high_load_seconds"], 0);
+        assert_eq!(
+            row["peak"],
+            json!({
+                "start": MIDNIGHT, "window": "fiveSeconds", "bps": 200_000_000, "capacity_mbps": 200,
+            })
+        );
+    }
+    commit(&mut history, store, MIDNIGHT);
+    store.reset_reads();
+    let writes = store.put_count;
+    let now = MIDNIGHT + MINUTE;
+    let mut report = history.report(store, now, Range::Hours, None).unwrap();
+    assert_eq!(json!(report.capacity), live);
+    let traffic = report
+        .periods
+        .pop()
+        .unwrap()
+        .relay
+        .unwrap()
+        .traffic
+        .unwrap();
+    assert_eq!(traffic.peak_egress_bps, 33_333_334);
+    assert_eq!(traffic.high_load_seconds, 0);
+    let reads = store.read_counts.borrow();
+    assert_eq!(reads.len(), 24);
+    assert!(
+        reads
+            .iter()
+            .all(|(key, count)| key.ends_with("/fleet") && *count == 1)
+    );
+    drop(reads);
+    assert_eq!(store.put_count, writes);
+    for (range, node) in [(Range::Days, None), (Range::Hours, Some(&[1; 32]))] {
+        assert!(
+            history
+                .report(store, now, range, node)
+                .unwrap()
+                .capacity
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn peak_ratio_survives_resize_and_duration_includes_hours_outside_the_leaders() {
+    let mut history = collector(MIDNIGHT);
+    let mut store = Memory::default();
+    for (id, bytes) in [
+        (1, 6_750_000),
+        (2, 7_500_000),
+        (3, 7_250_000),
+        (4, 7_000_000),
+    ] {
+        history.record(MIDNIGHT, relay(id, MIDNIGHT, 1, Some(bytes)).into());
+    }
+    commit(&mut history, &mut store, MIDNIGHT);
+    let early = summary(&history, &store, MIDNIGHT + MINUTE);
+    let rows = early["leaders"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows.iter()
+            .all(|row| row["node_key"] != URL_SAFE_NO_PAD.encode([1; 32]))
+    );
+
+    let next = MIDNIGHT + HOUR;
+    let mut resized = relay(1, next + 30, 1, Some(15_000_000));
+    resized.capacity_mbps = 4;
+    resized.peak_5s_egress_bps = Some(3_000_000);
+    for sample in [
+        relay(1, next, 1, Some(9_000_000)),
+        resized,
+        relay(2, next, 1, Some(7_500_000)),
+    ] {
+        history.record(sample.reported_at, sample.into());
+    }
+    let live = summary(&history, &store, next + 30);
+    let rows = live["leaders"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let winner = &rows[0];
+    assert_eq!(winner["node_key"], URL_SAFE_NO_PAD.encode([1; 32]));
+    assert_eq!(winner["high_load_seconds"], 120);
+    assert_eq!(
+        winner["peak"],
+        json!({
+            "start": next, "window": "heartbeat", "bps": 1_200_000, "capacity_mbps": 1,
+        })
+    );
+    assert_eq!(rows[1]["peak"]["start"], next);
+    assert_eq!(rows[2]["node_key"], URL_SAFE_NO_PAD.encode([3; 32]));
+    commit(&mut history, &mut store, next);
+    let cold = collector(next + MINUTE);
+    assert_eq!(summary(&cold, &store, next + MINUTE), live);
+    let expired = summary(&cold, &store, MIDNIGHT + DAY_SECONDS);
+    assert_eq!(expired["leaders"][0]["high_load_seconds"], 60);
+    assert_eq!(expired["leaders"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn missing_intervals_are_distinct_from_zero_and_unindexed_traffic_is_partial() {
+    let mut history = collector(MIDNIGHT);
+    let mut store = Memory::default();
+    history.record(MIDNIGHT, relay(1, MIDNIGHT, 1, Some(7_500_000)).into());
+    commit(&mut history, &mut store, MIDNIGHT);
+    let key = format!("monitor/h/{MIDNIGHT:020}/fleet");
+    let mut old: Value = serde_json::from_str(&store.records[&key]).unwrap();
+    old.as_object_mut().unwrap().remove("capacity");
+    store.records.insert(key, old.to_string());
+    let now = MIDNIGHT + MINUTE;
+    assert_eq!(summary(&history, &store, now), Value::Null);
+    let mut burst = relay(2, now, 1, None);
+    burst.peak_5s_egress_bps = Some(1_500_000);
+    for sample in [burst, relay(3, now, 1, Some(0)), relay(4, now, 1, None)] {
+        history.record(now, sample.into());
+    }
+    let data = summary(&history, &store, now);
+    assert_eq!(data["partial"], true);
+    let rows = data["leaders"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["high_load_seconds"], Value::Null);
+    assert_eq!(rows[1]["peak"]["bps"], 0);
+    assert_eq!(rows[1]["high_load_seconds"], 0);
+}

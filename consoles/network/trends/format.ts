@@ -46,13 +46,16 @@ export function trendFormat(locale: Locale, range: Series['range']) {
     return formatRate(bps / BITS_PER_MEGABIT / capacityMbps * 100, locale) + '%'
   }
 
+  function capacityRate(bps: number, capacityMbps: number) {
+    return formatRate(bps / BITS_PER_MEGABIT, locale) + ' / ' + t.mbpsValue(capacityMbps)
+  }
+
   function value(key: Metric, n: number | bigint, capacity?: number) {
     if (typeof n === 'bigint') return number.format(n) + ' B'
     if (key === 'timeoutSeconds' || key === 'high') return duration(n)
     if (key !== 'egress' && key !== 'average') return number.format(n)
     if (key === 'egress' && capacity) {
-      const mbps = n / BITS_PER_MEGABIT
-      return formatRate(mbps, locale) + ' / ' + t.mbpsValue(capacity) + ' · ' + utilization(n, capacity)
+      return capacityRate(n, capacity) + ' · ' + utilization(n, capacity)
     }
     const rate = fleetRate(n, locale)
     return rate.value + ' ' + rate.unit
@@ -84,7 +87,7 @@ export function trendFormat(locale: Locale, range: Series['range']) {
     return t.periodTimeout + ' ' + from + '–' + (to === '00:00:00' ? '24:00:00' : to) + ' UTC'
   }
 
-  function time({ start, end }: Point) {
+  function time({ start, end }: Pick<Point, 'start' | 'end'>) {
     const first = stamp.format(start * MILLIS_PER_SECOND)
     if (end === undefined) return first
     const span = start === end ? first : first + ' – ' + stamp.format(end * MILLIS_PER_SECOND)
@@ -125,12 +128,12 @@ export function trendFormat(locale: Locale, range: Series['range']) {
 
   const intervals = { live: t.localMinute, hours: t.hourly, days: t.daily }
   return {
-    labels, peakLabels: t.peakWindows, value, utilization, time, sources, timeout, detail, collection,
+    labels, peakLabels: t.peakWindows, value, utilization, capacityRate, time, sources, timeout, detail, collection,
     fleetTimeout: range === 'days' ? t.dailyTimeout : t.hourlyTimeout,
     timeoutRange: ({ start, end }: TimeSpan) => timeoutStamp.formatRange(start * MILLIS_PER_SECOND, end * MILLIS_PER_SECOND),
     gapRange: ({ start, end }: TimeSpan) => dateTime.formatRange(start * MILLIS_PER_SECOND, end * MILLIS_PER_SECOND),
     tick: (point: Point) => tick.format((point.end ?? point.start) * MILLIS_PER_SECOND),
-    peak: (point: Point) => peak.format(point.start * MILLIS_PER_SECOND),
+    peak: (point: Pick<Point, 'start'>) => peak.format(point.start * MILLIS_PER_SECOND),
     snapshot: (at: number) => t.pinnedSnapshot(dateTime.format(at * MILLIS_PER_SECOND)),
     interval: intervals[range],
   }

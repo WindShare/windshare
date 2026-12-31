@@ -1,5 +1,6 @@
 use super::{
     MINUTE,
+    capacity::Capacity,
     collection::{Collection, CollectionMinutes, Gaps, Minutes},
     report::Window,
     rollup::Minute,
@@ -102,10 +103,8 @@ impl Receipts {
         // node counters cannot create an incident or erase a verified one.
         let measured = collection.timeouts.as_ref();
         let (seconds, detail) = match subject {
-            Subject::Fleet(gaps) => {
-                if counts.collected < counts.expected
-                    && let Some(gaps) = gaps
-                {
+            Subject::Fleet { gaps, .. } => {
+                if counts.collected < counts.expected {
                     gaps.extend(&expected, collection);
                 }
                 (
@@ -168,7 +167,10 @@ pub enum Detail {
 }
 
 pub(super) enum Subject<'a> {
-    Fleet(Option<&'a mut Gaps>),
+    Fleet {
+        gaps: Gaps,
+        capacity: Capacity,
+    },
     Node {
         key: &'a [u8; 32],
         timeouts: Option<Runs>,
@@ -176,6 +178,13 @@ pub(super) enum Subject<'a> {
 }
 
 impl<'a> Subject<'a> {
+    pub fn fleet() -> Self {
+        Self::Fleet {
+            gaps: Gaps::default(),
+            capacity: Capacity::default(),
+        }
+    }
+
     pub fn node(key: &'a [u8; 32]) -> Self {
         Self::Node {
             key,
@@ -185,7 +194,7 @@ impl<'a> Subject<'a> {
 
     pub fn key(&self) -> Option<&'a [u8; 32]> {
         match self {
-            Self::Fleet(_) => None,
+            Self::Fleet { .. } => None,
             Self::Node { key, .. } => Some(key),
         }
     }

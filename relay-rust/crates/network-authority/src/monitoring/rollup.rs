@@ -1,6 +1,7 @@
 use super::{
-    FleetMinute, Outcome, RelayWindow,
+    FleetMinute, Outcome, Range, RelayWindow,
     api::{ApiRollup, Breakdown},
+    capacity::{Capacity, Peak, Resolution},
     collection::Collection,
     refusals::RefusalTotals,
     reporting::Receipts,
@@ -16,6 +17,8 @@ const HIGH_LOAD_BPS_PER_MBPS: u64 = BITS_PER_MEGABIT * 80 / 100;
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Totals {
     pub api: ApiRollup,
+    #[serde(default, skip_serializing_if = "Capacity::is_empty")]
+    pub capacity: Capacity,
     pub reporting_minutes: u64,
     #[serde(default, skip_serializing_if = "Collection::is_empty")]
     pub collection: Collection,
@@ -108,6 +111,7 @@ pub(super) struct RelayMinute {
 #[derive(Default)]
 struct Load {
     window: RelayWindow,
+    utilization: Option<Peak>,
     peak_active_sessions: u64,
     peak_resident_shares: u64,
     peak_5s: Option<NodePeak>,
@@ -119,7 +123,7 @@ impl Load {
     fn record(&mut self, sample: RelaySample) {
         self.window.append(sample.into());
         // Node peaks can occur at different times, even within a minute.
-        // Keep them for node reports only, never as inputs to a fleet peak.
+        // Never sum them as inputs to a fleet peak.
         self.peak_active_sessions = self.peak_active_sessions.max(sample.active_sessions);
         self.peak_resident_shares = self.peak_resident_shares.max(sample.resident_shares);
         // The relay can measure a burst even on an early heartbeat for
@@ -130,6 +134,7 @@ impl Load {
                 capacity_mbps: sample.capacity_mbps,
             }
             .record(&mut self.peak_5s);
+            Peak::observe(&mut self.utilization, bps, &sample, Resolution::FiveSeconds);
         }
         if let Some(full) = sample.pool_full {
             *self.full_pool_samples.get_or_insert(0) += u64::from(full);
@@ -139,6 +144,7 @@ impl Load {
         };
         let traffic = self.traffic.get_or_insert_default();
         let bps = rates.latest_egress_bps;
+        Peak::observe(&mut self.utilization, bps, &sample, Resolution::Heartbeat);
         let seconds = interval.seconds.get();
         traffic.observe(bps, Some(sample.capacity_mbps));
         traffic.sampled_seconds += seconds;
@@ -194,6 +200,7 @@ impl Minute {
 
     pub(super) fn project(
         &self,
+        range: Range,
         scope: Option<&[u8; 32]>,
         at: u64,
         closed: Option<&Roster>,
@@ -209,7 +216,7 @@ impl Minute {
                 }
             }
         } else {
-            into.add_fleet(self);
+            into.add_fleet(self, range);
             if let Some(roster) = closed.filter(|_| !self.relays.is_empty()) {
                 into.receipts.fleet(at, roster, self);
             }
@@ -244,16 +251,21 @@ impl Totals {
         }
     }
 
-    fn add_fleet(&mut self, minute: &Minute) {
+    fn add_fleet(&mut self, minute: &Minute, range: Range) {
         self.api.add(&minute.api);
         let loads = minute
             .relays
-            .values()
-            .filter_map(|relay| relay.load.as_ref());
+            .iter()
+            .filter_map(|(key, relay)| Some((key, relay.load.as_ref()?)));
         let mut fleet = FleetMinute::default();
-        for relay in loads.clone() {
+        for (key, relay) in loads.clone() {
             fleet.add_relay(relay.window);
             self.add_pools(relay);
+            if matches!(range, Range::Hours)
+                && let Some(peak) = relay.utilization
+            {
+                self.capacity.observe(key, peak, relay.traffic.as_ref());
+            }
         }
         if fleet.reporting_relays == 0 {
             return;
@@ -266,7 +278,7 @@ impl Totals {
                 .minute_bps_sum
                 .saturating_add(u128::from(rates.egress_bps));
             traffic.sampled_minutes = traffic.sampled_minutes.saturating_add(1);
-            for relay in loads {
+            for (_, relay) in loads {
                 if let Some(volume) = &relay.traffic {
                     traffic.add_volume(volume);
                 }

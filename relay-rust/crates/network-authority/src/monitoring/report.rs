@@ -1,8 +1,8 @@
 use super::{
     FLEET, History, MINUTE, NodePeak, Range, Roster,
     api::ApiReport,
-    bucket_key,
-    collection::{Collection, CollectionMinutes, Gaps, LongestGaps, Minutes},
+    bucket_key, capacity,
+    collection::{Collection, CollectionMinutes, LongestGaps, Minutes},
     decode_totals, read_totals, record_key,
     refusals::RefusalTotals,
     reporting::{Coverage, Subject},
@@ -18,21 +18,25 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy)]
 pub(super) struct Window {
     pub start: u64,
-    width: u64,
+    range: Range,
     now: u64,
 }
 
 impl Window {
+    fn until(self) -> u64 {
+        self.start + self.range.layout().1
+    }
+
     fn minutes(self) -> std::ops::RangeInclusive<u64> {
-        self.start..=self.now.min(self.start + self.width - 1)
+        self.start..=self.now.min(self.until() - 1)
     }
 
     pub fn closed_end(self) -> u64 {
-        (self.now / MINUTE * MINUTE).min(self.start + self.width)
+        (self.now / MINUTE * MINUTE).min(self.until())
     }
 
     pub fn end(self) -> u64 {
-        (self.now / MINUTE * MINUTE + MINUTE).min(self.start + self.width)
+        (self.now / MINUTE * MINUTE + MINUTE).min(self.until())
     }
 }
 
@@ -40,15 +44,15 @@ impl History {
     // The overview shares the daily projection without reading the rest of
     // the retention window or enumerating per-node history.
     pub fn today(&self, store: &impl Store, now: u64) -> Result<Period> {
-        let (prefix, width, _) = Range::Days.layout();
+        let range = Range::Days;
+        let (_, width, _) = range.layout();
         let start = now / width * width;
-        let window = Window { start, width, now };
+        let window = Window { start, range, now };
         self.read_period(
             store,
             self.roster(store)?.as_ref(),
-            prefix,
             window,
-            &mut Subject::Fleet(None),
+            &mut Subject::fleet(),
         )
     }
 
@@ -59,27 +63,25 @@ impl History {
         range: Range,
         node: Option<&[u8; 32]>,
     ) -> Result<Report> {
-        let (prefix, width, _) = range.layout();
+        let (_, width, _) = range.layout();
         let roster = self.roster(store)?;
-        let mut gaps = Gaps::default();
-        let mut subject = node.map_or(Subject::Fleet(Some(&mut gaps)), Subject::node);
-        let periods = (range.first(now)..=now)
+        let mut subject = node.map_or_else(Subject::fleet, Subject::node);
+        let periods: Vec<_> = (range.first(now)..=now)
             .step_by(usize::try_from(width)?)
             .map(|start| {
-                self.read_period(
-                    store,
-                    &roster,
-                    prefix,
-                    Window { start, width, now },
-                    &mut subject,
-                )
+                self.read_period(store, &roster, Window { start, range, now }, &mut subject)
             })
             .collect::<Result<_>>()?;
-        let longest_timeout = match subject {
-            Subject::Fleet(_) => None,
-            Subject::Node { timeouts, .. } => timeouts.map(|t| t.longest),
+        let (longest_timeout, longest_gaps, capacity) = match subject {
+            Subject::Fleet { gaps, capacity } => {
+                let sampled = periods
+                    .iter()
+                    .filter_map(|p| p.relay.as_ref()?.traffic.as_ref())
+                    .fold(0_u64, |sum, t| sum.saturating_add(t.sampled_seconds));
+                (None, gaps.longest(), capacity.report(&roster, sampled, now))
+            }
+            Subject::Node { timeouts, .. } => (timeouts.map(|t| t.longest), None, None),
         };
-        let longest_gaps = gaps.longest();
         if let Some(gaps) = &longest_gaps {
             tracing::debug!(
                 event = "monitor_collection_gaps",
@@ -92,6 +94,7 @@ impl History {
         }
         Ok(Report {
             periods,
+            capacity,
             longest_timeout,
             longest_gaps,
         })
@@ -101,10 +104,10 @@ impl History {
         &self,
         store: &impl Store,
         roster: &Roster,
-        prefix: &str,
         window: Window,
         subject: &mut Subject<'_>,
     ) -> Result<Period> {
+        let (prefix, _, _) = window.range.layout();
         let node = subject.key();
         let mut totals = read_totals(store, &record_key(prefix, window.start, node))?;
         let mut collection = if node.is_some() {
@@ -128,7 +131,7 @@ impl History {
             start.is_multiple_of(width) && (range.first(now)..=now).contains(&start),
             Fault::Invalid
         );
-        let window = Window { start, width, now };
+        let window = Window { start, range, now };
         let roster = self.roster(store)?;
         let scope = format!("{}/", bucket_key(prefix, start));
         // Historical membership includes retired relays and nodes whose first
@@ -195,7 +198,10 @@ impl History {
             let closed = (self.clock.since..window.closed_end())
                 .contains(&at)
                 .then_some(roster);
-            minute.project(node, at, closed, &mut totals);
+            minute.project(window.range, node, at, closed, &mut totals);
+        }
+        if let Subject::Fleet { capacity, .. } = subject {
+            capacity.merge(std::mem::take(&mut totals.capacity));
         }
         let coverage =
             std::mem::take(&mut totals.receipts).report(roster, subject, window, collection);
@@ -211,6 +217,8 @@ impl History {
 #[derive(Serialize)]
 pub struct Report {
     pub periods: Vec<Period>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<capacity::Summary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub longest_timeout: Option<Interval>,
     #[serde(skip_serializing_if = "Option::is_none")]

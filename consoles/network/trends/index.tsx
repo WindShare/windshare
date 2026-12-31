@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, type Ref } from 'react'
+import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react'
 import { Icon } from '../../ui/Icon'
 import { DateStamp, ReadError } from '../../ui/layout'
 import { useCopy, useLocale } from '../../ui/use-locale'
@@ -7,12 +7,13 @@ import { SECONDS_PER_MINUTE } from '../duration'
 import { Breakdown } from '../fleet/breakdown'
 import { networkCopy } from '../locales'
 import type { NodeDetails } from '../model'
+import { nodeHref } from '../navigation/routes'
 import type { ApiIssue } from './api-summary'
 import { TrendChart, TrendTotals } from './chart'
 import { GapContext, GapLinks } from './collection/gaps'
 import { NodeComparison, type ComparisonState } from './comparison'
 import { activityDuration, trendFormat, type TrendFormat } from './format'
-import type { Activity, HistoryRange } from './model'
+import type { Activity, HistoryRange, HistoryTarget } from './model'
 import { useTrendRange, useTrendSelection, type FleetTrendNavigation, type TrendSelection } from './selection'
 import { metrics, partialGroup, summarize,
   type Group, type Point, type Series, type Summary } from './series'
@@ -58,13 +59,14 @@ function PeriodDetails({ view, point, format, group, latest, comparison, change 
   view: HistoryView; point: Point; format: TrendFormat; group: Group; latest: boolean
   comparison: ComparisonState; change: (state: ComparisonState) => void
 }) {
+  const [selected, inspect] = useState<HistoryTarget>()
   const time = format.time(point) + ' UTC'
   return <>
     {group === 'service' && <ListenerCounts point={point} time={time} />}
     {view.kind === 'fleet' && <NodeComparison api={view.api} range={view.range} nodes={view.nodes}
-      group={group} point={point} format={format} state={comparison} change={change} latest={latest}>
-      {(node, start) => <NodeHistory api={view.api} range={view.range} node={node} start={start} initialGroup={group} />}
-    </NodeComparison>}
+      group={group} point={point} format={format} state={comparison} change={change} latest={latest} inspect={inspect} />}
+    {selected && <NodeHistoryDialog api={view.api} range={view.range} relay={selected} initialGroup={group}
+      close={() => inspect(undefined)} />}
   </>
 }
 
@@ -146,11 +148,34 @@ function Historical({ view, board }: { view: HistoryView; board: TrendSelection 
   </>
 }
 
-function NodeHistory({ api, range, node, start, initialGroup }: {
-  api: AuthorityClient; range: HistoryRange; node: string; start: number; initialGroup: Group
+export function NodeHistoryDialog({ api, range, relay, initialGroup, close, children }: {
+  api: AuthorityClient; range: HistoryRange; relay: HistoryTarget; initialGroup: Group
+  close: () => void; children?: ReactNode
 }) {
-  const board = useTrendSelection(initialGroup, start)
-  return <Historical board={board} view={{ kind: 'node', api, range, node }} />
+  const board = useTrendSelection(initialGroup, relay.start)
+  const dialog = useRef<HTMLDialogElement>(null)
+  const title = useId()
+  const t = useCopy(networkCopy)
+  useLayoutEffect(() => {
+    const element = dialog.current!
+    element.showModal()
+    return () => element.close()
+  }, [])
+
+  return <dialog ref={dialog} className="node-history-dialog" aria-labelledby={title}
+    onCancel={close} onClick={event => { if (event.target === event.currentTarget) close() }}>
+    <div className="node-trends trends">
+      <header className="section-title">
+        <h2 id={title}>{relay.alias ?? relay.id} · {t.history}</h2>
+        <div className="actions">
+          {relay.enrolled && <a href={nodeHref(relay.id, null)}>{t.nodeDetails}</a>}
+          <button type="button" className="secondary" onClick={close}>{t.close}</button>
+        </div>
+      </header>
+      {children}
+      <Historical board={board} view={{ kind: 'node', api, range, node: relay.id }} />
+    </div>
+  </dialog>
 }
 
 export function FleetTrends({ api, nodes, trends, hourly }: {

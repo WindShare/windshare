@@ -17,7 +17,7 @@ function project(report: HistoryReport, { range, node }: Query) {
   const empty = !series.points.some(point => point && (point.coverage || point.apiCoverage?.lost ||
     Object.values(point.values).some(value => value !== undefined)))
   return {
-    series, empty, summary, highlights: historyHighlights(series, summary),
+    series, empty, summary, highlights: historyHighlights(series, summary), capacity: report.capacity,
     usageUnavailable: !node && range === 'days' && !report.daily_relay_usage,
     receivedAt: Date.now(),
   }

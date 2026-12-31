@@ -1,4 +1,6 @@
 use super::*;
+#[path = "capacity_tests.rs"]
+mod capacity;
 #[path = "collection_tests.rs"]
 mod collection;
 #[path = "idle_tests.rs"]

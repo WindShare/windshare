@@ -53,6 +53,7 @@ export interface DailyRelayUsage {
 }
 
 export type HistoryRange = 'hours' | 'days'
+export type HistoryTarget = { id: string; alias?: string; enrolled: boolean; start: number }
 
 export interface TimeSpan {
   start: number
@@ -61,8 +62,16 @@ export interface TimeSpan {
 
 export type GapKind = 'lost' | 'unknown'
 
+export interface CapacityLeader {
+  node_key: string
+  alias: string | null
+  peak: { start: number; bps: number; capacity_mbps: number; window: 'fiveSeconds' | 'heartbeat' }
+  high_load_seconds: number | null
+}
+
 export interface HistoryReport {
   periods: Period[]
+  capacity?: { leaders: CapacityLeader[]; partial: boolean }
   longest_timeout?: TimeSpan
   longest_gaps?: Partial<Record<GapKind, TimeSpan>>
   daily_relay_usage: DailyRelayUsage[] | null
