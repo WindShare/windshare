@@ -1,8 +1,8 @@
 use super::{
-    activity::Service,
     endpoint::{Api, Endpoint},
     mail,
 };
+use crate::monitoring::Service;
 use worker::Response;
 
 pub(super) enum Reply {

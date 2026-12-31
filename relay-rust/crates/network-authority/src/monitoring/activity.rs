@@ -1,8 +1,10 @@
 #[path = "relay_history.rs"]
 mod relay_history;
 
-use crate::monitoring::FleetMinute;
-pub use crate::monitoring::Outcome;
+use super::{
+    FleetMinute, Outcome,
+    api::{Breakdown, Counts, SERVICES, ServiceReport},
+};
 use relay_history::RelayHistory;
 use serde::Serialize;
 
@@ -14,57 +16,10 @@ fn bucket_index(second: u64) -> usize {
     usize::try_from(second % WINDOW_SECONDS as u64).expect("bounded second index")
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Service {
-    Registration,
-    Login,
-    Tickets,
-    Accounts,
-    Devices,
-    Nodes,
-}
-
-const SERVICES: [Service; 6] = [
-    Service::Registration,
-    Service::Login,
-    Service::Tickets,
-    Service::Accounts,
-    Service::Devices,
-    Service::Nodes,
-];
-
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize)]
-struct Counts {
-    requests: u32,
-    server_errors: u32,
-    rate_limited: u32,
-    challenges: u32,
-    other_4xx: u32,
-}
-
-impl Counts {
-    const fn add(&mut self, other: Self) {
-        self.requests = self.requests.saturating_add(other.requests);
-        self.server_errors = self.server_errors.saturating_add(other.server_errors);
-        self.rate_limited = self.rate_limited.saturating_add(other.rate_limited);
-        self.challenges = self.challenges.saturating_add(other.challenges);
-        self.other_4xx = self.other_4xx.saturating_add(other.other_4xx);
-    }
-}
-
 #[derive(Clone, Default)]
 struct Bucket {
     second: u64,
-    services: [Counts; SERVICES.len()],
-    accounts_created: u32,
-}
-
-#[derive(Serialize)]
-struct ServiceReport {
-    service: Service,
-    #[serde(flatten)]
-    counts: Counts,
+    api: Breakdown,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize)]
@@ -80,12 +35,12 @@ struct Minute {
 }
 
 impl Bucket {
-    fn accumulate_into(&self, minute: &mut Minute, services: &mut [ServiceReport]) {
+    fn accumulate_into(&self, minute: &mut Minute, services: &mut [ServiceReport<Counts>]) {
         minute.accounts_created = minute
             .accounts_created
-            .saturating_add(self.accounts_created);
+            .saturating_add(self.api.accounts_created);
         for row in services {
-            let counts = self.services[row.service as usize];
+            let counts = self.api.counts(row.service);
             if counts.requests == 0 {
                 continue;
             }
@@ -104,7 +59,7 @@ pub struct Report {
     covered_seconds: u64,
     accounts_created: u32,
     total: Counts,
-    services: [ServiceReport; SERVICES.len()],
+    services: [ServiceReport<Counts>; SERVICES.len()],
     // Oldest first. None is outside this instance's lifetime, distinct from an idle minute.
     minutes: [Option<Minute>; WINDOW_MINUTES],
 }
@@ -126,7 +81,7 @@ impl Activity {
         }
     }
 
-    pub fn record(&mut self, now: u64, service: Service, outcome: Outcome) {
+    pub fn record(&mut self, now: u64, outcome: Outcome) {
         let bucket = &mut self.buckets[bucket_index(now)];
         if bucket.second != now {
             *bucket = Bucket {
@@ -134,21 +89,10 @@ impl Activity {
                 ..Bucket::default()
             };
         }
-        let counts = &mut bucket.services[service as usize];
-        counts.requests = counts.requests.saturating_add(1);
-        let counter = match outcome {
-            Outcome::AccountCreated => &mut bucket.accounts_created,
-            Outcome::RelayStatus(sample) => {
-                self.relays.record(sample);
-                return;
-            }
-            Outcome::Response(429) => &mut counts.rate_limited,
-            Outcome::Response(428) => &mut counts.challenges,
-            Outcome::Response(400..=499) => &mut counts.other_4xx,
-            Outcome::Response(500..=599) | Outcome::HandlerError => &mut counts.server_errors,
-            Outcome::Response(_) => return,
-        };
-        *counter = counter.saturating_add(1);
+        bucket.api.record(outcome);
+        if let Outcome::RelayStatus(sample) = outcome {
+            self.relays.record(sample);
+        }
     }
 
     pub fn report(&self, now: u64) -> Report {

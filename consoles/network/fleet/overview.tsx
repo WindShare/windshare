@@ -9,7 +9,7 @@ import type { DirectoryRevision, LoadInterval, FleetSnapshot } from '../model'
 import type { FleetSummary, NodeIssue } from './health'
 import { FleetEgress, MissingMetric, SenderUsage } from './metrics'
 import { RelayUsage } from './relay-usage'
-import { DirectoryBadges, DirectoryExpiry, ServiceActivity } from './service'
+import { DirectoryActivity, DirectoryBadges, DirectoryExpiry } from './service'
 import { ZoneCoverage } from './zone-coverage'
 
 const issueTones = {
@@ -94,7 +94,7 @@ export function FleetOverview({ summary, snapshot, head, api }: {
         </div>)}
       </dl>}
       <FleetTrends api={api} activity={activity} currentRelays={complete ? relays : null}>
-        <ServiceActivity activity={activity} directory={directory} head={head} />
+        <DirectoryActivity directory={directory} head={head} />
       </FleetTrends>
       {relays > 0 && <ZoneCoverage zones={summary.zones} complete={complete} />}
       <RelayUsage days={snapshot.daily_relay_usage} />

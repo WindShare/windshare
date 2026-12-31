@@ -490,6 +490,12 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   assert.deepEqual(overview.activity.total, {
     requests: 6, server_errors: 1, challenges: 4, rate_limited: 1, other_4xx: 0,
   });
+  const { value: hourly } = await call('/v1/admin/history?range=hours', undefined, { method: 'GET', adminAuth: true });
+  const registrations = hourly.periods.flatMap(period => period.api?.services ?? []);
+  assert.ok(registrations.every(row => row.service === 'registration'));
+  for (const key of ['requests', 'server_errors', 'rate_limited']) {
+    assert.equal(registrations.reduce((sum, row) => sum + row[key], 0), overview.activity.total[key]);
+  }
   const afterOnlineQueries = await (await authority.fetch('https://authority/__test/schema-audit')).json();
   assert.deepEqual(afterOnlineQueries, {
     indexes: expectedIndexes,

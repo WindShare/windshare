@@ -6,21 +6,24 @@ import { incomplete, type Group, type Metric, type Series, type Summary } from '
 
 const incidents = ['errors', 'limited', 'refusals', 'pools'] as const
 
-export function Incidents({ summary, range, show }: { summary: Summary; range: string; show: () => void }) {
+export function Incidents({ summary, range, show }: { summary: Summary; range: string; show?: () => void }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
   const { values } = summary
   const active = incidents.filter(key => values[key])
   if (!active.length) return null
   const labels = { errors: t.serverErrors, limited: t.limited + ' 429', refusals: t.admissionRefusals, pools: t.fullPools }
-  return <button type="button" className="trend-alert" data-error={!!values.errors} onClick={show}>
+  const totals = <>
     <Icon name="alert" size={16} />
     <span>{range}</span>
     {active.map(key => <span key={key} title={key === 'errors' ? t.serverErrorScope : undefined}>
       {labels[key]} <strong>{values[key]?.toLocaleString(locale)}</strong>
       {key === 'errors' && values.errors && values.requests ? ' (' + errorRate(values.errors, values.requests, locale) + ')' : null}
     </span>)}
-    <Icon name="right" size={16} />
+  </>
+  if (!show) return <div className="trend-alert" data-error={!!values.errors}>{totals}</div>
+  return <button type="button" className="trend-alert" data-error={!!values.errors} onClick={show}>
+    {totals}<Icon name="right" size={16} />
   </button>
 }
 

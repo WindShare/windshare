@@ -1,3 +1,5 @@
+mod activity;
+mod api;
 mod fleet;
 mod rollup;
 
@@ -6,10 +8,13 @@ use crate::{
     fleet::topology::MAX_NODES,
     store::{key, load, save},
 };
+pub use activity::Activity;
 use anyhow::Result;
+use api::ApiReport;
+pub use api::{Outcome, Service};
 pub use fleet::{FleetMinute, RelayWindow};
-use rollup::{Api, Minute, Totals, Traffic};
-pub use rollup::{NodePeak, Outcome};
+pub use rollup::NodePeak;
+use rollup::{Minute, Totals, Traffic};
 use serde::Serialize;
 use std::{cell::Cell, collections::BTreeMap};
 use windshare_relay_access::entitlement::DAY_SECONDS;
@@ -161,7 +166,7 @@ impl History {
 #[derive(Serialize)]
 pub struct Period {
     pub start: u64,
-    pub api: Option<Api>,
+    pub api: Option<ApiReport>,
     pub relay: Option<Relay>,
 }
 
@@ -192,7 +197,7 @@ impl Period {
     fn new(start: u64, elapsed_minutes: u64, totals: Totals) -> Self {
         Self {
             start,
-            api: (totals.api.requests > 0).then_some(totals.api),
+            api: totals.api.report(),
             relay: (totals.reporting_minutes > 0).then(|| Relay {
                 complete_minutes: totals.complete_minutes,
                 elapsed_minutes,

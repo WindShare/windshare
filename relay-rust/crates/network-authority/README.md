@@ -68,7 +68,9 @@ The authority serves the signed head at `/.well-known/windshare-network`. A tran
 
 **Nodes** shows 15 minutes of activity, reset on Durable Object restart. **Relay trends** sums each relay’s latest sessions, resident shares and valid average rate per rolling minute of receipts. A share counts once per host. Refusals include all valid intervals. Dashed lines mean missing samples. **Service API** excludes admin traffic and edge rejections. New accounts exclude retries and recovery.
 
-**History** shows 24 UTC hours or 30 UTC days by receipt time. A relay peak shows the highest observed 5-second or heartbeat average and the capacity at that time. Fleet peaks use concurrent minute totals of heartbeat averages. High load counts heartbeat intervals averaging above 80% of capacity. Egress includes anonymous WebSocket writes. Pool saturation and refusals are independent. Open minutes can be lost on restart.
+**History** shows 24 UTC hours or 30 UTC days by receipt time. Select a period in **API & incidents** for requests, errors and 429s by service. Older requests may be unclassified. Open minutes can be lost on restart.
+
+A relay peak shows the highest observed 5-second or heartbeat average and the capacity at that time. Fleet peaks use concurrent minute totals of heartbeat averages. High load counts heartbeat intervals averaging above 80% of capacity. Egress includes anonymous WebSocket writes. Pool saturation and refusals are independent.
 
 **Official relay usage** shows seven UTC days, with up to 30 days in **History**. It counts recorded bytes and distinct accounts with positive charges, excluding direct and anonymous traffic. Late reports update the original day. Pruned days are unavailable.
 

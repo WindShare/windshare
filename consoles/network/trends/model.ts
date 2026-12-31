@@ -1,4 +1,4 @@
-import type { DailyRelayUsage } from '../model'
+import type { ApiCounts, DailyRelayUsage, Service } from '../model'
 
 export type HistoryRange = 'hours' | 'days'
 
@@ -7,14 +7,15 @@ export interface HistoryReport {
   daily_relay_usage: DailyRelayUsage[] | null
 }
 
+export interface ApiPeriod extends ApiCounts {
+  accounts_created: number
+  services: (ApiCounts & { service: Service })[]
+  unclassified: ApiCounts | null
+}
+
 export interface Period {
   start: number
-  api: {
-    requests: number
-    rate_limited: number
-    server_errors: number
-    accounts_created: number
-  } | null
+  api: ApiPeriod | null
   relay: {
     complete_minutes: number
     elapsed_minutes: number

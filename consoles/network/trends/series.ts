@@ -1,4 +1,4 @@
-import type { Activity, ActivityMinute } from '../model'
+import type { Activity, ApiCounts } from '../model'
 import type { HistoryRange, HistoryReport, Period } from './model'
 
 export const SECONDS_PER_MINUTE = 60
@@ -29,6 +29,7 @@ export type Metric = keyof Values
 export type Point = {
   start: number
   end?: number
+  api?: Period['api']
   coverage?: Coverage
   nodePeak?: { window: 'fiveSeconds' | 'heartbeat'; bps: number; capacityMbps: number }
   values: Values
@@ -47,7 +48,7 @@ export function incomplete(coverage: Coverage) {
     || (coverage.enabled !== null && coverage.reporting !== coverage.enabled)
 }
 
-function apiValues(api: Pick<ActivityMinute, 'requests' | 'server_errors' | 'rate_limited' | 'accounts_created'> | null) {
+function apiValues(api: (ApiCounts & { accounts_created: number }) | null) {
   return { requests: api?.requests, errors: api?.server_errors, limited: api?.rate_limited, created: api?.accounts_created }
 }
 
@@ -94,7 +95,7 @@ export function historySeries(report: HistoryReport, range: HistoryRange, scope:
       const traffic = relay?.traffic
       const peak = scope === 'node' ? nodePeak(relay) : undefined
       return {
-        start, nodePeak: peak,
+        start, nodePeak: peak, api: scope === 'fleet' ? api : undefined,
         coverage: relay ? { kind: 'period', complete: relay.complete_minutes, elapsed: relay.elapsed_minutes } : undefined,
         values: {
           ...apiValues(scope === 'fleet' ? api : null),

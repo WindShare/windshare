@@ -2,7 +2,6 @@
     clippy::future_not_send,
     reason = "Workers run JS futures on one isolate thread"
 )]
-mod activity;
 mod api;
 mod community;
 mod device_login;
@@ -17,8 +16,8 @@ mod maintenance;
 mod routes;
 mod storage;
 mod telemetry;
+use crate::monitoring::{Activity, Outcome};
 use crate::{Authority, Environment, Fault, MailDisabled, PepperRing, Signing, WorkIssuance};
-use activity::{Activity, Outcome};
 use api::Reply;
 use endpoint::Endpoint;
 use futures_util::StreamExt;
@@ -271,14 +270,11 @@ impl DurableObject for NetworkAuthority {
             let outcome = match &result {
                 Ok(Reply::AccountCreated(_)) => Outcome::AccountCreated,
                 Ok(Reply::RelayStatus(_, sample)) => Outcome::RelayStatus(*sample),
-                Ok(Reply::Standard(response)) => Outcome::Response(response.status_code()),
-                Err(_) => Outcome::HandlerError,
+                Ok(Reply::Standard(response)) => Outcome::Response(service, response.status_code()),
+                Err(_) => Outcome::HandlerError(service),
             };
             let now = now_seconds();
-            self.instance
-                .activity
-                .borrow_mut()
-                .record(now, service, outcome);
+            self.instance.activity.borrow_mut().record(now, outcome);
             self.record_history(now, outcome);
         }
         result.map(|reply| match reply {

@@ -1,4 +1,7 @@
-use super::{FleetMinute, RelayWindow};
+use super::{
+    FleetMinute, Outcome, RelayWindow,
+    api::{ApiRollup, Breakdown},
+};
 use crate::RelaySample;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -6,34 +9,9 @@ use std::collections::BTreeMap;
 const BITS_PER_MEGABIT: u64 = 1_000_000;
 const HIGH_LOAD_BPS_PER_MBPS: u64 = BITS_PER_MEGABIT * 80 / 100;
 
-#[derive(Clone, Copy)]
-pub enum Outcome {
-    AccountCreated,
-    RelayStatus(RelaySample),
-    Response(u16),
-    HandlerError,
-}
-
-#[derive(Default, Copy, Clone, Serialize, Deserialize)]
-pub struct Api {
-    pub requests: u64,
-    pub server_errors: u64,
-    pub rate_limited: u64,
-    pub accounts_created: u64,
-}
-
-impl Api {
-    fn add(&mut self, other: Self) {
-        self.requests = self.requests.saturating_add(other.requests);
-        self.server_errors = self.server_errors.saturating_add(other.server_errors);
-        self.rate_limited = self.rate_limited.saturating_add(other.rate_limited);
-        self.accounts_created = self.accounts_created.saturating_add(other.accounts_created);
-    }
-}
-
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Totals {
-    pub api: Api,
+    pub api: ApiRollup,
     pub reporting_minutes: u64,
     pub complete_minutes: u64,
     pub peak_active_sessions: u64,
@@ -151,21 +129,15 @@ impl RelayMinute {
 
 #[derive(Default)]
 pub struct Minute {
-    api: Api,
+    api: Breakdown,
     pub(super) relays: BTreeMap<[u8; 32], RelayMinute>,
 }
 
 impl Minute {
     pub fn record(&mut self, outcome: Outcome) {
-        self.api.requests += 1;
-        match outcome {
-            Outcome::AccountCreated => self.api.accounts_created += 1,
-            Outcome::RelayStatus(sample) => {
-                self.relays.entry(sample.node).or_default().record(sample);
-            }
-            Outcome::Response(429) => self.api.rate_limited += 1,
-            Outcome::Response(500..=599) | Outcome::HandlerError => self.api.server_errors += 1,
-            Outcome::Response(_) => {}
+        self.api.record(outcome);
+        if let Outcome::RelayStatus(sample) = outcome {
+            self.relays.entry(sample.node).or_default().record(sample);
         }
     }
 
@@ -213,7 +185,7 @@ impl Totals {
     }
 
     fn add_fleet(&mut self, minute: &Minute, expected: usize) {
-        self.api.add(minute.api);
+        self.api.add(&minute.api);
         if minute.relays.is_empty() {
             return;
         }

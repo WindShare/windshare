@@ -218,11 +218,13 @@ export interface PolicySnapshot {
 export type Target = { kind: 'share' | 'account'; id: number[] }
 export interface Blocks { version: number; shares: number[][]; accounts: number[][] }
 export interface MilestoneReview { count: number; reached_at: number }
-type Service = 'registration' | 'login' | 'tickets' | 'accounts' | 'devices' | 'nodes'
-interface RequestCounts {
+export type Service = 'registration' | 'login' | 'tickets' | 'accounts' | 'devices' | 'nodes'
+export interface ApiCounts {
   requests: number
   server_errors: number
   rate_limited: number
+}
+interface RequestCounts extends ApiCounts {
   challenges: number
   other_4xx: number
 }
@@ -236,13 +238,10 @@ interface RelayMinute {
     admission_refusals: number
   } | null
 }
-export interface ActivityMinute {
+export interface ActivityMinute extends ApiCounts {
   relay?: RelayMinute
   first_second: number
   last_second: number
-  requests: number
-  server_errors: number
-  rate_limited: number
   accounts_created: number
 }
 export interface Activity {

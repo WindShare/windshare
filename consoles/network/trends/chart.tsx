@@ -4,6 +4,7 @@ import { useCopy } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import type { TrendFormat } from './format'
 import { incomplete, metrics, type Group, type Metric, type Point, type Series, type Summary } from './series'
+import { ServiceTable } from './services'
 import './chart.css'
 
 const MIN_BAR_PERCENT = 5
@@ -35,7 +36,7 @@ function describe(series: Series, group: Group, format: TrendFormat, missing: st
       const height = n ? Math.max(MIN_BAR_PERCENT, 100 * Number(n) / (maxima.get(scale(key)) ?? 1)) : 0
       return { key, label, height, n, text }
     })
-    return { start: point.start, time, sources, partial, bars, tick: format.tick(point), description: description.filter(Boolean).join(', ') }
+    return { start: point.start, api: point.api, time, sources, partial, bars, tick: format.tick(point), description: description.filter(Boolean).join(', ') }
   })
 }
 
@@ -132,5 +133,6 @@ export function TrendChart({ series, group, format, summary, title }: ChartProps
         <span>{columns[0]?.tick}</span><span>{columns[Math.floor(latest / 2)]?.tick}</span><span>{columns[latest]?.tick}</span>
       </div>
     </div>
+    {group === 'service' && point.api !== undefined && <ServiceTable report={point.api} time={point.time + ' UTC'} />}
   </>
 }

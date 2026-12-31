@@ -1,7 +1,7 @@
 import { Badge, DateStamp } from '../../ui/layout'
-import { useCopy, useLocale } from '../../ui/use-locale'
+import { useCopy } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
-import type { Activity, DirectoryRevision, Publication } from '../model'
+import type { DirectoryRevision, Publication } from '../model'
 
 export function DirectoryBadges({ head }: { head: DirectoryRevision }) {
   const t = useCopy(networkCopy)
@@ -30,46 +30,17 @@ export function DirectoryExpiry({ directory }: { directory: Publication }) {
   </Badge>
 }
 
-function ActivityBreakdown({ activity }: { activity: Activity }) {
-  const { locale } = useLocale()
-  const t = networkCopy[locale]
-  if (!activity.total.requests) return <p>{t.noRequests}</p>
-  const columns = [
-    ['requests', t.requests],
-    ['server_errors', t.serverErrors],
-    ['rate_limited', t.limited + ' (429)'],
-    ['challenges', t.challenges + ' (428)'],
-    ['other_4xx', t.other4xx],
-  ] as const
-  return <table className="breakdown-table activity-table" aria-label={t.serviceActivity}>
-    <thead><tr>
-      <th scope="col">{t.apiGroup}</th>
-      {columns.map(([key, label]) => <th key={key} scope="col">{label}</th>)}
-    </tr></thead>
-    <tbody>{activity.services.filter(row => row.requests > 0).map(row =>
-      <tr key={row.service}>
-        <th scope="row">{t.apiGroups[row.service]}</th>
-        {columns.map(([key, label]) => <td key={key} data-label={label} data-empty={!row[key]}
-          data-errors={key === 'server_errors' && row[key] > 0}>{row[key].toLocaleString(locale)}</td>)}
-      </tr>)}</tbody>
-  </table>
-}
-
-export function ServiceActivity({ activity, directory, head }: {
-  activity: Activity; directory: Publication; head: DirectoryRevision
+export function DirectoryActivity({ directory, head }: {
+  directory: Publication; head: DirectoryRevision
 }) {
   const t = useCopy(networkCopy)
   const delivery = head.kv_delivery
-  return <>
-    <ActivityBreakdown activity={activity} />
-    <small>{t.activityScope} {t.serverErrorScope}</small>
-    <div className="activity-directory">
-      {directory.validity === 'current' && <span>
-        {t.directoryVersion(directory.generation, directory.serial)} · {t.directoryExpires} <DateStamp millis={directory.expires * 1000} />
-      </span>}
-      {delivery.state === 'delivered' && <span>
-        {t.directoryVersion(head.generation, head.serial)} · {t.kvDelivered} <DateStamp millis={delivery.delivered_at_ms} seconds />
-      </span>}
-    </div>
-  </>
+  return <div className="activity-directory">
+    {directory.validity === 'current' && <span>
+      {t.directoryVersion(directory.generation, directory.serial)} · {t.directoryExpires} <DateStamp millis={directory.expires * 1000} />
+    </span>}
+    {delivery.state === 'delivered' && <span>
+      {t.directoryVersion(head.generation, head.serial)} · {t.kvDelivered} <DateStamp millis={delivery.delivered_at_ms} seconds />
+    </span>}
+  </div>
 }

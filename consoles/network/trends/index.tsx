@@ -11,6 +11,7 @@ import { TrendChart } from './chart'
 import { trendFormat } from './format'
 import type { HistoryRange, HistoryReport } from './model'
 import { historySeries, liveSeries, SECONDS_PER_MINUTE, summarize, type Group, type Series, type Summary } from './series'
+import { ServiceTable } from './services'
 import { Incidents, SummaryStrip } from './summary'
 import './trends.css'
 
@@ -83,7 +84,7 @@ function Historical({ api, range, node, group, choose }: {
   return <>
     <ReadError error={error} retry={refresh} />
     {empty ? <small role="status">{t.historyEmpty}</small> : <>
-      <Incidents summary={summary} range={t[range]} show={() => choose('service')} />
+      <Incidents summary={summary} range={t[range]} show={group === 'service' ? undefined : () => choose('service')} />
       <Board series={series} summary={summary} selected={group} choose={choose} />
     </>}
     {!node && range === 'days' && !report.daily_relay_usage && <small>{t.usageUnavailable}</small>}
@@ -117,10 +118,15 @@ export function FleetTrends({ api, activity, currentRelays, children }: {
       {selection && <button type="button" className="quiet trend-close" onClick={() => setSelection(null)}
         aria-label={t.collapseTrends} title={t.collapseTrends}><Icon name="down" size={17} /></button>}
     </div>
-    <Incidents summary={summary} range={duration} show={() => choose('service', 'live')} />
+    <Incidents summary={summary} range={duration}
+      show={range === 'live' && selection?.group === 'service' ? undefined : () => choose('service', 'live')} />
     {selection && selection.range !== 'live'
       ? <Historical key={selection.range} range={selection.range} api={api} group={selection.group} choose={choose} />
-      : <Board series={series} summary={summary} selected={selection?.group ?? null} choose={choose}>{children}</Board>}
+      : <Board series={series} summary={summary} selected={selection?.group ?? null} choose={choose}>
+        <ServiceTable report={activity} time={duration} />
+        <small>{t.activityScope} {t.serverErrorScope}</small>
+        {children}
+      </Board>}
   </section>
 }
 

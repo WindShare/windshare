@@ -1,18 +1,19 @@
 use super::*;
+use crate::monitoring::Service;
 use crate::{LoadInterval, RelaySample};
 
 #[test]
 fn completed_requests_are_separated_by_service_and_outcome() {
     let mut activity = Activity::new(90);
-    activity.record(100, Service::Registration, Outcome::Response(428));
-    activity.record(100, Service::Registration, Outcome::AccountCreated);
-    activity.record(100, Service::Registration, Outcome::Response(200));
-    activity.record(100, Service::Login, Outcome::Response(403));
-    activity.record(100, Service::Login, Outcome::Response(429));
-    activity.record(100, Service::Accounts, Outcome::Response(503));
-    activity.record(101, Service::Tickets, Outcome::HandlerError);
-    activity.record(101, Service::Devices, Outcome::Response(400));
-    activity.record(102, Service::Nodes, Outcome::Response(200));
+    activity.record(100, Outcome::Response(Service::Registration, 428));
+    activity.record(100, Outcome::AccountCreated);
+    activity.record(100, Outcome::Response(Service::Registration, 200));
+    activity.record(100, Outcome::Response(Service::Login, 403));
+    activity.record(100, Outcome::Response(Service::Login, 429));
+    activity.record(100, Outcome::Response(Service::Accounts, 503));
+    activity.record(101, Outcome::HandlerError(Service::Tickets));
+    activity.record(101, Outcome::Response(Service::Devices, 400));
+    activity.record(102, Outcome::Response(Service::Nodes, 200));
     let report = activity.report(102);
     assert_eq!(report.covered_seconds, 12);
     assert_eq!(report.accounts_created, 1);
@@ -42,15 +43,15 @@ fn completed_requests_are_separated_by_service_and_outcome() {
 fn rolling_window_expires_idle_slots_and_resets_on_reuse_and_restart() {
     let mut activity = Activity::new(1_000);
     let window = WINDOW_SECONDS as u64;
-    activity.record(1_000, Service::Registration, Outcome::AccountCreated);
-    activity.record(1_001, Service::Tickets, Outcome::Response(500));
+    activity.record(1_000, Outcome::AccountCreated);
+    activity.record(1_001, Outcome::Response(Service::Tickets, 500));
     let last = 1_000 + window;
     assert_eq!(activity.report(last - 1).total.requests, 2);
     let report = activity.report(last);
     assert_eq!(report.covered_seconds, window);
     assert_eq!(report.total.requests, 1);
     assert_eq!(report.accounts_created, 0);
-    activity.record(last, Service::Login, Outcome::Response(429));
+    activity.record(last, Outcome::Response(Service::Login, 429));
     let report = activity.report(last + 1);
     assert_eq!(report.total.requests, 1);
     assert_eq!(report.total.server_errors, 0);
@@ -78,7 +79,7 @@ fn rolling_window_expires_idle_slots_and_resets_on_reuse_and_restart() {
 #[test]
 fn startup_second_and_idle_time_are_distinct_from_missing_history() {
     let mut activity = Activity::new(10);
-    activity.record(10, Service::Registration, Outcome::AccountCreated);
+    activity.record(10, Outcome::AccountCreated);
     let startup = activity.report(10);
     assert_eq!(startup.covered_seconds, 0);
     assert_eq!(startup.minutes[WINDOW_MINUTES - 1].unwrap().requests, 1);
@@ -113,12 +114,12 @@ fn startup_second_and_idle_time_are_distinct_from_missing_history() {
 fn rolling_minutes_partition_the_same_seconds_as_the_summary() {
     let mut activity = Activity::new(1_000);
     let now = 2_033;
-    activity.record(now - 900, Service::Registration, Outcome::AccountCreated);
-    activity.record(now - 899, Service::Tickets, Outcome::HandlerError);
-    activity.record(now - 60, Service::Registration, Outcome::AccountCreated);
-    activity.record(now - 59, Service::Login, Outcome::Response(429));
-    activity.record(now, Service::Accounts, Outcome::Response(500));
-    activity.record(now, Service::Devices, Outcome::Response(428));
+    activity.record(now - 900, Outcome::AccountCreated);
+    activity.record(now - 899, Outcome::HandlerError(Service::Tickets));
+    activity.record(now - 60, Outcome::AccountCreated);
+    activity.record(now - 59, Outcome::Response(Service::Login, 429));
+    activity.record(now, Outcome::Response(Service::Accounts, 500));
+    activity.record(now, Outcome::Response(Service::Devices, 428));
     let report = activity.report(now);
     let minutes = report.minutes.map(Option::unwrap);
     assert_eq!(minutes[0].first_second, now - 899);
@@ -165,11 +166,7 @@ fn relay(node: u8, at: u64, sessions: u64, shares: u64, deltas: Option<(u64, u64
 }
 
 fn observe(activity: &mut Activity, sample: RelaySample) {
-    activity.record(
-        sample.reported_at,
-        Service::Nodes,
-        Outcome::RelayStatus(sample),
-    );
+    activity.record(sample.reported_at, Outcome::RelayStatus(sample));
 }
 
 fn latest(activity: &Activity, now: u64) -> Minute {

@@ -1,5 +1,5 @@
 use super::*;
-use crate::monitoring::{History, NodePeak, Outcome, Range};
+use crate::monitoring::{Activity, History, MINUTE, NodePeak, Outcome, Range, Service};
 
 const MIDNIGHT: u64 = 50 * DAY_SECONDS;
 
@@ -276,10 +276,10 @@ fn api_only_batch_survives_rollback_and_expires_without_heartbeats() {
     let mut store = Memory::default();
     let start = history.record(MIDNIGHT, Outcome::AccountCreated).unwrap();
     for outcome in [
-        Outcome::Response(200),
-        Outcome::Response(429),
-        Outcome::Response(503),
-        Outcome::HandlerError,
+        Outcome::Response(Service::Devices, 200),
+        Outcome::Response(Service::Login, 429),
+        Outcome::Response(Service::Accounts, 503),
+        Outcome::HandlerError(Service::Tickets),
     ] {
         assert_eq!(history.record(MIDNIGHT, outcome), None);
     }
@@ -297,15 +297,118 @@ fn api_only_batch_survives_rollback_and_expires_without_heartbeats() {
     let api = row.api.unwrap();
     assert_eq!(
         (
-            api.requests,
+            api.total.requests,
             api.accounts_created,
-            api.rate_limited,
-            api.server_errors
+            api.total.rate_limited,
+            api.total.server_errors
         ),
         (5, 1, 1, 2)
     );
     let later = start + 30 * DAY_SECONDS;
-    history.record(later, Outcome::Response(200));
+    history.record(later, Outcome::Response(Service::Devices, 200));
     commit(&mut history, &mut store, later);
     assert_eq!(store.records.len(), 2);
+}
+
+#[test]
+fn service_counts_match_the_live_window_across_committed_and_open_minutes() {
+    let mut live = Activity::new(MIDNIGHT);
+    let mut history = History::default();
+    let mut store = Memory::default();
+    let now = MIDNIGHT + MINUTE;
+    for (at, outcomes) in [
+        (
+            MIDNIGHT,
+            [
+                Outcome::AccountCreated,
+                Outcome::Response(Service::Login, 429),
+                Outcome::Response(Service::Tickets, 503),
+                Outcome::Response(Service::Accounts, 403),
+            ],
+        ),
+        (
+            now,
+            [
+                Outcome::RelayStatus(relay(1, now, 0, None)),
+                Outcome::Response(Service::Login, 428),
+                Outcome::HandlerError(Service::Tickets),
+                Outcome::Response(Service::Devices, 200),
+            ],
+        ),
+    ] {
+        for outcome in outcomes {
+            live.record(at, outcome);
+            history.record(at, outcome);
+        }
+        if at == MIDNIGHT {
+            commit(&mut history, &mut store, at);
+        }
+    }
+    let live = serde_json::to_value(live.report(now)).unwrap();
+    for committed in [false, true] {
+        if committed {
+            commit(&mut history, &mut store, now);
+        }
+        for range in [Range::Hours, Range::Days] {
+            let mut rows = history.report(&store, now, range, None).unwrap();
+            let api = serde_json::to_value(rows.pop().unwrap().api.unwrap()).unwrap();
+            assert!(api["unclassified"].is_null());
+            assert_eq!(api["accounts_created"], 1);
+            let services = api["services"].as_array().unwrap();
+            assert_eq!(services.len(), 6);
+            for field in ["requests", "server_errors", "rate_limited"] {
+                assert_eq!(api[field], live["total"][field]);
+                for (row, expected) in services.iter().zip(live["services"].as_array().unwrap()) {
+                    assert_eq!(row["service"], expected["service"]);
+                    assert_eq!(row[field], expected[field]);
+                }
+            }
+            let node = history.report(&store, now, range, Some(&[1; 32])).unwrap();
+            assert!(node.iter().all(|row| row.api.is_none()));
+        }
+    }
+    assert_eq!(store.put_count, 6);
+}
+
+#[test]
+fn unclassified_requests_survive_a_mid_period_upgrade_without_being_reassigned() {
+    let mut store = Memory::default();
+    let mut history = History::default();
+    let old = serde_json::json!({
+        "api": { "requests": 17, "server_errors": 4, "rate_limited": 2, "accounts_created": 1 },
+        "reporting_minutes": 0, "complete_minutes": 0, "peak_active_sessions": 0,
+        "peak_resident_shares": 0, "full_pool_samples": null, "traffic": null
+    });
+    for unit in ["h", "d"] {
+        store.records.insert(
+            format!("monitor/{unit}/{MIDNIGHT:020}/fleet"),
+            old.to_string(),
+        );
+    }
+    let mut rows = history
+        .report(&store, MIDNIGHT, Range::Hours, None)
+        .unwrap();
+    let legacy = rows.pop().unwrap().api.unwrap();
+    assert!(legacy.services.is_empty());
+    assert_eq!(legacy.total.requests, 17);
+    assert!(rows.pop().unwrap().api.is_none());
+
+    let now = MIDNIGHT + MINUTE;
+    history.record(now, Outcome::HandlerError(Service::Login));
+    commit(&mut history, &mut store, now);
+    for range in [Range::Hours, Range::Days] {
+        let mut rows = History::default().report(&store, now, range, None).unwrap();
+        let api = rows.pop().unwrap().api.unwrap();
+        assert_eq!(api.total.requests, 18);
+        assert_eq!(api.total.server_errors, 5);
+        assert_eq!(api.accounts_created, 1);
+        assert_eq!(api.services.len(), 1);
+        assert_eq!(api.services[0].service, Service::Login);
+        assert_eq!(api.services[0].counts.server_errors, 1);
+        assert_eq!(api.services[0].counts.rate_limited, 0);
+        let unclassified = api.unclassified.unwrap();
+        assert_eq!(unclassified.requests, 17);
+        assert_eq!(unclassified.server_errors, 4);
+        assert_eq!(unclassified.rate_limited, 2);
+    }
 }
