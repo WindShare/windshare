@@ -16,7 +16,7 @@ fn jitter_changes_coverage_but_never_creates_a_timeout() {
     for offset in [1, 3] {
         history.record(
             MIDNIGHT + offset * MINUTE,
-            Outcome::HandlerError(Service::Login),
+            Outcome::HandlerError(Operation::Login),
         );
     }
     let now = MIDNIGHT + 5 * MINUTE;
@@ -141,7 +141,7 @@ fn liveness_alone_ends_silence_without_inventing_load_or_replaying_counters() {
     let mut history = collector(MIDNIGHT);
     for minute in 0..6 {
         let at = MIDNIGHT + MINUTE * minute;
-        history.record(at, Outcome::Response(Service::Login, 200));
+        history.record(at, Outcome::Response(Operation::Login, 200));
         if minute == 3 {
             history.record(
                 at + 7,

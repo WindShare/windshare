@@ -3,7 +3,7 @@ import type { ApiIssue } from './api-summary'
 import type { ComparisonState } from './comparison'
 import type { Highlight } from './highlights'
 import type { ObservationGap } from './collection/observation'
-import type { Activity, GapKind, LastServiceError } from './model'
+import type { Activity, GapKind, LastOperationError } from './model'
 import { liveSeries, selectedIndex, type Group, type Series } from './series'
 
 export type Inspection = Highlight | ObservationGap
@@ -145,13 +145,13 @@ export function useFleetTrends(activity: Activity, currentRelays: number | null)
     trends.board.inspectLatest('service')
   }
 
-  function inspectError({ service, at }: LastServiceError) {
+  function inspectError({ operation, service, at }: LastOperationError) {
     const sample = activity.minutes.find(row => row && row.first_second <= at && at <= row.last_second)
     if (!sample) return inspectApi()
     trends.setRange('live')
     trends.board.inspectMinute(series, sample.first_second, service === 'nodes'
-      ? { source: 'nodes', counter: 'server_errors' }
-      : { source: 'client', counter: 'server_errors', service })
+      ? { source: 'nodes', counter: 'server_errors', operation }
+      : { source: 'client', counter: 'server_errors', service, operation })
   }
 
   return { ...trends, activity, series, inspectHour, inspectApi, inspectError }

@@ -258,7 +258,7 @@ fn restart_breaks_continuity_but_idle_minutes_do_not() {
     for i in [2, 3, 5, 6, 7, 8] {
         history.record(
             MIDNIGHT + i * MINUTE,
-            Outcome::Response(Service::Login, 200),
+            Outcome::Response(Operation::Login, 200),
         );
         commit(&mut history, store, MIDNIGHT + i * MINUTE);
     }

@@ -1,4 +1,4 @@
-use crate::RelayReceipt;
+use super::Outcome;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -22,20 +22,6 @@ pub(super) const SERVICES: [Service; 6] = [
     Service::Nodes,
 ];
 
-#[derive(Clone, Copy)]
-pub enum Outcome {
-    AccountCreated,
-    RelayStatus(RelayReceipt),
-    Response(Service, u16),
-    HandlerError(Service),
-}
-
-impl From<crate::RelaySample> for Outcome {
-    fn from(sample: crate::RelaySample) -> Self {
-        Self::RelayStatus(RelayReceipt::Sample(sample))
-    }
-}
-
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize)]
 pub(super) struct Counts {
     pub requests: u32,
@@ -46,14 +32,6 @@ pub(super) struct Counts {
 }
 
 impl Counts {
-    pub fn successes(self) -> u32 {
-        self.requests
-            .saturating_sub(self.server_errors)
-            .saturating_sub(self.rate_limited)
-            .saturating_sub(self.challenges)
-            .saturating_sub(self.other_4xx)
-    }
-
     pub fn add(&mut self, other: Self) {
         self.requests = self.requests.saturating_add(other.requests);
         self.server_errors = self.server_errors.saturating_add(other.server_errors);
@@ -101,11 +79,7 @@ impl Breakdown {
     }
 
     pub fn record(&mut self, outcome: Outcome) {
-        let service = match outcome {
-            Outcome::AccountCreated => Service::Registration,
-            Outcome::RelayStatus(_) => Service::Nodes,
-            Outcome::Response(service, _) | Outcome::HandlerError(service) => service,
-        };
+        let service = outcome.operation().service();
         let counts = &mut self.services[service as usize];
         counts.requests = counts.requests.saturating_add(1);
         let counter = match outcome {
@@ -113,8 +87,8 @@ impl Breakdown {
             Outcome::Response(_, 429) => &mut counts.rate_limited,
             Outcome::Response(_, 428) => &mut counts.challenges,
             Outcome::Response(_, 400..=499) => &mut counts.other_4xx,
-            Outcome::Response(_, 500..=599) | Outcome::HandlerError(_) => &mut counts.server_errors,
-            Outcome::Response(..) | Outcome::RelayStatus(_) => return,
+            _ if outcome.is_server_error() => &mut counts.server_errors,
+            _ => return,
         };
         *counter = counter.saturating_add(1);
     }

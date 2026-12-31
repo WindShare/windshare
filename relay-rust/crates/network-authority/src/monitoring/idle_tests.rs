@@ -83,7 +83,7 @@ fn fleet_silence_and_recovery_are_independent_of_api_traffic() {
         }
         if busy {
             for at in (first..recovery).step_by(usize::try_from(MINUTE).unwrap()) {
-                history.record(at, Outcome::Response(Service::Login, 200));
+                history.record(at, Outcome::Response(Operation::Login, 200));
                 commit(&mut history, store, at);
             }
         }

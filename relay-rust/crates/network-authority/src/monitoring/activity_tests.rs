@@ -5,15 +5,15 @@ use crate::{LoadInterval, RelaySample};
 #[test]
 fn completed_requests_are_separated_by_service_and_outcome() {
     let mut activity = Activity::new(90);
-    activity.record(100, Outcome::Response(Service::Registration, 428));
+    activity.record(100, Outcome::Response(Operation::Register, 428));
     activity.record(100, Outcome::AccountCreated);
-    activity.record(100, Outcome::Response(Service::Registration, 200));
-    activity.record(100, Outcome::Response(Service::Login, 403));
-    activity.record(100, Outcome::Response(Service::Login, 429));
-    activity.record(100, Outcome::Response(Service::Accounts, 503));
-    activity.record(101, Outcome::HandlerError(Service::Tickets));
-    activity.record(101, Outcome::Response(Service::Devices, 400));
-    activity.record(102, Outcome::Response(Service::Nodes, 200));
+    activity.record(100, Outcome::Response(Operation::Register, 200));
+    activity.record(100, Outcome::Response(Operation::Login, 403));
+    activity.record(100, Outcome::Response(Operation::Login, 429));
+    activity.record(100, Outcome::Response(Operation::SetPassword, 503));
+    activity.record(101, Outcome::HandlerError(Operation::RefreshTicket));
+    activity.record(101, Outcome::Response(Operation::ApproveDevice, 400));
+    activity.record(102, Outcome::Response(Operation::ReportUsage, 200));
     let report = activity.report(102);
     assert_eq!(report.covered_seconds, 12);
     assert_eq!(report.accounts_created, 1);
@@ -40,16 +40,16 @@ fn completed_requests_are_separated_by_service_and_outcome() {
 }
 
 #[test]
-fn only_later_successes_for_the_same_service_survive_a_moving_minute_boundary() {
+fn only_later_successes_for_the_same_operation_survive_a_moving_minute_boundary() {
     let mut activity = Activity::new(1_000);
-    activity.record(1_000, Outcome::HandlerError(Service::Login));
-    activity.record(1_001, Outcome::Response(Service::Login, 200));
-    activity.record(1_002, Outcome::Response(Service::Login, 503));
-    activity.record(1_002, Outcome::Response(Service::Login, 200));
+    activity.record(1_000, Outcome::HandlerError(Operation::Login));
+    activity.record(1_001, Outcome::Response(Operation::Login, 200));
+    activity.record(1_002, Outcome::Response(Operation::Login, 503));
+    activity.record(1_002, Outcome::Response(Operation::Login, 200));
     activity.record(1_003, Outcome::AccountCreated);
-    activity.record(1_003, Outcome::HandlerError(Service::Nodes));
-    for status in [429, 428, 401, 200, 200] {
-        activity.record(1_004, Outcome::Response(Service::Login, status));
+    activity.record(1_003, Outcome::HandlerError(Operation::ReportUsage));
+    for status in [103, 302, 429, 428, 401, 200, 204] {
+        activity.record(1_004, Outcome::Response(Operation::Login, status));
     }
 
     for now in [1_004, 1_062, 1_064, 1_901] {
@@ -71,18 +71,93 @@ fn only_later_successes_for_the_same_service_survive_a_moving_minute_boundary() 
 }
 
 #[test]
+fn account_creation_cannot_confirm_registration_email_delivery() {
+    let mut activity = Activity::new(0);
+    activity.record(1, Outcome::Response(Operation::SendRegistrationEmail, 503));
+    activity.record(2, Outcome::HandlerError(Operation::Register));
+    activity.record(3, Outcome::AccountCreated);
+    activity.record(4, Outcome::AccountCreated);
+
+    let report = activity.report(62);
+    assert_eq!(report.accounts_created, 2);
+    let registration = &report.services[Service::Registration as usize].counts;
+    assert_eq!((registration.requests, registration.server_errors), (4, 2));
+    let errors = serde_json::to_value(report.last_errors).unwrap();
+    assert_eq!(
+        errors,
+        serde_json::json!([
+            {"service":"registration", "operation":"registration_send_email", "at":1, "subsequent_successes":0},
+            {"service":"registration", "operation":"account_register", "at":2, "subsequent_successes":2}
+        ])
+    );
+    activity.record(63, Outcome::Response(Operation::SendRegistrationEmail, 200));
+    activity.record(64, Outcome::Response(Operation::SendRegistrationEmail, 200));
+    assert!(
+        activity
+            .report(64)
+            .last_errors
+            .iter()
+            .all(|e| e.subsequent_successes == 2)
+    );
+    activity.record(65, Outcome::HandlerError(Operation::Register));
+    let errors = activity.report(901).last_errors;
+    assert_eq!(errors.len(), 1);
+    assert_eq!(
+        (
+            errors[0].operation,
+            errors[0].at,
+            errors[0].subsequent_successes
+        ),
+        ("account_register", 65, 0)
+    );
+}
+
+#[test]
+fn relay_receipts_and_sync_responses_have_independent_recovery_evidence() {
+    let mut activity = Activity::new(1_000);
+    for op in [
+        Operation::ReportUsage,
+        Operation::SyncBlocks,
+        Operation::SyncRevocations,
+    ] {
+        activity.record(1_000, Outcome::HandlerError(op));
+    }
+    observe(&mut activity, relay(1, 1_001, 1, 1, None));
+    activity.record(1_002, Outcome::Response(Operation::ReportUsage, 200));
+    activity.record(1_003, Outcome::Response(Operation::SyncBlocks, 200));
+    let report = activity.report(1_060);
+    let nodes = &report.services[Service::Nodes as usize].counts;
+    assert_eq!((nodes.requests, nodes.server_errors), (6, 3));
+    let successes: std::collections::BTreeMap<_, _> = report
+        .last_errors
+        .iter()
+        .map(|error| (error.operation, error.subsequent_successes))
+        .collect();
+    assert_eq!(
+        successes,
+        std::collections::BTreeMap::from([
+            ("node_report_usage", 2),
+            ("node_sync_blocks", 1),
+            ("node_sync_revocations", 0)
+        ])
+    );
+    activity.record(1_900, Outcome::Response(Operation::SyncRevocations, 200));
+    assert!(activity.report(1_900).last_errors.is_empty());
+}
+
+#[test]
 fn rolling_window_expires_idle_slots_and_resets_on_reuse_and_restart() {
     let mut activity = Activity::new(1_000);
     let window = WINDOW_SECONDS as u64;
     activity.record(1_000, Outcome::AccountCreated);
-    activity.record(1_001, Outcome::Response(Service::Tickets, 500));
+    activity.record(1_001, Outcome::Response(Operation::RefreshTicket, 500));
     let last = 1_000 + window;
     assert_eq!(activity.report(last - 1).total.requests, 2);
     let report = activity.report(last);
     assert_eq!(report.covered_seconds, window);
     assert_eq!(report.total.requests, 1);
     assert_eq!(report.accounts_created, 0);
-    activity.record(last, Outcome::Response(Service::Login, 429));
+    activity.record(last, Outcome::Response(Operation::Login, 429));
     let report = activity.report(last + 1);
     assert_eq!(report.total.requests, 1);
     assert_eq!(report.total.server_errors, 0);
@@ -151,11 +226,11 @@ fn rolling_minutes_partition_the_same_seconds_as_the_summary() {
     let mut activity = Activity::new(1_000);
     let now = 2_033;
     activity.record(now - 900, Outcome::AccountCreated);
-    activity.record(now - 899, Outcome::HandlerError(Service::Tickets));
+    activity.record(now - 899, Outcome::HandlerError(Operation::RefreshTicket));
     activity.record(now - 60, Outcome::AccountCreated);
-    activity.record(now - 59, Outcome::Response(Service::Login, 429));
-    activity.record(now, Outcome::Response(Service::Accounts, 500));
-    activity.record(now, Outcome::Response(Service::Devices, 428));
+    activity.record(now - 59, Outcome::Response(Operation::Login, 429));
+    activity.record(now, Outcome::Response(Operation::SetPassword, 500));
+    activity.record(now, Outcome::Response(Operation::ApproveDevice, 428));
     let report = activity.report(now);
     let minutes = report.minutes.map(Option::unwrap);
     assert_eq!(minutes[0].first_second, now - 899);
@@ -196,8 +271,8 @@ fn identical_window_and_minute_totals_preserve_different_error_origins() {
         activity.record(1_120, Outcome::Response(second, 403));
         activity.report(1_180)
     };
-    let a = sample(Service::Login, Service::Nodes);
-    let b = sample(Service::Nodes, Service::Login);
+    let a = sample(Operation::Login, Operation::ReportUsage);
+    let b = sample(Operation::ReportUsage, Operation::Login);
     assert_eq!(a.services, b.services);
     let observed = |report: Report| {
         report

@@ -1,4 +1,9 @@
 export type Service = 'registration' | 'login' | 'tickets' | 'accounts' | 'devices' | 'nodes'
+export type ApiOperation =
+  | 'registration_send_email' | 'account_register' | 'account_login' | 'account_refresh_ticket'
+  | 'profile_send_email' | 'account_set_password' | 'account_set_nickname' | 'account_verify_email'
+  | 'account_revoke_credential' | 'device_preview' | 'device_approve'
+  | 'node_report_usage' | 'node_sync_blocks' | 'node_sync_revocations'
 export interface ApiCounts {
   requests: number
   server_errors: number
@@ -27,14 +32,15 @@ export interface ActivityMinute extends LiveApi, RequestCounts {
   first_second: number
   last_second: number
 }
-export interface LastServiceError {
+export interface LastOperationError {
+  operation: ApiOperation
   service: Service
   at: number
   subsequent_successes: number
 }
 export interface Activity extends LiveApi {
   sampled_at: number
-  last_errors: LastServiceError[]
+  last_errors: LastOperationError[]
   minutes: (ActivityMinute | null)[]
   window_seconds: number
   covered_seconds: number

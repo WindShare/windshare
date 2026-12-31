@@ -16,7 +16,7 @@ mod maintenance;
 mod routes;
 mod storage;
 mod telemetry;
-use crate::monitoring::{Activity, Outcome};
+use crate::monitoring::Activity;
 use crate::{Authority, Environment, Fault, MailDisabled, PepperRing, Signing, WorkIssuance};
 use api::Reply;
 use endpoint::Endpoint;
@@ -253,7 +253,7 @@ impl NetworkAuthority {
         }) {
             Ok(response) => Ok(response),
             Err(error) => {
-                tracing::error!(event = "authority_request_failed", operation = endpoint.operation(), %error,
+                tracing::error!(event = "authority_request_failed", operation = endpoint.operation().name(), %error,
                     ray_id = ?request.headers().get("CF-Ray").ok().flatten());
                 Response::error("authority temporarily unavailable", 503).map(Reply::Standard)
             }
@@ -291,13 +291,7 @@ impl DurableObject for NetworkAuthority {
         let result = self.handle(request, endpoint).await;
         // Only observe committed results. A successful transaction callback
         // can still roll back, and email delivery may suspend between requests.
-        if let Some(service) = endpoint.service() {
-            let outcome = match &result {
-                Ok(Reply::AccountCreated(_)) => Outcome::AccountCreated,
-                Ok(Reply::RelayStatus(_, receipt)) => Outcome::RelayStatus(*receipt),
-                Ok(Reply::Standard(response)) => Outcome::Response(service, response.status_code()),
-                Err(_) => Outcome::HandlerError(service),
-            };
+        if let Some(outcome) = endpoint.operation().outcome(&result) {
             let now = now_seconds();
             self.instance.activity.borrow_mut().record(now, outcome);
             self.record_history(now, outcome);

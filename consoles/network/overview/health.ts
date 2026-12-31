@@ -22,7 +22,7 @@ function publicationHealth(directory: Publication, head: DirectoryRevision) {
   if (delivery.state === 'pending') return 'publishing'
 }
 
-// Busy services can interleave successes and failures. Keep the last minute
+// Busy operations can interleave successes and failures. Keep the last minute
 // visible even on a busy route, and don't let a lone retry clear a quiet one.
 const MIN_FOLLOW_UP_SUCCESSES = 2
 const priority = { recent: 0, unconfirmed: 1, past: 2 }
@@ -32,7 +32,7 @@ function incidentState(minutesAgo: number, successes: number) {
   return successes < MIN_FOLLOW_UP_SUCCESSES ? 'unconfirmed' : 'past'
 }
 
-function serviceIncidents({ sampled_at, last_errors }: Activity) {
+function operationIncidents({ sampled_at, last_errors }: Activity) {
   return last_errors.map(error => {
     const minutesAgo = Math.floor((sampled_at - error.at) / SECONDS_PER_MINUTE)
     return { ...error, state: incidentState(minutesAgo, error.subsequent_successes), minutesAgo } as const
@@ -43,7 +43,7 @@ export function currentHealth({ summary, complete, stale, activity, directory, h
   const { counts, intervals, relays, zones, rows } = summary
   const publicationIssue = publicationHealth(directory, head)
   const api = apiTraffic([activity])
-  const incidents = stale ? [] : serviceIncidents(activity)
+  const incidents = stale ? [] : operationIncidents(activity)
   // A page boundary can hide the only accepting relay in a region.
   const regions = complete && !stale ? zones.filter(zone => zone.relays > 0) : []
   const missingCounters = rows.some(row => row.interval && !row.connectionRefusals)

@@ -2,7 +2,7 @@
 mod relay_history;
 
 use super::{
-    FleetMinute, Outcome,
+    FleetMinute, Operation, Outcome,
     api::{Breakdown, Counts, SERVICES, Service, ServiceReport},
 };
 use relay_history::RelayHistory;
@@ -34,8 +34,9 @@ struct Minute {
     services: Vec<ServiceReport<Counts>>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 struct LastError {
+    operation: &'static str,
     service: Service,
     at: u64,
     subsequent_successes: u32,
@@ -59,6 +60,9 @@ pub struct Report {
 pub struct Activity {
     started_at: u64,
     buckets: Box<[Bucket]>,
+    // A failure and all subsequent successes expire in that order. Only
+    // the latest failure per operation needs a slot outside the service ring.
+    last_errors: [Option<LastError>; Operation::COUNT],
     relays: RelayHistory,
 }
 
@@ -67,6 +71,7 @@ impl Activity {
         Self {
             started_at: now,
             buckets: vec![Bucket::default(); WINDOW_SECONDS].into_boxed_slice(),
+            last_errors: [None; Operation::COUNT],
             relays: RelayHistory::new(),
         }
     }
@@ -80,43 +85,39 @@ impl Activity {
             };
         }
         bucket.api.record(outcome);
+        self.record_recovery(now, &outcome);
         if let Outcome::RelayStatus(crate::RelayReceipt::Sample(sample)) = outcome {
             self.relays.record(sample);
         }
     }
 
-    fn samples(&self, first: u64, last: u64) -> impl DoubleEndedIterator<Item = &Bucket> {
+    fn record_recovery(&mut self, now: u64, outcome: &Outcome) {
+        let operation = outcome.operation();
+        let slot = &mut self.last_errors[operation as usize];
+        if outcome.is_server_error() {
+            *slot = Some(LastError {
+                operation: operation.name(),
+                service: operation.service(),
+                at: now,
+                subsequent_successes: 0,
+            });
+        } else if let Some(error) = slot
+            && now > error.at
+        {
+            // Requests completing in the same second have no reliable order.
+            if now - error.at >= WINDOW_SECONDS as u64 {
+                *slot = None;
+            } else if outcome.is_success() {
+                error.subsequent_successes = error.subsequent_successes.saturating_add(1);
+            }
+        }
+    }
+
+    fn samples(&self, first: u64, last: u64) -> impl Iterator<Item = &Bucket> {
         (first..=last).filter_map(|second| {
             let bucket = &self.buckets[bucket_index(second)];
             (bucket.second == second).then_some(bucket)
         })
-    }
-
-    fn last_error(&self, service: Service, minutes: &[Option<Minute>]) -> Option<LastError> {
-        let mut later = Counts::default();
-        for minute in minutes.iter().rev().flatten() {
-            let Some(row) = minute.services.iter().find(|row| row.service == service) else {
-                continue;
-            };
-            if row.counts.server_errors == 0 {
-                later.add(row.counts);
-                continue;
-            }
-            // Only the last failing minute needs a second look. Its boundaries
-            // shift on every poll and ties within a second are unordered.
-            for bucket in self.samples(minute.first_second, minute.last_second).rev() {
-                let counts = bucket.api.counts(service);
-                if counts.server_errors > 0 {
-                    return Some(LastError {
-                        service,
-                        at: bucket.second,
-                        subsequent_successes: later.successes(),
-                    });
-                }
-                later.add(counts);
-            }
-        }
-        None
     }
 
     pub fn report(&self, now: u64) -> Report {
@@ -153,11 +154,13 @@ impl Activity {
             });
         }
         self.relays.summarize(&mut minutes);
-        let services = window.rows();
-        let last_errors = services
+        let seconds = now.saturating_sub(WINDOW_SECONDS as u64 - 1)..=now;
+        let last_errors = self
+            .last_errors
             .iter()
-            .filter(|row| row.counts.server_errors > 0)
-            .filter_map(|row| self.last_error(row.service, &minutes))
+            .flatten()
+            .filter(|error| seconds.contains(&error.at))
+            .copied()
             .collect();
         Report {
             sampled_at: now,
@@ -165,7 +168,7 @@ impl Activity {
             covered_seconds,
             accounts_created: window.accounts_created,
             total: window.total(),
-            services,
+            services: window.rows(),
             last_errors,
             minutes,
         }

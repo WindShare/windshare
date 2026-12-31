@@ -1,8 +1,9 @@
+import { useState } from 'react'
 import { Icon } from '../../ui/Icon'
-import { useLocale } from '../../ui/use-locale'
+import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import { activityDuration } from '../trends/format'
-import type { Activity, LastServiceError } from '../trends/model'
+import type { Activity, LastOperationError } from '../trends/model'
 import { ApiRequests } from '../trends/services'
 import type { CurrentHealth } from './health'
 import { AdmissionRatio } from './zone-coverage'
@@ -14,8 +15,36 @@ const tones = {
   refusals: 'neutral', syncing: 'neutral', publishing: 'neutral', incomplete: 'neutral', noRelays: 'neutral',
 } satisfies Record<CurrentHealth['status'], string>
 
+// A widespread outage should leave room for fleet metrics on the first screen.
+const VISIBLE_INCIDENTS = 3
+
+function OperationIncidents({ incidents, inspect }: {
+  incidents: CurrentHealth['incidents']; inspect: (error: LastOperationError) => void
+}) {
+  const t = useCopy(networkCopy)
+  const [expanded, setExpanded] = useState(false)
+  const visible = expanded ? incidents : incidents.slice(0, VISIBLE_INCIDENTS)
+  const overflow = incidents.length - VISIBLE_INCIDENTS
+  return <div className="health-incidents">
+    {visible.map(incident => <button type="button" className="quiet" key={incident.operation}
+      data-state={incident.state} onClick={() => inspect(incident)}>
+      <span>
+        <strong>{t.apiOperations[incident.operation]}</strong>
+        <span>{t.lastOperationError(incident.minutesAgo)}</span>
+        {incident.subsequent_successes > 0 && <span>{t.laterSuccesses(incident.subsequent_successes)}</span>}
+        {incident.state === 'unconfirmed' && <strong>{t.awaitingRecovery}</strong>}
+      </span>
+      <Icon name="right" size={14} />
+    </button>)}
+    {overflow > 0 && <button type="button" className="quiet" aria-expanded={expanded}
+      onClick={() => setExpanded(!expanded)}>
+      {expanded ? t.fewerIncidents : t.moreIncidents(overflow)}
+    </button>}
+  </div>
+}
+
 export function HealthSummary({ health, activity, inspectApi, inspectError }: {
-  health: CurrentHealth; activity: Activity; inspectApi: () => void; inspectError: (error: LastServiceError) => void
+  health: CurrentHealth; activity: Activity; inspectApi: () => void; inspectError: (error: LastOperationError) => void
 }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
@@ -36,17 +65,6 @@ export function HealthSummary({ health, activity, inspectApi, inspectError }: {
       {status === 'stale' ? <strong>{t.apiStale}</strong> : <ApiRequests traffic={api} />}
       <Icon name="right" size={15} />
     </button>
-    {incidents.length > 0 && <div className="health-incidents">
-      {incidents.map(incident => <button type="button" className="quiet" key={incident.service}
-        data-state={incident.state} onClick={() => inspectError(incident)}>
-        <span>
-          <strong>{t.apiGroups[incident.service]}</strong>
-          <span>{t.lastServiceError(incident.minutesAgo)}</span>
-          {incident.subsequent_successes > 0 && <span>{t.laterSuccesses(incident.subsequent_successes)}</span>}
-          {incident.state === 'unconfirmed' && <strong>{t.awaitingRecovery}</strong>}
-        </span>
-        <Icon name="right" size={14} />
-      </button>)}
-    </div>}
+    {incidents.length > 0 && <OperationIncidents incidents={incidents} inspect={inspectError} />}
   </div>
 }

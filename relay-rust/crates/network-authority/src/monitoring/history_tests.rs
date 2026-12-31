@@ -9,7 +9,9 @@ mod performance;
 mod reporting;
 #[path = "timeout_tests.rs"]
 mod timeouts;
-use crate::monitoring::{Activity, History, MINUTE, NodePeak, Outcome, Range, Service, roster};
+use crate::monitoring::{
+    Activity, History, MINUTE, NodePeak, Operation, Outcome, Range, Service, roster,
+};
 
 const MIDNIGHT: u64 = 50 * DAY_SECONDS;
 
@@ -561,7 +563,7 @@ fn daily_registrations_match_open_and_committed_minutes_across_utc_midnight() {
     let mut store = Memory::default();
     history.record(MIDNIGHT - 1, Outcome::AccountCreated);
     assert!(history.today(&store, MIDNIGHT).unwrap().api.is_none());
-    history.record(MIDNIGHT, Outcome::Response(Service::Registration, 200));
+    history.record(MIDNIGHT, Outcome::Response(Operation::Register, 200));
     let today = history.today(&store, MIDNIGHT).unwrap();
     assert_eq!(today.api.unwrap().accounts_created, 0);
     assert!(today.relay.is_none());
@@ -597,7 +599,7 @@ fn overview_projects_only_the_current_fleet_day_including_unflushed_minutes() {
         (now, 15_000_000),
     ] {
         history.record(at, Outcome::from(relay(1, at, 2, Some(bytes))));
-        history.record(at, Outcome::HandlerError(Service::Login));
+        history.record(at, Outcome::HandlerError(Operation::Login));
     }
     commit(&mut history, store, MIDNIGHT - MINUTE);
     commit(&mut history, store, MIDNIGHT);
@@ -640,10 +642,10 @@ fn api_only_batch_survives_rollback_and_expires_without_heartbeats() {
     let mut store = Memory::default();
     let start = history.record(MIDNIGHT, Outcome::AccountCreated).unwrap();
     for outcome in [
-        Outcome::Response(Service::Devices, 200),
-        Outcome::Response(Service::Login, 429),
-        Outcome::Response(Service::Accounts, 503),
-        Outcome::HandlerError(Service::Tickets),
+        Outcome::Response(Operation::ApproveDevice, 200),
+        Outcome::Response(Operation::Login, 429),
+        Outcome::Response(Operation::SetPassword, 503),
+        Outcome::HandlerError(Operation::RefreshTicket),
     ] {
         assert_eq!(history.record(MIDNIGHT, outcome), None);
     }
@@ -671,7 +673,7 @@ fn api_only_batch_survives_rollback_and_expires_without_heartbeats() {
     );
     let later = start + 30 * DAY_SECONDS;
     let mut history = collector(later);
-    history.record(later, Outcome::Response(Service::Devices, 200));
+    history.record(later, Outcome::Response(Operation::ApproveDevice, 200));
     commit(&mut history, &mut store, later);
     assert_eq!(store.records.len(), 2);
 }
@@ -687,18 +689,20 @@ fn service_counts_match_the_live_window_across_committed_and_open_minutes() {
             MIDNIGHT,
             [
                 Outcome::AccountCreated,
-                Outcome::Response(Service::Login, 429),
-                Outcome::Response(Service::Tickets, 503),
-                Outcome::Response(Service::Accounts, 403),
+                Outcome::Response(Operation::SendRegistrationEmail, 503),
+                Outcome::Response(Operation::Login, 429),
+                Outcome::Response(Operation::RefreshTicket, 503),
+                Outcome::Response(Operation::SetPassword, 403),
             ],
         ),
         (
             now,
             [
                 Outcome::from(relay(1, now, 0, None)),
-                Outcome::Response(Service::Login, 428),
-                Outcome::HandlerError(Service::Tickets),
-                Outcome::Response(Service::Devices, 200),
+                Outcome::Response(Operation::SyncBlocks, 200),
+                Outcome::Response(Operation::Login, 428),
+                Outcome::HandlerError(Operation::RefreshTicket),
+                Outcome::Response(Operation::ApproveDevice, 200),
             ],
         ),
     ] {
@@ -764,7 +768,7 @@ fn unclassified_requests_survive_a_mid_period_upgrade_without_being_reassigned()
     assert!(rows.pop().unwrap().api.is_none());
 
     let now = MIDNIGHT + MINUTE;
-    history.record(now, Outcome::HandlerError(Service::Login));
+    history.record(now, Outcome::HandlerError(Operation::Login));
     commit(&mut history, &mut store, now);
     for range in [Range::Hours, Range::Days] {
         let mut rows = collector(now)

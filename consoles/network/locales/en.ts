@@ -1,3 +1,5 @@
+import type { ApiOperation } from '../trends/model'
+
 const number = new Intl.NumberFormat('en', { maximumFractionDigits: 2 })
 const sessionCount = (count: number) => `${number.format(count)} ${count === 1 ? 'session' : 'sessions'}`
 
@@ -107,9 +109,12 @@ export const en = {
     overdue: 'Heartbeat overdue', pressure: 'Connection pool pressure', highEgress: 'High node egress', refusals: 'Recent refusals',
   },
   apiRequests: 'API requests',
-  lastServiceError: (minutes: number) => minutes ? `Error ${minutes} min ago` : 'Error just now',
+  lastOperationError: (minutes: number) => minutes ? `Error ${minutes} min ago` : 'Error just now',
+  moreIncidents: (n: number) => `Show ${n} more`,
+  fewerIncidents: 'Show fewer',
+  selectedError: 'Selected error',
   laterSuccesses: (count: number) => `${number.format(count)} ${count === 1 ? 'success' : 'successes'} since`,
-  awaitingRecovery: 'Unconfirmed',
+  awaitingRecovery: 'Recovery unconfirmed',
   apiSources: { client: 'Client', nodes: 'Node reports & sync', unclassified: 'Unclassified (older data)' },
   errorOrigin: (service: string) => `Errors from ${service}`,
   apiIdle: 'No requests',
@@ -226,7 +231,16 @@ export const en = {
     return `Since start · ${minutes ? minutes + 'm ' : ''}${seconds}s`
   },
   activityScope: 'Counts reset when this instance restarts. Admin actions and requests blocked at the edge are excluded.',
-  apiGroup: 'Source / API',
+  apiGroup: 'Source / Service',
+  apiOperations: {
+    registration_send_email: 'Registration code delivery', account_register: 'Account registration',
+    account_login: 'Login', account_refresh_ticket: 'Ticket refresh',
+    profile_send_email: 'Email verification code delivery', account_set_password: 'Password change',
+    account_set_nickname: 'Nickname change', account_verify_email: 'Email verification',
+    account_revoke_credential: 'Credential revocation', device_preview: 'Device authorization preview',
+    device_approve: 'Device approval', node_report_usage: 'Node usage report',
+    node_sync_blocks: 'Node blocklist sync', node_sync_revocations: 'Node credential revocation sync',
+  } satisfies Record<ApiOperation, string>,
   apiGroups: { registration: 'Registration', login: 'Login', tickets: 'Ticket refresh', accounts: 'Account changes', devices: 'Device access', nodes: 'Node reports & sync' },
   requests: 'Requests', serverErrors: 'Errors', limited: 'Restricted', challenges: 'Challenges', other4xx: 'Other 4xx',
   serverErrorScope: 'Errors include 5xx responses and handler failures. HTTP 429 includes rate limits and nickname cooldowns.',

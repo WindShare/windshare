@@ -64,6 +64,7 @@ export function ServiceTable({ report, time, ref, selected, resume }: {
   const live = !('unclassified' in report)
   const title = resume ? <span className="minute-selection">
     <strong>{t.serviceActivity} · {t.pinnedMinute} · {time}</strong>
+    {selected && 'operation' in selected && <span>{t.selectedError} · {t.apiOperations[selected.operation]}</span>}
     <button type="button" className="quiet" onClick={resume}>{t.liveSummary}</button>
   </span> : t.serviceActivity + ' · ' + time
   const total = 'total' in report ? report.total : report

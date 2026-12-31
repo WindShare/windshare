@@ -59,8 +59,8 @@ fn monitoring_baseline() {
         let growth = stored_bytes(store) - bytes;
         println!("nodes={count} idle_30m={elapsed:?} gets={gets} puts={puts} added_bytes={growth}");
     }
-    for service in [Service::Login, Service::Tickets] {
-        request_baseline(service);
+    for operation in [Operation::Login, Operation::RefreshTicket] {
+        request_baseline(operation);
     }
 }
 
@@ -73,7 +73,7 @@ fn stored_bytes(store: &Memory) -> usize {
         .sum()
 }
 
-fn request_baseline(service: Service) {
+fn request_baseline(operation: Operation) {
     let mut history = collector(MIDNIGHT);
     let mut activity = Activity::new(MIDNIGHT);
     let secret = setup_secret(1);
@@ -87,14 +87,14 @@ fn request_baseline(service: Service) {
             .unwrap();
         for monitored in [i % 2 == 0, i % 2 != 0] {
             let start = Instant::now();
-            let session = match service {
-                Service::Login => authority.login("home", "alice", &verifier),
-                Service::Tickets => authority.refresh(&secret),
+            let session = match operation {
+                Operation::Login => authority.login("home", "alice", &verifier),
+                Operation::RefreshTicket => authority.refresh(&secret),
                 _ => unreachable!(),
             };
             black_box(session.unwrap());
             if monitored {
-                let outcome = Outcome::Response(service, 200);
+                let outcome = Outcome::Response(operation, 200);
                 activity.record(MIDNIGHT, outcome);
                 history.record(MIDNIGHT, outcome);
             }
@@ -105,7 +105,7 @@ fn request_baseline(service: Service) {
     for (monitored, mut times) in samples.into_iter().enumerate() {
         times.sort_unstable();
         println!(
-            "{service:?} monitored={monitored} p50={:?} p95={:?}",
+            "{operation:?} monitored={monitored} p50={:?} p95={:?}",
             times[250], times[475]
         );
     }

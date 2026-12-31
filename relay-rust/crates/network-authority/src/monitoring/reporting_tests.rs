@@ -207,7 +207,7 @@ fn delayed_flush_does_not_bridge_reactivation_or_count_exact_deadlines() {
     for offset in [1, 3, 4] {
         history.record(
             MIDNIGHT + offset * MINUTE,
-            Outcome::Response(Service::Tickets, 200),
+            Outcome::Response(Operation::RefreshTicket, 200),
         );
     }
     // A report for a different key cannot make up for B in the previous minute.

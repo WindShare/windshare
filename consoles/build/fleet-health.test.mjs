@@ -26,11 +26,13 @@ const idleRelay = {
 }
 
 const sampledAt = 10_000
+const operationFor = { accounts: 'account_set_password', login: 'account_login', nodes: 'node_report_usage' }
 function overview({ relays = [node(idleRelay)], listed = ['relay'], api = {}, coverage = 900, lastError, ...changes } = {}) {
   const directory = { validity: 'current', expiring_certificates: { directory: null, ticket: null } }
   const { service = 'login', ...counts } = api
   const total = { requests: 100, server_errors: 0, rate_limited: 0, challenges: 0, other_4xx: 0, ...counts }
-  const last_errors = total.server_errors ? [{ service, at: sampledAt, subsequent_successes: 0, ...lastError }] : []
+  const last_errors = total.server_errors
+    ? [{ service, operation: operationFor[service], at: sampledAt, subsequent_successes: 0, ...lastError }] : []
   return currentHealth({
     summary: summarizeNodes(relays, listed), complete: true, stale: false, directory,
     head: { kv_delivery: { state: 'delivered' } },
@@ -97,20 +99,23 @@ test('identical totals distinguish recent errors, unconfirmed recovery and subse
   assert.equal(sample(840, 14, busy).status, 'highEgress')
 })
 
-test('each affected service keeps its own evidence when several share a traffic source', () => {
+test('an unresolved operation survives recovery of a sibling service operation', () => {
   const counts = { requests: 3, server_errors: 1, rate_limited: 0, challenges: 0, other_4xx: 0 }
-  const services = ['login', 'tickets', 'nodes'].map(service => ({ service, ...counts }))
+  const services = [
+    { service: 'registration', ...counts, requests: 6, server_errors: 2 },
+    { service: 'nodes', ...counts },
+  ]
   const last_errors = [
-    { service: 'login', at: sampledAt - 60, subsequent_successes: 2 },
-    { service: 'tickets', at: sampledAt - 180, subsequent_successes: 0 },
-    { service: 'nodes', at: sampledAt - 10, subsequent_successes: 0 },
+    { service: 'registration', operation: 'account_register', at: sampledAt - 60, subsequent_successes: 2 },
+    { service: 'registration', operation: 'registration_send_email', at: sampledAt - 180, subsequent_successes: 0 },
+    { service: 'nodes', operation: 'node_sync_blocks', at: sampledAt - 10, subsequent_successes: 2 },
   ]
   const activity = { total: { ...counts, requests: 9, server_errors: 3 }, services, covered_seconds: 900,
     window_seconds: 900, sampled_at: sampledAt, last_errors }
   const health = overview({ activity })
   assert.equal(health.status, 'apiErrors')
-  assert.deepEqual(health.incidents.map(({ service, state }) => [service, state]), [
-    ['nodes', 'recent'], ['tickets', 'unconfirmed'], ['login', 'past'],
+  assert.deepEqual(health.incidents.map(({ operation, state }) => [operation, state]), [
+    ['node_sync_blocks', 'recent'], ['registration_send_email', 'unconfirmed'], ['account_register', 'past'],
   ])
   assert.equal(overview({ activity: { ...activity, sampled_at: sampledAt + 60 } }).status, 'apiUnconfirmed')
 })

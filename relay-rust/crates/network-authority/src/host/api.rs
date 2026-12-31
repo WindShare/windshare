@@ -1,8 +1,4 @@
-use super::{
-    endpoint::{Api, Endpoint},
-    mail,
-};
-use crate::monitoring::Service;
+use crate::monitoring::{Operation, Outcome};
 use worker::Response;
 
 pub(super) enum Reply {
@@ -11,28 +7,30 @@ pub(super) enum Reply {
     RelayStatus(Response, crate::RelayReceipt),
 }
 
-impl Endpoint {
-    // The dispatch table defines the entire monitored surface. Never retain
-    // caller-supplied paths or let admin refreshes generate their own traffic.
-    pub(super) const fn service(self) -> Option<Service> {
-        Some(match self {
-            Self::Mail(mail::Route::Registration) | Self::Api(Api::Register) => {
-                Service::Registration
-            }
-            Self::Api(Api::Login) => Service::Login,
-            Self::Api(Api::Ticket) => Service::Tickets,
-            Self::Mail(mail::Route::Profile)
-            | Self::Api(Api::Password | Api::Nickname | Api::VerifyEmail | Api::Revoke) => {
-                Service::Accounts
-            }
-            Self::Api(Api::Device(_)) => Service::Devices,
-            Self::Api(Api::Revocations | Api::Usage | Api::NodeBlocks) => Service::Nodes,
-            Self::Admin(_)
-            | Self::Api(Api::Prune)
-            | Self::Mail(mail::Route::PublicTest)
-            | Self::Fleet(_)
-            | Self::Community
-            | Self::Discovery(_) => return None,
+// Console refreshes and maintenance still need trace names, but must not
+// contribute traffic or recovery evidence to the dashboard they read.
+pub(super) enum RequestOperation {
+    Monitored(Operation),
+    TraceOnly(&'static str),
+}
+
+impl RequestOperation {
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::Monitored(operation) => operation.name(),
+            Self::TraceOnly(name) => name,
+        }
+    }
+
+    pub(super) fn outcome(self, result: &worker::Result<Reply>) -> Option<Outcome> {
+        let Self::Monitored(operation) = self else {
+            return None;
+        };
+        Some(match result {
+            Ok(Reply::AccountCreated(_)) => Outcome::AccountCreated,
+            Ok(Reply::RelayStatus(_, receipt)) => Outcome::RelayStatus(*receipt),
+            Ok(Reply::Standard(response)) => Outcome::Response(operation, response.status_code()),
+            Err(_) => Outcome::HandlerError(operation),
         })
     }
 }
