@@ -1,7 +1,9 @@
 mod heartbeat;
+mod sampling;
 
 use heartbeat::REPORT_STALE_SECONDS;
-pub use heartbeat::{ConnectionRefusals, LoadInterval, NodeHeartbeat, NodeLoadReport};
+pub use heartbeat::{NodeHeartbeat, NodeLoadReport};
+pub use sampling::{ConnectionRefusals, IntervalReport, LoadInterval, RelaySample};
 
 use crate::{
     Authority, Environment, Fault, Store,

@@ -25,7 +25,6 @@ fn only_live_relay_status_produces_a_sample_without_extra_storage() {
     let mut auth = fixture();
     let node = SigningKey::from_bytes(&[42; 32]);
     let id = node.verifying_key().to_bytes();
-    let signed = sign_status(&auth, &node, 1, auth.environment.now, 2, 0);
     for (state, role, expected) in [
         (NodeState::Disabled, Role::Relay, false),
         (NodeState::Active, Role::Stun, false),
@@ -37,10 +36,14 @@ fn only_live_relay_status_produces_a_sample_without_extra_storage() {
         enrolled.spec.roles = vec![role];
         let record = key("node", &id);
         save(&mut auth.store, &record, &enrolled).unwrap();
+        auth.environment.now += REPORT_INTERVAL_SECONDS;
+        let signed = sign_status(&auth, &node, 1, auth.environment.now, 2, 0);
         auth.store.reset_reads();
         let writes = auth.store.put_count;
         let sample = auth.usage(&signed).unwrap().relay;
         assert_eq!(sample.is_some(), expected);
+        // Enrollment, accounting cursor, block and revocation watermarks, load.
+        assert_eq!(auth.store.read_counts.borrow().values().sum::<usize>(), 5);
         assert_eq!(auth.store.key_reads(&record), 1);
         assert_eq!(auth.store.key_reads(&key("node-load", &id)), 1);
         assert_eq!(auth.store.put_count, writes + 1);
@@ -52,6 +55,7 @@ fn only_live_relay_status_produces_a_sample_without_extra_storage() {
         &draining_node(id).policy(),
     )
     .unwrap();
+    let signed = sign_status(&auth, &node, 2, auth.environment.now, 2, 0);
     assert!(auth.usage(&signed).unwrap().relay.is_none());
 }
 
@@ -61,6 +65,167 @@ fn corrupt_interval() -> Value {
         "average_egress_bps": "corrupt",
         "admission_refusals": 3,
     })
+}
+
+#[test]
+fn committed_samples_keep_exact_bytes_and_the_capacity_at_receipt() {
+    let (mut auth, admin, node) = draining_relay();
+    let id = node.verifying_key().to_bytes();
+    let mut enrolled = draining_node(id);
+    let mut samples = Vec::new();
+    // One and seven bytes both display as 1 bps over a minute.
+    for (step, capacity, bytes) in [(2, 100, 501), (3, 200, 508), (4, 200, 508)] {
+        enrolled.spec.capacity_mbps = capacity;
+        save(&mut auth.store, &key("node", &id), &enrolled).unwrap();
+        auth.environment.now += REPORT_INTERVAL_SECONDS;
+        let now = auth.environment.now;
+        let load = Load {
+            wire_bytes: bytes,
+            admission_refusals: 9,
+            active_sessions: 3,
+            ..status_load(2, 12)
+        };
+        let signed = sign_load(&auth, &node, step, now, load, None);
+        let sample = auth.usage(&signed).unwrap().relay.unwrap();
+        assert_eq!((sample.created_at, sample.reported_at), (now, now));
+        assert_eq!((sample.active_sessions, sample.resident_shares), (3, 12));
+        let report = auth.node_by_key(&admin, &id).unwrap().report.unwrap();
+        let interval = sample.interval.unwrap();
+        assert_eq!(
+            report.interval.unwrap().average_egress_bps,
+            interval.average_egress_bps()
+        );
+        samples.push((
+            sample.capacity_mbps,
+            interval.egress_bytes,
+            interval.average_egress_bps(),
+        ));
+    }
+    assert_eq!(samples, [(100, 1, 1), (200, 7, 1), (200, 0, 0)]);
+}
+
+#[test]
+fn out_of_order_status_updates_drain_but_cannot_replay_an_interval_after_eviction() {
+    let (mut auth, admin, node) = draining_relay();
+    let id = node.verifying_key().to_bytes();
+    let start = auth.environment.now;
+    let record = key("node-load", &id);
+    let mut totals = (0, 0);
+    // At +140 the immediate predecessor would give a plausible 60-second
+    // delta, but part of it has already been counted at +60.
+    for (step, sent, received, expected) in [
+        (2, 60, 60, Some(Some(60))),
+        (3, 60, 61, None),
+        (4, 20, 80, None),
+        (5, 80, 140, Some(None)),
+        (6, 140, 200, Some(Some(60))),
+        // A backward step on the authority clock must not manufacture an
+        // interval using the clamped receipt time as a real measurement.
+        (7, 200, 199, None),
+        (8, 260, 260, Some(None)),
+        (9, 320, 320, Some(Some(60))),
+    ] {
+        auth = Authority::new(auth.store, auth.environment, auth.signing).unwrap();
+        auth.environment.now = start + received;
+        let load = Load {
+            active_sessions: u64::from(step),
+            wire_bytes: 500 + sent,
+            admission_refusals: 9 + sent,
+            ..status_load(2, u64::from(step != 4))
+        };
+        let signed = sign_load(&auth, &node, step, start + sent, load, None);
+        auth.store.reset_reads();
+        let writes = auth.store.put_count;
+        let sample = auth.usage(&signed).unwrap().relay;
+        assert_eq!(auth.store.key_reads(&record), 1);
+        assert_eq!(auth.store.put_count, writes + 1);
+        assert_eq!(sample.map(|s| s.interval.map(|i| i.egress_bytes)), expected);
+        if let Some(interval) = sample.and_then(|s| s.interval) {
+            totals.0 += interval.egress_bytes;
+            totals.1 += interval.admission_refusals;
+        }
+        let detail = auth.node_by_key(&admin, &id).unwrap();
+        assert_eq!(detail.cutoff_ready, step == 4);
+        let report = detail.report.unwrap();
+        assert_eq!(report.heartbeat.created_at, start + sent);
+        let receipt = if step == 7 { 200 } else { received };
+        assert_eq!(report.heartbeat.reported_at, start + receipt);
+        assert_eq!(
+            report.interval,
+            sample.and_then(|s| s.interval).map(IntervalReport::from)
+        );
+        assert!(json!(report).get("sampled_through").is_none());
+    }
+    assert_eq!(totals, (180, 180));
+}
+
+#[test]
+fn retry_does_not_erase_a_comparable_baseline_or_emit_another_snapshot() {
+    let (mut auth, _, node) = draining_relay();
+    auth.environment.now += REPORT_INTERVAL_SECONDS;
+    let at = auth.environment.now;
+    let signed = sign_load(
+        &auth,
+        &node,
+        2,
+        at,
+        Load {
+            wire_bytes: 503,
+            admission_refusals: 11,
+            ..status_load(2, 0)
+        },
+        None,
+    );
+    let first = auth.usage(&signed).unwrap().relay.unwrap();
+    assert_eq!(first.interval.unwrap().egress_bytes, 3);
+    auth.environment.now += 1;
+    assert!(auth.usage(&signed).unwrap().relay.is_none());
+    auth.environment.now = at + REPORT_INTERVAL_SECONDS;
+    let signed = sign_load(
+        &auth,
+        &node,
+        3,
+        auth.environment.now,
+        Load {
+            wire_bytes: 504,
+            admission_refusals: 12,
+            ..status_load(2, 0)
+        },
+        None,
+    );
+    let next = auth
+        .usage(&signed)
+        .unwrap()
+        .relay
+        .unwrap()
+        .interval
+        .unwrap();
+    assert_eq!((next.egress_bytes, next.admission_refusals), (1, 1));
+}
+
+#[test]
+fn bad_monitoring_boundaries_neither_block_drain_nor_silence_future_samples() {
+    for corrupt in [json!("invalid"), json!(u64::MAX)] {
+        let (mut auth, admin, node) = draining_relay();
+        let id = node.verifying_key().to_bytes();
+        let record = key("node-load", &id);
+        let mut row: Value = load(&auth.store, &record).unwrap().unwrap();
+        row["sampled_through"] = corrupt;
+        save(&mut auth.store, &record, &row).unwrap();
+        auth.environment.now += REPORT_INTERVAL_SECONDS;
+        let signed = sign_status(&auth, &node, 2, auth.environment.now, 2, 0);
+        auth.store.reset_reads();
+        assert!(auth.usage(&signed).unwrap().relay.is_none());
+        assert_eq!(auth.store.key_reads(&record), 1);
+        assert!(auth.node_by_key(&admin, &id).unwrap().cutoff_ready);
+        auth.environment.now += trust::CLOCK_SKEW;
+        let signed = sign_status(&auth, &node, 3, auth.environment.now, 2, 0);
+        assert_eq!(auth.usage(&signed).unwrap().relay.unwrap().interval, None);
+        auth.environment.now += REPORT_INTERVAL_SECONDS;
+        let signed = sign_status(&auth, &node, 4, auth.environment.now, 2, 0);
+        let sample = auth.usage(&signed).unwrap().relay.unwrap();
+        assert_eq!(sample.interval.unwrap().egress_bytes, 0);
+    }
 }
 
 #[test]
@@ -130,7 +295,7 @@ fn missing_snapshots_and_optional_counters_never_supply_zero_baselines() {
     for (before, after) in [(None, Some(full)), (Some(full), None), (None, None)] {
         let interval = adjacent(before, after).unwrap();
         assert_eq!(interval.admission_refusals, REPORT_INTERVAL_SECONDS);
-        assert_eq!(interval.average_egress_bps, 8);
+        assert_eq!(interval.average_egress_bps(), 8);
         assert_eq!(interval.connection_refusals, None);
     }
     for (before, after) in [(partial, full), (full, partial), (partial, partial)] {
@@ -239,7 +404,10 @@ fn legacy_pool_limits_survive_rollout_and_rewrite_on_the_next_status() {
     });
     let signed = trust::sign(USAGE_DOMAIN, &serde_json::to_vec(&batch).unwrap(), &node);
     let sample = auth.usage(&signed).unwrap().relay.unwrap();
-    assert_eq!(sample.interval.unwrap().seconds, REPORT_INTERVAL_SECONDS);
+    assert_eq!(
+        sample.interval.unwrap().seconds.get(),
+        REPORT_INTERVAL_SECONDS
+    );
     let updated: Value = load(&auth.store, &record).unwrap().unwrap();
     assert_eq!(updated["load"]["connections"], json!(pool_snapshot()));
 }
@@ -269,11 +437,14 @@ fn signed_status_replaces_a_broken_interval_from_raw_counters_with_one_read_and_
     assert_eq!(auth.store.put_count, writes + 1);
     let detail = auth.node_by_key(&admin, &id).unwrap();
     assert!(detail.cutoff_ready);
-    assert_eq!(sample.interval, detail.report.as_ref().unwrap().interval);
+    assert_eq!(
+        sample.interval.map(IntervalReport::from),
+        detail.report.as_ref().unwrap().interval
+    );
     assert_eq!(
         detail.report.unwrap().interval,
-        Some(LoadInterval {
-            seconds: REPORT_INTERVAL_SECONDS,
+        Some(IntervalReport {
+            seconds: NonZeroU64::new(REPORT_INTERVAL_SECONDS).unwrap(),
             average_egress_bps: 800,
             admission_refusals: 2,
             connection_refusals: Some(UNCHANGED_REFUSALS),
@@ -298,10 +469,10 @@ fn impossible_intervals_do_not_create_false_traffic_or_refusal_alerts() {
         assert_eq!(detail.report.unwrap().interval, None);
     }
     let valid = adjacent(Some(pool_snapshot()), Some(pool_snapshot())).unwrap();
-    row["interval"] = json!(LoadInterval {
+    row["interval"] = json!(IntervalReport {
         average_egress_bps: 0,
         admission_refusals: 0,
-        ..valid
+        ..IntervalReport::from(valid)
     });
     for kind in ["senders", "receivers", "controls", "public", "attempt_rate"] {
         let mut invalid = row.clone();

@@ -397,8 +397,8 @@ fn status_heartbeats_persist_across_authority_restarts_for_liveness_and_drain_cu
         assert_eq!(report.heartbeat.reported_at, now);
         assert_eq!(
             report.interval,
-            (step > 1).then_some(LoadInterval {
-                seconds: REPORT_INTERVAL_SECONDS,
+            (step > 1).then_some(IntervalReport {
+                seconds: NonZeroU64::new(REPORT_INTERVAL_SECONDS).unwrap(),
                 average_egress_bps: 0,
                 admission_refusals: 0,
                 connection_refusals: Some(UNCHANGED_REFUSALS),
@@ -470,8 +470,8 @@ fn status_interval_uses_adjacent_counters_and_node_sample_times() {
         let report = row.report.as_ref().unwrap();
         assert_eq!(
             report.interval,
-            expected.map(|average_egress_bps| LoadInterval {
-                seconds: 60,
+            expected.map(|average_egress_bps| IntervalReport {
+                seconds: NonZeroU64::new(60).unwrap(),
                 average_egress_bps,
                 admission_refusals: 7,
                 connection_refusals: Some(UNCHANGED_REFUSALS),
@@ -504,14 +504,16 @@ fn interval_handles_wide_deltas_and_restarts_that_already_recovered_wire_bytes()
             ..previous.load.clone()
         },
     };
+    let interval = previous.interval_until(&next).unwrap();
+    assert_eq!(interval.average_egress_bps(), 1 << 61);
     assert_eq!(
-        previous.interval_until(&next),
-        Some(LoadInterval {
-            seconds: 64,
-            average_egress_bps: 1 << 61,
+        interval,
+        LoadInterval {
+            seconds: NonZeroU64::new(64).unwrap(),
+            egress_bytes: u64::MAX,
             admission_refusals: u64::MAX - 1,
             connection_refusals: Some(UNCHANGED_REFUSALS),
-        })
+        }
     );
     next.load.forwarded_bytes = 0;
     assert_eq!(previous.interval_until(&next), None);

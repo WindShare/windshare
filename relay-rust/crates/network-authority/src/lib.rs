@@ -37,14 +37,14 @@ pub use governance::{
 };
 pub use model::*;
 pub use nodes::{
-    ConnectionRefusals, LoadInterval, Node, NodeDetails, NodeHeartbeat, NodeLoadReport, NodePage,
-    NodePolicyChange, Zone,
+    ConnectionRefusals, IntervalReport, LoadInterval, Node, NodeDetails, NodeHeartbeat,
+    NodeLoadReport, NodePage, NodePolicyChange, RelaySample, Zone,
 };
 pub use password::{PASSWORD_SALT_BYTES, PasswordVerifier, PepperRing, StoredPassword};
 pub use profile::{EmailVerification, Mailbox};
 pub use signing::Signing;
 pub use store::{Environment, Store};
-pub use usage::{RelaySample, UsageOutcome};
+pub use usage::UsageOutcome;
 
 use registration::delivery::RegistrationSends;
 

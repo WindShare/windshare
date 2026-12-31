@@ -19,7 +19,6 @@ pub(super) struct IntervalTotals {
 }
 
 struct Point {
-    created_at: u64,
     reported_at: u64,
     sessions: u64,
     interval: Option<Traffic>,
@@ -43,12 +42,11 @@ impl RelayHistory {
     }
 
     pub(super) fn record(&mut self, sample: RelaySample) {
-        let mut point = Point {
-            created_at: sample.created_at,
+        let point = Point {
             reported_at: sample.reported_at,
             sessions: sample.active_sessions,
             interval: sample.interval.map(|i| Traffic {
-                average_egress_bps: i.average_egress_bps,
+                average_egress_bps: i.average_egress_bps(),
                 admission_refusals: i.admission_refusals,
             }),
         };
@@ -62,29 +60,13 @@ impl RelayHistory {
         }) {
             points.pop_front();
         }
-        if let Some(last) = points.back_mut() {
-            if point.reported_at < last.reported_at || point.created_at <= last.created_at {
-                tracing::debug!(event = "relay_sample_out_of_order", node = ?sample.node,
-                    created_at = point.created_at, reported_at = point.reported_at,
-                    last_created_at = last.created_at);
-                return;
-            }
-            // A late retry can replace the stored baseline. Never count a
-            // subsequent delta that overlaps an already observed interval.
-            if sample
-                .interval
-                .is_some_and(|i| point.created_at - last.created_at < i.seconds)
-            {
-                tracing::debug!(event = "relay_interval_overlap", node = ?sample.node,
-                    created_at = point.created_at, last_created_at = last.created_at);
-                point.interval = None;
-            }
-            // At most one point per receipt second, including retry bursts.
-            if point.reported_at == last.reported_at {
-                last.created_at = point.created_at;
-                last.sessions = point.sessions;
-                return;
-            }
+        // Sampling has already excluded overlapping intervals. In a burst
+        // only the first receipt in a second can carry a valid delta.
+        if let Some(last) = points.back_mut()
+            && point.reported_at == last.reported_at
+        {
+            last.sessions = point.sessions;
+            return;
         }
         points.push_back(point);
     }

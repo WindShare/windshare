@@ -145,15 +145,17 @@ fn rolling_minutes_partition_the_same_seconds_as_the_summary() {
     assert_eq!(report.accounts_created, 1);
 }
 
-fn relay(node: u8, at: u64, sessions: u64, rates: Option<(u64, u64)>) -> RelaySample {
+fn relay(node: u8, at: u64, sessions: u64, deltas: Option<(u64, u64)>) -> RelaySample {
     RelaySample {
         node: [node; 32],
         created_at: at + 120,
         reported_at: at,
+        capacity_mbps: 100,
         active_sessions: sessions,
-        interval: rates.map(|(bps, refusals)| LoadInterval {
-            seconds: 30,
-            average_egress_bps: bps,
+        resident_shares: 0,
+        interval: deltas.map(|(egress_bytes, refusals)| LoadInterval {
+            seconds: std::num::NonZeroU64::new(30).unwrap(),
+            egress_bytes,
             admission_refusals: refusals,
             connection_refusals: None,
         }),
@@ -177,9 +179,9 @@ fn relay_gauges_use_each_nodes_last_sample_but_refusals_are_deltas() {
     let mut activity = Activity::new(1_000);
     for sample in [
         relay(1, 1_000, 1, None),
-        relay(1, 1_060, 2, Some((50, 3))),
-        relay(2, 1_067, 4, Some((25, 7))),
-        relay(1, 1_090, 3, Some((70, 1))),
+        relay(1, 1_060, 2, Some((187, 3))),
+        relay(2, 1_067, 4, Some((93, 7))),
+        relay(1, 1_090, 3, Some((262, 1))),
         relay(3, 1_095, 5, None),
     ] {
         observe(&mut activity, sample);
@@ -229,33 +231,18 @@ fn relay_receipts_expire_with_api_minutes_and_keep_missing_distinct_from_zero() 
 }
 
 #[test]
-fn repeated_or_overlapping_heartbeats_do_not_inflate_refusals() {
+fn same_second_snapshots_update_gauges_without_erasing_the_interval() {
     let mut activity = Activity::new(500);
-    let first = relay(1, 510, 1, Some((10, 5)));
-    observe(&mut activity, first);
+    observe(&mut activity, relay(1, 510, 1, Some((37, 5))));
     observe(
         &mut activity,
         RelaySample {
-            reported_at: 520,
-            ..first
-        },
-    );
-    observe(
-        &mut activity,
-        RelaySample {
-            reported_at: 525,
-            ..relay(1, 500, 2, None)
-        },
-    );
-    observe(
-        &mut activity,
-        RelaySample {
-            reported_at: 555,
-            ..relay(1, 530, 3, Some((30, 6)))
+            reported_at: 510,
+            ..relay(1, 511, 3, None)
         },
     );
     let minute = latest(&activity, 559);
-    assert_eq!(minute.requests, 4);
+    assert_eq!(minute.requests, 2);
     let total = minute.relay.unwrap();
     assert_eq!(total.active_sessions, 3);
     assert_eq!(total.intervals.unwrap().egress_bps, 10);

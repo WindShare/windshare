@@ -1,20 +1,17 @@
-use super::Node;
+use super::{IntervalReport, Node, RelaySample, sampling::Observation};
 use crate::{
     Authority, Environment, Store,
     store::{key, load, save},
 };
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use windshare_relay_access::{
     build::NodeBuild,
-    usage::{Admission, ConnectionLoad, Load, REPORT_INTERVAL_SECONDS},
+    trust::CLOCK_SKEW,
+    usage::{Admission, Load, REPORT_INTERVAL_SECONDS},
 };
 
 pub(super) const REPORT_STALE_SECONDS: u64 = 3 * REPORT_INTERVAL_SECONDS;
-// Early retries are poor samples with second-resolution clocks.
-const MIN_SAMPLE_SECONDS: u64 = REPORT_INTERVAL_SECONDS / 2;
-// Allow one native report timeout (8 s) plus rounding of the two timestamps.
-const MAX_SAMPLE_DRIFT_SECONDS: u64 = 10;
 
 // The previous interval is never input to a new sample or a drain decision.
 // Deserializing just the heartbeat skips it in the same node-load row.
@@ -32,158 +29,89 @@ pub struct NodeLoadReport {
     #[serde(flatten)]
     pub heartbeat: NodeHeartbeat,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub interval: Option<LoadInterval>,
+    pub interval: Option<IntervalReport>,
+}
+
+#[derive(Serialize)]
+struct LoadRow<'a> {
+    #[serde(flatten)]
+    heartbeat: &'a NodeHeartbeat,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interval: Option<IntervalReport>,
+    // Normally the heartbeat itself is the sampling cursor. Only a rejected
+    // observation needs a separate boundary to survive object eviction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sampled_through: Option<u64>,
 }
 
 // Serde's flatten decoder buffers the entire nested connection snapshot per
 // node. Read the flat storage layout directly on the dashboard's bulk path.
 #[derive(Deserialize)]
-struct StoredReport {
+struct StoredReport<I> {
     created_at: u64,
     reported_at: u64,
     build: Option<NodeBuild>,
     load: Load,
-    interval: Option<LoadInterval>,
+    interval: Option<I>,
+    sampled_through: Option<u64>,
 }
 
-impl From<StoredReport> for NodeLoadReport {
-    fn from(row: StoredReport) -> Self {
-        Self {
-            heartbeat: NodeHeartbeat {
-                created_at: row.created_at,
-                reported_at: row.reported_at,
-                build: row.build,
-                load: row.load,
-            },
-            interval: row.interval,
+impl<I> StoredReport<I> {
+    fn into_heartbeat(self) -> NodeHeartbeat {
+        NodeHeartbeat {
+            created_at: self.created_at,
+            reported_at: self.reported_at,
+            build: self.build,
+            load: self.load,
         }
     }
 }
 
-// Listener counters share one lifetime, but the listener may start after
-// reporting and its public ceiling can be enabled or removed at runtime.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct ConnectionRefusals {
-    pub senders: u64,
-    pub receivers: u64,
-    pub controls: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub attempt_rate: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub public: Option<u64>,
+struct Baseline {
+    heartbeat: NodeHeartbeat,
+    sampled_through: Option<u64>,
 }
 
-impl ConnectionRefusals {
-    fn between(previous: &ConnectionLoad, current: &ConnectionLoad) -> Option<Self> {
-        Some(Self {
-            senders: current
-                .senders
-                .refusals
-                .checked_sub(previous.senders.refusals)?,
-            receivers: current
-                .receivers
-                .refusals
-                .checked_sub(previous.receivers.refusals)?,
-            controls: current
-                .controls
-                .refusals
-                .checked_sub(previous.controls.refusals)?,
-            attempt_rate: match previous
-                .attempt_rate_refusals
-                .zip(current.attempt_rate_refusals)
-            {
-                Some((before, after)) => Some(after.checked_sub(before)?),
-                None => None,
-            },
-            public: match previous.public.zip(current.public) {
-                Some((before, after)) => Some(after.refusals.checked_sub(before.refusals)?),
-                None => None,
-            },
+impl Baseline {
+    fn decode(node: &[u8; 32], raw: &str) -> Result<Self> {
+        let heartbeat = match serde_json::from_str::<StoredReport<IgnoredAny>>(raw) {
+            Ok(row) => {
+                let sampled_through = row.sampled_through;
+                let heartbeat = row.into_heartbeat();
+                if sampled_through.is_none_or(|at| {
+                    (heartbeat.created_at..=heartbeat.reported_at.saturating_add(CLOCK_SKEW))
+                        .contains(&at)
+                }) {
+                    return Ok(Self {
+                        heartbeat,
+                        sampled_through,
+                    });
+                }
+                heartbeat
+            }
+            Err(_) => serde_json::from_str::<NodeHeartbeat>(raw)?,
+        };
+        // A damaged monitoring cursor cannot block a signed status or a drain.
+        // The skew check bounds every time the previous status could have covered.
+        let upper_bound = heartbeat.reported_at.saturating_add(CLOCK_SKEW);
+        tracing::warn!(event = "relay_sample_cursor_invalid", ?node, upper_bound);
+        Ok(Self {
+            heartbeat,
+            sampled_through: Some(upper_bound),
         })
     }
+}
 
-    fn consistent_with(self, current: &ConnectionLoad) -> bool {
-        // These counters and the broader admission total are sampled separately.
-        // Only the matching cumulative counter bounds each delta.
-        self.senders <= current.senders.refusals
-            && self.receivers <= current.receivers.refusals
-            && self.controls <= current.controls.refusals
-            && self
-                .attempt_rate
-                .is_none_or(|n| current.attempt_rate_refusals.is_some_and(|v| n <= v))
-            && self
-                .public
-                .is_none_or(|n| current.public.is_some_and(|p| n <= p.refusals))
+impl From<StoredReport<IntervalReport>> for NodeLoadReport {
+    fn from(row: StoredReport<IntervalReport>) -> Self {
+        Self {
+            interval: row.interval,
+            heartbeat: row.into_heartbeat(),
+        }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct LoadInterval {
-    pub seconds: u64,
-    pub average_egress_bps: u64,
-    pub admission_refusals: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub connection_refusals: Option<ConnectionRefusals>,
-}
-
-impl LoadInterval {
-    fn consistent_with(self, load: &Load) -> bool {
-        // No interval delta can exceed the counters for the entire process.
-        (MIN_SAMPLE_SECONDS..=REPORT_STALE_SECONDS).contains(&self.seconds)
-            && self.admission_refusals <= load.admission_refusals
-            && u128::from(self.average_egress_bps) <= average_bps(load.wire_bytes, self.seconds)
-            && self.connection_refusals.is_none_or(|counts| {
-                load.connections
-                    .as_deref()
-                    .is_some_and(|pools| counts.consistent_with(pools))
-            })
-    }
-}
-
-fn average_bps(bytes: u64, seconds: u64) -> u128 {
-    // Keep zero exclusive to idle intervals, even below one bit per second.
-    (u128::from(bytes) * u128::from(u8::BITS)).div_ceil(u128::from(seconds))
 }
 
 impl NodeHeartbeat {
-    pub(crate) fn interval_until(&self, next: &Self) -> Option<LoadInterval> {
-        // Counters are sampled on the node. Check elapsed time on both clocks
-        // without requiring their absolute timestamps to agree.
-        let elapsed = next.created_at.checked_sub(self.created_at)?;
-        let receipts = next.reported_at.checked_sub(self.reported_at)?;
-        let window = MIN_SAMPLE_SECONDS..=REPORT_STALE_SECONDS;
-        if !window.contains(&elapsed)
-            || !window.contains(&receipts)
-            || elapsed.abs_diff(receipts) > MAX_SAMPLE_DRIFT_SECONDS
-        {
-            return None;
-        }
-
-        // A reset in any comparable counter can reveal a restart even if
-        // wire traffic and the aggregate refusal counter already caught up.
-        if next.build != self.build || next.load.forwarded_bytes < self.load.forwarded_bytes {
-            return None;
-        }
-        let bytes = next.load.wire_bytes.checked_sub(self.load.wire_bytes)?;
-        Some(LoadInterval {
-            seconds: elapsed,
-            average_egress_bps: u64::try_from(average_bps(bytes, elapsed)).ok()?,
-            admission_refusals: next
-                .load
-                .admission_refusals
-                .checked_sub(self.load.admission_refusals)?,
-            connection_refusals: match self
-                .load
-                .connections
-                .as_deref()
-                .zip(next.load.connections.as_deref())
-            {
-                Some((previous, current)) => Some(ConnectionRefusals::between(previous, current)?),
-                None => None,
-            },
-        })
-    }
-
     pub(super) fn permits_cutoff(&self, node: &Node, now: u64) -> bool {
         // Measure confirmation freshness on the authority receipt clock rather than
         // comparing the node's local wall clock against `now`.
@@ -197,7 +125,7 @@ impl NodeHeartbeat {
 
 impl NodeLoadReport {
     pub(super) fn decode(node: &Node, raw: &str) -> Result<Self> {
-        let (heartbeat, reason) = match serde_json::from_str::<StoredReport>(raw) {
+        let (heartbeat, reason) = match serde_json::from_str::<StoredReport<IntervalReport>>(raw) {
             Ok(row) => {
                 let report = Self::from(row);
                 if report
@@ -237,22 +165,45 @@ impl<R: Store, E: Environment> Authority<R, E> {
     pub(crate) fn record_heartbeat(
         &mut self,
         node: [u8; 32],
+        relay_capacity_mbps: Option<u32>,
         mut heartbeat: NodeHeartbeat,
-    ) -> Result<NodeLoadReport> {
+    ) -> Result<Option<RelaySample>> {
         let load_key = key("node-load", &node);
-        let previous = load::<NodeHeartbeat>(&self.store, &load_key)?;
-        let previous_build = previous.as_ref().and_then(|entry| entry.build.as_ref());
+        let baseline = self
+            .store
+            .get(&load_key)?
+            .map(|raw| Baseline::decode(&node, &raw))
+            .transpose()?;
+        let previous = baseline.as_ref().map(|row| &row.heartbeat);
+        let previous_build = previous.and_then(|entry| entry.build.as_ref());
+        let observation = baseline
+            .as_ref()
+            .map_or(Observation::Accepted { interval: None }, |row| {
+                heartbeat.observe(&row.heartbeat, row.sampled_through)
+            });
+        let (sampled_through, interval) = match observation {
+            Observation::OutOfOrder { sampled_through } => {
+                tracing::debug!(
+                    event = "relay_sample_out_of_order",
+                    ?node,
+                    created_at = heartbeat.created_at,
+                    reported_at = heartbeat.reported_at,
+                    sampled_through
+                );
+                (Some(sampled_through), None)
+            }
+            Observation::Retry => (None, None),
+            Observation::Accepted { interval } => (None, interval),
+        };
         // Persist every status across Durable Object eviction. A backward clock
         // step must not hide drain progress or create a fictitious sample.
-        if let Some(entry) = &previous {
+        if let Some(entry) = previous {
             heartbeat.reported_at = heartbeat.reported_at.max(entry.reported_at);
         }
-        let interval = previous
-            .as_ref()
-            .and_then(|entry| entry.interval_until(&heartbeat));
-        let next = NodeLoadReport {
-            heartbeat,
-            interval,
+        let next = LoadRow {
+            heartbeat: &heartbeat,
+            interval: interval.map(IntervalReport::from),
+            sampled_through,
         };
         save(&mut self.store, &load_key, &next)?;
         if previous_build != next.heartbeat.build.as_ref() {
@@ -268,15 +219,16 @@ impl<R: Store, E: Environment> Authority<R, E> {
             ?node,
             created_at = next.heartbeat.created_at,
             reported_at = next.heartbeat.reported_at,
-            previous_created_at = previous.as_ref().map(|r| r.created_at),
-            previous_reported_at = previous.as_ref().map(|r| r.reported_at),
+            previous_created_at = previous.map(|r| r.created_at),
+            previous_reported_at = previous.map(|r| r.reported_at),
             wire_bytes = next.heartbeat.load.wire_bytes,
-            interval_seconds = next.interval.map(|s| s.seconds),
+            interval_seconds = next.interval.map(|s| s.seconds.get()),
+            egress_bytes = interval.map(|s| s.egress_bytes),
             average_egress_bps = next.interval.map(|s| s.average_egress_bps),
             interval_refusals = next.interval.map(|s| s.admission_refusals),
             connection_refusals = ?next.interval.and_then(|s| s.connection_refusals),
             build = next.heartbeat.build.as_ref().map(ToString::to_string)
         );
-        Ok(next)
+        Ok(observation.relay_sample(node, relay_capacity_mbps, &heartbeat))
     }
 }

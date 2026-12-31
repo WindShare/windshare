@@ -1,7 +1,7 @@
 pub mod daily;
 
 use crate::{
-    Authority, Environment, Fault, LoadInterval, Node, NodeHeartbeat, Store,
+    Authority, Environment, Fault, Node, NodeHeartbeat, RelaySample, Store,
     accounts::DailyUsageRecord,
     fleet::{NodeState, topology::Role},
     store::{key, load, save},
@@ -32,19 +32,10 @@ pub struct UsageOutcome {
     pub relay: Option<RelaySample>,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct RelaySample {
-    pub node: [u8; 32],
-    pub created_at: u64,
-    pub reported_at: u64,
-    pub active_sessions: u64,
-    pub interval: Option<LoadInterval>,
-}
-
 enum ReportingNode {
     Enrolled {
         policy: NodePolicy,
-        enabled_relay: bool,
+        relay_capacity_mbps: Option<u32>,
     },
     Retired(NodePolicy),
 }
@@ -99,11 +90,11 @@ impl<R: Store, E: Environment> Authority<R, E> {
             );
             return Err(Fault::Invalid.into());
         }
-        let (policy, enabled_relay) = match reporting {
+        let (policy, relay_capacity_mbps) = match reporting {
             ReportingNode::Enrolled {
                 policy,
-                enabled_relay,
-            } => (policy, enabled_relay),
+                relay_capacity_mbps,
+            } => (policy, relay_capacity_mbps),
             ReportingNode::Retired(policy) => {
                 // An offline node may first learn of an early cutoff after removal.
                 // Give it the final policy without granting access to any user records,
@@ -168,8 +159,9 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 )?;
                 // Queued accounting batches can outlive several policy revisions.
                 // Only the signed status round trip can acknowledge a drain.
-                let report = self.record_heartbeat(
+                relay = self.record_heartbeat(
                     batch.node,
+                    relay_capacity_mbps,
                     NodeHeartbeat {
                         created_at: batch.created_at,
                         reported_at: now,
@@ -177,15 +169,6 @@ impl<R: Store, E: Environment> Authority<R, E> {
                         load,
                     },
                 )?;
-                if enabled_relay && report.heartbeat.reported_at == now {
-                    relay = Some(RelaySample {
-                        node: batch.node,
-                        created_at: batch.created_at,
-                        reported_at: now,
-                        active_sessions: report.heartbeat.load.active_sessions,
-                        interval: report.interval,
-                    });
-                }
                 status
             }
         };
@@ -268,8 +251,9 @@ impl<R: Store, E: Environment> Authority<R, E> {
             ReportingNode::Enrolled {
                 policy: enrolled.policy(),
                 // Draining relays can still carry existing sessions.
-                enabled_relay: enrolled.state() != NodeState::Disabled
-                    && enrolled.spec.roles.contains(&Role::Relay),
+                relay_capacity_mbps: (enrolled.state() != NodeState::Disabled
+                    && enrolled.spec.roles.contains(&Role::Relay))
+                .then_some(enrolled.spec.capacity_mbps),
             }
         } else {
             let policy =
