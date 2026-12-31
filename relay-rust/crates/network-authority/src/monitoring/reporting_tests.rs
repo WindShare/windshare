@@ -1,0 +1,207 @@
+use super::*;
+use crate::fleet::{NodeState, topology::Role};
+use serde_json::json;
+
+const HOUR: u64 = 60 * MINUTE;
+
+#[test]
+fn damaged_lifetimes_do_not_block_metrics_or_backdate_a_repaired_roster() {
+    let mut authority = fixture();
+    let relay_node = authority.seed_node([1; 32], Zone::Global, "relay");
+    let store = &mut authority.store;
+    store.put("monitor/roster", "damaged").unwrap();
+    store
+        .put(&key("monitor/closed/old", &relay_node.key), "damaged")
+        .unwrap();
+    let mut history = History::default();
+    history.record(
+        MIDNIGHT,
+        Outcome::RelayStatus(relay(1, MIDNIGHT, 1, Some(7))),
+    );
+    commit(&mut history, store, MIDNIGHT);
+    let next = MIDNIGHT + MINUTE;
+    let earlier = history.today(store, next).unwrap();
+    assert!(earlier.coverage.is_none());
+    assert_eq!(earlier.relay.unwrap().traffic.unwrap().egress_bytes, "7");
+
+    roster::reconcile(store, next).unwrap();
+    history.invalidate_roster();
+    history.record(next, Outcome::RelayStatus(relay(1, next, 2, Some(0))));
+    commit(&mut history, store, next);
+    let recovered = History::default().today(store, next + MINUTE).unwrap();
+    let coverage = recovered.coverage.unwrap();
+    assert_eq!(
+        (
+            coverage.heartbeat_minutes,
+            coverage.sampled_minutes,
+            coverage.expected_minutes
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!(recovered.relay.unwrap().traffic.unwrap().egress_bytes, "7");
+}
+
+#[test]
+fn silent_unmeasurable_and_idle_relays_have_distinct_histories() {
+    let mut authority = fixture();
+    for id in 1..=3 {
+        authority.seed_node([id; 32], Zone::Global, "relay");
+    }
+    let store = &mut authority.store;
+    roster::initialize(store, MIDNIGHT).unwrap();
+    let now = MIDNIGHT + HOUR;
+    let mut history = History::default();
+    let before = store.put_count;
+    for minute in 0..60 {
+        let at = MIDNIGHT + minute * MINUTE;
+        for (id, bytes) in [(1, Some(0)), (2, None)] {
+            history.record(at, Outcome::RelayStatus(relay(id, at, 0, bytes)));
+        }
+        commit(&mut history, store, at);
+    }
+    // Only two reporting nodes and the fleet, in two ranges. No per-gap writes.
+    assert_eq!(store.put_count - before, 60 * 3 * 2);
+    let history = History::default();
+    for range in [Range::Hours, Range::Days] {
+        let nodes = history.compare(store, now, range, MIDNIGHT).unwrap();
+        let node = |id| &nodes[&URL_SAFE_NO_PAD.encode([id; 32])];
+        assert_eq!(nodes.len(), 3);
+        for (id, heartbeats, sampled) in [(1, 60, 60), (2, 60, 0), (3, 0, 0)] {
+            let coverage = node(id).coverage.as_ref().unwrap();
+            assert_eq!(
+                (
+                    coverage.expected_minutes,
+                    coverage.heartbeat_minutes,
+                    coverage.sampled_minutes
+                ),
+                (60, heartbeats, sampled)
+            );
+        }
+        assert_eq!(json!(node(1))["relay"]["traffic"]["egress_bytes"], "0");
+        assert!(node(2).relay.as_ref().unwrap().traffic.is_none());
+        assert!(node(3).relay.is_none());
+        assert_eq!(
+            json!(node(3))["coverage"]["longest_gap"],
+            json!({"start": MIDNIGHT, "end": now})
+        );
+    }
+    let today = history.today(store, now).unwrap();
+    assert_eq!(
+        json!(today.coverage),
+        json!({
+            "scope": "fleet", "affected_nodes": 1, "expected_minutes": 60,
+            "heartbeat_minutes": 0, "sampled_minutes": 0
+        })
+    );
+}
+
+#[test]
+fn whole_fleet_silence_needs_no_batch_and_does_not_rewrite_the_past() {
+    let mut authority = fixture();
+    let mut relay = authority.seed_node([1; 32], Zone::Global, "relay");
+    let mut stun = listed_node([2; 32], Zone::Global, "stun");
+    stun.spec.roles = vec![Role::Stun];
+    save(&mut authority.store, &key("node", &stun.key), &stun).unwrap();
+    let store = &mut authority.store;
+    let id = relay.spec.node_key.clone();
+    let start = MIDNIGHT + 5 * MINUTE;
+    roster::initialize(store, start - 1).unwrap();
+    let writes = store.put_count;
+    relay.set_state(NodeState::Draining).unwrap();
+    save(store, &key("node", &relay.key), &relay).unwrap();
+    roster::reconcile(store, start + MINUTE).unwrap();
+    assert_eq!(store.put_count, writes + 1);
+    relay.set_state(NodeState::Disabled).unwrap();
+    save(store, &key("node", &relay.key), &relay).unwrap();
+    roster::reconcile(store, start + 3 * MINUTE + 50).unwrap();
+    store.delete(&key("node", &relay.key)).unwrap();
+    roster::reconcile(store, start + 4 * MINUTE).unwrap();
+    let now = MIDNIGHT + 2 * HOUR;
+    let history = History::default();
+    let earlier = history
+        .compare(store, now, Range::Hours, MIDNIGHT - HOUR)
+        .unwrap();
+    assert!(earlier.is_empty());
+    let hour = history.compare(store, now, Range::Hours, MIDNIGHT).unwrap();
+    assert_eq!(hour.len(), 1);
+    assert_eq!(
+        json!(hour[&id].coverage),
+        json!({
+            "scope": "node", "alias": relay.spec.alias, "heartbeat_minutes": 0,
+            "sampled_minutes": 0, "expected_minutes": 3, "longest_gap": {"start": start, "end": start + 3 * MINUTE}
+        })
+    );
+    assert!(
+        history
+            .compare(store, now, Range::Hours, MIDNIGHT + HOUR)
+            .unwrap()
+            .is_empty()
+    );
+    let fleet = history.today(store, now).unwrap();
+    assert!(fleet.api.is_none() && fleet.relay.is_none());
+    assert_eq!(json!(fleet.coverage)["affected_nodes"], 1);
+    let later = MIDNIGHT + 31 * DAY_SECONDS;
+    let mut history = History::default();
+    history.record(later, Outcome::AccountCreated);
+    commit(&mut history, store, later);
+    assert_eq!(store.scan("monitor/closed/", None).unwrap().len(), 0);
+}
+
+#[test]
+fn delayed_flush_uses_member_identity_and_clips_gaps_at_reactivation() {
+    let mut authority = fixture();
+    let a = authority.seed_node([1; 32], Zone::Global, "relay");
+    let b = authority.seed_node([2; 32], Zone::Global, "relay");
+    let store = &mut authority.store;
+    roster::initialize(store, MIDNIGHT).unwrap();
+    let mut history = History::default();
+    for offset in [0, 2, 5] {
+        let at = MIDNIGHT + offset * MINUTE;
+        history.record(at, Outcome::RelayStatus(relay(1, at, 0, Some(0))));
+    }
+    // A report for a different key cannot make up for B in the previous minute.
+    history.record(
+        MIDNIGHT,
+        Outcome::RelayStatus(relay(3, MIDNIGHT, 0, Some(0))),
+    );
+    store.delete(&key("node", &b.key)).unwrap();
+    roster::reconcile(store, MIDNIGHT + 2 * MINUTE).unwrap();
+    save(store, &key("node", &b.key), &b).unwrap();
+    roster::reconcile(store, MIDNIGHT + 4 * MINUTE).unwrap();
+    history.invalidate_roster();
+    let now = MIDNIGHT + 6 * MINUTE;
+    let pending = json!(history.today(store, now).unwrap());
+    for offset in [5, 0, 2] {
+        commit(&mut history, store, MIDNIGHT + offset * MINUTE);
+    }
+    let history = History::default();
+    let today = history.today(store, now).unwrap();
+    assert_eq!(pending, json!(today));
+    assert_eq!(
+        json!(today.coverage),
+        json!({
+            "scope": "fleet", "affected_nodes": 2, "expected_minutes": 6,
+            "heartbeat_minutes": 1, "sampled_minutes": 1
+        })
+    );
+    let nodes = history.compare(store, now, Range::Days, MIDNIGHT).unwrap();
+    let gaps = json!(nodes[&b.spec.node_key].coverage);
+    assert_eq!(gaps["expected_minutes"], 4);
+    assert_eq!(
+        gaps["longest_gap"],
+        json!({"start": MIDNIGHT + 4 * MINUTE, "end": now})
+    );
+    let active = json!(nodes[&a.spec.node_key].coverage);
+    assert_eq!(active["heartbeat_minutes"], 3);
+    assert_eq!(
+        active["longest_gap"],
+        json!({"start": MIDNIGHT + 3 * MINUTE, "end": now - MINUTE})
+    );
+    let detail = history
+        .report(store, now, Range::Days, Some(&b.key))
+        .unwrap();
+    assert_eq!(
+        json!(detail.last().unwrap()),
+        json!(nodes[&b.spec.node_key])
+    );
+}

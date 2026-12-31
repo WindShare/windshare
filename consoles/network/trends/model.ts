@@ -70,12 +70,18 @@ export interface RefusalTotals {
   attempt_rate?: SampledCount
 }
 
+export type Reporting = {
+  expected_minutes: number
+  heartbeat_minutes: number
+  sampled_minutes: number
+} & (
+  | { scope: 'fleet'; affected_nodes: number }
+  | { scope: 'node'; alias: string; longest_gap: { start: number; end: number } | null }
+)
+
 export interface Period {
   start: number
-  coverage:
-    | { state: 'none' }
-    | { state: 'collecting' | 'complete'; minutes: number }
-    | { state: 'partial'; complete: number; elapsed: number }
+  coverage: Reporting | null
   api: ApiPeriod | null
   relay: {
     peak_active_sessions: number

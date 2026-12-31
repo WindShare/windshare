@@ -16,10 +16,10 @@ function Coverage({ period }: { period: Period | null }) {
   const t = useCopy(networkCopy)
   if (!period) return <small role="status">{t.todayUnavailable}</small>
   const { coverage } = period
-  if (coverage.state === 'partial') return <small data-gap="true">
-    {t.partialCoverage} · {t.historyCoverage(coverage.complete, coverage.elapsed)}
+  if (coverage?.expected_minutes === 0) return <small>{t.collectingMinutes}</small>
+  if (coverage && coverage.sampled_minutes < coverage.expected_minutes) return <small data-gap="true">
+    {t.historyCoverage(coverage.heartbeat_minutes, coverage.sampled_minutes, coverage.expected_minutes, coverage.scope)}
   </small>
-  if (coverage.state === 'collecting' && !coverage.minutes) return <small>{t.collectingMinutes(0)}</small>
   if (!period.relay) return <small>{t.noRelaySamples}</small>
   return null
 }
@@ -53,7 +53,7 @@ export function Today({ snapshot, inspect }: { snapshot: Overview; inspect: (hig
     {values && highlights.length > 0 && <div className="trend-highlights today-highlights">
       {highlights.map(highlight => <button key={highlight.metric} type="button" data-metric={highlight.metric}
         onClick={() => inspect(highlight)}>
-        <HighlightTotal metric={highlight.metric} values={values} fleet format={format} />
+        <HighlightTotal highlight={highlight} values={values} fleet format={format} />
         <Icon name="right" size={14} />
       </button>)}
     </div>}

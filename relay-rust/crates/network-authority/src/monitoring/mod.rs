@@ -3,22 +3,22 @@ mod api;
 mod fleet;
 mod refusals;
 mod report;
+mod reporting;
 mod rollup;
+pub mod roster;
 
 use crate::{
-    Node, Store,
-    fleet::topology::MAX_NODES,
+    Store,
     store::{key, save},
 };
 pub use activity::Activity;
 use anyhow::Result;
 pub use api::{Outcome, Service};
 pub use fleet::{FleetMinute, RelayWindow};
-#[cfg(test)]
-pub use report::Coverage;
 pub use rollup::NodePeak;
 use rollup::{Minute, Totals};
-use std::{cell::Cell, collections::BTreeMap};
+use roster::Roster;
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 use windshare_relay_access::entitlement::DAY_SECONDS;
 
 pub const MINUTE: u64 = 60;
@@ -48,7 +48,7 @@ impl Range {
 #[derive(Default)]
 pub struct History {
     pending: BTreeMap<u64, Minute>,
-    roster: Cell<Option<usize>>,
+    roster: RefCell<Option<Rc<Roster>>>,
     pruned_hour: Option<u64>,
 }
 
@@ -78,22 +78,19 @@ fn decode_totals(id: &str, raw: &str) -> Totals {
 
 impl History {
     pub fn invalidate_roster(&self) {
-        self.roster.set(None);
+        self.roster.take();
     }
 
-    fn expected(&self, store: &impl Store) -> Result<usize> {
-        if let Some(count) = self.roster.get() {
-            return Ok(count);
+    fn roster(&self, store: &impl Store) -> Result<Rc<Roster>> {
+        if let Some(roster) = self.roster.borrow().as_ref() {
+            return Ok(Rc::clone(roster));
         }
-        // Only enrollment and lifecycle transitions can change membership.
-        // Never walk the roster for each heartbeat or a public API request.
-        let mut count = 0;
-        for (_, raw) in store.scan("node/", Some(MAX_NODES))? {
-            let node: Node = serde_json::from_str(&raw)?;
-            count += usize::from(node.reporting_capacity().is_some());
+        // The first console view may import the directory after DO startup.
+        let roster = Rc::new(Roster::read(store)?);
+        if !roster.is_empty() {
+            self.roster.replace(Some(Rc::clone(&roster)));
         }
-        self.roster.set(Some(count));
-        Ok(count)
+        Ok(roster)
     }
 
     // Attribute the entire delta to its receipt minute, even across UTC
@@ -115,11 +112,12 @@ impl History {
         let Some(minute) = self.pending.get(&start) else {
             return Ok(());
         };
-        let expected = if minute.relays.is_empty() {
-            0
-        } else {
-            self.expected(store)?
-        };
+        let roster = (!minute.relays.is_empty())
+            .then(|| self.roster(store))
+            .transpose()?;
+        if self.pruned_hour != Some(start / HOUR) {
+            roster::prune(store, start)?;
+        }
         for range in [Range::Hours, Range::Days] {
             let (prefix, width, _) = range.layout();
             let period = start / width * width;
@@ -130,7 +128,7 @@ impl History {
             for scope in std::iter::once(None).chain(minute.relays.keys().map(Some)) {
                 let id = record_key(prefix, period, scope);
                 let mut totals = read_totals(store, &id)?;
-                minute.project(scope, expected, &mut totals);
+                minute.project(scope, start, roster.as_deref(), &mut totals);
                 save(store, &id, &totals)?;
             }
         }

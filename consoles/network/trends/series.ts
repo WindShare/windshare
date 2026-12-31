@@ -1,11 +1,11 @@
 import type { ConnectionRefusals } from '../model'
-import type { Activity, ApiCounts, HistoryRange, HistoryReport, Period, RefusalTotals } from './model'
+import type { Activity, ApiCounts, HistoryRange, HistoryReport, Period, RefusalTotals, Reporting } from './model'
 
 const SECONDS_PER_DAY = 86_400
 
 type Coverage =
   | { kind: 'minute'; reporting: number; sampled: number; enabled: number | null }
-  | ({ kind: 'period' } & Exclude<Period['coverage'], { state: 'none' }>)
+  | ({ kind: 'period' } & Reporting)
 
 type Values = {
   egress?: number
@@ -15,6 +15,7 @@ type Values = {
   sessions?: number
   shares?: number
   high?: number
+  gapMinutes?: number
   requests?: number
   errors?: number
   limited?: number
@@ -43,7 +44,7 @@ export type Series = {
 }
 
 export function incomplete(coverage: Coverage) {
-  if (coverage.kind === 'period') return coverage.state === 'partial'
+  if (coverage.kind === 'period') return coverage.sampled_minutes < coverage.expected_minutes
   return coverage.sampled < coverage.reporting
     || (coverage.enabled !== null && coverage.reporting !== coverage.enabled)
 }
@@ -99,11 +100,12 @@ export function historyPoint({ start, coverage, relay, api }: Period, scope: Ser
   return {
     start, nodePeak: peak, api: scope === 'fleet' ? api : undefined,
     listener: traffic?.connection_refusals && listenerCounts(traffic.connection_refusals, traffic.sampled_seconds),
-    coverage: coverage.state === 'none' ? undefined : { kind: 'period', ...coverage },
+    coverage: coverage ? { kind: 'period', ...coverage } : undefined,
     values: {
       ...apiValues(scope === 'fleet' ? api : null),
       egress: peak?.bps ?? traffic?.peak_egress_bps, average: traffic?.average_egress_bps,
       volume: traffic ? BigInt(traffic.egress_bytes) : undefined,
+      gapMinutes: coverage?.expected_minutes ? coverage.expected_minutes - coverage.heartbeat_minutes : undefined,
       sessions: relay?.peak_active_sessions, shares: relay?.peak_resident_shares,
       high: traffic?.high_load_seconds, refusals: traffic?.admission_refusals, pools: relay?.full_pool_samples ?? undefined,
     },
@@ -128,15 +130,15 @@ export function historySeries(report: HistoryReport, range: HistoryRange, scope:
 }
 
 const peaks = ['egress', 'sessions', 'shares'] as const
-const counters = ['requests', 'errors', 'limited', 'refusals', 'pools', 'created', 'high'] as const
+const counters = ['requests', 'errors', 'limited', 'refusals', 'pools', 'created', 'high', 'gapMinutes'] as const
 
 function relayCoverage(observed: Point[]): 'none' | 'partial' | 'unknown' | 'collecting' | 'complete' {
-  // The first minute can be collecting without any heartbeat, even in an API-only deployment.
-  if (!observed.some(point => point.values.sessions !== undefined)) return 'none'
   const reports = observed.flatMap(point => point.coverage ?? [])
-  if (reports.length < observed.length || reports.some(incomplete)) return 'partial'
+  if (reports.some(incomplete)) return 'partial'
+  if (!observed.some(point => point.values.sessions !== undefined)) return 'none'
+  if (reports.some(report => report.kind === 'minute') && reports.length < observed.length) return 'partial'
   if (reports.some(report => report.kind === 'minute' && report.enabled === null)) return 'unknown'
-  if (reports.some(report => report.kind === 'period' && report.state === 'collecting')) return 'collecting'
+  if (reports.some(report => report.kind === 'period' && !report.expected_minutes)) return 'collecting'
   return 'complete'
 }
 
@@ -165,7 +167,9 @@ export function samplesFor(points: Series['points'], metric: Metric) {
     if (!point) continue
     const { coverage, values } = point
     if (values[metric] !== undefined) samples++
-    else if (coverage?.kind === 'period' && coverage.state === 'collecting' && !coverage.minutes) continue
+    else if (coverage?.kind === 'period' && !coverage.expected_minutes) continue
+    else if (!coverage && point.end === undefined && values.sessions === undefined
+      && (metric === 'volume' || metric === 'high' || metric === 'shares')) continue
     expected++
   }
   return { samples, expected }
@@ -214,7 +218,10 @@ const dailyMetrics: Record<Group, Metric[]> = {
   growth: ['created', 'active'],
 }
 
-export function metrics({ range, scope }: Series, group: Group): readonly Metric[] {
+export function metrics({ range, scope, points }: Series, group: Group): readonly Metric[] {
+  if (range !== 'live' && group === 'load' && points.some(point => point?.values.gapMinutes)) {
+    return points.some(point => point?.values.sessions !== undefined) ? [...nodeMetrics.load, 'gapMinutes'] : ['gapMinutes']
+  }
   if (scope === 'node') return nodeMetrics[group]
   if (range === 'live') return liveMetrics[group]
   return range === 'days' ? dailyMetrics[group] : hourlyMetrics[group]

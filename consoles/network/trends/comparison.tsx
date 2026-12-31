@@ -11,11 +11,11 @@ import type { NodeDetails } from '../model'
 import { nodeHref } from '../navigation/routes'
 import type { TrendFormat } from './format'
 import type { Comparison, HistoryRange } from './model'
-import { columns, rank, type Column, type Sort } from './ranking'
+import { columns as allColumns, rank, type Column, type Sort } from './ranking'
 import { historyPoint, incomplete, type Group, type Point } from './series'
 import './comparison.css'
 
-type Relay = { id: string; alias?: string }
+type Relay = { id: string; alias?: string; enrolled: boolean }
 type Selected = Relay & { start: number }
 
 function HistoryDialog({ relay, close, children }: { relay: Relay; close: () => void; children: ReactNode }) {
@@ -34,7 +34,7 @@ function HistoryDialog({ relay, close, children }: { relay: Relay; close: () => 
       <header className="section-title">
         <h2 id={title}>{relay.alias ?? relay.id} · {t.history}</h2>
         <div className="actions">
-          {relay.alias && <a href={nodeHref(relay.id, null)}>{t.nodeDetails}</a>}
+          {relay.enrolled && <a href={nodeHref(relay.id, null)}>{t.nodeDetails}</a>}
           <button type="button" className="secondary" onClick={close}>{t.close}</button>
         </div>
       </header>
@@ -71,9 +71,12 @@ function Table({ report, nodes, format, sort, change, inspect }: TableProps & { 
   const aliases = new Map(nodes.map(({ spec }) => [spec.node_key, spec.alias]))
   const labels = { ...format.labels, utilization: t.atPeak, pools: t.poolSamples }
   const rows = Object.entries(report.nodes).map(([id, period]) => ({
-    id, alias: aliases.get(id), point: historyPoint(period, 'node'),
+    id, alias: period.coverage?.scope === 'node' ? period.coverage.alias : aliases.get(id),
+    point: historyPoint(period, 'node'),
   })).sort((a, b) => rank(a.point, b.point, sort) || (a.alias ?? a.id).localeCompare(b.alias ?? b.id))
   if (!rows.length) return <small role="status">{t.noRelaySamples}</small>
+  const gaps = sort.column === 'gapMinutes' || rows.some(row => row.point.values.gapMinutes)
+  const columns = allColumns.filter(column => gaps || column !== 'gapMinutes')
   const reversed = sort.direction === 'ascending' ? 'descending' : 'ascending'
   function select(column: Column) {
     change({ column, direction: sort.column === column ? reversed : 'descending' })
@@ -96,15 +99,18 @@ function Table({ report, nodes, format, sort, change, inspect }: TableProps & { 
           </button>
         </th>)}
       </tr></thead>
-      <tbody>{rows.map(({ id, alias, point }) => <tr key={id}>
+      <tbody>{rows.map(({ id, alias, point }) => <tr key={id} data-silent={point.values.sessions === undefined}>
         <th scope="row">
-          <button type="button" className="quiet" title={id} onClick={() => inspect({ id, alias })}>
+          <button type="button" className="quiet" title={id} onClick={() => inspect({ id, alias, enrolled: aliases.has(id) })}>
             {alias ?? id.slice(0, 10) + '…'} <Icon name="right" size={15} />
           </button>
-          {point.coverage && incomplete(point.coverage) && <small>{format.sources(point)}</small>}
+          {point.coverage && incomplete(point.coverage) && <>
+            <small>{format.sources(point)}</small>
+            {!!point.values.gapMinutes && <small>{format.gap(point)}</small>}
+          </>}
         </th>
-        {columns.map(key => <td key={key} data-label={labels[key]}
-          data-incident={(key === 'refusals' || key === 'pools') && !!point.values[key]}>
+        {columns.map(key => <td key={key} data-label={labels[key]} data-metric={key}
+          data-incident={(key === 'refusals' || key === 'pools' || key === 'gapMinutes') && !!point.values[key]}>
           <MetricValue column={key} point={point} format={format} />
         </td>)}
       </tr>)}</tbody>
@@ -135,6 +141,7 @@ function PeriodNodes({ api, range, start, latest, ...table }: Query & TableProps
 }
 
 function preferredColumn(group: Group, point: Point): Column {
+  if (point.values.gapMinutes && point.values.sessions === undefined) return 'gapMinutes'
   if (group === 'load') return 'high'
   if (group === 'service') return !point.values.refusals && point.values.pools ? 'pools' : 'refusals'
   return 'utilization'
@@ -159,7 +166,7 @@ export function NodeComparison({ point, format, group, nodes, state, change, chi
   return <>
     <Breakdown className="comparison" title={t.compareNodes} coverage={format.time(point) + ' UTC'} summary={null}
       disclosure={{ open: state.kind !== 'collapsed', toggle }}>
-      {/* A pinned open period needs one final read after it closes. */}
+      {order.column === 'gapMinutes' && <small>{t.missingScope}</small>}
       <PeriodNodes key={point.start + '/' + query.latest} start={point.start} {...query} nodes={nodes} format={format}
         sort={order} change={sort => change({ kind: 'expanded', sort })} inspect={relay => inspect({ ...relay, start: point.start })} />
     </Breakdown>

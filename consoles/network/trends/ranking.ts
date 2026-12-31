@@ -1,6 +1,6 @@
 import type { Point } from './series'
 
-export const columns = ['utilization', 'high', 'volume', 'sessions', 'refusals', 'pools'] as const
+export const columns = ['gapMinutes', 'utilization', 'high', 'volume', 'sessions', 'refusals', 'pools'] as const
 export type Column = typeof columns[number]
 export type Sort = { column: Column; direction: 'ascending' | 'descending' }
 

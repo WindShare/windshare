@@ -2,6 +2,8 @@ use super::{
     FleetMinute, Outcome, RelayWindow,
     api::{ApiRollup, Breakdown},
     refusals::RefusalTotals,
+    reporting::Receipts,
+    roster::Roster,
 };
 use crate::RelaySample;
 use serde::{Deserialize, Serialize};
@@ -14,7 +16,8 @@ const HIGH_LOAD_BPS_PER_MBPS: u64 = BITS_PER_MEGABIT * 80 / 100;
 pub(super) struct Totals {
     pub api: ApiRollup,
     pub reporting_minutes: u64,
-    pub complete_minutes: u64,
+    #[serde(default, skip_serializing_if = "Receipts::is_empty")]
+    pub receipts: Receipts,
     pub peak_active_sessions: u64,
     pub peak_resident_shares: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -99,6 +102,10 @@ pub(super) struct RelayMinute {
 }
 
 impl RelayMinute {
+    pub(super) fn sampled(&self) -> bool {
+        self.traffic.is_some()
+    }
+
     fn record(&mut self, sample: RelaySample) {
         self.window.append(sample.into());
         // Node peaks can occur at different times, even within a minute.
@@ -155,21 +162,32 @@ impl Minute {
         }
     }
 
-    pub(super) fn project(&self, scope: Option<&[u8; 32]>, expected: usize, into: &mut Totals) {
+    pub(super) fn project(
+        &self,
+        scope: Option<&[u8; 32]>,
+        at: u64,
+        closed: Option<&Roster>,
+        into: &mut Totals,
+    ) {
         if let Some(node) = scope {
             if let Some(relay) = self.relays.get(node) {
                 into.add_node(relay);
+                if closed.is_some_and(|roster| roster.expected(node, at)) {
+                    into.receipts.observe(at, relay.sampled());
+                }
             }
         } else {
-            into.add_fleet(self, expected);
+            into.add_fleet(self);
+            if let Some(roster) = closed.filter(|_| !self.relays.is_empty()) {
+                into.receipts.fleet(at, roster, self);
+            }
         }
     }
 }
 
 impl Totals {
-    fn add_gauges(&mut self, sessions: u64, shares: u64, complete: bool) {
+    fn add_gauges(&mut self, sessions: u64, shares: u64) {
         self.reporting_minutes = self.reporting_minutes.saturating_add(1);
-        self.complete_minutes = self.complete_minutes.saturating_add(u64::from(complete));
         self.peak_active_sessions = self.peak_active_sessions.max(sessions);
         self.peak_resident_shares = self.peak_resident_shares.max(shares);
     }
@@ -185,11 +203,7 @@ impl Totals {
         if let Some(peak) = other.peak_5s {
             peak.record(&mut self.peak_5s);
         }
-        self.add_gauges(
-            other.peak_active_sessions,
-            other.peak_resident_shares,
-            other.traffic.is_some(),
-        );
+        self.add_gauges(other.peak_active_sessions, other.peak_resident_shares);
         self.add_pools(other);
         if let Some(volume) = &other.traffic {
             let traffic = self.traffic.get_or_insert_default();
@@ -198,7 +212,7 @@ impl Totals {
         }
     }
 
-    fn add_fleet(&mut self, minute: &Minute, expected: usize) {
+    fn add_fleet(&mut self, minute: &Minute) {
         self.api.add(&minute.api);
         if minute.relays.is_empty() {
             return;
@@ -208,11 +222,7 @@ impl Totals {
             fleet.add_relay(relay.window);
             self.add_pools(relay);
         }
-        let complete = fleet.reporting_relays == expected
-            && fleet
-                .intervals
-                .is_some_and(|i| i.sampled_relays == expected);
-        self.add_gauges(fleet.active_sessions, fleet.resident_shares, complete);
+        self.add_gauges(fleet.active_sessions, fleet.resident_shares);
         if let Some(rates) = fleet.intervals {
             let traffic = self.traffic.get_or_insert_default();
             traffic.observe(rates.egress_bps, None);

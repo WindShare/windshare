@@ -87,7 +87,10 @@ function Board({ series, summary, board, view }: BoardProps) {
   const expired = board.comparison.kind === 'highlight' && pinned !== undefined && point?.start !== pinned
   const comparison: ComparisonState = expired ? { kind: 'collapsed' } : board.comparison
   const service = selected === 'service'
-  const hasData = metrics(series, selected).some(key => series.points.some(row => row?.values[key] !== undefined))
+  // A whole fleet can fall silent. A dash still needs a selectable period
+  // so the operator can inspect the expected relays without any gauge values.
+  const hasData = (view.kind !== 'live' && selected !== 'growth' && summary.coverage === 'partial')
+    || metrics(series, selected).some(key => series.points.some(row => row?.values[key] !== undefined))
 
   // Daily accounting can still supply recorded bytes when every heartbeat is missing.
   const relayOnly = selected === 'load' || (selected === 'bandwidth' && summary.values.recorded === undefined)
@@ -125,7 +128,7 @@ function Historical({ view, board }: { view: HistoryView; board: TrendSelection 
   if (!series || !report) return error ? <ReadError error={error} retry={refresh} />
     : <span className="resource-loading" role="status"><Icon name="loader" />{t.historyLoading}</span>
   const summary = summarize(series)
-  const empty = !series.points.some(point => point && Object.values(point.values).some(value => value !== undefined))
+  const empty = !series.points.some(point => point && (point.coverage || Object.values(point.values).some(value => value !== undefined)))
   return <>
     <ReadError error={error} retry={refresh} />
     {empty ? <small role="status">{t.historyEmpty}</small> :

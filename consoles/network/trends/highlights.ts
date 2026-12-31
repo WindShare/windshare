@@ -3,10 +3,11 @@ import type { Group, Point, Series } from './series'
 
 export const incidentKeys = ['errors', 'limited', 'refusals', 'pools'] as const
 export type Incident = typeof incidentKeys[number]
-const highlightKeys = [...incidentKeys, 'high'] as const
+const highlightKeys = ['missing', ...incidentKeys, 'high'] as const
 type Metric = typeof highlightKeys[number]
 
 const destinations: Record<Metric, { group: Group; column: Column | null }> = {
+  missing: { group: 'load', column: 'gapMinutes' },
   errors: { group: 'service', column: null },
   limited: { group: 'service', column: null },
   refusals: { group: 'service', column: 'refusals' },
@@ -21,14 +22,19 @@ export interface Highlight {
   sort?: Sort
 }
 
-// A gap or a measured zero offers nothing to investigate. Prefer the most
-// recent UTC period on ties, independently of the report's display order.
+export function affectedNodes({ coverage }: Point) {
+  return coverage?.kind === 'period' && coverage.scope === 'fleet' ? coverage.affected_nodes : 0
+}
+
+// Distinct affected nodes are meaningful only within one period. Prefer
+// the latest peak on ties, independently of the report's display order.
 function peakPeriod(points: Series['points'], key: Metric) {
   let peak: Point | undefined
   let maximum = 0
   for (const point of points) {
-    const value = point?.values[key]
-    if (!point || !value) continue
+    if (!point) continue
+    const value = key === 'missing' ? affectedNodes(point) : point.values[key]
+    if (!value) continue
     if (value > maximum || (value === maximum && peak && point.start > peak.start)) {
       peak = point
       maximum = value

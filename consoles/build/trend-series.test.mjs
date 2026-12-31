@@ -10,6 +10,15 @@ const minute = {
   relay: { reporting_relays: 2, active_sessions: 4, resident_shares: 8, intervals: null },
 }
 
+function fleetCoverage(expected, heartbeats = expected, sampled = heartbeats, affected = 0) {
+  return { scope: 'fleet', expected_minutes: expected, heartbeat_minutes: heartbeats, sampled_minutes: sampled, affected_nodes: affected }
+}
+
+function nodeCoverage(expected, heartbeats = expected, sampled = heartbeats) {
+  return { scope: 'node', alias: 'west', expected_minutes: expected, heartbeat_minutes: heartbeats,
+    sampled_minutes: sampled, longest_gap: heartbeats < expected ? { start: heartbeats * 60, end: expected * 60 } : null }
+}
+
 test('the overview uses the sampled UTC date even with missing or out-of-order daily usage', () => {
   const day = 86400
   const yesterday = { day: 1, bytes: '300', accounts: 2 }
@@ -50,9 +59,9 @@ test('UTC days join sparse usage by date and preserve exact counters without add
     peak_active_sessions: 6, peak_resident_shares: 4, full_pool_samples: 2,
     traffic: { peak_egress_bps: 50, average_egress_bps: 21, high_load_seconds: 30, admission_refusals: 3, egress_bytes: '9007199254740993' },
   }
-  const fullDay = { state: 'complete', minutes: 1440 }
+  const fullDay = fleetCoverage(1440)
   const report = {
-    periods: [{ start: day, relay, api, coverage: fullDay }, { start: day * 2, relay: null, api: null, coverage: { state: 'none' } },
+    periods: [{ start: day, relay, api, coverage: fullDay }, { start: day * 2, relay: null, api: null, coverage: fleetCoverage(1440, 0, 0, 2) },
       { start: day * 3, relay, api, coverage: fullDay }],
     daily_relay_usage: [{ day: 3, bytes: '13', accounts: 4 }, { day: 1, bytes: '0', accounts: 0 }],
   }
@@ -64,7 +73,7 @@ test('UTC days join sparse usage by date and preserve exact counters without add
   assert.equal(coverage, 'partial')
   assert.deepEqual(values, {
     requests: 10, errors: 2, limited: 4, created: 2, refusals: 6, pools: 4, high: 60,
-    sessions: 6, shares: 4, egress: 50, volume: 18014398509481986n, recorded: 13n,
+    sessions: 6, shares: 4, egress: 50, volume: 18014398509481986n, recorded: 13n, gapMinutes: 1440,
   })
   const node = summarize(historySeries(report, 'days', 'node'))
   assert.equal(node.values.recorded, undefined)
@@ -73,28 +82,45 @@ test('UTC days join sparse usage by date and preserve exact counters without add
 })
 
 test('an open UTC boundary contributes values without creating a missing observation', () => {
-  const complete = { start: 0, coverage: { state: 'complete', minutes: 60 }, api: { requests: 8 }, relay: { peak_active_sessions: 1 } }
-  const open = { start: 3600, coverage: { state: 'collecting', minutes: 0 }, api: null, relay: null }
+  const complete = { start: 0, coverage: fleetCoverage(60), api: { requests: 8 }, relay: { peak_active_sessions: 1 } }
+  const open = { start: 3600, coverage: fleetCoverage(0), api: null, relay: null }
   const summary = current => summarize(historySeries({ periods: [complete, current] }, 'hours', 'fleet'))
   assert.equal(summary(open).coverage, 'collecting')
   assert.equal(summary(open).apiPeriods, 1)
   assert.equal(summarize(historySeries({ periods: [open] }, 'hours', 'fleet')).coverage, 'none')
   const sample = { ...open, relay: { peak_active_sessions: 7 } }
   assert.equal(summary(sample).values.sessions, 7)
-  assert.equal(summary({ ...sample, coverage: { state: 'partial', complete: 0, elapsed: 1 } }).coverage, 'partial')
-  assert.equal(summary({ ...open, coverage: { state: 'none' } }).coverage, 'partial')
+  assert.equal(summary({ ...sample, coverage: fleetCoverage(1, 1, 0) }).coverage, 'partial')
+  assert.equal(summary({ ...open, coverage: fleetCoverage(1, 0, 0, 1) }).coverage, 'partial')
+  assert.equal(summary({ ...open, coverage: null }).values.gapMinutes, 0)
+})
+
+test('a missing traffic interval does not create a heartbeat gap or outrank a silent relay', () => {
+  const period = (start, coverage) => ({ start, coverage, api: null, relay: null })
+  const fleet = historySeries({ periods: [
+    period(0, fleetCoverage(60, 60, 0)),
+    period(3600, fleetCoverage(60, 0, 0, 2)),
+    period(7200, fleetCoverage(60, 30, 20, 1)),
+  ] }, 'hours', 'fleet')
+  const [highlight] = historyHighlights(fleet)
+  assert.equal(highlight.peak.start, 3600)
+  const relays = [null, nodeCoverage(60, 60, 0), nodeCoverage(60, 0), nodeCoverage(20, 4)]
+    .map(coverage => historyPoint(period(3600, coverage), 'node'))
+  relays.sort((a, b) => rank(a, b, highlight.sort))
+  assert.deepEqual(relays.map(point => point.values.gapMinutes), [60, 16, 0, undefined])
+  assert.equal(historyHighlights({ ...fleet, points: fleet.points.slice(0, 1) }).length, 0)
 })
 
 test('rank uses capacity at the winning peak, exact bytes and missing-last ordering', () => {
   const point = (burst, rate, bytes) => historyPoint({
-    coverage: { state: 'collecting', minutes: 10 },
+    coverage: nodeCoverage(10),
     relay: { peak_5s: { bps: burst, capacity_mbps: 1 },
       traffic: { peak_egress_bps: rate, peak_capacity_mbps: 2, egress_bytes: bytes } },
   }, 'node')
   const first = point(900000, 500000, '9007199254740992')
   const second = point(0, 1000000, '9007199254740993')
   const idle = point(0, 0, '0')
-  const missing = historyPoint({ coverage: { state: 'none' }, relay: null }, 'node')
+  const missing = historyPoint({ coverage: null, relay: null }, 'node')
   const order = (column, direction) => [missing, idle, second, first].sort((a, b) => rank(a, b, { column, direction }))
   assert.deepEqual(order('utilization', 'descending'), [first, second, idle, missing])
   assert.deepEqual(order('volume', 'descending'), [second, first, idle, missing])
@@ -134,7 +160,7 @@ test('peaks are independent, skip gaps and prefer the newest equally busy UTC pe
 test('high load uses summed node seconds, independent of peak throughput and session count', () => {
   const day = 86_400
   const period = (start, high, peak) => ({
-    start, coverage: { state: 'complete', minutes: 1440 }, api: null,
+    start, coverage: fleetCoverage(1440), api: null,
     relay: { peak_active_sessions: peak, traffic: { high_load_seconds: high, peak_egress_bps: peak, egress_bytes: '0' } },
   })
   const report = { periods: [period(0, day + 1, 1), period(day, day, 2)] }
@@ -154,7 +180,7 @@ test('high load uses summed node seconds, independent of peak throughput and ses
 test('optional listener categories keep unknown, partial and measured zero separate from admissions', () => {
   const counts = { senders: 8, receivers: 0, controls: 0, sampled_seconds: 120 }
   const point = connection_refusals => historyPoint({
-    coverage: { state: 'complete', minutes: 2 },
+    coverage: fleetCoverage(2),
     relay: { traffic: { egress_bytes: '0', sampled_seconds: 120, admission_refusals: 3, connection_refusals } },
   }, 'fleet')
   assert.equal(point().listener, undefined)

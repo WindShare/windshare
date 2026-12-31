@@ -1,8 +1,9 @@
 use super::{
-    FLEET, History, MINUTE, NodePeak, Range,
+    FLEET, History, MINUTE, NodePeak, Range, Roster,
     api::ApiReport,
     bucket_key, decode_totals, read_totals, record_key,
     refusals::RefusalTotals,
+    reporting::Coverage,
     rollup::{Totals, Traffic},
 };
 use crate::{Fault, Store, fleet::topology::public_key};
@@ -12,8 +13,8 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy)]
-struct Window {
-    start: u64,
+pub(super) struct Window {
+    pub start: u64,
     width: u64,
     now: u64,
 }
@@ -23,17 +24,12 @@ impl Window {
         self.start..=self.now.min(self.start + self.width - 1)
     }
 
-    fn coverage(self, reported: bool, complete: u64) -> Coverage {
-        let elapsed = (self.now - self.start).min(self.width) / MINUTE;
-        if !reported && elapsed > 0 {
-            Coverage::None
-        } else if complete < elapsed {
-            Coverage::Partial { complete, elapsed }
-        } else if elapsed < self.width / MINUTE {
-            Coverage::Collecting { minutes: elapsed }
-        } else {
-            Coverage::Complete { minutes: elapsed }
-        }
+    pub fn closed_end(self) -> u64 {
+        (self.now / MINUTE * MINUTE).min(self.start + self.width)
+    }
+
+    pub fn end(self) -> u64 {
+        (self.now / MINUTE * MINUTE + MINUTE).min(self.start + self.width)
     }
 }
 
@@ -44,7 +40,7 @@ impl History {
         let (prefix, width, _) = Range::Days.layout();
         let start = now / width * width;
         let window = Window { start, width, now };
-        self.read_period(store, prefix, window, None)
+        self.read_period(store, self.roster(store)?.as_ref(), prefix, window, None)
     }
 
     pub fn report(
@@ -55,21 +51,25 @@ impl History {
         node: Option<&[u8; 32]>,
     ) -> Result<Vec<Period>> {
         let (prefix, width, _) = range.layout();
+        let roster = self.roster(store)?;
         (range.first(now)..=now)
             .step_by(usize::try_from(width)?)
-            .map(|start| self.read_period(store, prefix, Window { start, width, now }, node))
+            .map(|start| {
+                self.read_period(store, &roster, prefix, Window { start, width, now }, node)
+            })
             .collect()
     }
 
     fn read_period(
         &self,
         store: &impl Store,
+        roster: &Roster,
         prefix: &str,
         window: Window,
         node: Option<&[u8; 32]>,
     ) -> Result<Period> {
         let totals = read_totals(store, &record_key(prefix, window.start, node))?;
-        self.period(store, window, node, totals)
+        Ok(self.period(roster, window, node, totals))
     }
 
     pub fn compare(
@@ -85,10 +85,14 @@ impl History {
             Fault::Invalid
         );
         let window = Window { start, width, now };
+        let roster = self.roster(store)?;
         let scope = format!("{}/", bucket_key(prefix, start));
         // Historical membership includes retired relays and nodes whose first
         // observation has not been flushed. Today's roster describes neither.
         let mut nodes = BTreeMap::new();
+        for (id, _, _, _) in roster.during(None, start, window.end()) {
+            nodes.entry(*id).or_default();
+        }
         for (id, raw) in store.scan(&scope, None)? {
             let Some(suffix) = id.strip_prefix(&scope) else {
                 continue;
@@ -109,8 +113,8 @@ impl History {
         }
         let mut rows = BTreeMap::new();
         for (node, totals) in nodes {
-            let period = self.period(store, window, Some(&node), totals)?;
-            if period.relay.is_some() {
+            let period = self.period(&roster, window, Some(&node), totals);
+            if period.relay.is_some() || period.coverage.is_some() {
                 rows.insert(URL_SAFE_NO_PAD.encode(node), period);
             }
         }
@@ -125,44 +129,26 @@ impl History {
 
     fn period(
         &self,
-        store: &impl Store,
+        roster: &Roster,
         window: Window,
         node: Option<&[u8; 32]>,
         mut totals: Totals,
-    ) -> Result<Period> {
+    ) -> Period {
         // The open minute contributes values but cannot cover an earlier gap.
         // Delayed flushes for closed minutes still count on both sides.
-        let mut complete = totals.complete_minutes;
         for (&at, minute) in self.pending.range(window.minutes()) {
-            let closed = at + MINUTE <= window.now;
-            let expected = if closed && node.is_none() && !minute.relays.is_empty() {
-                self.expected(store)?
-            } else {
-                0
-            };
-            minute.project(node, expected, &mut totals);
-            if closed {
-                complete = totals.complete_minutes;
-            }
+            let closed = (at < window.closed_end()).then_some(roster);
+            minute.project(node, at, closed, &mut totals);
         }
-        let coverage = window.coverage(totals.reporting_minutes > 0, complete);
-        Ok(Period::new(window.start, coverage, totals))
+        let coverage = std::mem::take(&mut totals.receipts).report(roster, node, window);
+        Period::new(window.start, coverage, totals)
     }
-}
-
-#[derive(Debug, Serialize, PartialEq, Eq)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum Coverage {
-    None,
-    Collecting { minutes: u64 },
-    Partial { complete: u64, elapsed: u64 },
-    Complete { minutes: u64 },
 }
 
 #[derive(Serialize)]
 pub struct Period {
     pub start: u64,
-    pub coverage: Coverage,
+    pub coverage: Option<Coverage>,
     pub api: Option<ApiReport>,
     pub relay: Option<Relay>,
 }
@@ -191,7 +177,7 @@ pub struct Bandwidth {
 }
 
 impl Period {
-    fn new(start: u64, coverage: Coverage, totals: Totals) -> Self {
+    fn new(start: u64, coverage: Option<Coverage>, totals: Totals) -> Self {
         Self {
             start,
             coverage,

@@ -23,7 +23,7 @@ function describe(series: Series, group: Group, format: TrendFormat, missing: st
   }
   return series.points.map(point => {
     if (!point) return null
-    const sources = group === 'growth' ? undefined : format.sources(point)
+    const sources = group === 'growth' ? undefined : [format.sources(point), format.gap(point)].filter(Boolean).join(' · ')
     const partial = group !== 'growth' && point.coverage && incomplete(point.coverage)
     const time = format.time(point)
     const description = [time, sources]

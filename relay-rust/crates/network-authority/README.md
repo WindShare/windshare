@@ -70,7 +70,9 @@ The authority serves the signed head at `/.well-known/windshare-network`. A tran
 
 The live 15-minute window resets on Durable Object restart. Each minute sums the latest sessions, resident shares and valid average rate per relay. A share counts once per host. Refusals include all valid intervals. **Service API** excludes admin traffic and edge rejections.
 
-**Network trends** groups receipts into 24 UTC hours or 30 UTC days. Select a highlight to inspect its busiest period (latest on ties). High load, refusals and full pools open **Compare nodes** ranked by that metric for the selected period. API errors and 429s show the service breakdown. Only finished minutes count toward coverage. Open samples can be lost on restart.
+**Network trends** covers 24 UTC hours or 30 UTC days. Highlights open the busiest period (latest on ties). API errors and 429s show services. Missing heartbeats, high load, refusals and full pools rank nodes.
+
+Coverage counts full minutes when relays were expected to report, including Canaries and draining nodes. Fleet minutes require all expected heartbeats or all valid traffic samples, respectively. **Compare nodes** shows each relay’s longest gap. Delays or a monitoring restart can leave gaps even on healthy nodes. Tracking starts when the roster is first recorded.
 
 A relay peak shows the highest observed 5-second or heartbeat average and the capacity at that time. Fleet peaks use concurrent minute totals of heartbeat averages. High load sums time above 80% of capacity across nodes using heartbeat averages. Egress includes anonymous WebSocket writes. Pool saturation, admission totals and connection refusal categories are sampled independently. Older samples may lack categories or service details.
 

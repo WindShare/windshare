@@ -2,7 +2,7 @@ import { Icon } from '../../ui/Icon'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import { errorRate, type TrendFormat } from './format'
-import { historyHighlights, incidentKeys, type Highlight, type Incident } from './highlights'
+import { affectedNodes, historyHighlights, incidentKeys, type Highlight, type Incident } from './highlights'
 import { incomplete, type Group, type Metric, type Series, type Summary } from './series'
 
 function IncidentTotal({ metric, values }: { metric: Incident; values: Summary['values'] }) {
@@ -15,10 +15,12 @@ function IncidentTotal({ metric, values }: { metric: Incident; values: Summary['
   </span>
 }
 
-export function HighlightTotal({ metric, values, fleet, format }: {
-  metric: Highlight['metric']; values: Summary['values']; fleet: boolean; format: TrendFormat
+export function HighlightTotal({ highlight, values, fleet, format }: {
+  highlight: Highlight; values: Summary['values']; fleet: boolean; format: TrendFormat
 }) {
   const t = useCopy(networkCopy)
+  const { metric, peak } = highlight
+  if (metric === 'missing') return <span>{t.missedReports(affectedNodes(peak))}</span>
   if (metric !== 'high') return <IncidentTotal metric={metric} values={values} />
   return <span title={fleet ? t.fleetLoad : t.nodeHighLoad}>
     {fleet ? t.fleetHighTotal : t.nodeHighTotal} <strong>{format.value(metric, values.high!)}</strong>
@@ -50,7 +52,7 @@ export function HistoryHighlights({ series, summary, format, jump }: {
     {highlights.map(highlight => {
       const { metric, peak } = highlight
       return <button key={metric} type="button" data-metric={metric} onClick={() => jump(highlight)}>
-        <HighlightTotal metric={metric} values={summary.values} fleet={series.scope === 'fleet'} format={format} />
+        <HighlightTotal highlight={highlight} values={summary.values} fleet={series.scope === 'fleet'} format={format} />
         <span className="highlight-time" title={format.time(peak) + ' UTC'}>
           {t.peakPeriod} {format.tick(peak)} UTC <Icon name="right" size={14} />
         </span>

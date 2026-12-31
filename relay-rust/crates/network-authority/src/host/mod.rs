@@ -122,6 +122,10 @@ impl NetworkAuthority {
             if let Err(error) = crate::usage::daily::initialize(&mut database, now_seconds()) {
                 tracing::warn!(event = "relay_usage_initialization_failed", %error);
             }
+            if let Err(error) = crate::monitoring::roster::initialize(&mut database, now_seconds())
+            {
+                tracing::warn!(event = "monitor_roster_initialization_failed", %error);
+            }
             // Bindings are immutable for this instance. Observe a rotation even
             // if the first request under the new sender never asks for email.
             if let Ok(mailer) = &self.mailer {
@@ -188,13 +192,20 @@ impl NetworkAuthority {
                 .map_err(|reason| *reason),
             peppers,
         };
-        self.instance.observations.transaction(|| {
-            storage::transaction(&self.state, move || {
-                let mut authority =
-                    Authority::with_sends(database, environment, signing, registration_sends)?;
-                action(&mut authority, &env)
+        self.instance
+            .observations
+            .transaction(|| {
+                storage::transaction(&self.state, move || {
+                    let mut authority =
+                        Authority::with_sends(database, environment, signing, registration_sends)?;
+                    action(&mut authority, &env)
+                })
             })
-        })
+            .inspect_err(|_| {
+                // A console read can bootstrap the directory and see that roster
+                // before transactionSync confirms the import.
+                self.instance.history.borrow().invalidate_roster();
+            })
     }
 
     async fn handle(&self, mut request: Request, endpoint: Endpoint) -> Result<Reply> {

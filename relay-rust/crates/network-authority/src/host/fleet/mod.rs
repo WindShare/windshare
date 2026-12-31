@@ -44,10 +44,18 @@ fn release(#[allow(unused_variables)] env: &Env) -> Result<Release> {
     Release::bundled()
 }
 
-fn directory(store: &mut Database, #[allow(unused_variables)] env: &Env) -> Result<Publication> {
+fn directory(store: &mut Database, env: &Env) -> Result<Publication> {
     if let Some(head) = Publication::load(store)? {
         return Ok(head);
     }
+    let head = import_directory(store, env)?;
+    crate::monitoring::roster::reconcile(store, super::now_seconds())?;
+    Ok(head)
+}
+fn import_directory(
+    store: &mut Database,
+    #[allow(unused_variables)] env: &Env,
+) -> Result<Publication> {
     #[cfg(feature = "test-release")]
     if let Ok(value) = env.var("TEST_DIRECTORY_RELEASE") {
         return Publication::bootstrap(store, &serde_json::from_str(&value.to_string())?, &[]);
@@ -124,6 +132,10 @@ impl NetworkAuthority {
         let result = self.transact(move |service, env| {
             let mut receipt = dispatch(service, env, route, &ctx, &bytes)?;
             if matches!(route, Route::Enroll | Route::Manage) {
+                crate::monitoring::roster::reconcile(
+                    &mut service.store,
+                    service.environment.now(),
+                )?;
                 instance
                     .observations
                     .stamp(&mut service.store, &mut receipt)?;
