@@ -52,6 +52,34 @@ func TestEnvironmentTransportChoosesEachNextHopOnce(t *testing.T) {
 	}
 }
 
+func TestProxyCancellationDuringDial(t *testing.T) {
+	// Client.Do wraps a proxy rejection. Extracting just the rejection loses
+	// the identity of the request error that canceled this dial.
+	other := &url.Error{Op: "Get", URL: "https://private.example", Err: Rejection(http.StatusProxyAuthRequired)}
+	for _, tc := range []struct{ proxy, target string }{
+		{"http", "http"},
+		{"http", "https"},
+		{"socks5", "https"},
+		{"socks5h", "https"},
+	} {
+		t.Run(tc.proxy+"/"+tc.target, func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			release := make(chan struct{})
+			defer close(release)
+			tr := NewTransport(&http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+				cancel(other)
+				<-release
+				return nil, context.Canceled
+			}}, time.Second)
+			defer tr.CloseIdleConnections()
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, tc.target+"://relay.example", nil)
+			_, err := tr.RoundTrip(Bind(req, &url.URL{Scheme: tc.proxy, Host: "proxy.example:8080"}))
+			requireProxyCancellation(t, err, other, other.URL)
+		})
+	}
+}
+
 func TestCONNECTCancellation(t *testing.T) {
 	// A cancellation can carry an error from a different attempt. It cannot
 	// establish that this request's proxy failed.
@@ -94,13 +122,18 @@ func TestCONNECTCancellation(t *testing.T) {
 			defer tr.CloseIdleConnections()
 			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://example.com", nil)
 			_, err := tr.RoundTrip(Bind(req, &url.URL{Scheme: "http", Host: "proxy.example:8080"}))
-			if !errors.Is(err, context.Canceled) || !errors.Is(err, tc.cause) || strings.Contains(err.Error(), "private cause") {
-				t.Fatalf("lost or exposed cancellation cause: %v", err)
-			}
-			if OnlyFailure(err) != nil || ConnectFailure(err) != nil || SharedFailure([]error{Rejection(http.StatusBadGateway), err}) != nil {
-				t.Fatalf("cancellation blamed the proxy: %v", err)
-			}
+			requireProxyCancellation(t, err, tc.cause, "private cause")
 		})
+	}
+}
+
+func requireProxyCancellation(t *testing.T, err, cause error, private string) {
+	t.Helper()
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, cause) || strings.Contains(err.Error(), private) {
+		t.Fatalf("lost or exposed cancellation cause: %v", err)
+	}
+	if OnlyFailure(err) != nil || ConnectFailure(err) != nil || SharedFailure([]error{Rejection(http.StatusBadGateway), err}) != nil {
+		t.Fatalf("cancellation blamed the proxy: %v", err)
 	}
 }
 

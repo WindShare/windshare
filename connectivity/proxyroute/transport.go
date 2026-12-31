@@ -61,12 +61,20 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return t.base.RoundTrip(req)
 	}
 	resp, err := t.throughProxy(req, addr)
-	if err != nil {
-		if failure := ConnectFailure(err); failure != nil {
-			return nil, failure
+	if err == nil {
+		return resp, nil
+	}
+	// ConnectFailure can strip the wrapper identifying another request's
+	// failure. Match the cause first so a late cancel cannot hide a real rejection.
+	if ctx := req.Context(); errors.Is(ctx.Err(), context.Canceled) {
+		if cause := context.Cause(ctx); errors.Is(err, cause) {
+			return nil, &requestCancellation{cause: cause}
 		}
 	}
-	return resp, err
+	if failure := ConnectFailure(err); failure != nil {
+		return nil, failure
+	}
+	return nil, err
 }
 
 func (t *Transport) throughProxy(req *http.Request, addr *url.URL) (*http.Response, error) {
@@ -88,15 +96,7 @@ func (t *Transport) throughProxy(req *http.Request, addr *url.URL) (*http.Respon
 	ctx := context.WithValue(req.Context(), connectKey{}, &state)
 	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { state.connected.Store(true) }}
 	resp, err := t.base.RoundTrip(req.WithContext(httptrace.WithClientTrace(ctx, trace)))
-	if err == nil {
-		return resp, err
-	}
-	// The detached dial can outlive the caller. Match the actual cause so
-	// a late cancel cannot hide an independent proxy rejection or timeout.
-	if errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, context.Cause(ctx)) {
-		return nil, &requestCancellation{cause: err}
-	}
-	if !state.connected.Load() && state.awaiting.Load() {
+	if err != nil && !state.connected.Load() && state.awaiting.Load() {
 		return nil, &Failure{Problem: Connection, cause: err}
 	}
 	return resp, err
