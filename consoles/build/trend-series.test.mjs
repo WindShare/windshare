@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { dailyUsageAt } from '../network/accounting-day.ts'
-import { historyPoint, historySeries, incidentPeak, liveSeries, selectedIndex, summarize } from '../network/trends/series.ts'
+import { historyHighlights } from '../network/trends/highlights.ts'
+import { historyPoint, historySeries, liveSeries, selectedIndex, summarize } from '../network/trends/series.ts'
 import { rank } from '../network/trends/ranking.ts'
 
 const minute = {
@@ -100,25 +101,54 @@ test('rank uses capacity at the winning peak, exact bytes and missing-last order
   assert.deepEqual(order('volume', 'ascending'), [idle, first, second, missing])
 })
 
-test('incident peaks are independent, skip gaps and prefer the newest equally busy UTC period', () => {
+test('peaks are independent, skip gaps and prefer the newest equally busy UTC period', () => {
   const points = [
-    { start: 0, values: { errors: 3, limited: 0, refusals: 10 } },
-    { start: 3600, values: { errors: 3, limited: 0, refusals: 1, pools: 2 } },
-    { start: 7200, values: { pools: 8 } },
-    { start: 10800, values: {} },
+    { start: 0, values: { high: 1500, errors: 3, limited: 0, refusals: 10 } },
+    { start: 3600, values: { high: 1500, errors: 3, limited: 0, refusals: 1, pools: 2 } },
+    { start: 7200, values: { high: 600, pools: 8 } },
+    { start: 10800, values: { high: 0 } },
   ]
+  const peaks = points => historyHighlights({ range: 'hours', scope: 'fleet', points })
   for (const window of [points, points.toReversed()]) {
-    assert.equal(incidentPeak(window, 'errors').start, 3600)
-    assert.equal(incidentPeak(window, 'refusals').start, 0)
-    assert.equal(incidentPeak(window, 'pools').start, 7200)
-    assert.equal(incidentPeak(window, 'limited'), undefined)
+    const byKey = Object.fromEntries(peaks(window).map(item => [item.metric, item]))
+    assert.equal(byKey.errors.peak.start, 3600)
+    assert.equal(byKey.errors.group, 'service')
+    assert.equal(byKey.errors.sort, undefined)
+    assert.equal(byKey.refusals.peak.start, 0)
+    assert.equal(byKey.refusals.sort.column, 'refusals')
+    assert.equal(byKey.pools.peak.start, 7200)
+    assert.equal(byKey.pools.sort.column, 'pools')
+    assert.equal(byKey.limited, undefined)
+    assert.equal(byKey.high.peak.start, 3600)
+    assert.equal(byKey.high.group, 'load')
+    assert.deepEqual(byKey.high.sort, { column: 'high', direction: 'descending' })
   }
-  assert.equal(incidentPeak([null, { start: 0, values: {} }], 'errors'), undefined)
-  const start = incidentPeak(points, 'errors').start
+  assert.deepEqual(peaks([null, { start: 0, values: {} }, points[3]]), [])
+  const start = peaks(points).find(item => item.metric === 'high').peak.start
   assert.equal(selectedIndex(points, start), 1)
   assert.equal(selectedIndex(points.slice(1), start), 0)
   assert.equal(selectedIndex(points.slice(2), start), 1)
   assert.equal(selectedIndex(points), 3)
+})
+
+test('high load uses summed node seconds, independent of peak throughput and session count', () => {
+  const day = 86_400
+  const period = (start, high, peak) => ({
+    start, coverage: { state: 'complete', minutes: 1440 }, api: null,
+    relay: { peak_active_sessions: peak, traffic: { high_load_seconds: high, peak_egress_bps: peak, egress_bytes: '0' } },
+  })
+  const report = { periods: [period(0, day + 1, 1), period(day, day, 2)] }
+  const fleet = historySeries(report, 'days', 'fleet')
+  assert.equal(summarize(fleet).values.high, 2 * day + 1)
+  const [highlight] = historyHighlights(fleet)
+  assert.equal(highlight.peak.start, 0)
+  const relays = [undefined, 0, 300, 1200].map(high => historyPoint(period(0, high, 0), 'node'))
+  relays.sort((a, b) => rank(a, b, highlight.sort))
+  assert.deepEqual(relays.map(point => point.values.high), [1200, 300, 0, undefined])
+  const [node] = historyHighlights({ scope: 'node', range: 'days', points: relays })
+  assert.equal(node.group, 'load')
+  assert.equal(node.sort, undefined)
+  assert.deepEqual(historyHighlights(liveSeries({ minutes: [{ ...minute, server_errors: 1 }] }, 2)), [])
 })
 
 test('optional listener categories keep unknown, partial and measured zero separate from admissions', () => {

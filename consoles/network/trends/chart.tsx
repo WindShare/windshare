@@ -49,6 +49,7 @@ function Totals({ series, summary, group, format }: {
 }) {
   const t = useCopy(networkCopy)
   const { values } = summary
+  const labels = { ...format.labels, shares: t.peakShares, high: series.scope === 'fleet' ? t.fleetHighTotal : t.nodeHighTotal }
   // Primary values stay in the group buttons. Nonzero incidents already have their own strip.
   const keys = metrics(series, group).filter(key => key === 'volume' || key === 'recorded' || key === 'high' || key === 'shares')
   if (!keys.length) return null
@@ -57,7 +58,7 @@ function Totals({ series, summary, group, format }: {
       const n = values[key]
       const { samples, expected } = samplesFor(series.points, key)
       return <span key={key}>
-        {key === 'shares' ? t.peakShares : format.labels[key]} <strong>
+        {labels[key]} <strong>
           <Amount n={n} text={n === undefined ? t.noSample : format.value(key, n)} />
         </strong>
         {samples > 0 && samples < expected && <small>{t.samples(samples, expected)}</small>}

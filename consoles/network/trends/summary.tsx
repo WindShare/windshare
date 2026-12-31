@@ -2,7 +2,8 @@ import { Icon } from '../../ui/Icon'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import { errorRate, type TrendFormat } from './format'
-import { incidentKeys, incidentPeak, incomplete, type Group, type Incident, type Metric, type Series, type Summary } from './series'
+import { historyHighlights, incidentKeys, type Highlight, type Incident } from './highlights'
+import { incomplete, type Group, type Metric, type Series, type Summary } from './series'
 
 function IncidentTotal({ metric, values }: { metric: Incident; values: Summary['values'] }) {
   const { locale } = useLocale()
@@ -29,19 +30,22 @@ export function LiveIncidents({ summary, range, show }: { summary: Summary; rang
   </button>
 }
 
-export function HistoryIncidents({ series, summary, format, jump }: {
-  series: Series; summary: Summary; format: TrendFormat; jump: (metric: Incident, start: number) => void
+export function HistoryHighlights({ series, summary, format, jump }: {
+  series: Series; summary: Summary; format: TrendFormat; jump: (highlight: Highlight) => void
 }) {
   const t = useCopy(networkCopy)
-  const active = incidentKeys.filter(key => summary.values[key])
-  if (!active.length || series.range === 'live') return null
-  return <div className="trend-incidents" role="group" aria-label={t[series.range]}>
-    {active.map(key => {
-      const peak = incidentPeak(series.points, key)
-      if (!peak) return null
-      return <button key={key} type="button" data-error={key === 'errors'} onClick={() => jump(key, peak.start)}>
-        <IncidentTotal metric={key} values={summary.values} />
-        <span className="incident-time" title={format.time(peak) + ' UTC'}>
+  const highlights = historyHighlights(series)
+  if (!highlights.length || series.range === 'live') return null
+  return <div className="trend-highlights" role="group" aria-label={t[series.range]}>
+    {highlights.map(highlight => {
+      const { metric, peak } = highlight
+      return <button key={metric} type="button" data-metric={metric} onClick={() => jump(highlight)}>
+        {metric === 'high'
+          ? <span>{series.scope === 'fleet' ? t.fleetHighTotal : t.nodeHighTotal}{' '}
+            <strong>{format.value(metric, summary.values.high!)}</strong>
+          </span>
+          : <IncidentTotal metric={metric} values={summary.values} />}
+        <span className="highlight-time" title={format.time(peak) + ' UTC'}>
           {t.peakPeriod} {format.tick(peak)} UTC <Icon name="right" size={14} />
         </span>
       </button>

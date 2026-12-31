@@ -140,7 +140,9 @@ function preferredColumn(group: Group, point: Point): Column {
   return 'utilization'
 }
 
-export type ComparisonState = { open: boolean; sort?: Sort }
+export type ComparisonState =
+  | { kind: 'collapsed' | 'expanded'; sort?: Sort }
+  | { kind: 'highlight'; sort: Sort }
 
 export function NodeComparison({ point, format, group, nodes, state, change, children, ...query }: Query & {
   point: Point; format: TrendFormat; group: Group; nodes: NodeDetails[]
@@ -150,12 +152,16 @@ export function NodeComparison({ point, format, group, nodes, state, change, chi
   const t = useCopy(networkCopy)
   const [selected, inspect] = useState<Selected>()
   const order = state.sort ?? { column: preferredColumn(group, point), direction: 'descending' }
+  function toggle(open: boolean) {
+    // Only an explicit sort should become a preference when the table is reopened.
+    change({ kind: open ? 'expanded' : 'collapsed', sort: state.kind === 'highlight' ? undefined : state.sort })
+  }
   return <>
     <Breakdown className="comparison" title={t.compareNodes} coverage={format.time(point) + ' UTC'} summary={null}
-      disclosure={{ open: state.open, toggle: open => change({ ...state, open }) }}>
+      disclosure={{ open: state.kind !== 'collapsed', toggle }}>
       {/* A pinned open period needs one final read after it closes. */}
       <PeriodNodes key={point.start + '/' + query.latest} start={point.start} {...query} nodes={nodes} format={format}
-        sort={order} change={sort => change({ ...state, sort })} inspect={relay => inspect({ ...relay, start: point.start })} />
+        sort={order} change={sort => change({ kind: 'expanded', sort })} inspect={relay => inspect({ ...relay, start: point.start })} />
     </Breakdown>
     {selected && <HistoryDialog relay={selected} close={() => inspect(undefined)}>
       {children(selected.id, selected.start)}

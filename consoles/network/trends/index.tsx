@@ -3,6 +3,7 @@ import { Icon } from '../../ui/Icon'
 import { ReadError } from '../../ui/layout'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import type { AuthorityClient } from '../api'
+import { SECONDS_PER_MINUTE } from '../duration'
 import { Breakdown } from '../fleet/breakdown'
 import { useMonitor } from '../fleet/use-monitor'
 import { networkCopy } from '../locales'
@@ -10,11 +11,12 @@ import type { Activity, NodeDetails } from '../model'
 import { TrendChart } from './chart'
 import { NodeComparison, type ComparisonState } from './comparison'
 import { trendFormat, type TrendFormat } from './format'
+import type { Highlight } from './highlights'
 import type { HistoryRange, HistoryReport } from './model'
-import { historySeries, liveSeries, metrics, SECONDS_PER_MINUTE, selectedIndex, summarize,
-  type Group, type Incident, type Point, type Series, type Summary } from './series'
+import { historySeries, liveSeries, metrics, selectedIndex, summarize,
+  type Group, type Point, type Series, type Summary } from './series'
 import { ListenerCounts, ServiceTable } from './services'
-import { HistoryIncidents, LiveIncidents, SummaryStrip } from './summary'
+import { HistoryHighlights, LiveIncidents, SummaryStrip } from './summary'
 import './trends.css'
 
 type Range = Series['range']
@@ -78,19 +80,28 @@ function Board({ series, summary, selected, choose, view }: BoardProps) {
   const t = networkCopy[locale]
   const format = useMemo(() => trendFormat(locale, series.range), [locale, series.range])
   const [pinned, pin] = useState(view.kind === 'node' ? view.start : undefined)
-  const [comparison, setComparison] = useState<ComparisonState>({ open: false })
+  const [comparison, setComparison] = useState<ComparisonState>({ kind: 'collapsed' })
   const details = useRef<HTMLDivElement>(null)
   const checked = selectedIndex(series.points, pinned)
   const point = series.points[checked]
+  // Falling back to the newest period must not turn an expired peak into a live comparison.
+  if (comparison.kind === 'highlight' && pinned !== undefined && point?.start !== pinned) {
+    setComparison({ kind: 'collapsed' })
+  }
   const service = selected === 'service'
   const hasData = metrics(series, selected).some(key => series.points.some(row => row?.values[key] !== undefined))
 
-  function jump(metric: Incident, start: number) {
-    choose('service')
-    pin(start)
-    setComparison(metric === 'refusals' || metric === 'pools'
-      ? { open: true, sort: { column: metric, direction: 'descending' } }
-      : { open: false })
+  function selectGroup(group: Group) {
+    // A manually opened table follows the operator. A shortcut's ranking
+    // belongs to its chart and would obscure unrelated service details.
+    if (group !== selected && comparison.kind === 'highlight') setComparison({ kind: 'collapsed' })
+    choose(group)
+  }
+
+  function jump({ group, peak, sort }: Highlight) {
+    choose(group)
+    pin(peak.start)
+    setComparison(sort ? { kind: 'highlight', sort } : { kind: 'collapsed' })
     // A shortcut can change the chart height and reveal content below the fold.
     requestAnimationFrame(() => {
       const target = details.current
@@ -106,8 +117,8 @@ function Board({ series, summary, selected, choose, view }: BoardProps) {
   return <>
     {view.kind === 'live'
       ? <LiveIncidents summary={summary} range={view.duration} show={service ? undefined : () => choose('service')} />
-      : <HistoryIncidents series={series} summary={summary} format={format} jump={jump} />}
-    <SummaryStrip series={series} summary={summary} format={format} selected={selected} choose={choose} />
+      : <HistoryHighlights series={series} summary={summary} format={format} jump={jump} />}
+    <SummaryStrip series={series} summary={summary} format={format} selected={selected} choose={selectGroup} />
     {!hasData || !point ? <small role="status">{empty}</small> : <div className="trend-detail" ref={details} tabIndex={-1}>
       <TrendChart series={series} summary={summary} group={selected} format={format} checked={checked} pin={pin}
         title={service && series.scope === 'node' ? t.relayIncidents : t.trendGroups[selected]} />

@@ -1,8 +1,9 @@
 import type { Locale } from '../../ui/locale'
+import { durationFormat, SECONDS_PER_MINUTE } from '../duration'
 import { fleetRate, formatRate } from '../fleet/egress'
 import { BITS_PER_MEGABIT } from '../fleet/health'
 import { networkCopy } from '../locales'
-import { SECONDS_PER_MINUTE, type Metric, type Point, type Series } from './series'
+import type { Metric, Point, Series } from './series'
 
 const MILLIS_PER_SECOND = 1000
 const PERCENT_DIGITS = 2
@@ -25,8 +26,7 @@ export function trendFormat(locale: Locale, range: Series['range']) {
     limited: t.limited + ' · 429', refusals: t.admissionRefusals, pools: t.fullPools,
   }
   const number = new Intl.NumberFormat(locale)
-  const minutes = new Intl.NumberFormat(locale, { style: 'unit', unit: 'minute', maximumFractionDigits: 1 })
-  const seconds = new Intl.NumberFormat(locale, { style: 'unit', unit: 'second' })
+  const duration = durationFormat(locale, 'narrow')
 
   function utilization(bps: number, capacityMbps: number) {
     return formatRate(bps / BITS_PER_MEGABIT / capacityMbps * 100, locale) + '%'
@@ -34,7 +34,7 @@ export function trendFormat(locale: Locale, range: Series['range']) {
 
   function value(key: Metric, n: number | bigint, capacity?: number) {
     if (typeof n === 'bigint') return number.format(n) + ' B'
-    if (key === 'high') return n > 0 && n < SECONDS_PER_MINUTE ? seconds.format(n) : minutes.format(n / SECONDS_PER_MINUTE)
+    if (key === 'high') return duration(n)
     if (key !== 'egress' && key !== 'average') return number.format(n)
     if (key === 'egress' && capacity) {
       const mbps = n / BITS_PER_MEGABIT
