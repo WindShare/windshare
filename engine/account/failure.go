@@ -56,6 +56,7 @@ const (
 	FailureEmailDeliveryRefused      FailureCode = "email_delivery_refused"
 	FailureEmailDeliveryUnavailable  FailureCode = "email_delivery_unavailable"
 	FailureEmailDeliveryTimeout      FailureCode = "email_delivery_timeout"
+	FailureCanceled                  FailureCode = "account_canceled"
 	FailureTimeout                   FailureCode = "account_timeout"
 	FailureOperation                 FailureCode = "account_operation_failed"
 )
@@ -164,11 +165,11 @@ func failureCause(err error, storage StorageKind) (FailureCode, requestDetail) {
 		}
 		return code, requestDetail{}
 	}
-	if _, ok := errors.AsType[*requestFailure](err); ok {
-		return FailureUnreachable, requestDetail{ConnectionIssue: describeConnectionIssue(err)}
+	if request, ok := errors.AsType[*requestFailure](err); ok {
+		return requestFailureCause(request)
 	}
-	if _, ok := errors.AsType[*url.Error](err); ok {
-		return FailureUnreachable, requestDetail{ConnectionIssue: describeConnectionIssue(err)}
+	if request, ok := errors.AsType[*url.Error](err); ok {
+		return requestFailureCause(request)
 	}
 	if status, ok := errors.AsType[HTTPStatusError](err); ok {
 		return FailureServiceResponse, requestDetail{HTTPStatus: int(status)}
@@ -185,10 +186,19 @@ func failureCause(err error, storage StorageKind) (FailureCode, requestDetail) {
 	if issue := responseIssue(err); issue != "" {
 		return FailureServiceResponse, requestDetail{ResponseIssue: issue}
 	}
+	if errors.Is(err, context.Canceled) {
+		return FailureCanceled, requestDetail{}
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return FailureTimeout, requestDetail{}
 	}
 	return FailureOperation, requestDetail{}
+}
+
+func requestFailureCause(err error) (FailureCode, requestDetail) {
+	// Only the request boundary can tell whether the caller canceled.
+	// A dialer can independently return context.Canceled.
+	return FailureUnreachable, requestDetail{ConnectionIssue: describeConnectionIssue(err)}
 }
 
 func localFailureCode(err error) FailureCode {

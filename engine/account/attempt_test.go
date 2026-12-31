@@ -14,17 +14,17 @@ func TestCommandAttemptDistinguishesSubmissionFromRefusal(t *testing.T) {
 	config, issued := accountFixture(t)
 	config.Store = &MemoryStore{record: cachedRecord(issued)}
 	calls := 0
-	config.Client = clientFunc(func(*http.Request) (*http.Response, error) {
+	config.Client = newAuthorityClient(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		calls++
 		switch calls {
 		case 1:
 			return accountReply(t, http.StatusBadRequest, fault{Kind: "invalid"}), nil
 		case 2:
-			return nil, &net.DNSError{}
+			return failAccountDial(req, &net.DNSError{})
 		default:
 			return nil, context.DeadlineExceeded
 		}
-	})
+	}))
 	s := testService(t, config)
 	status, _ := s.Snapshot()
 	check := func(err error, op Operation, outcome RemoteOutcome, code FailureCode, requests int) {
