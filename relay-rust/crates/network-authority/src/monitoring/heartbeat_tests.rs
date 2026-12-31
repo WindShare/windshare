@@ -236,6 +236,95 @@ fn full_minute_counts_do_not_prove_silence_when_the_checkpoint_is_missing() {
 }
 
 #[test]
+fn a_missing_checkpoint_keeps_fresh_receipts_but_cannot_certify_an_old_one() {
+    for (delay, lose_checkpoint, seconds, affected) in [
+        (110, true, json!(0), json!(0)),
+        (230, false, json!(50), json!(1)),
+        (230, true, Value::Null, Value::Null),
+    ] {
+        let mut auth = fixture();
+        auth.seed_node([1; 32], Zone::Global, "relay");
+        let mut history = collector();
+        report_status(&mut auth, &mut history, MIDNIGHT);
+        let start = MIDNIGHT + delay / MINUTE * MINUTE;
+        for at in ((MIDNIGHT + MINUTE)..start).step_by(60) {
+            history.record(&auth.store, at, Outcome::AccountCreated);
+        }
+        commit(&mut history, &mut auth.store, start - MINUTE);
+        if lose_checkpoint {
+            auth.store
+                .records
+                .retain(|key, _| !key.starts_with("monitor/live/"));
+        }
+        let mut cold = collector();
+        report_status(&mut auth, &mut cold, MIDNIGHT + delay);
+        let now = start + MINUTE;
+        let preview = inspect(&cold, &auth.store, now, MIDNIGHT);
+        let writes = auth.store.put_count;
+        commit(&mut cold, &mut auth.store, start);
+        assert_eq!(auth.store.put_count - writes, 3);
+        assert_eq!(preview, inspect(&collector(), &auth.store, now, MIDNIGHT));
+        assert_eq!(preview.0["coverage"]["timeout_seconds"], seconds);
+        assert_eq!(preview.1["coverage"]["max_node_timeout_seconds"], seconds);
+        assert_eq!(preview.1["coverage"]["timed_out_nodes"], affected);
+    }
+}
+
+#[test]
+fn a_cold_clock_cannot_certify_the_prefix_of_a_new_utc_day() {
+    for (before_midnight, recovery, watch_before_midnight, expected) in [
+        (300, 50, false, Value::Null),
+        (300, 50, true, Value::Null),
+        (300, 0, false, json!(0)),
+        (130, 50, false, json!(0)),
+        (131, 50, false, Value::Null),
+    ] {
+        let mut auth = fixture();
+        auth.seed_node([1; 32], Zone::Global, "relay");
+        let mut history = collector();
+        let first = MIDNIGHT - before_midnight;
+        report_status(&mut auth, &mut history, first);
+        commit(&mut history, &mut auth.store, first / MINUTE * MINUTE);
+        if watch_before_midnight {
+            let mut watching = collector();
+            watching.record(&auth.store, MIDNIGHT - 10, Outcome::AccountCreated);
+            commit(&mut watching, &mut auth.store, MIDNIGHT - MINUTE);
+        }
+        let mut cold = collector();
+        report_status(&mut auth, &mut cold, MIDNIGHT + recovery);
+        commit(&mut cold, &mut auth.store, MIDNIGHT);
+        let now = MIDNIGHT + MINUTE;
+        let (node, fleet) = inspect(&collector(), &auth.store, now, MIDNIGHT);
+        assert_eq!(node["coverage"]["timeout_seconds"], expected);
+        assert_eq!(fleet["coverage"]["timed_out_nodes"], expected);
+        let day = collector().today(&auth.store, now).unwrap();
+        assert_eq!(json!(day)["coverage"]["timed_out_nodes"], expected);
+    }
+}
+
+#[test]
+fn a_lost_receipt_after_a_watch_only_proves_freshness_from_its_arrival() {
+    let mut auth = fixture();
+    auth.seed_node([1; 32], Zone::Global, "relay");
+    let mut history = collector();
+    history.record(&auth.store, MIDNIGHT - 10, Outcome::AccountCreated);
+    commit(&mut history, &mut auth.store, MIDNIGHT - MINUTE);
+    // Only the status survives eviction. Its arrival says nothing about
+    // the first 20 seconds of the day.
+    report_status(&mut auth, &mut history, MIDNIGHT + 20);
+    let mut cold = collector();
+    report_status(&mut auth, &mut cold, MIDNIGHT + 50);
+    commit(&mut cold, &mut auth.store, MIDNIGHT);
+    let (node, _) = inspect(&cold, &auth.store, MIDNIGHT + MINUTE, MIDNIGHT);
+    assert_eq!(node["coverage"]["timeout_seconds"], Value::Null);
+
+    report_status(&mut auth, &mut cold, MIDNIGHT + 250);
+    commit(&mut cold, &mut auth.store, MIDNIGHT + 240);
+    let (node, _) = inspect(&collector(), &auth.store, MIDNIGHT + 300, MIDNIGHT);
+    assert_eq!(node["coverage"]["timeout_seconds"], 20);
+}
+
+#[test]
 fn a_drain_preserves_clocks_and_a_disable_excludes_its_own_partial_minute() {
     for disable in [false, true] {
         let mut auth = fixture();
