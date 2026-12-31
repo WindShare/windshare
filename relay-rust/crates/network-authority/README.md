@@ -80,7 +80,9 @@ Each active minute writes one live slot, one hour and one day in a separate tran
 
 When upgrading to this history format, reload open consoles. Charts start from new samples. Accounts and usage records are unchanged.
 
-**Cloudflare Free** estimates account-wide row and duration budgets since midnight UTC. Raw invocations exclude billing adjustments for WebSockets. Set the optional deployment secret `ANALYTICS_READ_TOKEN` with Analytics Read access limited to `CLOUDFLARE_ACCOUNT_ID`. The deploy script binds that ID as `ANALYTICS_ACCOUNT_ID`. On-demand queries are cached for five minutes.
+**Cloudflare Free** estimates account-wide row and duration budgets since midnight UTC. Raw invocations exclude billing adjustments for WebSockets. On-demand queries are cached for five minutes.
+
+To enable queries, set the optional deployment secret `ANALYTICS_READ_TOKEN` with Analytics Read access limited to `CLOUDFLARE_ACCOUNT_ID`. Remove the deployment secret and redeploy to stop queries. To retire the credentials, also revoke the token and delete the Worker's `ANALYTICS_READ_TOKEN` and `ANALYTICS_ACCOUNT_ID` secrets.
 
 **Official relay usage** shows seven UTC days, with up to 30 days in **History**. It counts recorded bytes and distinct accounts with positive charges, excluding direct and anonymous traffic. Late reports update the original day. Pruned days are unavailable.
 

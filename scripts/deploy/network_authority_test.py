@@ -193,10 +193,12 @@ class DeployReleaseConsistencyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             crate, args = self._stage_deploy(Path(tmp))
             auth = {"CLOUDFLARE_API_TOKEN": "deploy-key", "CLOUDFLARE_ACCOUNT_ID": "a" * 32}
-            self._capture_deployment(crate, args, **auth)
+            config, _ = self._capture_deployment(crate, args, **auth)
+            self.assertEqual(config["vars"]["ANALYTICS_ENABLED"], "false")
             self.assertNotIn("ANALYTICS_READ_TOKEN", self.uploaded_secrets)
             self.assertNotIn("ANALYTICS_ACCOUNT_ID", self.uploaded_secrets)
             config, commands = self._capture_deployment(crate, args, **auth, ANALYTICS_READ_TOKEN="read-key")
+            self.assertEqual(config["vars"]["ANALYTICS_ENABLED"], "true")
             self.assertEqual(self.uploaded_secrets["ANALYTICS_READ_TOKEN"], "read-key")
             self.assertEqual(self.uploaded_secrets["ANALYTICS_ACCOUNT_ID"], auth["CLOUDFLARE_ACCOUNT_ID"])
             self.assertNotIn("deploy-key", self.uploaded_secrets.values())

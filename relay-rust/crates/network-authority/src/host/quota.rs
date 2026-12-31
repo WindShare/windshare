@@ -28,6 +28,13 @@ impl NetworkAuthority {
                 |fault| routes::fault(fault).map_err(super::failure),
             );
         }
+        if !self
+            .env
+            .var("ANALYTICS_ENABLED")
+            .is_ok_and(|value| value.to_string() == "true")
+        {
+            return Response::from_json(&json!({"status":"unconfigured"}));
+        }
         // Verify the session on cache hits too. Never hold a storage transaction
         // open over an external request, even when the analytics service stalls.
         let now = now_seconds();

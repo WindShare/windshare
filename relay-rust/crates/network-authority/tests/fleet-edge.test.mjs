@@ -38,8 +38,23 @@ async function initAdmin(worker) {
   };
 }
 
+const analyticsSecrets = { ANALYTICS_ACCOUNT_ID: 'account', ANALYTICS_READ_TOKEN: 'analytics-test' };
+
+test('a deployment without analytics ignores retained Worker secrets', async t => {
+  let queries = 0;
+  const { worker } = await fixture(t, { ...analyticsSecrets, ANALYTICS_ENABLED: 'false' }, {
+    outbound: async (_request, url) => {
+      if (url.href === 'https://api.cloudflare.com/client/v4/graphql') queries++;
+    },
+  });
+  const admin = await initAdmin(worker);
+  const response = await worker.fetch('https://localhost/v1/admin/quota', { headers: { Cookie: admin.cookie } });
+  assert.deepEqual(await response.json(), { status: 'unconfigured' });
+  assert.equal(queries, 0);
+});
+
 test('only authenticated admins can request cached daily DO usage', async t => {
-  const extra = { ANALYTICS_ACCOUNT_ID: 'account', ANALYTICS_READ_TOKEN: 'analytics-test' };
+  const extra = { ...analyticsSecrets, ANALYTICS_ENABLED: 'true' };
   let queries = 0;
   const { worker } = await fixture(t, extra, {
     outbound: async (request, url) => {

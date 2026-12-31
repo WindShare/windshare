@@ -188,8 +188,11 @@ def deploy(args):
         "INITIALIZATION_TOKEN": token,
         "PASSWORD_PEPPER": pepper,
     }
-    # The Worker needs no deployment privileges to read account-wide analytics.
-    if analytics_token := os.environ.get("ANALYTICS_READ_TOKEN", "").strip():
+    # Wrangler retains omitted Worker secrets. The current deployment alone
+    # decides whether the Worker may use the dedicated read credentials.
+    analytics_token = os.environ.get("ANALYTICS_READ_TOKEN", "").strip()
+    values["ANALYTICS_ENABLED"] = "true" if analytics_token else "false"
+    if analytics_token:
         account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
         if not re.fullmatch(r"[0-9a-f]{32}", account_id):
             raise ValueError("ANALYTICS_READ_TOKEN requires a valid CLOUDFLARE_ACCOUNT_ID")
