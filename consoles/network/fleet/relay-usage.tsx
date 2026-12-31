@@ -3,7 +3,7 @@ import { useLocale } from '../../ui/use-locale'
 import { utcDate } from '../accounting-day'
 import { networkCopy } from '../locales'
 import type { DailyRelayUsage, Overview } from '../model'
-import { Breakdown } from './activity-panel'
+import { Breakdown } from './breakdown'
 
 function UsageHistory({ days }: { days: DailyRelayUsage[] }) {
   const { locale } = useLocale()

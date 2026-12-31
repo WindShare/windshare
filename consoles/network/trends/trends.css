@@ -1,0 +1,91 @@
+.trends, .trend-detail {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .7rem;
+}
+.trends { padding: .85rem var(--inset) 1rem; }
+.trend-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem .85rem; }
+.trend-toolbar h2 { font-size: .96rem; }
+.trend-toolbar .trend-ranges { margin-inline-start: auto; }
+.trend-ranges {
+  display: inline-flex;
+  justify-self: start;
+  padding: .2rem;
+  gap: .15rem;
+  border-radius: .7rem;
+  background: var(--surface-muted);
+}
+.trend-ranges button {
+  min-height: 1.95rem;
+  padding: .32rem .85rem;
+  background: transparent;
+  border-radius: .5rem;
+  font-size: .8rem;
+  color: var(--muted);
+}
+.trend-ranges button:enabled:hover { background: var(--surface-hover); color: var(--ink); }
+.trend-ranges button[aria-pressed="true"] { background: var(--paper); color: var(--ink); border-color: var(--line); }
+.trend-toolbar .trend-close { min-height: 2rem; padding: .4rem; }
+.trend-close .icon { transform: rotate(180deg); }
+.trend-groups { display: grid; gap: .5rem; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.trend-groups[data-scope="node"] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.trend-groups button {
+  display: grid;
+  align-content: center;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .38rem;
+  padding: .65rem .8rem;
+  color: var(--ink);
+  background: var(--surface-hover);
+  border-radius: .72rem;
+  text-align: start;
+  font-size: .84rem;
+  font-weight: 600;
+}
+.trend-groups button:enabled:hover { background: var(--surface-muted); border-color: var(--line); }
+.trend-groups button:is([aria-expanded="true"], [aria-pressed="true"]) { background: var(--accent-surface); border-color: var(--map-line); }
+.trend-topic, .trend-preview { display: flex; align-items: center; justify-content: space-between; gap: .35rem; }
+.trend-topic .icon { color: var(--muted); transition: transform .15s var(--ease); }
+.trend-groups [aria-expanded="true"] .icon { transform: rotate(180deg); }
+.trend-preview { min-height: 1.52rem; font-size: .78rem; font-weight: 460; color: var(--muted); }
+.trend-preview strong { color: var(--ink); font-weight: 590; font-size: .9rem; white-space: nowrap; }
+.trend-preview svg { width: 29%; min-width: 1.75rem; height: 1.35rem; fill: var(--accent); opacity: .85; }
+[data-group="growth"] .trend-preview svg { fill: var(--lilac-ink); }
+.trend-preview rect[data-gap="true"] { fill: var(--sand-ink); }
+.trend-preview path { stroke: var(--control-border); }
+.trend-coverage { color: var(--muted); font-size: .78rem; }
+.trend-coverage[data-gap="true"] { color: var(--warning-ink); }
+.trend-detail { padding-block-start: .25rem; }
+.trend-alert {
+  display: flex;
+  align-items: center;
+  justify-content: start;
+  gap: .35rem 1rem;
+  flex-wrap: wrap;
+  padding: .6rem .8rem;
+  min-height: 2.35rem;
+  background: var(--warning-surface);
+  color: var(--warning-ink);
+  font-weight: 500;
+  font-size: .82rem;
+}
+.trend-alert[data-error="true"] { background: var(--error-surface); color: var(--error-ink); }
+.trend-alert:enabled:hover { border-color: currentColor; background: var(--warning-surface); }
+.trend-alert[data-error="true"]:enabled:hover { background: var(--error-surface); }
+.trend-alert strong { margin-inline-start: .22rem; }
+.trend-alert .icon:last-child { margin-inline-start: auto; }
+
+@media (max-width: 64rem) {
+  .trend-groups { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 44rem) {
+  .trend-groups[data-scope="node"] { grid-template-columns: minmax(0, 1fr); }
+  .trend-groups[data-scope="node"] button { display: flex; justify-content: space-between; }
+  .trend-groups button { padding: .55rem .65rem; }
+  .trend-preview svg { display: none; }
+  .trend-preview strong { display: block; }
+  .trend-alert { gap: .35rem .65rem; }
+  .trend-toolbar .trend-ranges { order: 1; width: 100%; }
+  .trend-toolbar .trend-ranges button { flex: 1; padding-inline: .2rem; min-height: 2.2rem; }
+  .trend-toolbar .trend-close { margin-inline-start: auto; }
+}

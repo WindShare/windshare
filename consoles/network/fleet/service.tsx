@@ -2,18 +2,6 @@ import { Badge, DateStamp } from '../../ui/layout'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import type { Activity, DirectoryRevision, Publication } from '../model'
-import { ActivityPanel } from './activity-panel'
-
-const PERCENT_DIGITS = 2
-
-function errorRate({ requests, server_errors }: Activity['total'], locale: string) {
-  if (!requests) return null
-  const rate = server_errors / requests
-  const minimum = 1 / (100 * 10 ** PERCENT_DIGITS)
-  const tiny = rate > 0 && rate < minimum
-  const percent = (tiny ? minimum : rate).toLocaleString(locale, { style: 'percent', maximumFractionDigits: PERCENT_DIGITS })
-  return tiny ? '<' + percent : percent
-}
 
 export function DirectoryBadges({ head }: { head: DirectoryRevision }) {
   const t = useCopy(networkCopy)
@@ -70,20 +58,9 @@ function ActivityBreakdown({ activity }: { activity: Activity }) {
 export function ServiceActivity({ activity, directory, head }: {
   activity: Activity; directory: Publication; head: DirectoryRevision
 }) {
-  const { locale } = useLocale()
-  const t = networkCopy[locale]
-  const { total } = activity
-  const rate = errorRate(total, locale)
+  const t = useCopy(networkCopy)
   const delivery = head.kv_delivery
-  const summary = <>
-    <span>{t.requests} <strong>{total.requests.toLocaleString(locale)}</strong></span>
-    <span data-errors={total.server_errors > 0} title={t.serverErrorScope}>{t.serverErrors}{' '}
-      <strong>{total.server_errors.toLocaleString(locale)}</strong>{rate && ` (${rate})`}
-    </span>
-    <span>{t.limited} <strong>{total.rate_limited.toLocaleString(locale)}</strong></span>
-    <span>{t.accountsCreated} <strong>{activity.accounts_created.toLocaleString(locale)}</strong></span>
-  </>
-  return <ActivityPanel activity={activity} kind="service" hasSamples={total.requests > 0} summary={summary}>
+  return <>
     <ActivityBreakdown activity={activity} />
     <small>{t.activityScope} {t.serverErrorScope}</small>
     <div className="activity-directory">
@@ -94,5 +71,5 @@ export function ServiceActivity({ activity, directory, head }: {
         {t.directoryVersion(head.generation, head.serial)} · {t.kvDelivered} <DateStamp millis={delivery.delivered_at_ms} seconds />
       </span>}
     </div>
-  </ActivityPanel>
+  </>
 }

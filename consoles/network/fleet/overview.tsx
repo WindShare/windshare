@@ -4,12 +4,11 @@ import { Badge, DateStamp } from '../../ui/layout'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import type { AuthorityClient } from '../api'
-import { History } from '../history'
+import { FleetTrends } from '../trends'
 import type { DirectoryRevision, LoadInterval, FleetSnapshot } from '../model'
 import type { FleetSummary, NodeIssue } from './health'
 import { FleetEgress, MissingMetric, SenderUsage } from './metrics'
 import { RelayUsage } from './relay-usage'
-import { RelayActivity } from './relay-activity'
 import { DirectoryBadges, DirectoryExpiry, ServiceActivity } from './service'
 import { ZoneCoverage } from './zone-coverage'
 
@@ -94,11 +93,11 @@ export function FleetOverview({ summary, snapshot, head, api }: {
           <dd>{metric.value}</dd>
         </div>)}
       </dl>}
+      <FleetTrends api={api} activity={activity} currentRelays={complete ? relays : null}>
+        <ServiceActivity activity={activity} directory={directory} head={head} />
+      </FleetTrends>
       {relays > 0 && <ZoneCoverage zones={summary.zones} complete={complete} />}
-      <RelayActivity activity={activity} currentRelays={complete ? relays : null} />
-      <ServiceActivity activity={activity} directory={directory} head={head} />
       <RelayUsage days={snapshot.daily_relay_usage} />
-      <History api={api} />
     </div>
   </>
 }

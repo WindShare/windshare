@@ -7,7 +7,7 @@ import { directoryHead, visibleFleet } from './fleet/cache'
 import type { Fleet } from './fleet/use-fleet'
 import type { NodeView } from './fleet/use-node'
 import { FleetControls } from './fleet/operations'
-import { History } from './history'
+import { NodeTrends } from './trends'
 import { DirectoryBadges } from './fleet/service'
 import { MissingMetric, NodeEgress, RefusalBreakdown, SenderUsage } from './fleet/metrics'
 import { useAction } from '../ui/activity'
@@ -255,7 +255,7 @@ function NodeDetail({ node, directory, api, policySaved, managed }: NodeDetailPr
           {node.anonymous ? t.requireAccount : t.allowAnonymous}</button></div>}
       <Notice feedback={action.feedback} />
     </section></div>
-    {hasRelay && <div className="panel"><History api={api} node={id} /></div>}
+    {hasRelay && <div className="panel"><NodeTrends api={api} node={id} /></div>}
     <FleetControls node={node} api={api} managed={managed} />
   </>
 }
