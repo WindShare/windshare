@@ -1,6 +1,7 @@
 package networkruntime
 
 import (
+	"fmt"
 	"slices"
 	"sync"
 
@@ -95,7 +96,9 @@ func (r *Runtime) Resolve(capability link.Link) ([]string, relayset.CandidateDis
 	}
 	known, err := uniqueEndpoints(known)
 	if err != nil {
-		return nil, nil, err
+		// Directory entries already passed NormalizeRelay at verification.
+		// A rejected endpoint here is a bad link hint, before any dial.
+		return nil, nil, fmt.Errorf("%w: %w", link.ErrMalformedLink, err)
 	}
 	if len(unknown) == 0 {
 		return known, nil, nil

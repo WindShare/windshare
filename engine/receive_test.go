@@ -15,6 +15,7 @@ import (
 
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/link"
+	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/senderobject"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/transfer"
@@ -37,6 +38,31 @@ func (admissionOutput) DiscardMatching(context.Context, transfer.RecoveryMatch, 
 }
 
 func (admissionOutput) Close() error { return nil }
+
+func TestInvalidExplicitRelayIsAnInvalidCapabilityAtAdmission(t *testing.T) {
+	capability, err := link.NewSenderAuthenticated(make([]byte, link.ReadSecretBytes),
+		make(ed25519.PublicKey, ed25519.PublicKeySize), []string{"https://127.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := capability.URL("https://app.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := ResolveReceiveLink(ReceiveLinkInput{URL: raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	application := newTestEngine(t, Config{})
+	_, downloadErr := application.StartReceive(t.Context(), ReceiveRequest{Capability: parsed})
+	_, browseErr := application.OpenReceiveSession(t.Context(), ReceiveSessionRequest{Capability: parsed})
+	for _, cause := range []error{downloadErr, browseErr} {
+		failure, ok := DescribeFailure(cause)
+		if !ok || failure.Code != FailureCapabilityInvalid || !errors.Is(cause, networkendpoint.ErrInvalid) {
+			t.Errorf("failure=%+v cause=%v, want invalid capability with endpoint cause", failure, cause)
+		}
+	}
+}
 
 func TestReceiveOwnsCapabilityAtAdmission(t *testing.T) {
 	const originalRelay = "ws://original.example:8080"

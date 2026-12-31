@@ -3,6 +3,7 @@ package urlhost
 
 import (
 	"errors"
+	"net/netip"
 	"net/url"
 	"strings"
 	"unicode/utf8"
@@ -30,6 +31,43 @@ var lookupProfile = idna.New(
 	idna.BidiRule(),
 	idna.VerifyDNSLength(false),
 )
+
+// NormalizeBrowserHost normalizes the host of a copied URL. A browser can
+// expand IPv4 shorthand before deriving an implicit relay. Configured endpoints
+// use Normalize instead so their validators can reject ambiguous spellings.
+func NormalizeBrowserHost(u *url.URL) error {
+	// IDNA can turn Unicode into a numeric host. Do not commit that change
+	// until the resulting IPv4 spelling has also passed validation.
+	normalized := *u
+	if err := Normalize(&normalized); err != nil {
+		return err
+	}
+	hostname := normalized.Hostname()
+	if isSpecialScheme(u.Scheme) && !strings.HasPrefix(normalized.Host, "[") && EndsInNumber(hostname) {
+		if ip, err := netip.ParseAddr(hostname); err == nil && ip.Is4() {
+			u.Host = strings.TrimSuffix(normalized.Host, ":")
+			return nil
+		}
+		ip, err := parseIPv4(hostname)
+		if err != nil {
+			return err
+		}
+		normalized.Host = unbracketedHost(ip.String(), normalized.Port())
+	}
+	u.Host = normalized.Host
+	return nil
+}
+
+// Only WHATWG special schemes interpret numeric labels as IPv4. In a
+// non-special URL such as custom://relay.123 the host is opaque.
+func isSpecialScheme(scheme string) bool {
+	switch strings.ToLower(scheme) {
+	case "ftp", "file", "http", "https", "ws", "wss":
+		return true
+	default:
+		return false
+	}
+}
 
 // Normalize gives Unicode and Punycode spellings one domain representation.
 // It changes only the host: paths and query credentials retain their exact bytes.
@@ -75,11 +113,15 @@ func Normalize(u *url.URL) error {
 	}) {
 		return ErrInvalidHost
 	}
-	if port := u.Port(); port != "" {
-		converted += ":" + port
-	}
-	u.Host = converted
+	u.Host = unbracketedHost(converted, u.Port())
 	return nil
+}
+
+func unbracketedHost(hostname, port string) string {
+	if port == "" {
+		return hostname
+	}
+	return hostname + ":" + port
 }
 
 func isASCII(value string) bool {

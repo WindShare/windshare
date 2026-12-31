@@ -34,6 +34,39 @@ func TestNormalizePreservesURLComponentsAndIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestNormalizeBrowserHostPreservesURLComponents(t *testing.T) {
+	for _, test := range []struct{ input, want string }{
+		{"https://１２７．１:8443/p%2Fq?r=-#key", "https://127.0.0.1:8443/p%2Fq?r=-#key"},
+		{"http://127.0.0.1:8080", "http://127.0.0.1:8080"},
+		{"http://127.0.0.1:", "http://127.0.0.1"},
+		{"ws://0177.1", "ws://127.0.0.1"},
+		{"wss://0x7f.1", "wss://127.0.0.1"},
+		{"ftp://127.1", "ftp://127.0.0.1"},
+		{"file://127.1/path", "file://127.0.0.1/path"},
+		{"custom://relay.123", "custom://relay.123"},
+		{"custom://127.1:8080", "custom://127.1:8080"},
+		{"https://[::ffff:127.0.0.1]", "https://[::ffff:127.0.0.1]"},
+	} {
+		u, err := url.Parse(test.input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if err := urlhost.NormalizeBrowserHost(u); err != nil || u.String() != test.want {
+				t.Fatalf("NormalizeBrowserHost(%q) = %q, %v; want %q", test.input, u, err, test.want)
+			}
+		}
+	}
+}
+
+func TestNormalizeBrowserHostDoesNotCommitInvalidIDNAMapping(t *testing.T) {
+	u := url.URL{Scheme: "https", Host: "relay.１２３:8443"}
+	before := u
+	if err := urlhost.NormalizeBrowserHost(&u); !errors.Is(err, urlhost.ErrInvalidHost) || u != before {
+		t.Fatalf("invalid numeric host: URL=%v, err=%v", u, err)
+	}
+}
+
 func TestNormalizeRejectsErasedDomainsAndInvalidALabels(t *testing.T) {
 	for _, host := range []string{
 		"", "\u00ad", "\u200b:8443", "xn--.com", "b\u00fccher.xn--.example", "b\u00fccher.xn--abc-.example",
