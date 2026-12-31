@@ -146,46 +146,58 @@ fn cookies_and_field_parsers_handle_edge_cases() {
 }
 
 #[test]
-fn mutation_guards_handle_case_insensitive_json_and_combined_fetch_site() {
-    let origin = "https://console.example";
-    assert_eq!(
-        check_mutation_headers(
-            "/api/credentials",
-            origin,
-            Some(origin),
-            Some("same-origin"),
-            Some("Application/JSON"),
-        ),
-        Ok(())
-    );
-    assert_eq!(
+fn json_content_type_must_be_one_media_type_including_its_parameters() {
+    let check = |value| {
         check_mutation_headers(
             "/api/enrollments",
-            origin,
+            "https://console.example",
             None,
             None,
-            Some("APPLICATION/JSON; charset=utf-8"),
-        ),
-        Ok(())
-    );
-    assert_eq!(
-        check_mutation_headers(
-            "/api/enrollments",
-            origin,
-            None,
-            Some("Cross-Site"),
-            Some("application/json"),
-        ),
-        Err(ConsoleError::forbidden("cross_site_request"))
-    );
-    assert_eq!(
-        check_mutation_headers(
-            "/api/enrollments",
-            origin,
-            None,
-            Some("same-origin, cross-site"),
-            Some("application/json"),
-        ),
-        Err(ConsoleError::forbidden("cross_site_request"))
-    );
+            Some(value),
+        )
+    };
+    for value in [
+        "Application/JSON",
+        "APPLICATION/JSON; charset=utf-8",
+        r#"Application/JSON; charset="utf-8"; note="one,two""#,
+        r#"application/json; note="escaped \"quote\", comma; semicolon""#,
+    ] {
+        assert_eq!(check(value), Ok(()), "{value}");
+    }
+    for value in [
+        "application/json, text/plain",
+        "application/json; charset=utf-8, text/plain",
+        "Application/JSON; charset=utf-8, application/json",
+        r#"application/json; note="one,two", text/plain"#,
+        r#"application/json; note="unterminated"#,
+        "application/json+other",
+        "application/problem+json",
+    ] {
+        assert_eq!(
+            check(value),
+            Err(ConsoleError::new(415, "json_required")),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn claimant_requests_reject_cross_site_anywhere_in_a_combined_field() {
+    for site in [
+        "Cross-Site",
+        "same-origin, cross-site",
+        "CROSS-SITE, same-site",
+    ] {
+        assert_eq!(
+            check_mutation_headers(
+                "/api/enrollments",
+                "https://console.example",
+                None,
+                Some(site),
+                Some("application/json"),
+            ),
+            Err(ConsoleError::forbidden("cross_site_request")),
+            "{site}"
+        );
+    }
 }

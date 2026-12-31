@@ -253,161 +253,69 @@ async fn abandoned_login_waiting_for_database_does_not_consume_attempt() {
     assert_eq!(attempts, 0);
 }
 
-async fn raw_console_http(console: Console, node: Runtime, request: &[u8]) -> String {
-    use crate::{
-        config::Endpoint,
-        connection::{Capacity, ConnectionLimits},
-        environment::{Environment, NativeEnvironment},
-        http::{Ingress, OriginPolicy, SourcePolicy},
-        test_support::connection,
+#[test]
+fn split_cookies_preserve_the_first_session_across_unrelated_fields() {
+    let mut headers = HeaderMap::new();
+    headers.append(header::COOKIE, header::HeaderValue::from_static("other=1"));
+    headers.append(
+        header::COOKIE,
+        header::HeaderValue::from_bytes(b"bad=\xff").unwrap(),
+    );
+    assert_eq!(session_cookie(&headers), None);
+    for value in ["first", "second"] {
+        headers.append(header::COOKIE, format!("{COOKIE}={value}").parse().unwrap());
+        assert_eq!(session_cookie(&headers), Some("first"));
+    }
+}
+
+#[test]
+fn malformed_singletons_are_distinct_from_missing_headers_and_keep_csrf_precedence() {
+    let origin = "https://node.example";
+    let check = |headers: &HeaderMap, path: &str| {
+        validate_mutation(headers, path, origin, crate::test_support::connection(1))
     };
-    use std::{net::SocketAddr, time::Duration};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use windshare_relay_core::share::AttemptRate;
-
-    let _ = node.console.set(console);
-    let environment = NativeEnvironment::new().unwrap();
-    let capacity = Capacity::new(
-        ConnectionLimits {
-            senders: 1,
-            receivers: 1,
-            controls: 1,
-            senders_per_source: 1,
-            receivers_per_source: 1,
-            controls_per_source: 1,
-        },
-        AttemptRate {
-            burst: 8,
-            refill: Duration::from_secs(3600),
-        },
-        environment.now(),
-    )
-    .unwrap();
-    let ingress = Ingress::new(
-        Endpoint::parse("wss://node.example/v2/ws").unwrap(),
-        OriginPolicy::default(),
-        SourcePolicy::default(),
-        capacity,
-        environment,
-    )
-    .with_node(node);
-    let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
-    let (server, mut client) = tokio::io::duplex(64 * 1024);
-    client.write_all(request).await.unwrap();
-    let reader = async {
-        let mut response = Vec::new();
-        client.read_to_end(&mut response).await.unwrap();
-        String::from_utf8(response).unwrap()
-    };
-    let (response, upgraded) = tokio::join!(reader, ingress.accept(server, peer, connection(1)));
-    assert!(upgraded.unwrap().is_none());
-    response
-}
-
-fn initialize_session(console: &Console, identity: &Identity, node: &Runtime) -> String {
-    let reply = console
-        .dispatch(
-            &Method::POST,
-            "/api/initialize",
-            &json!({
-                "token": identity.initialization_token(),
-                "password": "development-password",
-            }),
-            crate::console::tests::client(""),
-            now_ms().unwrap(),
-            Some(node),
-        )
-        .unwrap();
-    assert_eq!(reply.status, StatusCode::OK);
-    reply.cookie.expect("session cookie")
-}
-
-#[tokio::test]
-async fn console_http_accepts_session_cookie_across_multiple_cookie_headers() {
-    let dir = tempfile::tempdir().unwrap();
-    let identity = Identity::generate().unwrap();
-    let console = open(
-        &dir.path().join("node.sqlite"),
-        &identity,
-        &Policy::default(),
+    let mut headers = HeaderMap::new();
+    headers.append(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
     );
-    let node = Runtime::default();
-    let session = initialize_session(&console, &identity, &node);
-
-    let split_cookie = format!(
-        "GET /api/session HTTP/1.1\r\nHost: node.example\r\nCookie: other=1\r\nCookie: {COOKIE}={session}\r\n\r\n"
+    assert_eq!(check(&headers, "/api/enrollments"), Ok(()));
+    for name in ["origin", "sec-fetch-site", "content-type"] {
+        let mut malformed = headers.clone();
+        malformed.insert(name, header::HeaderValue::from_bytes(b"\xff").unwrap());
+        assert_eq!(
+            single_header(&malformed, name),
+            Err(InvalidHeader::InvalidText)
+        );
+        let expected = if name == "content-type" {
+            ConsoleError::new(415, "json_required")
+        } else {
+            ConsoleError::forbidden("cross_site_request")
+        };
+        assert_eq!(
+            check(&malformed, "/api/enrollments"),
+            Err(expected),
+            "{name}"
+        );
+    }
+    headers.append(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/plain"),
     );
-    let response = raw_console_http(console.clone(), node.clone(), split_cookie.as_bytes()).await;
-    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
-
-    let mut non_utf8_then_valid =
-        b"GET /api/session HTTP/1.1\r\nHost: node.example\r\nCookie: bad=\xff\r\nCookie: ".to_vec();
-    non_utf8_then_valid.extend_from_slice(format!("{COOKIE}={session}\r\n\r\n").as_bytes());
-    let response = raw_console_http(console, node, &non_utf8_then_valid).await;
-    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
-}
-
-#[tokio::test]
-async fn console_http_rejects_duplicate_and_non_utf8_mutation_headers() {
-    let dir = tempfile::tempdir().unwrap();
-    let identity = Identity::generate().unwrap();
-    let console = open(
-        &dir.path().join("node.sqlite"),
-        &identity,
-        &Policy::default(),
+    assert_eq!(
+        single_header(&headers, "content-type"),
+        Err(InvalidHeader::Duplicate)
     );
-    let node = Runtime::default();
-    let session = initialize_session(&console, &identity, &node);
-
-    let dup_origin = format!(
-        "POST /api/credentials HTTP/1.1\r\nHost: node.example\r\nOrigin: https://node.example\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nCookie: {COOKIE}={session}\r\nContent-Length: 2\r\n\r\n{{}}"
+    assert_eq!(
+        check(&headers, "/api/credentials"),
+        Err(ConsoleError::forbidden("origin_required"))
     );
-    let response = raw_console_http(console.clone(), node.clone(), dup_origin.as_bytes()).await;
-    assert!(
-        response.starts_with("HTTP/1.1 403 Forbidden\r\n")
-            && response.contains("cross_site_request"),
-        "{response}"
+    headers.insert(
+        header::ORIGIN,
+        header::HeaderValue::from_static("https://other.example"),
     );
-
-    let dup_fetch_site = format!(
-        "POST /api/credentials HTTP/1.1\r\nHost: node.example\r\nOrigin: https://node.example\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\nCookie: {COOKIE}={session}\r\nContent-Length: 2\r\n\r\n{{}}"
-    );
-    let response = raw_console_http(console.clone(), node.clone(), dup_fetch_site.as_bytes()).await;
-    assert!(
-        response.starts_with("HTTP/1.1 403 Forbidden\r\n")
-            && response.contains("cross_site_request"),
-        "{response}"
-    );
-
-    let non_utf8_origin = b"POST /api/enrollments HTTP/1.1\r\nHost: node.example\r\nOrigin: \xff\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
-    let response = raw_console_http(console.clone(), node.clone(), non_utf8_origin).await;
-    assert!(
-        response.starts_with("HTTP/1.1 403 Forbidden\r\n")
-            && response.contains("cross_site_request"),
-        "{response}"
-    );
-
-    let non_utf8_fetch_site = b"POST /api/enrollments HTTP/1.1\r\nHost: node.example\r\nSec-Fetch-Site: \xff\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
-    let response = raw_console_http(console.clone(), node.clone(), non_utf8_fetch_site).await;
-    assert!(
-        response.starts_with("HTTP/1.1 403 Forbidden\r\n")
-            && response.contains("cross_site_request"),
-        "{response}"
-    );
-
-    let dup_content_type = b"POST /api/enrollments HTTP/1.1\r\nHost: node.example\r\nContent-Type: application/json\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}";
-    let response = raw_console_http(console.clone(), node.clone(), dup_content_type).await;
-    assert!(
-        response.starts_with("HTTP/1.1 415 Unsupported Media Type\r\n")
-            && response.contains("json_required"),
-        "{response}"
-    );
-
-    let mixed_case_json = b"POST /api/enrollments HTTP/1.1\r\nHost: node.example\r\nContent-Type: Application/JSON; charset=utf-8\r\nContent-Length: 2\r\n\r\n{}";
-    let response = raw_console_http(console, node, mixed_case_json).await;
-    assert!(
-        response.starts_with("HTTP/1.1 400 Bad Request\r\n")
-            && response.contains("invalid_request"),
-        "{response}"
+    assert_eq!(
+        check(&headers, "/api/credentials"),
+        Err(ConsoleError::forbidden("cross_site_request"))
     );
 }

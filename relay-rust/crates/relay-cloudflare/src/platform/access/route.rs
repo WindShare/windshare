@@ -102,6 +102,15 @@ impl Route {
                 headers.get("Sec-Fetch-Site")?.as_deref(),
                 headers.get("Content-Type")?.as_deref(),
             ) {
+                super::trace(
+                    "node_console_mutation_refused",
+                    &serde_json::json!({
+                        "operation": self.burst().operation,
+                        "path": req.path(),
+                        "status": error.status,
+                        "reason": error.code,
+                    }),
+                );
                 return reply_error(error).map(Some);
             }
             if headers

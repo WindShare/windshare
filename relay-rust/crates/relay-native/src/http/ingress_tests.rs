@@ -73,8 +73,16 @@ async fn exchange_from(
     peer: SocketAddr,
     request: &str,
 ) -> (String, Result<Option<Upgrade<DuplexStream>>>) {
+    exchange_bytes(ingress, peer, request.as_bytes()).await
+}
+
+async fn exchange_bytes(
+    ingress: &Ingress,
+    peer: SocketAddr,
+    request: &[u8],
+) -> (String, Result<Option<Upgrade<DuplexStream>>>) {
     let (server, mut client) = tokio::io::duplex(TEST_PIPE_BYTES);
-    client.write_all(request.as_bytes()).await.unwrap();
+    client.write_all(request).await.unwrap();
     let reader = async {
         let mut bytes = Vec::new();
         while !bytes.ends_with(b"\r\n\r\n") {
@@ -85,7 +93,7 @@ async fn exchange_from(
             assert!(response.contains("connection: Upgrade\r\n"), "{response}");
             assert!(response.contains("upgrade: websocket\r\n"), "{response}");
         }
-        if !request.starts_with("HEAD ") && !response.starts_with("HTTP/1.1 101 ") {
+        if !request.starts_with(b"HEAD ") && !response.starts_with("HTTP/1.1 101 ") {
             let mut body = String::new();
             client.read_to_string(&mut body).await.unwrap();
             response.push_str(&body);
@@ -160,13 +168,7 @@ async fn http_routes_health_methods_and_canonical_upgrade_path() {
     }
 }
 
-#[tokio::test]
-async fn configured_relay_endpoint_takes_precedence_over_console_api_prefix() {
-    let directory = tempfile::tempdir().unwrap();
-    let ingress = Ingress {
-        endpoint: Endpoint::parse("wss://relay.test/api/sharing/v2/ws").unwrap(),
-        ..ingress(32)
-    };
+fn open_console(ingress: &Ingress, directory: &tempfile::TempDir) {
     let store = crate::Database::open(
         &directory.path().join("node.sqlite"),
         ingress.endpoint.identity,
@@ -180,6 +182,59 @@ async fn configured_relay_endpoint_takes_precedence_over_console_api_prefix() {
         .node
         .open_console(&ingress.endpoint, &store)
         .unwrap();
+}
+
+#[tokio::test]
+async fn console_rejects_ambiguous_headers_before_parsing_json() {
+    let directory = tempfile::tempdir().unwrap();
+    let ingress = Ingress {
+        endpoint: Endpoint::parse("wss://relay.test/v2/ws").unwrap(),
+        ..ingress(32)
+    };
+    open_console(&ingress, &directory);
+
+    for (fields, status, code) in [
+        (
+            &b"Origin: https://relay.test\r\nOrigin: https://other.example"[..],
+            403,
+            "cross_site_request",
+        ),
+        (
+            b"Sec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site",
+            403,
+            "cross_site_request",
+        ),
+        (b"Origin: \xff", 403, "cross_site_request"),
+        (b"Sec-Fetch-Site: \xff", 403, "cross_site_request"),
+        (b"Content-Type: text/plain", 415, "json_required"),
+    ] {
+        let request = [
+            &b"POST /api/enrollments HTTP/1.1\r\nHost: relay.test\r\nContent-Type: application/json\r\n"[..],
+            fields,
+            b"\r\nContent-Length: 1\r\n\r\n{",
+        ].concat();
+        let (response, upgrade) = exchange_bytes(&ingress, peer(), &request).await;
+        assert!(upgrade.unwrap().is_none());
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        let body = response.split_once("\r\n\r\n").unwrap().1;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(body).unwrap()["error"],
+            code
+        );
+    }
+}
+
+#[tokio::test]
+async fn configured_relay_endpoint_takes_precedence_over_console_api_prefix() {
+    let directory = tempfile::tempdir().unwrap();
+    let ingress = Ingress {
+        endpoint: Endpoint::parse("wss://relay.test/api/sharing/v2/ws").unwrap(),
+        ..ingress(32)
+    };
+    open_console(&ingress, &directory);
 
     let (response, upgraded) = exchange(
         &ingress,
@@ -203,19 +258,7 @@ async fn console_enrollment_isolates_proxy_sources_and_recovers_without_spending
         sources: SourcePolicy::trusted_proxy([peer().ip()], "x-windshare-source-ip").unwrap(),
         ..ingress(32)
     };
-    let store = crate::Database::open(
-        &directory.path().join("node.sqlite"),
-        ingress.endpoint.identity,
-    )
-    .unwrap();
-    ingress
-        .node
-        .identify(crate::node::Identity::generate().unwrap())
-        .unwrap();
-    ingress
-        .node
-        .open_console(&ingress.endpoint, &store)
-        .unwrap();
+    open_console(&ingress, &directory);
 
     let enroll = async |socket, address: &str, id: u8, status| {
         let body = serde_json::json!({
@@ -261,19 +304,7 @@ async fn console_static_assets_cache_only_hashed_bundles() {
         endpoint: Endpoint::parse("wss://relay.test/v2/ws").unwrap(),
         ..ingress(32)
     };
-    let store = crate::Database::open(
-        &directory.path().join("node.sqlite"),
-        ingress.endpoint.identity,
-    )
-    .unwrap();
-    ingress
-        .node
-        .identify(crate::node::Identity::generate().unwrap())
-        .unwrap();
-    ingress
-        .node
-        .open_console(&ingress.endpoint, &store)
-        .unwrap();
+    open_console(&ingress, &directory);
 
     let (page, upgraded) = exchange(&ingress, "GET / HTTP/1.1\r\nHost: relay.test\r\n\r\n").await;
     assert!(page.starts_with("HTTP/1.1 200 "), "{page}");
@@ -652,7 +683,7 @@ async fn console_contribution_post_updates_discovery_synchronously_without_retai
     })
     .to_string();
     let init_request = format!(
-        "POST /api/initialize HTTP/1.1\r\nHost: relay.test\r\nOrigin: https://relay.test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{init_body}",
+        "POST /api/initialize HTTP/1.1\r\nHost: relay.test\r\nOrigin: https://relay.test\r\nContent-Type: Application/JSON; charset=utf-8\r\nContent-Length: {}\r\n\r\n{init_body}",
         init_body.len()
     );
     let (init_response, upgraded) = exchange(&ingress, &init_request).await;
@@ -672,7 +703,7 @@ async fn console_contribution_post_updates_discovery_synchronously_without_retai
 
     let (session_response, _) = exchange(
         &ingress,
-        &format!("GET /api/session HTTP/1.1\r\nHost: relay.test\r\nCookie: {cookie}\r\n\r\n"),
+        &format!("GET /api/session HTTP/1.1\r\nHost: relay.test\r\nCookie: other=1\r\nCookie: {cookie}\r\n\r\n"),
     )
     .await;
     assert!(

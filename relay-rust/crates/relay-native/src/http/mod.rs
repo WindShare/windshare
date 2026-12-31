@@ -278,7 +278,9 @@ impl RequestService<'_> {
                     reason: error.to_string(),
                 },
             };
-            return Ok(console.handle(request, source, &self.ingress.node).await);
+            return Ok(console
+                .handle(request, self.connection, source, &self.ingress.node)
+                .await);
         }
         let response = match self.ingress.route(&request) {
             Route::Reply(response) => response,
