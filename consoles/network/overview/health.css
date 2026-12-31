@@ -38,12 +38,12 @@
   background: var(--tint); border-color: color-mix(in srgb, currentColor 30%, transparent);
 }
 .health-issue:only-child { grid-column: 1 / -1; }
-.health-issue > span, .past-errors button > span {
+.health-issue > span, .health-more > span, .past-errors button > span {
   display: flex; align-items: baseline; flex-wrap: wrap; gap: .2rem .6rem; overflow-wrap: anywhere;
 }
 .error-evidence { font-size: .82rem; }
 .error-evidence span { display: inline-block; }
-.health-issue strong, .past-errors strong { color: var(--ink); font-weight: 610; }
+.health-issue strong, .health-more strong, .past-errors strong { color: var(--ink); font-weight: 610; }
 .health-summary .health-more { justify-self: start; margin: -.55rem 0 -.55rem -.65rem; }
 .health-more .icon { transition: transform .15s var(--ease); }
 .health-more[aria-expanded="true"] .icon { transform: rotate(180deg); }

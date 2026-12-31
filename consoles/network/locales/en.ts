@@ -104,7 +104,6 @@ export const en = {
   networkHealth: { success: 'No current issues observed', warning: 'Needs attention', error: 'Service disruption' },
   nodesHealthy: 'Nodes reporting normally',
   laterSuccesses: (count: number) => `${number.format(count)} ${count === 1 ? 'success' : 'successes'} since`,
-  awaitingRecovery: 'Recovery unconfirmed',
   observation: { incomplete: 'Limited data', stale: 'Stale snapshot', noRelays: 'No enabled relays' },
   errorEvents: (count: number) => `${number.format(count)} ${count === 1 ? 'error' : 'errors'}`,
   metricScope: 'Metric definitions',

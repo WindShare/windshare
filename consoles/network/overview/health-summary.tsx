@@ -32,12 +32,10 @@ function CurrentIssues({ issues, inspect }: { issues: CurrentHealth['issues']; i
     <div className="health-issues">
       {visible.map(issue => {
         if (issue.kind === 'node') return <NodeIssueLink key={issue.reason} reason={issue.reason} affected={issue.affected} />
-        const { state, error } = issue
-        return <button type="button" key={error.operation} className="health-issue"
-          data-tone={state === 'recent' ? 'danger' : 'warning'} onClick={() => inspect(error)}>
+        const { error } = issue
+        return <button type="button" key={error.operation} className="health-issue" data-tone="danger" onClick={() => inspect(error)}>
           <span>
             <strong>{t.apiOperations[error.operation]}</strong>
-            {state === 'unconfirmed' && <span>{t.awaitingRecovery}</span>}
             <ErrorEvidence error={error} />
           </span>
           <Icon name="right" size={15} />
@@ -92,9 +90,14 @@ function MetricCoverage({ coverage }: { coverage: CurrentHealth['coverage'] }) {
 function PastErrors({ errors, inspect }: { errors: OperationError[]; inspect: InspectError }) {
   const t = useCopy(networkCopy)
   const [expanded, setExpanded] = useState(false)
+  const [mostFrequent] = errors
   return <>
     <button type="button" className="quiet health-more" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-      {t.pastApiErrors(errors.length)} <Icon name="down" size={15} />
+      <span>
+        <span>{t.pastApiErrors(errors.length)}</span>
+        {mostFrequent.count > 1 && <strong>{t.apiOperations[mostFrequent.operation]} {t.errorEvents(mostFrequent.count)}</strong>}
+      </span>
+      <Icon name="down" size={15} />
     </button>
     {expanded && <div className="past-errors">
       {errors.map(error => <button type="button" className="quiet" key={error.operation} onClick={() => inspect(error)}>

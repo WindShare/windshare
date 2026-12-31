@@ -86,32 +86,49 @@ test('missing or stale current observations cannot establish health', () => {
   }
 })
 
-test('current API failures outrank incomplete data and past errors retain recovery evidence', () => {
-  const api = { server_errors: 1 }
+test('only failures in the last minute raise an API alert, regardless of later traffic', () => {
+  const api = { service: 'accounts', server_errors: 1 }
   const incident = (age, successes) => overview({
     api, lastError: { at: sampledAt - age, subsequent_successes: successes },
   })
   assert.equal(overview({ api, complete: false }).status, 'error')
   const recent = incident(59, 50)
   assert.equal(recent.status, 'error')
-  assert.equal(recent.issues[0].state, 'recent')
+  assert.equal(recent.issues[0].error.subsequent_successes, 50)
   assert.deepEqual(recent.pastErrors, [])
-  const uncertain = incident(60, 1)
-  assert.equal(uncertain.status, 'warning')
-  assert.equal(uncertain.issues[0].state, 'unconfirmed')
-  assert.deepEqual(uncertain.pastErrors, [])
-  const past = incident(60, 2)
-  assert.equal(past.status, 'success')
-  assert.deepEqual(past.issues, [])
-  assert.equal(past.pastErrors[0].subsequent_successes, 2)
-  assert.equal(past.api.client.server_errors, 1)
+  for (const successes of [0, 1, 2, 50]) {
+    const past = incident(60, successes)
+    assert.equal(past.status, 'success')
+    assert.equal(past.scope, 'nodes')
+    assert.deepEqual(past.issues, [])
+    assert.equal(past.pastErrors[0].subsequent_successes, successes)
+    assert.equal(past.api.client.server_errors, 1)
+  }
+})
+
+test('an older burst stays first in history even if another operation in the same service failed later', () => {
+  const last_errors = [
+    { operation: 'account_set_nickname', at: sampledAt - 61, count: 1, subsequent_successes: 0 },
+    { operation: 'account_set_password', at: sampledAt - 360, count: 100, subsequent_successes: 2 },
+  ].map(error => ({ service: 'accounts', ...error }))
+  const total = { requests: 150, server_errors: 101, rate_limited: 0, challenges: 0, other_4xx: 0 }
+  const health = overview({ activity: {
+    sampled_at: sampledAt, window_seconds: 900, minutes: Array(15).fill({}), last_errors,
+    total, services: [{ service: 'accounts', ...total }],
+  } })
+  assert.equal(health.scope, 'nodes')
+  assert.equal(health.api.client.server_errors, 101)
+  assert.deepEqual(health.pastErrors, [
+    { ...last_errors[1], minutesAgo: 6 },
+    { ...last_errors[0], minutesAgo: 1 },
+  ])
 })
 
 test('concurrent failures keep both sources in reach and group nodes by reason', () => {
   const relays = [node({ key: 'silent', stale: true }), node({ ...idleRelay, bps: 170_000_000 }),
     node({ ...idleRelay, key: 'busy', bps: 180_000_000 })]
   const errors = [
-    { service: 'login', at: sampledAt - 90, subsequent_successes: 1 },
+    { service: 'login', at: sampledAt - 45, subsequent_successes: 1 },
     { service: 'accounts', at: sampledAt - 75, subsequent_successes: 2 },
     { service: 'nodes', at: sampledAt - 30, subsequent_successes: 0 },
   ].map(error => ({ ...error, count: 1, operation: operationFor[error.service] }))
@@ -134,18 +151,19 @@ test('concurrent failures keep both sources in reach and group nodes by reason',
   assert.equal(health.coverage.relays, 3)
 })
 
-test('throttling is separate from errors and incomplete data does not mask an incident', () => {
+test('throttling stays separate and past failures remain inspectable with incomplete data', () => {
   for (const service of ['accounts', 'login', 'nodes']) {
     const api = { service, rate_limited: 1 }
     const result = overview({ api })
     assert.equal(result.status, 'success')
     assert.equal(result.api[service === 'nodes' ? 'nodes' : 'client'].rate_limited, 1)
     const failed = overview({ api: { ...api, server_errors: 2 }, complete: false, lastError: { at: sampledAt - 840 } })
-    assert.equal(failed.status, 'warning')
+    assert.equal(failed.status, undefined)
     assert.equal(failed.observation, 'incomplete')
-    assert.equal(failed.issues[0].error.service, service)
-    assert.equal(failed.issues[0].error.count, 2)
-    assert.equal(failed.issues[0].error.minutesAgo, 14)
+    assert.deepEqual(failed.issues, [])
+    assert.equal(failed.pastErrors[0].service, service)
+    assert.equal(failed.pastErrors[0].count, 2)
+    assert.equal(failed.pastErrors[0].minutesAgo, 14)
   }
 })
 

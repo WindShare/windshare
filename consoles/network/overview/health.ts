@@ -29,27 +29,22 @@ function publicationHealth(directory: Publication, head: DirectoryRevision) {
 
 export type OperationError = LastOperationError & { minutesAgo: number }
 type CurrentIssue =
-  | { kind: 'api'; state: 'recent' | 'unconfirmed'; error: OperationError }
+  | { kind: 'api'; error: OperationError }
   | { kind: 'node'; reason: NodeIssue; affected: NodeSpec | number }
-
-// A single retry is weak evidence on a low-traffic route. Keep the failure
-// visible for a full minute even when other requests succeed immediately.
-const FOLLOW_UP_SUCCESSES = 2
 
 function operationIssues({ last_errors, sampled_at }: Activity) {
   const pastErrors: OperationError[] = []
   const operations: CurrentIssue[] = []
+  // Retries depend on traffic. A quiet operation should age out of the
+  // current issues just as quickly as a busy one with successful retries.
   for (const failure of [...last_errors].sort((a, b) => b.at - a.at)) {
     const minutesAgo = Math.floor((sampled_at - failure.at) / SECONDS_PER_MINUTE)
     const error = { ...failure, minutesAgo }
-    if (minutesAgo === 0) {
-      operations.push({ kind: 'api', state: 'recent', error })
-    } else if (failure.subsequent_successes < FOLLOW_UP_SUCCESSES) {
-      operations.push({ kind: 'api', state: 'unconfirmed', error })
-    } else {
-      pastErrors.push(error)
-    }
+    if (minutesAgo === 0) operations.push({ kind: 'api', error })
+    else pastErrors.push(error)
   }
+  // Keep bursts ahead of isolated errors, preserving recency for ties.
+  pastErrors.sort((a, b) => b.count - a.count)
   return { operations, pastErrors }
 }
 
@@ -88,17 +83,17 @@ export function currentHealth({ summary, complete, stale, activity, directory, h
 
   function assess(): Assessment {
     if (stale) return { status: undefined }
-    if (issues.some(issue => issue.kind === 'api' && issue.state === 'recent') || publicationIssue === 'expired'
+    if (issues.some(issue => issue.kind === 'api') || publicationIssue === 'expired'
       || regions.some(({ primary }) => !primary.confirmed && !primary.missing)) {
       return { status: 'error' }
     }
-    if (issues.some(issue => issue.kind === 'api' || issue.reason !== 'awaitingReport')
+    if (issues.some(issue => issue.kind === 'node' && issue.reason !== 'awaitingReport')
       || (publicationIssue && publicationIssue !== 'publishing')) return { status: 'warning' }
     if (observation) return { status: undefined }
-    // Heartbeats can straddle a quiet UTC minute. Gaps limit what we can
-    // say about client services without invalidating fresh node reports.
-    const scope = api.client.requests > 0 && !missingClosedMinutes(activity.minutes) ? 'network' : 'nodes'
-    return { status: 'success', scope }
+    // Aging out of the alert is not evidence of recovery. Fresh node reports
+    // still stand on their own when the API window has failures or gaps.
+    const cleanWindow = activity.total.server_errors === 0 && !missingClosedMinutes(activity.minutes)
+    return { status: 'success', scope: api.client.requests > 0 && cleanWindow ? 'network' : 'nodes' }
   }
   return { ...assess(), observation, api, issues, pastErrors, regions, publicationIssue, coverage } as const
 }

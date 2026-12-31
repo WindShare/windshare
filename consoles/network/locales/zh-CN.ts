@@ -103,7 +103,6 @@ export const zhCN = {
   networkHealth: { success: '当前未见异常', warning: '需要关注', error: '服务异常' },
   nodesHealthy: '节点观测正常',
   laterSuccesses: (count: number) => `随后成功 ${number.format(count)} 次`,
-  awaitingRecovery: '恢复待确认',
   observation: { incomplete: '数据不足', stale: '快照已过期', noRelays: '无启用中转' },
   errorEvents: (count: number) => `${number.format(count)} 次错误`,
   metricScope: '统计口径',
