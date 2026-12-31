@@ -101,11 +101,7 @@ fn reject(req: &Request, access: Access, has_origin: bool) -> Result<Option<Resp
             return Response::error("browser requests require an origin", 403).map(Some);
         }
         if access != Access::NodeReport
-            && headers.get("Content-Type")?.is_none_or(|v| {
-                v.split(';')
-                    .next()
-                    .is_none_or(|media| !media.trim().eq_ignore_ascii_case("application/json"))
-            })
+            && !super::media_type::is_json(headers.get("Content-Type")?.as_deref())
         {
             return Response::error("JSON required", 415).map(Some);
         }

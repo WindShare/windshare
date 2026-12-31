@@ -28,6 +28,17 @@ test('route, session and body checks precede the authority and keep CORS on reje
     });
     assert.equal(response.status, 403, path);
   }
+  for (const contentType of [
+    [['Content-Type', 'Application/JSON; charset=utf-8'], ['Content-Type', 'text/plain']],
+    [['Content-Type', 'application/json; charset="unterminated']],
+  ]) {
+    const response = await worker.fetch(origin + '/v1/accounts/login', {
+      method: 'POST',
+      headers: [['Origin', origin], ['CF-Connecting-IP', '192.0.2.15'], ...contentType],
+      body: '{}',
+    });
+    assert.equal(response.status, 415);
+  }
   assert.equal(await forwarded(), 0, 'invalid routes and credentials');
   assert.equal((await post('/v1/node/usage', ' '.repeat(512 * 1024 + 1))).status, 413);
   assert.equal(await forwarded(), 0);

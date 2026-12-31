@@ -13,6 +13,7 @@ mod history;
 mod limits;
 mod mail;
 mod maintenance;
+mod media_type;
 mod routes;
 mod storage;
 mod telemetry;

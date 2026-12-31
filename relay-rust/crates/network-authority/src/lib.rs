@@ -97,6 +97,9 @@ mod fleet_observation;
 #[path = "host/fleet/route.rs"]
 mod fleet_route;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "host/media_type.rs"]
+mod media_type;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "host/fleet/public_directory.rs"]
 mod public_directory;
 #[cfg(all(test, not(target_arch = "wasm32")))]

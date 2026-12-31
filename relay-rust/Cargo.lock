@@ -2296,6 +2296,7 @@ dependencies = [
  "hashlink",
  "idna",
  "js-sys",
+ "mediatype",
  "percent-encoding",
  "serde",
  "serde_json",
