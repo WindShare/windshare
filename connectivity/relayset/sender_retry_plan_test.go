@@ -317,6 +317,82 @@ func TestLoginAllowsEarlierVerifiedCommunityRetry(t *testing.T) {
 	}
 }
 
+func TestStartupUsesScheduledRetryWhenLocalBackoffOutlastsServerLimit(t *testing.T) {
+	const (
+		official = "https://official.example"
+		primary  = "https://a.example"
+		standby  = "https://b.example"
+
+		firstWait = time.Minute
+		server    = firstWait + 2*time.Second
+		earlier   = firstWait + 10*time.Second
+		scheduled = firstWait + senderRelaySlowRetry
+	)
+	for _, tc := range []struct {
+		name      string
+		standbyAt time.Duration
+		wake      bool
+		wantPlan  time.Duration
+		wantURL   string
+		wantDial  time.Duration
+	}{
+		{"standby shortens local backoff", earlier, false, earlier, standby, earlier},
+		{"later standby stays idle", scheduled + time.Second, false, scheduled, primary, scheduled},
+		{"wake preserves server limit", earlier, true, earlier, primary, server},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				plan := relayplan.Plan{
+					Network: []relayplan.Candidate{
+						{URL: official, Source: relayplan.Official},
+						{URL: primary, Source: relayplan.Community, Verified: true},
+					},
+					Standby: []relayplan.Candidate{{
+						URL: standby, Source: relayplan.Community, Verified: true, ServerRetryAt: start.Add(tc.standbyAt),
+					}},
+				}
+				auth := map[string]AuthorizationSource{official: pendingLogin()}
+				a := NewNetworkAdmissions(plan, nil, nil)
+				set := startPlannedAdmissionSender(t, t.Context(), plan, a, func(_ context.Context, url string) (SenderConnection, error) {
+					elapsed := time.Since(start)
+					if url == primary {
+						switch elapsed {
+						case 0:
+							return retryRefusal(firstWait)
+						case firstWait:
+							return retryRefusal(server - firstWait)
+						}
+					}
+					if url != tc.wantURL || elapsed != tc.wantDial {
+						t.Errorf("unexpected dial of %s at %v", url, elapsed)
+					}
+					return blockingTestConnection(), nil
+				}, auth)
+				checkPlan := func(want time.Duration) {
+					t.Helper()
+					synctest.Wait()
+					st := set.Status()
+					if st.Authorization != AuthorizationOptional || !st.StartupRetryAt.Equal(start.Add(want)) {
+						t.Fatalf("login=%v retry=%v, want optional login and retry at %v", st.Authorization, st.StartupRetryAt.Sub(start), want)
+					}
+				}
+				checkPlan(firstWait)
+				time.Sleep(firstWait)
+				checkPlan(tc.wantPlan)
+				if tc.wake {
+					time.Sleep(time.Second)
+					set.Wake()
+					checkPlan(server)
+				}
+				if err := set.WaitReady(t.Context()); err != nil || set.ReadyRelayURL() != tc.wantURL || time.Since(start) != tc.wantDial {
+					t.Fatalf("ready=%s after %v, err=%v", set.ReadyRelayURL(), time.Since(start), err)
+				}
+			})
+		})
+	}
+}
+
 func TestLoginKeepsIneligibleStandbysOutOfRegistration(t *testing.T) {
 	const primary, standby = "https://a.example", "https://b.example"
 	for _, tc := range []struct {

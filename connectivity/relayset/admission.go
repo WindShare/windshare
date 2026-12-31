@@ -12,7 +12,8 @@ import (
 // AttemptControl limits individual handshakes, leaving retry clocks and resume
 // authority with the endpoint. Waiting for capacity must not consume a dial timeout.
 type AttemptControl interface {
-	// Report each new server deadline, never contention for a dial slot.
+	// Report changes to a rate-limited attempt's schedule. A zero time
+	// clears an expired plan if capacity is still unavailable.
 	Begin(ctx context.Context, onDeferred func(time.Time)) (AttemptPermit, error)
 	Unavailable()
 }
@@ -239,7 +240,11 @@ func (c admissionControl) Begin(ctx context.Context, onDeferred func(time.Time))
 		// Recheck at admission, before spending a dial slot or reserving a ticket.
 		server := a.deadline(a.candidates[c.index])
 		now := a.clock.Now()
-		delay := max(state.softUntil.Sub(now), server.Sub(now))
+		until := server
+		if state.softUntil.After(until) {
+			until = state.softUntil
+		}
+		delay := until.Sub(now)
 		if eligible := delay <= 0; state.eligible != eligible {
 			state.eligible = eligible
 			a.notify()
@@ -249,13 +254,21 @@ func (c admissionControl) Begin(ctx context.Context, onDeferred func(time.Time))
 			a.mu.Unlock()
 			return &admissionPermit{control: c}, nil
 		}
-		if onDeferred != nil && server.After(now) && server.After(reported) {
+		// A preferred route failing can shorten the local wait. Soft
+		// cooldown alone must never produce a rate-limit notice.
+		var scheduled time.Time
+		if server.After(now) {
+			scheduled = until
+		}
+		if onDeferred != nil && !scheduled.Equal(reported) {
 			// Promotion may cancel this route or change the admission set. Recheck
 			// both the deadline and capacity after calling out without the lock.
-			a.record(c.index, AdmissionDeferred, AdmissionReasonRetryAfter)
+			if !scheduled.IsZero() {
+				a.record(c.index, AdmissionDeferred, AdmissionReasonRetryAfter)
+			}
 			a.mu.Unlock()
-			reported = server
-			onDeferred(server)
+			reported = scheduled
+			onDeferred(scheduled)
 			a.mu.Lock()
 			continue
 		}

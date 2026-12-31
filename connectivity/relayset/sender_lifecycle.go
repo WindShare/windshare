@@ -118,11 +118,11 @@ type Attempt struct {
 
 type RegistrationState uint8
 
-// Local backoff stays private to the lifecycle. Only a server deadline
-// explains to the user why the share must wait.
 type RegistrationUpdate struct {
-	State         RegistrationState
-	ServerRetryAt time.Time
+	State RegistrationState
+	// Only rate-limited routes announce a retry. The scheduled attempt
+	// includes local backoff and can move earlier on a network change.
+	ScheduledRetryAt time.Time
 }
 
 const (

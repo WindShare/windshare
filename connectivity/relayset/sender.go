@@ -129,7 +129,7 @@ func (s *Sender) run(ctx context.Context, url string, dial SenderFactory) {
 	}
 	if err == nil {
 		endpoint.ObserveRegistration(func(update RegistrationUpdate) {
-			s.setRegistration(url, routeRegistration{state: update.State, serverRetryAt: update.ServerRetryAt})
+			s.setRegistration(url, routeRegistration{state: update.State, scheduledRetryAt: update.ScheduledRetryAt})
 		})
 		err = endpoint.WaitReady(ctx)
 	}
@@ -155,7 +155,7 @@ func (s *Sender) prepareEndpoint(ctx context.Context, url string, dial SenderFac
 		if !deferred || endpoint != nil || s.admissions == nil {
 			return endpoint, err
 		}
-		s.setRegistration(url, routeRegistration{state: RegistrationDeferred, serverRetryAt: wait.Until})
+		s.setRegistration(url, routeRegistration{state: RegistrationDeferred, scheduledRetryAt: wait.Until})
 		clock := s.admissions.clock
 		if err := clock.Wait(ctx, max(0, wait.Until.Sub(clock.Now())), nil); err != nil {
 			return nil, err

@@ -7,9 +7,9 @@ import (
 )
 
 type routeRegistration struct {
-	state         RegistrationState
-	serverRetryAt time.Time
-	terminal      bool
+	state            RegistrationState
+	scheduledRetryAt time.Time
+	terminal         bool
 	// A fresh pending notification ends a wait, but cannot erase a
 	// registration failure already observed for this share.
 	attemptFailed bool
@@ -28,19 +28,19 @@ func (r routeRegistration) waitingAuthorization() bool {
 	return !r.terminal && (r.state == RegistrationWaitingAuthorization || r.state == RegistrationNeedsUserAuthorization)
 }
 
-// A login or source slot can unblock independently. Only report a server
-// wait when every remaining automatic route is waiting for its deadline.
+// A login or source slot can unblock independently. Only compare plans when
+// every remaining automatic route has announced a rate-limited retry.
 func nextStartupRetry(routes map[string]routeRegistration) time.Time {
 	var next time.Time
 	for _, r := range routes {
 		if r.terminal || r.state == RegistrationNeedsUserAuthorization || r.state == RegistrationWaitingSource {
 			continue
 		}
-		if r.serverRetryAt.IsZero() {
+		if r.scheduledRetryAt.IsZero() {
 			return time.Time{}
 		}
-		if next.IsZero() || r.serverRetryAt.Before(next) {
-			next = r.serverRetryAt
+		if next.IsZero() || r.scheduledRetryAt.Before(next) {
+			next = r.scheduledRetryAt
 		}
 	}
 	return next
@@ -97,7 +97,7 @@ func (s *Sender) statusLocked() SenderStatus {
 			proxyAuth++
 		case route.state == RegistrationProxyCertificate:
 			proxyCertificate++
-		case route.serverRetryAt.IsZero() && !route.canYield() && !route.retryInFlight():
+		case route.scheduledRetryAt.IsZero() && !route.canYield() && !route.retryInFlight():
 			firstAttempt = true
 		}
 	}

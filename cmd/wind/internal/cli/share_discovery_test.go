@@ -195,7 +195,7 @@ func (p *retryingPeer) retryThenPublish(t *testing.T, task *engine.ShareTask) {
 	for range 5 {
 		const delay = 30 * time.Second
 		until := time.Now().Add(delay)
-		p.report(relayset.RegistrationUpdate{State: relayset.RegistrationRetrying, ServerRetryAt: until})
+		p.report(relayset.RegistrationUpdate{State: relayset.RegistrationRetrying, ScheduledRetryAt: until})
 		check(until)
 		time.Sleep(delay)
 		p.report(relayset.RegistrationUpdate{State: relayset.RegistrationPending})

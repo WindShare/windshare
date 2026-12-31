@@ -148,7 +148,7 @@ func (lifecycle *SenderLifecycle) waitForSource(ctx context.Context, source Sour
 		return source.Failure
 	}
 	if lifecycle.generation != 0 {
-		if err := lifecycle.markRetrying(proxy); err != nil {
+		if err := lifecycle.markRetrying(proxy, time.Time{}); err != nil {
 			return err
 		}
 	}

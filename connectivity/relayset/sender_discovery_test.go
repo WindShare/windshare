@@ -303,14 +303,14 @@ func TestLoginAlongsideIndependentStartupRetries(t *testing.T) {
 			}
 		}
 		official.publish(RegistrationNeedsUserAuthorization)
-		limited.observer(RegistrationUpdate{State: RegistrationRetrying, ServerRetryAt: time.Now().Add(time.Minute)})
+		limited.observer(RegistrationUpdate{State: RegistrationRetrying, ScheduledRetryAt: time.Now().Add(time.Minute)})
 		check(NoAuthorizationAction, time.Time{})
 		other.publish(RegistrationRetrying)
 		check(AuthorizationOptional, time.Time{})
 		other.publish(RegistrationPending)
 		check(AuthorizationOptional, time.Time{})
 		soon := time.Now().Add(3 * time.Second)
-		other.observer(RegistrationUpdate{State: RegistrationRetrying, ServerRetryAt: soon})
+		other.observer(RegistrationUpdate{State: RegistrationRetrying, ScheduledRetryAt: soon})
 		check(AuthorizationOptional, soon)
 		official.publish(RegistrationAvailable)
 		check(NoAuthorizationAction, time.Time{})

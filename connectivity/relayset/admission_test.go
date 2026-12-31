@@ -172,11 +172,19 @@ func TestDeferredRegistrationHonorsSoftAndServerDeadlines(t *testing.T) {
 					}
 				}
 				backup := make(chan AttemptPermit, 1)
+				var announced time.Time
 				go func() {
-					p, _ := a.Control(plan.Network[1].URL).Begin(t.Context(), nil)
+					p, _ := a.Control(plan.Network[1].URL).Begin(t.Context(), func(at time.Time) { announced = at })
 					backup <- p
 				}()
 				synctest.Wait()
+				wantPlan := plan.Network[1].ServerRetryAt
+				if tc.server > 0 && !tc.fallback {
+					wantPlan = plan.Network[1].CooldownUntil
+				}
+				if !announced.Equal(wantPlan) {
+					t.Fatalf("initial retry %v, want %v", announced, wantPlan)
+				}
 				if !tc.fallback || tc.server > 0 {
 					expectWaiting(1)
 				}
@@ -188,6 +196,9 @@ func TestDeferredRegistrationHonorsSoftAndServerDeadlines(t *testing.T) {
 					a.Control(plan.Network[0].URL).Unavailable()
 				}
 				synctest.Wait()
+				if tc.server > 0 && !announced.Equal(start.Add(tc.want)) {
+					t.Fatalf("retry after primary decision %v, want %v", announced.Sub(start), tc.want)
+				}
 				if tc.want > 0 {
 					time.Sleep(tc.want - time.Nanosecond)
 					synctest.Wait()
@@ -202,6 +213,40 @@ func TestDeferredRegistrationHonorsSoftAndServerDeadlines(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestExpiredRetryClearsWhileWaitingForCapacity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		plan := admissionFixture()
+		until := time.Now().Add(time.Second)
+		plan.Network[2].ServerRetryAt = until
+		a := NewNetworkAdmissions(plan, nil, nil)
+		for _, candidate := range plan.Network[:relayplan.TargetNetworkRegistrations] {
+			p, err := a.Control(candidate.URL).Begin(t.Context(), nil)
+			if err != nil || !p.Admit() {
+				t.Fatalf("admission failed: %v", err)
+			}
+			p.Release()
+		}
+		plans := make(chan time.Time, 2)
+		ready := make(chan AttemptPermit, 1)
+		go func() {
+			p, _ := a.Control(plan.Network[2].URL).Begin(t.Context(), func(at time.Time) { plans <- at })
+			ready <- p
+		}()
+		if announced := <-plans; !announced.Equal(until) {
+			t.Fatalf("retry=%v, want %v", announced, until)
+		}
+		if next := <-plans; !next.IsZero() || !time.Now().Equal(until) {
+			t.Fatalf("retry=%v at %v, want plan cleared at %v", next, time.Now(), until)
+		}
+		synctest.Wait()
+		if len(ready) != 0 {
+			t.Fatal("server deadline expiry admitted a surplus route")
+		}
+		a.Control(plan.Network[1].URL).Unavailable()
+		(<-ready).Release()
+	})
 }
 
 func TestStandbyDialRechecksConcurrentHTTPDeadline(t *testing.T) {

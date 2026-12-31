@@ -77,6 +77,7 @@ func (lifecycle *SenderLifecycle) recoverOwned(callerContext context.Context) er
 
 type recoverySchedule struct {
 	deadline         time.Time
+	retryAt          time.Time
 	delay            time.Duration
 	slow             bool
 	waitingAnnounced bool
@@ -107,10 +108,11 @@ func (lifecycle *SenderLifecycle) recoverRegistration(caller, recovery context.C
 		if event.State == AttemptSucceeded {
 			return nil
 		}
-		if event.NextDelay > 0 {
-			if err := lifecycle.config.Clock.Wait(recovery, event.NextDelay, lifecycle.wake); err != nil {
+		if !schedule.retryAt.IsZero() {
+			if err := lifecycle.waitUntil(recovery, schedule.retryAt, lifecycle.wake); err != nil {
 				return lifecycle.attemptCause(caller, recovery, err)
 			}
+			schedule.retryAt = time.Time{}
 			schedule.delay = min(schedule.delay*2, senderRelayRetryMaximum)
 		}
 	}
@@ -158,10 +160,10 @@ func (lifecycle *SenderLifecycle) runRegistrationAttempt(caller, recovery contex
 	if err := lifecycle.recoveryCause(caller, recovery); err != nil {
 		return err
 	}
-	// Publish the HTTP deadline before announcing the route's wait. Sibling
-	// shares and the startup snapshot must see the same retry time.
+	// Sibling shares inherit only the server limit. This share also needs
+	// its own backoff to decide whether a standby could connect sooner.
 	lifecycle.scheduleRetry(event, schedule, proxy)
-	return lifecycle.markRetrying(proxy)
+	return lifecycle.markRetrying(proxy, schedule.retryAt)
 }
 
 func nextAttemptNumber(attempt uint32) uint32 {
@@ -171,7 +173,7 @@ func nextAttemptNumber(attempt uint32) uint32 {
 	return attempt + 1
 }
 
-func (lifecycle *SenderLifecycle) markRetrying(proxy proxyDisposition) error {
+func (lifecycle *SenderLifecycle) markRetrying(proxy proxyDisposition, retryAt time.Time) error {
 	lifecycle.mu.Lock()
 	defer lifecycle.mu.Unlock()
 	if lifecycle.stopping {
@@ -181,7 +183,11 @@ func (lifecycle *SenderLifecycle) markRetrying(proxy proxyDisposition) error {
 		lifecycle.setRegistrationLocked(proxy.registrationWait(RegistrationPending))
 		return nil
 	}
-	lifecycle.updateRegistrationLocked(RegistrationUpdate{State: RegistrationRetrying, ServerRetryAt: lifecycle.serverRetryAt})
+	update := RegistrationUpdate{State: RegistrationRetrying}
+	if !lifecycle.serverRetryAt.IsZero() {
+		update.ScheduledRetryAt = retryAt
+	}
+	lifecycle.updateRegistrationLocked(update)
 	return nil
 }
 
@@ -191,8 +197,9 @@ func (lifecycle *SenderLifecycle) scheduleRetry(event *Attempt, schedule *recove
 	// Once the proxy is repaired, unrelated failures still get their
 	// original fast recovery window.
 	event.NextDelay = max(lifecycle.retryDelay(schedule.delay, schedule.slow || proxy.waitingForRepair()), event.ServerRetryAt.Sub(now))
+	schedule.retryAt = now.Add(event.NextDelay)
 	// Announce the actual wait crossing the fast window without delaying this retry further.
-	schedule.slow = schedule.slow || !now.Add(event.NextDelay).Before(schedule.deadline)
+	schedule.slow = schedule.slow || !schedule.retryAt.Before(schedule.deadline)
 	lifecycle.observeRecoveryAttempt(*event)
 	if schedule.slow && !schedule.waitingAnnounced {
 		waiting := *event
@@ -212,7 +219,7 @@ func (lifecycle *SenderLifecycle) beginAttempt(ctx context.Context) (AttemptPerm
 	deferred := false
 	permit, err := lifecycle.config.Attempts.Begin(ctx, func(until time.Time) {
 		deferred = true
-		lifecycle.reportUpdate(RegistrationUpdate{State: RegistrationDeferred, ServerRetryAt: until})
+		lifecycle.reportUpdate(RegistrationUpdate{State: RegistrationDeferred, ScheduledRetryAt: until})
 	})
 	if deferred && err == nil {
 		lifecycle.reportRegistration(RegistrationPending)
@@ -257,6 +264,14 @@ func (lifecycle *SenderLifecycle) setTerminalError(err error) {
 	lifecycle.mu.Unlock()
 }
 
+// Synchronous observers may have spent part of the announced wait.
+func (lifecycle *SenderLifecycle) waitUntil(ctx context.Context, at time.Time, wake <-chan struct{}) error {
+	if remaining := at.Sub(lifecycle.config.Clock.Now()); remaining > 0 {
+		return lifecycle.config.Clock.Wait(ctx, remaining, wake)
+	}
+	return nil
+}
+
 // A server deadline belongs to the registration, so it survives a local wake
 // and cancellation of the caller that first received the refusal.
 func (lifecycle *SenderLifecycle) waitForServerRetry(caller, recovery context.Context) error {
@@ -264,11 +279,15 @@ func (lifecycle *SenderLifecycle) waitForServerRetry(caller, recovery context.Co
 		if err := lifecycle.recoveryCause(caller, recovery); err != nil {
 			return err
 		}
-		remaining := lifecycle.serverRetryAt.Sub(lifecycle.config.Clock.Now())
-		if remaining <= 0 {
+		if !lifecycle.serverRetryAt.After(lifecycle.config.Clock.Now()) {
 			return nil
 		}
-		if err := lifecycle.config.Clock.Wait(recovery, remaining, nil); err != nil {
+		// A wake or a new caller has ended local backoff. The remaining
+		// server wait now determines the next attempt.
+		if lifecycle.generation == 0 {
+			lifecycle.reportUpdate(RegistrationUpdate{State: RegistrationRetrying, ScheduledRetryAt: lifecycle.serverRetryAt})
+		}
+		if err := lifecycle.waitUntil(recovery, lifecycle.serverRetryAt, nil); err != nil {
 			return lifecycle.attemptCause(caller, recovery, err)
 		}
 	}

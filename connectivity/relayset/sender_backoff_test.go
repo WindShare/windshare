@@ -37,6 +37,8 @@ func TestWakeHonorsServerDeadlineAcrossRecoveryOwners(t *testing.T) {
 				}}
 				l := newSenderRelayTestLifecycle(t, nil, dialer, nil)
 				defer l.StopRecovery()
+				var announced time.Time
+				l.ObserveRegistration(func(update RegistrationUpdate) { announced = update.ScheduledRetryAt })
 				var failure Attempt
 				l.config.ObserveAttempt = func(a Attempt) {
 					if a.State == AttemptFailed {
@@ -50,6 +52,9 @@ func TestWakeHonorsServerDeadlineAcrossRecoveryOwners(t *testing.T) {
 				synctest.Wait()
 				if want := max(senderRelayRetryInitial, tc.deadline); failure.NextDelay != want {
 					t.Fatalf("retry in %v, want %v", failure.NextDelay, want)
+				}
+				if tc.deadline == 0 && !announced.IsZero() {
+					t.Fatalf("local backoff announced as a rate limit: %v", announced)
 				}
 				l.Wake()
 				synctest.Wait()
@@ -77,6 +82,39 @@ func TestWakeHonorsServerDeadlineAcrossRecoveryOwners(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestRetryTimerUsesAnnouncedDeadlineDespiteObserverWork(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const hint = senderRelayRetryInitial / 2
+		start := time.Now()
+		dialer := &senderRelayTestDialer{dial: func(context.Context, relayv2.SenderConfig) (SenderConnection, error) {
+			if time.Now().Equal(start) {
+				return SenderConnection{}, &relayv2.RelayError{Code: v2.ErrorAdmission, RetryAfter: hint}
+			}
+			return blockingTestConnection(), nil
+		}}
+		l := newSenderRelayTestLifecycle(t, nil, dialer, nil)
+		defer l.StopRecovery()
+		var server, scheduled time.Time
+		l.config.ObserveAttempt = func(a Attempt) {
+			if a.State == AttemptFailed {
+				server = a.ServerRetryAt
+				time.Sleep(hint / 2)
+			}
+		}
+		l.ObserveRegistration(func(update RegistrationUpdate) {
+			if update.State == RegistrationRetrying {
+				scheduled = update.ScheduledRetryAt
+			}
+		})
+		if err := l.WaitReady(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if !server.Equal(start.Add(hint)) || !scheduled.Equal(start.Add(senderRelayRetryInitial)) || !time.Now().Equal(scheduled) {
+			t.Fatalf("server=%v scheduled=%v elapsed=%v", server.Sub(start), scheduled.Sub(start), time.Since(start))
+		}
+	})
 }
 
 type parkedPermit struct{}
