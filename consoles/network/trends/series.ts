@@ -1,9 +1,9 @@
+import { SECONDS_PER_DAY } from '../duration.ts'
 import { rankedRefusals } from '../fleet/refusals.ts'
 import { apiHistory } from './api-history.ts'
 import { relayIncidents } from './incidents.ts'
+import { observationGaps, type ObservationGap } from './collection/observation.ts'
 import type { Activity, ApiCounts, CollectionMinutes, HistoryRange, HistoryReport, Period, RefusalTotals, Reporting } from './model'
-
-const SECONDS_PER_DAY = 86_400
 
 type Coverage =
   | { kind: 'minute'; reporting: number; sampled: number; enabled: number | null }
@@ -44,6 +44,7 @@ export type Series = {
   range: 'live' | HistoryRange
   scope: 'fleet' | 'node'
   longestTimeout?: HistoryReport['longest_timeout']
+  gaps?: ObservationGap[]
   // A null slot predates instance startup. A point without relay data can still have API activity.
   points: (Point | null)[]
 }
@@ -160,6 +161,7 @@ export function historySeries(report: HistoryReport, range: HistoryRange, scope:
   const usage = new Map(report.daily_relay_usage?.map(day => [day.day * SECONDS_PER_DAY, day]))
   return {
     range, scope, longestTimeout: report.longest_timeout,
+    gaps: scope === 'fleet' ? observationGaps(report, range) : undefined,
     points: report.periods.map(period => {
       const point = historyPoint(period, scope)
       const day = scope === 'fleet' && range === 'days' ? usage.get(period.start) : undefined

@@ -4,7 +4,7 @@ import { fleetRate, formatRate } from '../fleet/egress'
 import { BITS_PER_MEGABIT } from '../fleet/health'
 import { networkCopy } from '../locales'
 import { serverErrorRatio } from './api-traffic'
-import type { Activity, ApiCounts, CollectionMinutes, HeartbeatTimeout } from './model'
+import type { Activity, ApiCounts, CollectionMinutes, TimeSpan } from './model'
 import { collectionGap, incomplete, type Group, type Metric, type Point, type Series } from './series'
 
 const MILLIS_PER_SECOND = 1000
@@ -125,7 +125,8 @@ export function trendFormat(locale: Locale, range: Series['range']) {
   return {
     labels, peakLabels: t.peakWindows, value, utilization, time, sources, timeout, detail, collection,
     fleetTimeout: range === 'days' ? t.dailyTimeout : t.hourlyTimeout,
-    timeoutRange: ({ start, end }: HeartbeatTimeout) => timeoutStamp.formatRange(start * MILLIS_PER_SECOND, end * MILLIS_PER_SECOND),
+    timeoutRange: ({ start, end }: TimeSpan) => timeoutStamp.formatRange(start * MILLIS_PER_SECOND, end * MILLIS_PER_SECOND),
+    gapRange: ({ start, end }: TimeSpan) => dateTime.formatRange(start * MILLIS_PER_SECOND, end * MILLIS_PER_SECOND),
     tick: (point: Point) => tick.format((point.end ?? point.start) * MILLIS_PER_SECOND),
     peak: (point: Point) => peak.format(point.start * MILLIS_PER_SECOND),
     interval: intervals[range],

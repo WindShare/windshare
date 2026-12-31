@@ -170,6 +170,37 @@ test('quiet hours require verified collection and measured relay counters, inclu
   assert.equal(check({ ...quiet, relay: null, api: null, coverage: fleetCoverage(60, 0, 0, 1, 3420) }), 'partial')
 })
 
+test('observation gaps keep both UTC edges and use only measured neighbors for comparison', () => {
+  const hour = 3600
+  const report = (start, lost = 0, unknown = 0) => ({
+    start, coverage: { ...fleetCoverage(60), collection: collection(60, lost, unknown) },
+  })
+  const periods = [report(0), report(hour, 0, 10), report(2 * hour, 0, 10), report(3 * hour, 4)]
+  const unknown = { start: 2 * hour - 600, end: 2 * hour + 600 }
+  const lost = { start: 4 * hour - 240, end: 4 * hour }
+  const input = { periods, longest_gaps: { unknown, lost } }
+  const series = historySeries(input, 'hours', 'fleet')
+  assert.deepEqual(series.gaps, [
+    { kind: 'lost', span: lost, startPeriod: 3 * hour, endPeriod: 3 * hour, before: 2 * hour, after: undefined },
+    { kind: 'unknown', span: unknown, startPeriod: hour, endPeriod: 2 * hour, before: 0, after: 3 * hour },
+  ])
+  assert.deepEqual(historyHighlights(series), [])
+  assert.equal(historySeries(input, 'hours', 'node').gaps, undefined)
+})
+
+test('a silent daily period stays inspectable without selecting an expired or unobserved comparison', () => {
+  const day = 86400
+  const silent = { ...fleetCoverage(1440, 0), collection: collection(1440, 0, 1440), timeout_seconds: null }
+  const periods = [{ start: 2 * day, coverage: silent }, { start: 3 * day, coverage: null }]
+  const unknown = { start: 2 * day, end: 3 * day }
+  const lost = { start: 0, end: day }
+  const series = historySeries({ periods, longest_gaps: { unknown, lost } }, 'days', 'fleet')
+  assert.deepEqual(series.gaps, [
+    { kind: 'unknown', span: unknown, startPeriod: 2 * day, endPeriod: 2 * day, before: undefined, after: undefined },
+  ])
+  assert.equal(summarize(series).values.timeoutSeconds, undefined)
+})
+
 test('node ranking sorts measured timeouts ahead of partial samples and keeps unknowns last', () => {
   const period = (start, coverage) => ({ start, coverage, api: null, relay: null })
   const fleet = historySeries({ periods: [

@@ -41,14 +41,17 @@ export interface DailyRelayUsage {
 
 export type HistoryRange = 'hours' | 'days'
 
-export interface HeartbeatTimeout {
+export interface TimeSpan {
   start: number
   end: number
 }
 
+export type GapKind = 'lost' | 'unknown'
+
 export interface HistoryReport {
   periods: Period[]
-  longest_timeout?: HeartbeatTimeout
+  longest_timeout?: TimeSpan
+  longest_gaps?: Partial<Record<GapKind, TimeSpan>>
   daily_relay_usage: DailyRelayUsage[] | null
 }
 
@@ -90,7 +93,7 @@ export type Reporting = {
   timeout_seconds: number | null
 } & (
   | { scope: 'fleet'; timed_out_nodes: number }
-  | { scope: 'node'; alias: string; longest_timeout: HeartbeatTimeout | null }
+  | { scope: 'node'; alias: string; longest_timeout: TimeSpan | null }
 )
 
 export interface Period {

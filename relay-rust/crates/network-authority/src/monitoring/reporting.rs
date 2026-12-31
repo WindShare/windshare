@@ -1,10 +1,10 @@
 use super::{
     MINUTE,
-    collection::{Collection, CollectionMinutes, Minutes},
+    collection::{Collection, CollectionMinutes, Gaps, Minutes},
     report::Window,
     rollup::Minute,
     roster::Roster,
-    timeouts::{Runs, Timeout},
+    runs::{Interval, Runs},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -102,19 +102,26 @@ impl Receipts {
         // node counters cannot create an incident or erase a verified one.
         let measured = collection.timeouts.as_ref();
         let (seconds, detail) = match subject {
-            Subject::Fleet => (
-                measured.map(|t| t.seconds),
-                Detail::Fleet {
-                    timed_out_nodes: measured.map_or(0, |t| t.nodes.len()),
-                },
-            ),
+            Subject::Fleet(gaps) => {
+                if counts.collected < counts.expected
+                    && let Some(gaps) = gaps
+                {
+                    gaps.extend(&expected, collection);
+                }
+                (
+                    measured.map(|t| t.seconds),
+                    Detail::Fleet {
+                        timed_out_nodes: measured.map_or(0, |t| t.nodes.len()),
+                    },
+                )
+            }
             Subject::Node { key, timeouts } => {
                 let runs = measured
                     .filter(|t| !t.nodes.is_empty())
                     .and_then(|t| t.nodes.get(&URL_SAFE_NO_PAD.encode(key)))
                     .copied();
                 if let Some(runs) = runs {
-                    *timeouts = Some(timeouts.map_or(runs, |previous| previous.join(runs)));
+                    runs.append(timeouts);
                 }
                 (
                     measured.map(|_| runs.map_or(0, |r| r.seconds)),
@@ -156,12 +163,12 @@ pub enum Detail {
     },
     Node {
         alias: String,
-        longest_timeout: Option<Timeout>,
+        longest_timeout: Option<Interval>,
     },
 }
 
 pub(super) enum Subject<'a> {
-    Fleet,
+    Fleet(Option<&'a mut Gaps>),
     Node {
         key: &'a [u8; 32],
         timeouts: Option<Runs>,
@@ -178,7 +185,7 @@ impl<'a> Subject<'a> {
 
     pub fn key(&self) -> Option<&'a [u8; 32]> {
         match self {
-            Self::Fleet => None,
+            Self::Fleet(_) => None,
             Self::Node { key, .. } => Some(key),
         }
     }

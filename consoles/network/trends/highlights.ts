@@ -1,7 +1,7 @@
 import type { ConnectionRefusals } from '../model'
 import type { ApiSource } from './api-traffic'
 import { relayIncidents } from './incidents.ts'
-import type { ApiCounts, HeartbeatTimeout, Service } from './model'
+import type { ApiCounts, Service, TimeSpan } from './model'
 import type { Column, Sort } from './ranking'
 import { summarize, type Group, type Point, type Series } from './series.ts'
 
@@ -24,7 +24,7 @@ type Destination = {
 type TimeoutHighlight = Destination & {
   metric: 'timeout'
   timeout: { scope: 'fleet'; seconds: number; affectedNodes: number }
-    | { scope: 'node'; seconds: number; longest: HeartbeatTimeout; totalSeconds: number }
+    | { scope: 'node'; seconds: number; longest: TimeSpan; totalSeconds: number }
 }
 
 type ApiHighlight = Destination & {

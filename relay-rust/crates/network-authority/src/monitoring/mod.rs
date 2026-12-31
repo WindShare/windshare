@@ -8,6 +8,7 @@ mod report;
 mod reporting;
 mod rollup;
 pub mod roster;
+mod runs;
 mod timeouts;
 
 use crate::{Store, store::key};

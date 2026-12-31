@@ -8,11 +8,12 @@ import { Breakdown } from '../fleet/breakdown'
 import { networkCopy } from '../locales'
 import type { NodeDetails } from '../model'
 import { TrendChart, TrendTotals } from './chart'
+import { GapContext, GapLinks } from './collection/gaps'
 import { NodeComparison, type ComparisonState } from './comparison'
 import { activityDuration, trendFormat, type TrendFormat } from './format'
 import type { Activity, HistoryRange } from './model'
 import { useTrendRange, useTrendSelection, type FleetTrendNavigation, type TrendSelection } from './selection'
-import { liveSeries, metrics, partialGroup, selectedIndex, summarize,
+import { liveSeries, metrics, partialGroup, summarize,
   type Group, type Point, type Series, type Summary } from './series'
 import { HistoricalRequests, ListenerCounts, ServiceTable } from './services'
 import { HistoryHighlights, LiveIncidents, SummaryStrip } from './summary'
@@ -77,15 +78,11 @@ function Board({ series, summary, board, view }: BoardProps) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
   const format = useMemo(() => trendFormat(locale, series.range), [locale, series.range])
-  const { group: selected, start: pinned, choose } = board
-  const checked = selectedIndex(series.points, pinned)
-  const point = series.points[checked]
+  const { group: selected, choose } = board
+  const { checked, point, source, gap, comparison, compare, pin } = board.resolve(series)
   const details = useRef<HTMLDivElement>(null)
   const sourceRow = useRef<HTMLTableRowElement>(null)
   useLayoutEffect(() => { board.reveal(sourceRow.current ?? details.current) }, [board, point])
-  // Falling back to the newest period must not turn an expired peak into a live comparison.
-  const expired = board.comparison.kind === 'highlight' && pinned !== undefined && point?.start !== pinned
-  const comparison: ComparisonState = expired ? { kind: 'collapsed' } : board.comparison
   const service = selected === 'service'
   // A whole fleet can fall silent. A dash still needs a selectable period
   // so the operator can inspect the expected relays without any gauge values.
@@ -104,13 +101,13 @@ function Board({ series, summary, board, view }: BoardProps) {
     {!hasData || !point ? <small role="status">{empty}</small> : <div className="trend-detail" ref={details} tabIndex={-1}>
       {service && view.kind === 'fleet' && summary.api && <HistoricalRequests api={summary.api} range={view.range}
         format={format} inspect={board.inspectSource} />}
-      <TrendChart series={series} group={selected} format={format} checked={checked} pin={start => board.pin(start, comparison)}
+      {gap && <GapContext gap={gap} format={format} selected={point.start} select={board.selectGapPeriod} />}
+      <TrendChart series={series} group={selected} format={format} checked={checked} pin={pin}
         title={service && series.scope === 'node' ? t.relayIncidents : t.trendGroups[selected]} />
       {view.kind !== 'live' && selected !== 'growth' && <PeriodDetails view={view} point={point} format={format}
-        group={selected} comparison={comparison} change={board.compare} latest={checked === series.points.length - 1} />}
+        group={selected} comparison={comparison} change={compare} latest={checked === series.points.length - 1} />}
       {service && view.kind === 'fleet' && point.api !== undefined &&
-        <ServiceTable report={point.api} time={format.time(point) + ' UTC'} ref={sourceRow}
-          selected={point.start === pinned ? board.apiSource : undefined} />}
+        <ServiceTable report={point.api} time={format.time(point) + ' UTC'} ref={sourceRow} selected={source} />}
       <ScopeNote series={series} group={selected} gaps={gaps} />
       {service && view.kind === 'live' && <>
         <ServiceTable report={view.activity} time={view.duration} />
@@ -136,6 +133,7 @@ function Historical({ view, board }: { view: HistoryView; board: TrendSelection 
   const history = useHistory(view)
   return <>
     <ReadError error={history.error} retry={history.refresh} />
+    {history.data && view.kind === 'fleet' && <GapLinks data={history.data} inspect={board.jump} />}
     {history.data && <HistoryHighlights data={history.data} jump={board.jump} />}
     <HistoryBoard view={view} board={board} history={history} />
   </>

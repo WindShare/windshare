@@ -2,14 +2,19 @@ import { useRef, useState } from 'react'
 import type { ApiSource } from './api-traffic'
 import type { ComparisonState } from './comparison'
 import type { Highlight } from './highlights'
-import type { Group, Series } from './series'
+import type { ObservationGap } from './collection/observation'
+import type { GapKind } from './model'
+import { selectedIndex, type Group, type Series } from './series'
+
+export type Inspection = Highlight | ObservationGap
 
 type Selection =
-  | { group: Group; start?: number; comparison: ComparisonState; apiSource?: never }
-  | { group: 'service'; start: number; comparison: { kind: 'collapsed' }; apiSource: ApiSource }
+  | { kind: 'metric'; group: Group; start?: number; comparison: ComparisonState }
+  | { kind: 'source'; group: 'service'; start: number; comparison: { kind: 'collapsed' }; source: ApiSource }
+  | { kind: 'gap'; group: 'load'; start: number; comparison: ComparisonState; reason: GapKind; since: number }
 
 function initial(group: Group, start?: number): Selection {
-  return { group, start, comparison: { kind: 'collapsed' } }
+  return { kind: 'metric', group, start, comparison: { kind: 'collapsed' } }
 }
 
 export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
@@ -20,7 +25,7 @@ export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
     // Manual comparisons follow the operator. A shortcut's ranking only
     // makes sense for its own metric and would obscure service details.
     if (next === selection.group) return
-    select(selection.comparison.kind === 'highlight' || selection.apiSource
+    select(selection.kind !== 'metric' || selection.comparison.kind === 'highlight'
       ? initial(next, selection.start) : { ...selection, group: next })
   }
 
@@ -29,14 +34,41 @@ export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
     select(next)
   }
 
-  function inspectSource(apiSource: ApiSource, start: number) {
-    focus({ group: 'service', start, comparison: { kind: 'collapsed' }, apiSource })
+  function inspectSource(source: ApiSource, start: number) {
+    focus({ kind: 'source', group: 'service', start, comparison: { kind: 'collapsed' }, source })
   }
 
-  function jump(highlight: Highlight) {
-    const { group, peak, sort } = highlight
-    if (highlight.metric === 'errors') return inspectSource(highlight.source, peak.start)
-    focus({ group, start: peak.start, comparison: sort ? { kind: 'highlight', sort } : { kind: 'collapsed' } })
+  function jump(target: Inspection) {
+    if ('span' in target) {
+      return focus({ kind: 'gap', group: 'load', start: target.startPeriod, reason: target.kind, since: target.span.start,
+        comparison: { kind: 'highlight', sort: { column: 'sessions', direction: 'descending' } } })
+    }
+    const { group, peak, sort } = target
+    if (target.metric === 'errors') return inspectSource(target.source, peak.start)
+    focus({ kind: 'metric', group, start: peak.start, comparison: sort ? { kind: 'highlight', sort } : { kind: 'collapsed' } })
+  }
+
+  // Polls can extend a gap, replace the longest one, or retire the pinned
+  // period. Never apply an expired shortcut to the newest comparison.
+  function resolve(series: Series) {
+    const { group, start } = selection
+    const checked = selectedIndex(series.points, start)
+    const point = series.points[checked]
+    const retired = start !== undefined && point?.start !== start
+    const source = selection.kind === 'source' && !retired ? selection.source : undefined
+    const gap = selection.kind === 'gap' && !retired
+      ? series.gaps?.find(item => item.kind === selection.reason && item.span.start === selection.since)
+      : undefined
+    const expired = selection.kind === 'gap' ? !gap : selection.comparison.kind === 'highlight' && retired
+    const comparison: ComparisonState = expired ? { kind: 'collapsed' } : selection.comparison
+    function compare(next: ComparisonState) {
+      select(selection.kind === 'gap' && gap ? { ...selection, comparison: next }
+        : { kind: 'metric', group, start: retired ? undefined : start, comparison: next })
+    }
+    function pin(start?: number) {
+      select({ kind: 'metric', group, start, comparison })
+    }
+    return { checked, point, source, gap, comparison, compare, pin }
   }
 
   // Wait for the selected range and period to commit before moving focus.
@@ -47,7 +79,7 @@ export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
     if (document.activeElement !== source) return
     target.focus({ preventScroll: true })
     const { top, bottom } = target.getBoundingClientRect()
-    if (top < 0 || bottom > window.innerHeight) target.scrollIntoView({ block: selection.apiSource ? 'center' : 'start' })
+    if (top < 0 || bottom > window.innerHeight) target.scrollIntoView({ block: selection.kind === 'source' ? 'center' : 'start' })
   }
 
   function reset() {
@@ -55,10 +87,11 @@ export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
     select(initial(selection.group))
   }
 
-  return { ...selection, reveal, choose, jump, reset, inspectSource,
+  return { group: selection.group, resolve, reveal, choose, jump, reset, inspectSource,
     inspectLatest: (group: Group) => focus(initial(group)),
-    pin: (start: number | undefined, comparison: ComparisonState) => select({ group: selection.group, start, comparison }),
-    compare: (comparison: ComparisonState) => select({ group: selection.group, start: selection.start, comparison }),
+    selectGapPeriod: (start: number) => {
+      if (selection.kind === 'gap') select({ ...selection, start })
+    },
   }
 }
 
@@ -80,9 +113,9 @@ export function useTrendRange<R extends Series['range']>(initial: R) {
 export function useFleetTrends() {
   const trends = useTrendRange<Series['range']>('live')
 
-  function inspectHour(highlight: Highlight) {
+  function inspectHour(target: Inspection) {
     trends.setRange('hours')
-    trends.board.jump(highlight)
+    trends.board.jump(target)
   }
 
   function inspectApi() {

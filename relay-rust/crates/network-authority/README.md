@@ -72,7 +72,7 @@ The live 15-minute window resets on Durable Object restart. Each minute sums the
 
 **Network trends** covers 24 UTC hours or 30 UTC days. Highlights open the busiest period (latest on ties). API errors and 429s show services. Heartbeat timeouts, high load, refusals and full pools rank nodes.
 
-Coverage counts closed UTC minutes when reporting was expected, including Canary and draining relays. Heartbeat timeouts count only the time beyond 180 seconds of verified silence. Collection gaps reset the clock. Overlapping timeouts count once across the fleet. **Compare nodes** shows each relay’s longest timeout.
+Coverage counts closed UTC minutes when reporting was expected, including Canary and draining relays. Select the longest unverified gap or data loss to compare periods around it. Neither proves a node outage. Heartbeat timeouts count verified silence beyond 180 seconds and reset on collection gaps. Overlapping timeouts count once across the fleet.
 
 Failed writes retry with the next batch. The authority keeps five deferred minutes plus the open minute. Evicted batches are marked lost on recovery. Minutes without evidence, including restarts and older history, are unverified. Totals include available samples only.
 

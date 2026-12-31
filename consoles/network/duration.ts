@@ -1,7 +1,8 @@
 import type { Locale } from '../ui/locale'
 
 export const SECONDS_PER_MINUTE = 60
-const SECONDS_PER_HOUR = 60 * SECONDS_PER_MINUTE
+export const SECONDS_PER_HOUR = 60 * SECONDS_PER_MINUTE
+export const SECONDS_PER_DAY = 24 * SECONDS_PER_HOUR
 
 export function durationFormat(locale: Locale, unitDisplay: 'short' | 'narrow' = 'short') {
   const format = (unit: string) => new Intl.NumberFormat(locale, { style: 'unit', unit, unitDisplay }).format

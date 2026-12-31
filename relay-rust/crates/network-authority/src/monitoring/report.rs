@@ -2,12 +2,12 @@ use super::{
     FLEET, History, MINUTE, NodePeak, Range, Roster,
     api::ApiReport,
     bucket_key,
-    collection::{Collection, CollectionMinutes, Minutes},
+    collection::{Collection, CollectionMinutes, Gaps, LongestGaps, Minutes},
     decode_totals, read_totals, record_key,
     refusals::RefusalTotals,
     reporting::{Coverage, Subject},
     rollup::{Totals, Traffic},
-    timeouts::Timeout,
+    runs::Interval,
 };
 use crate::{Fault, Store, fleet::topology::public_key};
 use anyhow::{Result, ensure};
@@ -48,7 +48,7 @@ impl History {
             self.roster(store)?.as_ref(),
             prefix,
             window,
-            &mut Subject::Fleet,
+            &mut Subject::Fleet(None),
         )
     }
 
@@ -61,7 +61,8 @@ impl History {
     ) -> Result<Report> {
         let (prefix, width, _) = range.layout();
         let roster = self.roster(store)?;
-        let mut subject = node.map_or(Subject::Fleet, Subject::node);
+        let mut gaps = Gaps::default();
+        let mut subject = node.map_or(Subject::Fleet(Some(&mut gaps)), Subject::node);
         let periods = (range.first(now)..=now)
             .step_by(usize::try_from(width)?)
             .map(|start| {
@@ -75,12 +76,24 @@ impl History {
             })
             .collect::<Result<_>>()?;
         let longest_timeout = match subject {
-            Subject::Fleet => None,
+            Subject::Fleet(_) => None,
             Subject::Node { timeouts, .. } => timeouts.map(|t| t.longest),
         };
+        let longest_gaps = gaps.longest();
+        if let Some(gaps) = &longest_gaps {
+            tracing::debug!(
+                event = "monitor_collection_gaps",
+                first = range.first(now),
+                width,
+                now,
+                unknown = ?gaps.unknown,
+                lost = ?gaps.lost,
+            );
+        }
         Ok(Report {
             periods,
             longest_timeout,
+            longest_gaps,
         })
     }
 
@@ -199,7 +212,9 @@ impl History {
 pub struct Report {
     pub periods: Vec<Period>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub longest_timeout: Option<Timeout>,
+    pub longest_timeout: Option<Interval>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub longest_gaps: Option<LongestGaps>,
 }
 
 #[derive(Serialize)]

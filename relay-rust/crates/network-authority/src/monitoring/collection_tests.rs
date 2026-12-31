@@ -4,6 +4,109 @@ use serde_json::json;
 const HOUR: u64 = 60 * MINUTE;
 
 #[test]
+fn unknown_minutes_join_across_empty_periods_but_never_prove_a_timeout() {
+    let mut authority = fixture();
+    let node = authority.seed_node([1; 32], Zone::Global, "relay");
+    let store = &mut authority.store;
+    let first = MIDNIGHT - 11 * MINUTE;
+    roster::initialize(store, first).unwrap();
+    let mut history = History::new(first);
+    history.record(first, Outcome::from(relay(1, first, 1, Some(7))));
+    commit(&mut history, store, first);
+    let recovery = MIDNIGHT + HOUR + 10 * MINUTE;
+    let mut history = History::new(recovery);
+    history.record(recovery, Outcome::from(relay(1, recovery, 1, Some(7))));
+    let now = recovery + MINUTE;
+    let check = |history: &History, store: &Memory| {
+        for range in [Range::Hours, Range::Days] {
+            let report = history.report(store, now, range, None).unwrap();
+            assert_eq!(
+                json!(report.longest_gaps),
+                json!({"unknown": {"start": first + MINUTE, "end": recovery}})
+            );
+            assert!(
+                report
+                    .periods
+                    .iter()
+                    .filter_map(|p| p.coverage.as_ref())
+                    .all(|c| c.timeout_seconds.unwrap_or_default() == 0)
+            );
+            let detail = history.report(store, now, range, Some(&node.key)).unwrap();
+            assert!(detail.longest_gaps.is_none() && detail.longest_timeout.is_none());
+        }
+    };
+    check(&history, store);
+    commit(&mut history, store, recovery);
+    check(&History::new(now), store);
+}
+
+#[test]
+fn dropped_minutes_join_across_midnight_and_split_equal_unknown_runs() {
+    let mut authority = fixture();
+    authority.seed_node([1; 32], Zone::Global, "relay");
+    let store = &mut authority.store;
+    let first = MIDNIGHT - 4 * MINUTE;
+    roster::initialize(store, first).unwrap();
+    let mut history = History::new(first);
+    // Six newer batches evict the two at midnight. Idle minutes on
+    // either side carry no evidence that a batch was ever created.
+    for at in [MIDNIGHT - MINUTE, MIDNIGHT] {
+        history.record(at, Outcome::AccountCreated);
+    }
+    for i in 4..10 {
+        history.record(MIDNIGHT + i * MINUTE, Outcome::AccountCreated);
+    }
+    let now = MIDNIGHT + 10 * MINUTE;
+    let check = |history: &History, store: &Memory| {
+        for range in [Range::Hours, Range::Days] {
+            let report = history.report(store, now, range, None).unwrap();
+            assert_eq!(
+                json!(report.longest_gaps),
+                json!({
+                    "lost": {"start": MIDNIGHT - MINUTE, "end": MIDNIGHT + MINUTE},
+                    "unknown": {"start": MIDNIGHT + MINUTE, "end": MIDNIGHT + 4 * MINUTE}
+                })
+            );
+        }
+    };
+    check(&history, store);
+    commit(&mut history, store, now - MINUTE);
+    check(&History::new(now), store);
+}
+
+#[test]
+fn observation_gaps_exclude_inactive_and_open_minutes_and_clip_to_retention() {
+    let mut authority = fixture();
+    let node = authority.seed_node([1; 32], Zone::Global, "relay");
+    let store = &mut authority.store;
+    let id = key("node", &node.key);
+    roster::initialize(store, MIDNIGHT + 1).unwrap();
+    store.delete(&id).unwrap();
+    roster::reconcile(store, MIDNIGHT + 3 * MINUTE + 1).unwrap();
+    save(store, &id, &node).unwrap();
+    roster::reconcile(store, MIDNIGHT + 8 * MINUTE).unwrap();
+    let history = History::default();
+    let gaps = |now| {
+        json!(
+            history
+                .report(store, now, Range::Hours, None)
+                .unwrap()
+                .longest_gaps
+        )
+    };
+    assert_eq!(gaps(MIDNIGHT + MINUTE + 1), json!(null));
+    assert_eq!(
+        gaps(MIDNIGHT + 9 * MINUTE + 59),
+        json!({"unknown": {"start": MIDNIGHT + MINUTE, "end": MIDNIGHT + 3 * MINUTE}})
+    );
+    let now = MIDNIGHT + DAY_SECONDS;
+    assert_eq!(
+        gaps(now + 1),
+        json!({"unknown": {"start": MIDNIGHT + HOUR, "end": now}})
+    );
+}
+
+#[test]
 fn damaged_node_projection_starts_a_fresh_baseline_without_poisoning_fleet_data() {
     let mut authority = fixture();
     let node = authority.seed_node([1; 32], Zone::Global, "relay");

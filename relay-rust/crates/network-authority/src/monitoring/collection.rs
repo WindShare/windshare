@@ -1,4 +1,8 @@
-use super::{MINUTE, timeouts::Timeouts};
+use super::{
+    MINUTE,
+    runs::{Interval, Runs},
+    timeouts::Timeouts,
+};
 use serde::{Deserialize, Serialize};
 
 // Absolute half-open UTC runs usually cost one pair per period. Positions,
@@ -71,6 +75,16 @@ impl Minutes {
             .sum()
     }
 
+    fn gaps(&self, start: u64, end: u64) -> impl Iterator<Item = Interval> {
+        let mut cursor = start;
+        self.during(start, end)
+            .chain(std::iter::once((end, end)))
+            .filter_map(move |(from, to)| {
+                let start = std::mem::replace(&mut cursor, to);
+                (start < from).then_some(Interval { start, end: from })
+            })
+    }
+
     pub fn since(&self, start: u64) -> Self {
         Self(self.during(start, u64::MAX).collect())
     }
@@ -116,4 +130,42 @@ pub struct CollectionMinutes {
     pub collected: u64,
     pub lost: u64,
     pub unknown: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Gaps {
+    unknown: Option<Runs>,
+    lost: Option<Runs>,
+}
+
+impl Gaps {
+    // Only minutes owed by the historical roster can establish a relay
+    // observation gap. A confirmed loss splits an otherwise unknown run.
+    pub fn extend(&mut self, expected: &Minutes, collection: &Collection) {
+        for &(from, to) in &expected.0 {
+            for gap in collection.collected.gaps(from, to) {
+                for (start, end) in collection.lost.during(gap.start, gap.end) {
+                    Runs::single(Interval { start, end }).append(&mut self.lost);
+                }
+                for unknown in collection.lost.gaps(gap.start, gap.end) {
+                    Runs::single(unknown).append(&mut self.unknown);
+                }
+            }
+        }
+    }
+
+    pub fn longest(self) -> Option<LongestGaps> {
+        (self.unknown.is_some() || self.lost.is_some()).then(|| LongestGaps {
+            unknown: self.unknown.map(|runs| runs.longest),
+            lost: self.lost.map(|runs| runs.longest),
+        })
+    }
+}
+
+#[derive(Serialize)]
+pub struct LongestGaps {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<Interval>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lost: Option<Interval>,
 }
