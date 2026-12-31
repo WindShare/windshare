@@ -9,7 +9,7 @@ use windshare_relay_core::{
 
 async fn published() -> Harness {
     let mut host = Harness::new().await;
-    host.attempt().await.release.send(Receipt::Commit).unwrap();
+    host.attempt().await.release.send(Receipt::Commit);
     assert_eq!(&read(&mut host.sender).await[..4], b"WS2K");
     host
 }
@@ -91,7 +91,7 @@ async fn stop_drops_accepted_queues_before_settlement_and_never_submits_their_ta
         stopping.operation,
         Storage::CompareExchange { .. }
     ));
-    stopping.release.send(Receipt::Commit).unwrap();
+    stopping.release.send(Receipt::Commit);
     let stopped = host.attempt().await;
     // No writer readiness has been reported: only the two bounded submitted
     // slots may precede settlement; the accepted tail must have been discarded.
@@ -101,11 +101,11 @@ async fn stop_drops_accepted_queues_before_settlement_and_never_submits_their_ta
     let notice = SettlementNotice::decode(&read(&mut receiver).await).unwrap();
     assert_eq!(notice.total(), Counts::new(2, 42));
     assert_eq!(notice.session(), session);
-    assert!(receiver.recv().await.is_none());
+    assert_closed(&mut receiver).await;
     let notice = SettlementNotice::decode(&read(&mut host.sender).await).unwrap();
     assert_eq!(notice.total(), Counts::ZERO);
-    assert!(host.sender.recv().await.is_none());
-    stopped.release.send(Receipt::Commit).unwrap();
+    assert_closed(&mut host.sender).await;
+    stopped.release.send(Receipt::Commit);
     assert_eq!(&read(&mut host.stopper).await[..4], b"WS2Y");
     drop(host);
 }
@@ -125,12 +125,7 @@ async fn unrelated_ingress_is_isolated_and_wire_settlement_reclaims_shared_sende
         .send(Event::Frame(connection(4), frame.clone()))
         .await
         .unwrap();
-    assert!(
-        timeout(Duration::from_secs(3), refused.recv())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert_closed(&mut refused).await;
     for _ in 0..4 {
         host.tx
             .send(Event::Frame(connection(3), frame.clone()))
@@ -158,7 +153,7 @@ async fn unrelated_ingress_is_isolated_and_wire_settlement_reclaims_shared_sende
     // Full grants in both directions prove the retained sender reclaimed its
     // submitted debt through WS2S, without closing it or writing delivery to SQL.
     let _ = joined(&mut host, 5).await;
-    assert!(host.attempts.try_recv().is_err());
+    assert!(host.attempts.try_recv().is_none());
     drop(host);
 }
 
@@ -238,7 +233,7 @@ async fn receiver_loss_discards_late_data_and_admission_without_closing_shared_c
         .unwrap();
     assert_eq!(read(&mut host.sender).await, opaque(session));
     assert!(
-        host.attempts.try_recv().is_err(),
+        host.attempts.try_recv().is_none(),
         "session loss must not persist owner detachment"
     );
     drop(host);
@@ -419,7 +414,7 @@ async fn full_grant_budget_preserves_settlement_startup_grant_and_sibling_delive
     assert_eq!(&startup_grant[..4], b"WS2W");
     assert_eq!(&startup_grant[8..16], newcomer_session.as_bytes());
     assert!(
-        host.attempts.try_recv().is_err(),
+        host.attempts.try_recv().is_none(),
         "full replenishment grant budget must not detach the shared sender"
     );
     drop(host);
@@ -543,7 +538,7 @@ struct DefaultCapacityShare {
     sender: Writer,
     now: Arc<AtomicU64>,
     join_frame: Vec<u8>,
-    _attempts: mpsc::UnboundedReceiver<Attempt>,
+    _attempts: Attempts,
     task: tokio::task::AbortHandle,
     _directory: tempfile::TempDir,
 }
@@ -563,11 +558,7 @@ impl DefaultCapacityShare {
             signed.identity.relay,
         )
         .unwrap();
-        let (attempt_tx, mut attempts) = mpsc::unbounded_channel();
-        let controlled = Controlled {
-            database: store.clone(),
-            attempts: attempt_tx,
-        };
+        let (controlled, attempts) = Controlled::new(store.clone());
         let now = Arc::new(AtomicU64::new(1_700_000_000_000));
         let environment = Frozen {
             now: Arc::clone(&now),
@@ -620,11 +611,8 @@ impl DefaultCapacityShare {
         .await
         .unwrap();
 
-        let attempt = timeout(Duration::from_secs(3), attempts.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        attempt.release.send(Receipt::Commit).unwrap();
+        let attempt = timeout(TEST_TIMEOUT, attempts.recv()).await.unwrap();
+        attempt.release.send(Receipt::Commit);
         assert_eq!(&read(&mut sender).await[..4], b"WS2K");
 
         Self {
@@ -784,7 +772,7 @@ async fn settling_receivers_do_not_block_replacement_admissions_on_shared_sender
             .send(Event::Closed(connection(id), closed_tx))
             .await
             .unwrap();
-        closed_rx.await.unwrap();
+        timeout(TEST_TIMEOUT, closed_rx).await.unwrap().unwrap();
         let notice = SettlementNotice::decode(&read(&mut share.sender).await).unwrap();
         assert_eq!(notice.session(), session);
     }
@@ -846,7 +834,7 @@ async fn owner_control_backpressure_defers_newcomer_join_without_disconnecting_s
             .send(Event::Closed(connection(id), closed_tx))
             .await
             .unwrap();
-        closed_rx.await.unwrap();
+        timeout(TEST_TIMEOUT, closed_rx).await.unwrap().unwrap();
     }
     // The next newcomer must be deferred with retryable Admission backpressure
     // instead of overflowing the shared sender's mandatory control queue.
@@ -874,7 +862,7 @@ async fn owner_control_backpressure_defers_newcomer_join_without_disconnecting_s
         refusal,
         ErrorFrame::Admission(crate::config::ADMISSION_RETRY).encode()
     );
-    assert!(deferred.recv().await.is_none());
+    assert_closed(&mut deferred).await;
 
     // The shared sender and healthy sibling must both remain alive, and retiring
     // the healthy sibling must still fit its mandatory settlement on the sender.
@@ -897,7 +885,7 @@ async fn owner_control_backpressure_defers_newcomer_join_without_disconnecting_s
         .send(Event::Closed(connection(healthy_id), closed_tx))
         .await
         .unwrap();
-    closed_rx.await.unwrap();
+    timeout(TEST_TIMEOUT, closed_rx).await.unwrap().unwrap();
     let mut saw_healthy_settlement = false;
     while let Ok(frame) = share.sender.try_recv() {
         if frame.starts_with(b"WS2N")
@@ -932,7 +920,7 @@ async fn active_protocol_violation_closes_without_control_writer_unavailable_war
             .send(Event::Control(connection(3), b"WS2B".to_vec()))
             .await
             .unwrap();
-        assert!(receiver.recv().await.is_none());
+        assert_closed(&mut receiver).await;
         let notice = SettlementNotice::decode(&read(&mut host.sender).await).unwrap();
         assert_eq!(notice.session(), session);
         assert_eq!(notice.total(), Counts::new(1, 21));
@@ -955,11 +943,11 @@ async fn active_protocol_violation_closes_without_control_writer_unavailable_war
             .send(Event::Control(connection(1), b"WS2B".to_vec()))
             .await
             .unwrap();
-        assert!(host.sender.recv().await.is_none());
+        assert_closed(&mut host.sender).await;
         let notice = SettlementNotice::decode(&read(&mut receiver).await).unwrap();
         assert_eq!(notice.session(), session);
         assert_eq!(notice.total(), Counts::ZERO);
-        assert!(receiver.recv().await.is_none());
+        assert_closed(&mut receiver).await;
         drop(host);
     })
     .await;

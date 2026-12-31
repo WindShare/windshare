@@ -7,7 +7,7 @@ use anyhow::bail;
 use std::{
     collections::VecDeque,
     sync::{
-        Mutex,
+        Condvar, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -15,6 +15,8 @@ use tokio::time::timeout;
 use windshare_relay_core::{
     challenge::ChallengeSeed, clock::UnixMillis, lifecycle::Record, share::Storage,
 };
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[path = "actor_access_tests.rs"]
 mod access;
@@ -46,15 +48,150 @@ enum Receipt {
     FailedBeforeCommit,
     LostAfterCommit,
 }
+
+enum Decision {
+    Pending,
+    Resolved(Receipt),
+    Closed,
+}
+
+struct PendingAttempt {
+    state: Mutex<Decision>,
+    ready: Condvar,
+}
+
+impl PendingAttempt {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(Decision::Pending),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn resolve(&self, decision: Decision) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*state, Decision::Pending) {
+            *state = decision;
+            drop(state);
+            self.ready.notify_all();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn wait(&self) -> Result<Receipt> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while matches!(*state, Decision::Pending) {
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        let decision = std::mem::replace(&mut *state, Decision::Closed);
+        drop(state);
+        match decision {
+            Decision::Resolved(receipt) => Ok(receipt),
+            Decision::Closed => bail!("controlled storage closed"),
+            Decision::Pending => unreachable!("loop exits only when resolved or closed"),
+        }
+    }
+}
+
+struct Release(Arc<PendingAttempt>);
+
+impl Release {
+    fn send(self, receipt: Receipt) {
+        let resolved = self.0.resolve(Decision::Resolved(receipt));
+        debug_assert!(resolved, "exclusive release handle resolved twice");
+    }
+}
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        let _ = self.0.resolve(Decision::Closed);
+    }
+}
+
 struct Attempt {
     operation: Storage,
-    release: std::sync::mpsc::Sender<Receipt>,
+    release: Release,
 }
+
+#[derive(Default)]
+struct AttemptQueue {
+    closed: bool,
+    pending: VecDeque<Attempt>,
+}
+
+struct AttemptChannel {
+    queue: Mutex<AttemptQueue>,
+    notify: tokio::sync::Notify,
+}
+
+// Keep publish and teardown mutually exclusive under one lock. A lock-free
+// mpsc channel lets a concurrent send finish after Rx::drop drains, trapping
+// `Release` inside the channel's `Arc` while `execute` still holds the sender
+// and blocks `tokio::test` runtime teardown on `spawn_blocking`.
+struct Attempts(Arc<AttemptChannel>);
+
+impl Attempts {
+    async fn recv(&self) -> Attempt {
+        loop {
+            let notified = self.0.notify.notified();
+            tokio::pin!(notified);
+            // Register before inspecting the queue so a push after unlock cannot lose its wakeup.
+            notified.as_mut().enable();
+            if let Some(attempt) = self.try_recv() {
+                return attempt;
+            }
+            notified.await;
+        }
+    }
+
+    fn try_recv(&self) -> Option<Attempt> {
+        self.0
+            .queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending
+            .pop_front()
+    }
+}
+
+impl Drop for Attempts {
+    fn drop(&mut self) {
+        let drained = {
+            let mut queue = self.0.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            queue.closed = true;
+            std::mem::take(&mut queue.pending)
+        };
+        drop(drained);
+    }
+}
+
 #[derive(Clone)]
 struct Controlled {
     database: Database,
-    attempts: mpsc::UnboundedSender<Attempt>,
+    attempts: Arc<AttemptChannel>,
 }
+
+impl Controlled {
+    fn new(database: Database) -> (Self, Attempts) {
+        let attempts = Arc::new(AttemptChannel {
+            queue: Mutex::default(),
+            notify: tokio::sync::Notify::new(),
+        });
+        (
+            Self {
+                database,
+                attempts: Arc::clone(&attempts),
+            },
+            Attempts(attempts),
+        )
+    }
+}
+
 impl Persistence for Controlled {
     fn load(
         &self,
@@ -67,12 +204,23 @@ impl Persistence for Controlled {
         share: windshare_relay_core::identifiers::ShareId,
         operation: &Storage,
     ) -> Result<Option<StoredAuthority>> {
-        let (release, wait) = std::sync::mpsc::channel();
-        self.attempts.send(Attempt {
-            operation: operation.clone(),
-            release,
-        })?;
-        match wait.recv()? {
+        let pending = Arc::new(PendingAttempt::new());
+        {
+            let mut queue = self
+                .attempts
+                .queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if queue.closed {
+                bail!("controlled storage closed");
+            }
+            queue.pending.push_back(Attempt {
+                operation: operation.clone(),
+                release: Release(Arc::clone(&pending)),
+            });
+        }
+        self.attempts.notify.notify_one();
+        match pending.wait()? {
             Receipt::Commit => self.database.execute(share, operation),
             Receipt::FailedBeforeCommit => bail!("write failed before commit"),
             Receipt::LostAfterCommit => {
@@ -89,7 +237,7 @@ struct Harness {
     tx: mpsc::Sender<Event>,
     sender: crate::connection::Writer,
     stopper: crate::connection::Writer,
-    attempts: mpsc::UnboundedReceiver<Attempt>,
+    attempts: Attempts,
     task: tokio::task::AbortHandle,
     generation: Generation,
     store: Database,
@@ -109,11 +257,7 @@ impl Harness {
         let directory = tempfile::tempdir().unwrap();
         let store =
             Database::open(&directory.path().join("authority.sqlite"), identity.relay).unwrap();
-        let (attempt_tx, attempts) = mpsc::unbounded_channel();
-        let controlled = Controlled {
-            database: store.clone(),
-            attempts: attempt_tx,
-        };
+        let (controlled, attempts) = Controlled::new(store.clone());
         let environment = Frozen {
             now: Arc::new(AtomicU64::new(fixture.now(true).0)),
             seeds: Arc::new(Mutex::new(VecDeque::from([
@@ -201,11 +345,8 @@ impl Harness {
             _directory: directory,
         }
     }
-    async fn attempt(&mut self) -> Attempt {
-        timeout(Duration::from_secs(3), self.attempts.recv())
-            .await
-            .unwrap()
-            .unwrap()
+    async fn attempt(&self) -> Attempt {
+        timeout(TEST_TIMEOUT, self.attempts.recv()).await.unwrap()
     }
 
     fn has_free_slot(&self) -> bool {
@@ -236,10 +377,11 @@ impl Harness {
 }
 
 async fn read(rx: &mut crate::connection::Writer) -> Vec<u8> {
-    timeout(Duration::from_secs(3), rx.recv())
-        .await
-        .unwrap()
-        .unwrap()
+    timeout(TEST_TIMEOUT, rx.recv()).await.unwrap().unwrap()
+}
+
+async fn assert_closed(rx: &mut crate::connection::Writer) {
+    assert!(timeout(TEST_TIMEOUT, rx.recv()).await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -256,14 +398,11 @@ async fn acknowledgements_wait_for_atomic_registration_receipts_and_exact_retrie
         );
         assert!(host.sender.try_recv().is_err());
         let expected_retry = ownership.operation.clone();
-        ownership
-            .release
-            .send(if committed {
-                Receipt::LostAfterCommit
-            } else {
-                Receipt::FailedBeforeCommit
-            })
-            .unwrap();
+        ownership.release.send(if committed {
+            Receipt::LostAfterCommit
+        } else {
+            Receipt::FailedBeforeCommit
+        });
 
         let retry = host.attempt().await;
         assert_eq!(retry.operation, expected_retry);
@@ -278,13 +417,13 @@ async fn acknowledgements_wait_for_atomic_registration_receipts_and_exact_retrie
             committed
         );
         assert!(host.sender.try_recv().is_err());
-        retry.release.send(Receipt::Commit).unwrap();
+        retry.release.send(Receipt::Commit);
         assert_eq!(&read(&mut host.sender).await[..4], b"WS2K");
 
         host.stop().await;
         let stopping = host.attempt().await;
         assert!(host.stopper.try_recv().is_err());
-        stopping.release.send(Receipt::Commit).unwrap();
+        stopping.release.send(Receipt::Commit);
         let stopped = host.attempt().await;
         assert!(matches!(
             host.store
@@ -294,7 +433,7 @@ async fn acknowledgements_wait_for_atomic_registration_receipts_and_exact_retrie
             Some(Record::Stopping(_))
         ));
         assert!(host.stopper.try_recv().is_err());
-        stopped.release.send(Receipt::Commit).unwrap();
+        stopped.release.send(Receipt::Commit);
         assert_eq!(&read(&mut host.stopper).await[..4], b"WS2Y");
         assert!(matches!(
             host.store
@@ -393,22 +532,12 @@ async fn failed_actor_closes_mailbox_but_storage_still_fences_recovery() {
         ))
         .await
         .unwrap();
-    assert!(
-        timeout(Duration::from_secs(3), incoming.recv())
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        timeout(Duration::from_secs(3), host.sender.recv())
-            .await
-            .unwrap()
-            .is_none()
-    );
-    host.tx.closed().await;
+    assert_closed(&mut incoming).await;
+    assert_closed(&mut host.sender).await;
+    timeout(TEST_TIMEOUT, host.tx.closed()).await.unwrap();
     assert!(host.recovery.try_recv().is_err());
-    publication.release.send(Receipt::Commit).unwrap();
-    timeout(Duration::from_secs(3), host.generation.wait_released())
+    publication.release.send(Receipt::Commit);
+    timeout(TEST_TIMEOUT, host.generation.wait_released())
         .await
         .unwrap();
     assert!(host.recovery.try_recv().is_ok());
@@ -427,11 +556,11 @@ async fn cancelled_actor_cannot_lose_a_blocking_commit() {
     let mut host = Harness::new().await;
     let publication = host.attempt().await;
     host.task.abort();
-    host.tx.closed().await;
+    timeout(TEST_TIMEOUT, host.tx.closed()).await.unwrap();
     assert!(host.recovery.try_recv().is_err());
     assert!(!host.has_free_slot());
-    publication.release.send(Receipt::LostAfterCommit).unwrap();
-    timeout(Duration::from_secs(3), host.generation.wait_released())
+    publication.release.send(Receipt::LostAfterCommit);
+    timeout(TEST_TIMEOUT, host.generation.wait_released())
         .await
         .unwrap();
     let identity = Identity {
@@ -480,7 +609,9 @@ async fn cancelled_actor_cannot_lose_a_blocking_commit() {
         Some(Record::Grace(_))
     ));
     abort.abort();
-    generation.wait_released().await;
+    timeout(TEST_TIMEOUT, generation.wait_released())
+        .await
+        .unwrap();
     drop(host);
 }
 
@@ -495,19 +626,14 @@ async fn stop_supersedes_an_ownership_write_already_in_flight() {
         .send(Event::Closed(connection(1), oneshot::channel().0))
         .await
         .unwrap();
-    assert!(
-        timeout(Duration::from_secs(3), host.sender.recv())
-            .await
-            .unwrap()
-            .is_none()
-    );
-    ownership.release.send(Receipt::Commit).unwrap();
+    assert_closed(&mut host.sender).await;
+    ownership.release.send(Receipt::Commit);
     let stopping = host.attempt().await;
     assert!(!host.has_free_slot());
-    stopping.release.send(Receipt::Commit).unwrap();
+    stopping.release.send(Receipt::Commit);
     let stopped = host.attempt().await;
     assert!(host.has_free_slot());
-    stopped.release.send(Receipt::Commit).unwrap();
+    stopped.release.send(Receipt::Commit);
     assert_eq!(&read(&mut host.stopper).await[..4], b"WS2Y");
     assert!(matches!(
         host.store
@@ -525,11 +651,7 @@ async fn graceful_mailbox_close_drains_in_flight_commit_before_returning() {
     let identity = fixture.identity();
     let directory = tempfile::tempdir().unwrap();
     let store = Database::open(&directory.path().join("authority.sqlite"), identity.relay).unwrap();
-    let (attempt_tx, mut attempts) = mpsc::unbounded_channel();
-    let controlled = Controlled {
-        database: store.clone(),
-        attempts: attempt_tx,
-    };
+    let (controlled, attempts) = Controlled::new(store.clone());
     let environment = Frozen {
         now: Arc::new(AtomicU64::new(fixture.now(false).0)),
         seeds: Arc::new(Mutex::new(VecDeque::from([fixture.seed(false)]))),
@@ -574,18 +696,12 @@ async fn graceful_mailbox_close_drains_in_flight_commit_before_returning() {
     ))
     .await
     .unwrap();
-    let publish = timeout(Duration::from_secs(3), attempts.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    publish.release.send(Receipt::Commit).unwrap();
+    let publish = timeout(TEST_TIMEOUT, attempts.recv()).await.unwrap();
+    publish.release.send(Receipt::Commit);
     assert_eq!(&read(&mut sender).await[..4], b"WS2K");
 
     tx.send(Event::Disconnected(connection(1))).await.unwrap();
-    let grace = timeout(Duration::from_secs(3), attempts.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let grace = timeout(TEST_TIMEOUT, attempts.recv()).await.unwrap();
     assert!(matches!(grace.operation, Storage::CompareExchange { .. }));
 
     // Closing the mailbox while Grace persistence is still blocked must wait
@@ -596,8 +712,8 @@ async fn graceful_mailbox_close_drains_in_flight_commit_before_returning() {
     }
     assert!(!actor.is_finished());
 
-    grace.release.send(Receipt::Commit).unwrap();
-    timeout(Duration::from_secs(3), actor)
+    grace.release.send(Receipt::Commit);
+    timeout(TEST_TIMEOUT, actor)
         .await
         .unwrap()
         .unwrap()
@@ -609,4 +725,34 @@ async fn graceful_mailbox_close_drains_in_flight_commit_before_returning() {
             .map(|stored| stored.record()),
         Some(Record::Grace(_))
     ));
+}
+
+#[test]
+fn dropping_controlled_attempts_concurrently_with_execute_never_deadlocks() {
+    let fixture = Fixture::new();
+    let identity = fixture.identity();
+    let directory = tempfile::tempdir().unwrap();
+    let store = Database::open(&directory.path().join("authority.sqlite"), identity.relay).unwrap();
+    let operation = fixture.works().into_iter().next().unwrap();
+    let (work_tx, work_rx) = std::sync::mpsc::channel::<(Controlled, Arc<std::sync::Barrier>)>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        while let Ok((controlled, barrier)) = work_rx.recv() {
+            barrier.wait();
+            let _ = controlled.execute(identity.share, &operation);
+            let _ = done_tx.send(());
+        }
+    });
+    for _ in 0..256 {
+        let (controlled, attempts) = Controlled::new(store.clone());
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        work_tx.send((controlled, Arc::clone(&barrier))).unwrap();
+        barrier.wait();
+        drop(attempts);
+        done_rx
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("Controlled::execute deadlocked after Attempts dropped");
+    }
+    drop(work_tx);
+    worker.join().unwrap();
 }
