@@ -22,8 +22,6 @@ import (
 )
 
 func (p *Pool) verify(ctx context.Context, scope Scope, d serviceauthority.GossipDescriptor) (hostObservation, error) {
-	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
-	defer cancel()
 	base, err := p.client.RelayOrigin(d.RelayBaseURL())
 	if err != nil {
 		return hostObservation{}, &probeError{kind: probeFailureRejected, reason: "invalid_origin", cause: err}

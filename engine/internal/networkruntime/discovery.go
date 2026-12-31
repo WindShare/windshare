@@ -3,6 +3,7 @@ package networkruntime
 import (
 	"context"
 	"slices"
+	"time"
 
 	"github.com/windshare/windshare/connectivity/relayplan"
 	"github.com/windshare/windshare/connectivity/relayset"
@@ -47,20 +48,20 @@ func (s Selection) SenderStartup(admissions *relayset.NetworkAdmissions, sink di
 type shareDiscovery struct {
 	runtime   *Runtime
 	input     relayplan.Input
-	scope     community.Scope
+	discovery *community.Discovery
 	scheduled []relayplan.Candidate
 	slots     int
 	startup   community.Startup
 }
 
-func (r *Runtime) startupDiscovery(input relayplan.Input, scope community.Scope, initial relayplan.Plan, pending bool) *community.Startup {
+func (r *Runtime) startupDiscovery(input relayplan.Input, initial relayplan.Plan, discovery *community.Discovery) *community.Startup {
 	slots := initial.CommunityStandbySlots()
-	if len(initial.DiscoverySeeds) == 0 && (!pending || slots == 0) {
+	if discovery == nil || len(initial.DiscoverySeeds) == 0 && (!discovery.HasOverlap() || slots == 0) {
 		return nil
 	}
 	input.CommunitySeeds = initial.DiscoverySeeds
 	d := &shareDiscovery{
-		runtime: r, input: input, scope: scope,
+		runtime: r, input: input, discovery: discovery,
 		scheduled: initial.NetworkCandidates(), slots: slots,
 	}
 	if len(input.CommunitySeeds) > 0 {
@@ -74,7 +75,8 @@ func (r *Runtime) startupDiscovery(input relayplan.Input, scope community.Scope,
 
 func (d *shareDiscovery) eligible(peers []relayplan.Candidate) []relayplan.Candidate {
 	r := d.runtime
-	if d.scope.Generation != r.generation() {
+	generation := d.discovery.Scope().Generation
+	if generation != r.generation() {
 		return nil
 	}
 	facts := d.input
@@ -89,7 +91,7 @@ func (d *shareDiscovery) eligible(peers []relayplan.Candidate) []relayplan.Candi
 		return nil
 	}
 	facts.Now = r.now()
-	facts.Observations = r.health.Snapshot(d.scope.Generation, facts.Now)
+	facts.Observations = r.health.Snapshot(generation, facts.Now)
 	plan, err := relayplan.Build(facts)
 	if err != nil {
 		return nil
@@ -99,7 +101,8 @@ func (d *shareDiscovery) eligible(peers []relayplan.Candidate) []relayplan.Candi
 
 func (d *shareDiscovery) discover(ctx context.Context) (relayplan.Candidate, relayprofile.Registration) {
 	r := d.runtime
-	peers := r.community.Discover(ctx, d.scope, d.input.CommunitySeeds, d.eligible)
+	started := time.Now()
+	peers := d.discovery.Lookup(ctx, d.input.CommunitySeeds, d.eligible)
 	var c relayplan.Candidate
 	ok := len(peers) != 0
 	if ok {
@@ -109,6 +112,7 @@ func (d *shareDiscovery) discover(ctx context.Context) (relayplan.Candidate, rel
 		fields := networkendpoint.RelayDiagnosticFields(c.URL)
 		fields["share_sequence"] = diagnostics.Uint(d.input.ShareSequence)
 		fields["network_generation"] = diagnostics.Text(d.input.NetworkGeneration)
+		fields["duration_ms"] = diagnostics.Millis(time.Since(started))
 		fields["verified"] = diagnostics.Bool(ok)
 		fields["canceled"] = diagnostics.Bool(ctx.Err() != nil)
 		r.diagnostics.Emit(diagnostics.New("share_community_discovery", fields).At(r.now()))
@@ -116,22 +120,24 @@ func (d *shareDiscovery) discover(ctx context.Context) (relayplan.Candidate, rel
 	if !ok {
 		return relayplan.Candidate{}, relayprofile.Registration{}
 	}
-	return c, r.communityRegistration(c, d.scope.Origin)
+	return c, r.communityRegistration(c, d.discovery.Scope().Origin)
 }
 
 func (d *shareDiscovery) standbys(ctx context.Context) []relayplan.Candidate {
 	r := d.runtime
-	candidates := r.community.Discover(ctx, d.scope, nil, d.eligible)
+	started := time.Now()
+	candidates := d.discovery.Lookup(ctx, nil, d.eligible)
 	peers := make([]community.Relay, min(d.slots, len(candidates)))
 	for i := range peers {
 		c := candidates[i]
-		peers[i] = community.Relay{Candidate: c, Registration: r.communityRegistration(c, d.scope.Origin)}
+		peers[i] = community.Relay{Candidate: c, Registration: r.communityRegistration(c, d.discovery.Scope().Origin)}
 	}
 	bound := d.startup.Bind(ctx, peers)
 	if r.diagnostics.Enabled() {
 		r.diagnostics.Emit(diagnostics.New("share_community_standbys", diagnostics.Fields{
 			"share_sequence":     diagnostics.Uint(d.input.ShareSequence),
 			"network_generation": diagnostics.Text(d.input.NetworkGeneration),
+			"duration_ms":        diagnostics.Millis(time.Since(started)),
 			"bound":              diagnostics.Int(int64(len(bound))),
 		}).At(r.now()))
 	}

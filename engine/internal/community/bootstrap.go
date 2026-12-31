@@ -3,6 +3,7 @@ package community
 import (
 	"context"
 	"slices"
+	"time"
 
 	"github.com/windshare/windshare/connectivity/relayplan"
 	"github.com/windshare/windshare/core/networkendpoint"
@@ -49,24 +50,35 @@ func (p *Pool) known(identity string) bool {
 	return ok
 }
 
-func (p *Pool) startSeeds(seeds []string) {
+type seedPull struct{ finished bool }
+
+func (p *Pool) startSeeds(ctx context.Context, seeds []string) []*seedPull {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	pulls := make([]*seedPull, 0, len(seeds))
 	for _, seed := range seeds {
-		if p.closed || p.seedChecks[seed] {
+		if p.closed || ctx.Err() != nil {
+			break
+		}
+		if pull := p.seedChecks[seed]; pull != nil {
+			pulls = append(pulls, pull)
 			continue
 		}
-		p.seedChecks[seed] = true
+		pull := &seedPull{}
+		p.seedChecks[seed] = pull
+		pulls = append(pulls, pull)
 		p.workers.Go(func() {
 			if err := p.sample(p.ctx, seed); err != nil && p.ctx.Err() == nil {
 				p.tracePullFailure(seed, err)
 			}
 			p.mu.Lock()
+			pull.finished = true
 			delete(p.seedChecks, seed)
 			p.notifyDiscoveryLocked()
 			p.mu.Unlock()
 		})
 	}
+	return pulls
 }
 
 func (p *Pool) notifyDiscoveryLocked() {
@@ -76,47 +88,112 @@ func (p *Pool) notifyDiscoveryLocked() {
 	}
 }
 
-// A scoped proof is reusable regardless of which share requested it. Failures
-// and empty samples must wake waiters too, so they can stop on an idle pool.
-func (p *Pool) discoveryWatch(scope Scope, seeds []string) <-chan struct{} {
+// Discovery belongs to one share. Any eligible cached proof can win, but
+// only overlapping work and checks this share joins can keep it waiting.
+type Discovery struct {
+	pool        *Pool
+	scope       Scope
+	refresh     *refreshCycle
+	checks      []*verification
+	searchUntil time.Time
+}
+
+func (p *Pool) BeginDiscovery(scope Scope) *Discovery {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	pending := p.cycle != nil && p.cycle.scope == scope
-	for key := range p.inflight {
+	d := &Discovery{pool: p, scope: scope}
+	if p.cycle != nil && p.cycle.scope == scope {
+		d.refresh = p.cycle
+	}
+	for key, check := range p.inflight {
 		if key.scope == scope && key.relay {
-			pending = true
-			break
+			d.checks = append(d.checks, check)
 		}
 	}
-	for _, seed := range seeds {
-		pending = pending || p.seedChecks[seed]
-	}
-	if !pending {
-		return nil
-	}
+	return d
+}
+
+func (d *Discovery) Scope() Scope { return d.scope }
+
+func (d *Discovery) HasOverlap() bool {
+	return d.refresh != nil || len(d.checks) > 0
+}
+
+type discoveryWatch struct {
+	changed   <-chan struct{}
+	sampling  bool
+	verifying []string
+}
+
+func (w discoveryWatch) canAdvance(peers []relayplan.Candidate) bool {
+	return w.sampling || slices.ContainsFunc(peers, func(c relayplan.Candidate) bool {
+		return slices.Contains(w.verifying, c.Identity)
+	})
+}
+
+// Subscribe before reading the cache so a final success or failure cannot
+// slip between the snapshot and the wait. Only an active seed or refresh
+// can supply an as-yet unknown candidate before the cutoff.
+func (d *Discovery) watch(pulls []*seedPull, searching bool) discoveryWatch {
+	p := d.pool
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.discoveryChanged == nil {
 		p.discoveryChanged = make(chan struct{})
 	}
-	return p.discoveryChanged
+	w := discoveryWatch{changed: p.discoveryChanged}
+	if searching {
+		refreshing := d.refresh != nil && d.refresh == p.cycle && d.refresh.scope == d.scope
+		w.sampling = refreshing || slices.ContainsFunc(pulls, func(pull *seedPull) bool { return !pull.finished })
+		if w.sampling {
+			return w
+		}
+	}
+	for key, check := range p.inflight {
+		if !key.relay || key.scope != d.scope || p.peers[key.identity].d.NodeKey != key.nodeKey {
+			continue
+		}
+		if (d.refresh == nil || check.refresh != d.refresh) && !slices.Contains(d.checks, check) {
+			continue
+		}
+		if !searching && (check.started.IsZero() || !check.started.Before(d.searchUntil)) {
+			continue
+		}
+		w.verifying = append(w.verifying, key.identity)
+	}
+	return w
 }
 
-func (p *Pool) DiscoveryPending(scope Scope) bool {
-	return p.discoveryWatch(scope, nil) != nil
+func (d *Discovery) probe(ctx context.Context, peers []relayplan.Candidate, attempted []string) []string {
+	for _, c := range peers {
+		if len(attempted) >= fanout || slices.Contains(attempted, c.Identity) {
+			continue
+		}
+		attempted = append(attempted, c.Identity)
+		check, _ := d.pool.beginCheck(ctx, d.scope, c.Identity, 0, probeLaneForeground)
+		if check != nil {
+			d.checks = append(d.checks, check)
+		}
+	}
+	return attempted
 }
 
-// Discover returns the first usable cache snapshot. Without seeds it only
-// waits for existing work, so a standby lookup cannot start new network I/O.
-func (p *Pool) Discover(ctx context.Context, scope Scope, seeds []string, eligible func([]relayplan.Candidate) []relayplan.Candidate) []relayplan.Candidate {
-	// Concurrent shares may continuously replenish the pool's work.
-	ctx, cancel := context.WithTimeout(ctx, p.seedPullBudget)
+// The sender performs the foreground lookup and optional standby lookup
+// serially. Neither a standby nor a late proof restarts the discovery budget.
+func (d *Discovery) Lookup(ctx context.Context, seeds []string, eligible func([]relayplan.Candidate) []relayplan.Candidate) []relayplan.Candidate {
+	p := d.pool
+	if d.searchUntil.IsZero() {
+		d.searchUntil = time.Now().Add(p.seedPullBudget)
+	}
+	search, cancel := context.WithDeadline(ctx, d.searchUntil)
 	defer cancel()
 	seeds = seeds[:min(len(seeds), fanout)]
+	var pulls []*seedPull
 	var attempted []string
-	started := false
-	for ctx.Err() == nil {
-		// Subscribe before reading the cache to avoid missing the last proof.
-		changed := p.discoveryWatch(scope, seeds)
-		peers := eligible(p.Candidates(scope))
+	for ctx.Err() == nil && p.ctx.Err() == nil {
+		searching := search.Err() == nil
+		watch := d.watch(pulls, searching)
+		peers := eligible(p.Candidates(d.scope))
 		var ready []relayplan.Candidate
 		for _, c := range peers {
 			if c.Verified {
@@ -126,32 +203,31 @@ func (p *Pool) Discover(ctx context.Context, scope Scope, seeds []string, eligib
 		if len(ready) > 0 {
 			return ready
 		}
-		if len(seeds) > 0 {
-			if !started {
-				p.startSeeds(seeds)
-				started = true
+		if searching && len(seeds) > 0 {
+			if pulls == nil {
+				pulls = p.startSeeds(search, seeds)
 				continue
 			}
 			before := len(attempted)
-			for _, c := range peers {
-				if len(attempted) < fanout && !slices.Contains(attempted, c.Identity) {
-					attempted = append(attempted, c.Identity)
-					_, _ = p.beginCheck(ctx, scope, c.Identity, 0, probeLaneForeground)
-				}
-			}
+			attempted = d.probe(search, peers, attempted)
 			if len(attempted) != before {
 				continue
 			}
 		}
-		if changed == nil {
+		if !watch.canAdvance(peers) {
 			return nil
+		}
+		var cutoff <-chan struct{}
+		if searching {
+			cutoff = search.Done()
 		}
 		select {
 		case <-p.ctx.Done():
 			return nil
 		case <-ctx.Done():
 			return nil
-		case <-changed:
+		case <-cutoff:
+		case <-watch.changed:
 		}
 	}
 	return nil

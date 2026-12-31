@@ -275,11 +275,15 @@ func verificationKey(scope Scope, d serviceauthority.GossipDescriptor) probeKey 
 }
 
 type verification struct {
-	done   chan struct{}
-	err    error
-	key    probeKey
-	host   hostObservation
-	cached bool
+	// Discovery can follow a shared refresh, but a queued check has no I/O
+	// deadline until it owns a probe slot. Both fields are protected by Pool.mu.
+	refresh *refreshCycle
+	started time.Time
+	done    chan struct{}
+	err     error
+	key     probeKey
+	host    hostObservation
+	cached  bool
 }
 
 func (p *Pool) Verify(ctx context.Context, scope Scope, identity string) error {
@@ -357,7 +361,11 @@ func (p *Pool) beginCheck(ctx context.Context, scope Scope, identity string, min
 	if b, failed := entry.failureState(scope, now); failed && b.blocksVerification(now) {
 		return nil, errors.New("community verification backed off")
 	}
-	return p.startProbeLocked(scope, entry, lane), nil
+	running := p.startProbeLocked(scope, entry, lane)
+	if lane == probeLaneBackground {
+		running.refresh = p.cycle
+	}
+	return running, nil
 }
 
 func (p *Pool) probeRetryAt(entry peer, scope Scope, lane probeLane, now time.Time) time.Time {
@@ -402,7 +410,12 @@ func (p *Pool) runProbe(running *verification, d serviceauthority.GossipDescript
 	slots := p.probeSlots(lane)
 	select {
 	case slots <- struct{}{}:
-		running.host, running.err = p.verify(p.ctx, job.scope, d)
+		p.mu.Lock()
+		running.started = time.Now()
+		p.mu.Unlock()
+		ctx, cancel := context.WithDeadline(p.ctx, running.started.Add(requestTimeout))
+		running.host, running.err = p.verify(ctx, job.scope, d)
+		cancel()
 		<-slots
 	case <-p.ctx.Done():
 		running.err = p.ctx.Err()
