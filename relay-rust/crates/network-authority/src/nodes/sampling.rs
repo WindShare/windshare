@@ -15,14 +15,32 @@ const MAX_SAMPLE_DRIFT_SECONDS: u64 = 10;
 #[derive(Clone, Copy, Debug)]
 pub enum RelayReceipt {
     Sample(RelaySample),
-    Liveness { node: [u8; 32], reported_at: u64 },
+    Liveness {
+        node: [u8; 32],
+        reported_at: u64,
+        previous_reported_at: Option<u64>,
+    },
 }
 
 impl RelayReceipt {
     pub fn identity(self) -> ([u8; 32], u64) {
         match self {
             Self::Sample(sample) => (sample.node, sample.reported_at),
-            Self::Liveness { node, reported_at } => (node, reported_at),
+            Self::Liveness {
+                node, reported_at, ..
+            } => (node, reported_at),
+        }
+    }
+
+    // Only the status transaction sees the heartbeat it replaces. A collector
+    // waking on this request can no longer read that timestamp from storage.
+    pub fn previous_reported_at(self) -> Option<u64> {
+        match self {
+            Self::Sample(sample) => sample.previous_reported_at,
+            Self::Liveness {
+                previous_reported_at,
+                ..
+            } => previous_reported_at,
         }
     }
 
@@ -41,6 +59,7 @@ pub struct RelaySample {
     pub node: [u8; 32],
     pub created_at: u64,
     pub reported_at: u64,
+    pub previous_reported_at: Option<u64>,
     pub capacity_mbps: u32,
     pub active_sessions: u64,
     pub resident_shares: u64,
@@ -76,6 +95,7 @@ impl Observation {
         node: [u8; 32],
         capacity_mbps: Option<u32>,
         heartbeat: &NodeHeartbeat,
+        previous_reported_at: Option<u64>,
         peak_5s_egress_bps: Option<u64>,
     ) -> Option<RelayReceipt> {
         let capacity_mbps = capacity_mbps?;
@@ -83,6 +103,7 @@ impl Observation {
             return Some(RelayReceipt::Liveness {
                 node,
                 reported_at: heartbeat.reported_at,
+                previous_reported_at,
             });
         };
         // A completed window can straddle two statuses, so only the process
@@ -97,6 +118,7 @@ impl Observation {
             node,
             created_at: heartbeat.created_at,
             reported_at: heartbeat.reported_at,
+            previous_reported_at,
             capacity_mbps,
             active_sessions: heartbeat.load.active_sessions,
             resident_shares: heartbeat.load.resident_shares,

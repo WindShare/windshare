@@ -2,6 +2,29 @@ use super::*;
 use crate::fleet::NodeState;
 use serde_json::{Value, json};
 
+fn report_status(auth: &mut Authority<Memory, Clock>, history: &mut History, at: u64) {
+    let heartbeat = NodeHeartbeat {
+        created_at: at,
+        reported_at: at,
+        build: None,
+        load: Load {
+            relay_budget: None,
+            applied_policy_version: 1,
+            resident_shares: 0,
+            active_sessions: 0,
+            wire_bytes: 0,
+            forwarded_bytes: 0,
+            admission_refusals: 0,
+            connections: None,
+        },
+    };
+    let receipt = auth
+        .record_heartbeat([1; 32], Some(1), None, heartbeat)
+        .unwrap()
+        .unwrap();
+    history.record(&auth.store, at, Outcome::RelayStatus(receipt));
+}
+
 fn inspect(history: &History, store: &Memory, now: u64, hour: u64) -> (Value, Value) {
     let id = [1; 32];
     let rows = history.compare(store, now, Range::Hours, hour).unwrap();
@@ -18,25 +41,170 @@ fn inspect(history: &History, store: &Memory, now: u64, hour: u64) -> (Value, Va
 }
 
 #[test]
+fn restart_during_an_open_minute_uses_the_status_that_survived_eviction() {
+    for (recovery, expected) in [(220, 0), (300, 58)] {
+        let mut auth = fixture();
+        auth.seed_node([1; 32], Zone::Global, "relay");
+        let mut history = collector();
+        report_status(&mut auth, &mut history, MIDNIGHT);
+        commit(&mut history, &mut auth.store, MIDNIGHT);
+        report_status(&mut auth, &mut history, MIDNIGHT + 62);
+        let mut cold = collector();
+        auth.store.reset_reads();
+        let writes = auth.store.put_count;
+        for offset in (MINUTE..recovery / MINUTE * MINUTE).step_by(60) {
+            cold.record(
+                &auth.store,
+                MIDNIGHT + offset + 10,
+                Outcome::Response(Operation::Login, 200),
+            );
+            if offset == MINUTE {
+                assert_eq!(auth.store.key_reads(&key("node-load", &[1; 32])), 0);
+            }
+            commit(&mut cold, &mut auth.store, MIDNIGHT + offset);
+        }
+        let last = MIDNIGHT + recovery / MINUTE * MINUTE;
+        report_status(&mut auth, &mut cold, MIDNIGHT + recovery);
+        let now = last + MINUTE;
+        let preview = inspect(&cold, &auth.store, now, MIDNIGHT);
+        commit(&mut cold, &mut auth.store, last);
+        assert_eq!(preview, inspect(&collector(), &auth.store, now, MIDNIGHT));
+        assert_eq!(preview.0["coverage"]["timeout_seconds"], expected);
+        assert_eq!(
+            preview.1["coverage"]["timed_out_nodes"],
+            u64::from(expected > 0)
+        );
+        assert_eq!(
+            auth.store.put_count - writes,
+            1 + 3 * usize::try_from(recovery / MINUTE).unwrap()
+        );
+    }
+}
+
+#[test]
+fn first_status_after_restart_keeps_the_receipt_it_replaced() {
+    for (lost, expected) in [(true, 0), (false, 30)] {
+        let mut auth = fixture();
+        auth.seed_node([1; 32], Zone::Global, "relay");
+        let mut history = collector();
+        report_status(&mut auth, &mut history, MIDNIGHT + 10);
+        for offset in [60, 120] {
+            history.record(&auth.store, MIDNIGHT + offset, Outcome::AccountCreated);
+        }
+        commit(&mut history, &mut auth.store, MIDNIGHT + 120);
+        if lost {
+            report_status(&mut auth, &mut history, MIDNIGHT + 182);
+        }
+        let mut cold = collector();
+        auth.store.reset_reads();
+        report_status(&mut auth, &mut cold, MIDNIGHT + 220);
+        commit(&mut cold, &mut auth.store, MIDNIGHT + 180);
+        assert_eq!(auth.store.key_reads(&key("node-load", &[1; 32])), 1);
+        let (node, _) = inspect(&collector(), &auth.store, MIDNIGHT + 240, MIDNIGHT);
+        assert_eq!(node["coverage"]["timeout_seconds"], expected);
+    }
+}
+
+#[test]
+fn delayed_flush_recovers_from_the_first_pending_status_across_minutes() {
+    let mut auth = fixture();
+    for id in [1, 2] {
+        auth.seed_node([id; 32], Zone::Global, "relay");
+    }
+    let mut history = collector();
+    report_status(&mut auth, &mut history, MIDNIGHT);
+    commit(&mut history, &mut auth.store, MIDNIGHT);
+    report_status(&mut auth, &mut history, MIDNIGHT + 62);
+
+    let mut cold = collector();
+    for offset in [70, 130, 190, 250] {
+        let at = MIDNIGHT + offset;
+        cold.record(&auth.store, at, relay(2, at, 1, None).into());
+    }
+    report_status(&mut auth, &mut cold, MIDNIGHT + 300);
+    report_status(&mut auth, &mut cold, MIDNIGHT + 310);
+    auth.store.reset_reads();
+    // A retry of minute one can run after the status row has advanced twice.
+    let now = MIDNIGHT + 360;
+    let preview = inspect(&cold, &auth.store, now, MIDNIGHT);
+    commit(&mut cold, &mut auth.store, MIDNIGHT + MINUTE);
+    commit(&mut cold, &mut auth.store, MIDNIGHT + 300);
+    assert_eq!(preview, inspect(&collector(), &auth.store, now, MIDNIGHT));
+    assert_eq!(preview.0["coverage"]["timeout_seconds"], 58);
+    assert_eq!(auth.store.key_reads(&key("node-load", &[1; 32])), 0);
+}
+
+#[test]
+fn an_uncertain_gap_does_not_hide_verified_silence_after_the_last_status() {
+    let mut auth = fixture();
+    auth.seed_node([1; 32], Zone::Global, "relay");
+    let mut history = collector();
+    report_status(&mut auth, &mut history, MIDNIGHT);
+    for offset in [60, 120] {
+        history.record(&auth.store, MIDNIGHT + offset, Outcome::AccountCreated);
+    }
+    commit(&mut history, &mut auth.store, MIDNIGHT + 120);
+    report_status(&mut auth, &mut history, MIDNIGHT + 190);
+    report_status(&mut auth, &mut history, MIDNIGHT + 210);
+    let mut cold = collector();
+    cold.record(&auth.store, MIDNIGHT + 230, Outcome::AccountCreated);
+    commit(&mut cold, &mut auth.store, MIDNIGHT + 180);
+    let (node, _) = inspect(&cold, &auth.store, MIDNIGHT + 240, MIDNIGHT);
+    assert_eq!(node["coverage"]["timeout_seconds"], Value::Null);
+    report_status(&mut auth, &mut cold, MIDNIGHT + 420);
+    commit(&mut cold, &mut auth.store, MIDNIGHT + 420);
+    let (node, _) = inspect(&collector(), &auth.store, MIDNIGHT + 480, MIDNIGHT);
+    assert_eq!(node["coverage"]["timeout_seconds"], 30);
+}
+
+#[test]
+fn unavailable_status_breaks_only_the_affected_clock() {
+    for damaged in [false, true] {
+        let mut auth = fixture();
+        auth.seed_node([1; 32], Zone::Global, "relay");
+        auth.seed_node([2; 32], Zone::Global, "silent");
+        let mut history = collector();
+        report_status(&mut auth, &mut history, MIDNIGHT);
+        commit(&mut history, &mut auth.store, MIDNIGHT);
+        let store = &mut auth.store;
+        let record = key("node-load", &[1; 32]);
+        if damaged {
+            store.put(&record, "corrupt").unwrap();
+        } else {
+            store.delete(&record).unwrap();
+        }
+        let mut cold = collector();
+        for offset in [60, 120, 180] {
+            cold.record(store, MIDNIGHT + offset, Outcome::AccountCreated);
+            commit(&mut cold, store, MIDNIGHT + offset);
+        }
+        let (node, fleet) = inspect(&collector(), store, MIDNIGHT + 240, MIDNIGHT);
+        assert_eq!(node["coverage"]["timeout_seconds"], Value::Null);
+        assert_eq!(fleet["coverage"]["timed_out_nodes"], 1);
+        assert_eq!(fleet["coverage"]["max_node_timeout_seconds"], 60);
+    }
+}
+
+#[test]
 fn hibernation_between_consecutive_commits_preserves_the_silent_relay() {
     let mut auth = fixture();
     for id in [1, 2] {
         auth.seed_node([id; 32], Zone::Global, "relay");
     }
-    let store = &mut auth.store;
     for i in 0..10 {
         let mut history = collector();
         let start = MIDNIGHT + i * MINUTE;
         let at = start + 30;
-        history.record(store, at, relay(2, at, 1, Some(0)).into());
+        history.record(&auth.store, at, relay(2, at, 1, Some(0)).into());
         if i == 0 || i == 9 {
-            history.record(store, at, relay(1, at, 1, Some(0)).into());
+            report_status(&mut auth, &mut history, at);
         }
+        let store = &mut auth.store;
         let writes = store.put_count;
         commit(&mut history, store, start);
         assert_eq!(store.put_count - writes, 3);
     }
-    let (node, fleet) = inspect(&collector(), store, MIDNIGHT + 10 * MINUTE, MIDNIGHT);
+    let (node, fleet) = inspect(&collector(), &auth.store, MIDNIGHT + 10 * MINUTE, MIDNIGHT);
     assert_eq!(node["coverage"]["timeout_seconds"], 360);
     assert_eq!(fleet["coverage"]["timed_out_nodes"], 1);
     assert_eq!(fleet["coverage"]["max_node_timeout_seconds"], 360);

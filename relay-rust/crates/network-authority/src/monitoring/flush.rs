@@ -180,13 +180,19 @@ impl Bucket {
 impl History {
     // Preview and commit apply the same bounded sequence of minutes. Do not
     // synthesize empty intervals or schedule any I/O for a silent fleet.
-    pub(super) fn frames(&self, until: u64) -> Vec<Frame<'_>> {
+    pub(super) fn frames(&self, store: &impl Store, until: u64) -> Vec<Frame<'_>> {
+        // Defer recovery to the first closed frame. The triggering business
+        // request never has to look up another relay's status.
+        let restored = (self.cursor.end == 0)
+            .then(|| Cursor::resume(store, &self.pending, until))
+            .flatten();
         let mut frames: Vec<Frame<'_>> = Vec::new();
         for (&start, minute) in self.pending.range(..=until) {
             let closed = start + MINUTE <= until;
             let previous = frames
                 .last()
                 .and_then(|f| f.next.as_ref())
+                .or(restored.as_ref())
                 .unwrap_or(&self.cursor);
             frames.push(Frame::new(start, minute, closed, previous));
         }
@@ -195,7 +201,7 @@ impl History {
 
     pub fn persist(&self, store: &mut impl Store, through: u64) -> Result<Option<Cursor>> {
         let mut next = None;
-        for frame in self.frames(through + MINUTE) {
+        for frame in self.frames(store, through + MINUTE) {
             let Some(cursor) = &frame.next else { break };
             let at = frame.live.start;
             for range in [Range::Hours, Range::Days] {

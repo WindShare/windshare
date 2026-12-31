@@ -185,6 +185,11 @@ struct LoadReceipt {
     reported_at: u64,
 }
 
+#[cfg(any(test, target_arch = "wasm32"))]
+pub fn last_reported_at(store: &impl Store, node: &[u8; 32]) -> Result<Option<u64>> {
+    Ok(load::<LoadReceipt>(store, &key("node-load", node))?.map(|row| row.reported_at))
+}
+
 impl NodeDetails {
     fn from_stored(node: Node, raw: Option<&str>, now: u64) -> Result<Self> {
         let report = raw

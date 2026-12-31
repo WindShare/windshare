@@ -76,7 +76,7 @@ The authority serves the signed head at `/.well-known/windshare-network`. A tran
 
 Relay peaks use the higher of the 5-second and heartbeat averages. Fleet peaks use concurrent minute totals of heartbeat averages. High load sums node time above 80% capacity. Egress includes anonymous traffic. Admission and connection refusals are independent counters.
 
-Each active minute writes one live slot, one hour and one day in a separate transaction. Idle minutes schedule no work. Restarts can lose uncommitted samples and resume timing only from the preceding committed minute. Re-enabling a relay restarts its clock. A recovered collector reports known dropped batches separately from gaps.
+Each active minute writes one live slot, one hour and one day in a separate transaction. Idle minutes schedule no work. Restarts can lose pending samples. The collector checks the preceding minute's checkpoint against stored heartbeats before resuming each clock. Re-enabling a relay resets its clock. Known dropped batches are reported separately from gaps.
 
 When upgrading to this history format, reload open consoles. Charts start from new samples. Accounts and usage records are unchanged.
 

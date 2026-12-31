@@ -215,8 +215,13 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 current = next.heartbeat.build.as_ref().map(ToString::to_string),
             );
         }
-        let receipt =
-            observation.relay_receipt(node, relay_capacity_mbps, &heartbeat, peak_5s_egress_bps);
+        let receipt = observation.relay_receipt(
+            node,
+            relay_capacity_mbps,
+            &heartbeat,
+            previous.map(|r| r.reported_at),
+            peak_5s_egress_bps,
+        );
         tracing::debug!(
             event = "node_load_recorded",
             ?node,

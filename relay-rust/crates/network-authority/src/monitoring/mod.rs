@@ -24,6 +24,7 @@ const MAX_PENDING: usize = 6;
 
 #[derive(Clone)]
 struct Member {
+    key: [u8; 32],
     alias: String,
     enabled_version: u64,
 }
@@ -100,6 +101,7 @@ impl History {
                             current.insert(
                                 node.spec.node_key,
                                 Member {
+                                    key: node.key,
                                     alias: node.spec.alias,
                                     enabled_version: node.enabled_version,
                                 },
@@ -126,10 +128,14 @@ impl History {
             _ => now,
         };
         let start = at / MINUTE * MINUTE;
-        if self.cursor.end == 0 && self.pending.is_empty() {
-            self.cursor = heartbeat::Cursor::resume(store, start);
-        }
-        if start < self.cursor.end {
+        // Before the first flush, the first open minute bounds recovery. A late
+        // receipt must not reopen a slot already committed by the last instance.
+        let boundary = if self.cursor.end == 0 {
+            self.pending.keys().next().copied().unwrap_or(start)
+        } else {
+            self.cursor.end
+        };
+        if start < boundary {
             tracing::warn!(event = "monitor_late_receipt_discarded", start, now);
             return None;
         }

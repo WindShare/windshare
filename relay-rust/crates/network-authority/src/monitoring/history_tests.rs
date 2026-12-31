@@ -19,6 +19,7 @@ fn relay(node: u8, at: u64, sessions: u64, bytes: Option<u64>) -> RelaySample {
     RelaySample {
         node: [node; 32],
         reported_at: at,
+        previous_reported_at: None,
         created_at: at - 30,
         capacity_mbps: 1,
         active_sessions: sessions,

@@ -90,6 +90,7 @@ impl Traffic {
 
 pub(super) struct RelayMinute {
     pub first: u64,
+    pub previous_reported_at: Option<u64>,
     pub last: u64,
     load: Option<Load>,
 }
@@ -187,14 +188,18 @@ impl Minute {
         self.operations.record(at, outcome);
         if let Outcome::RelayStatus(receipt) = outcome {
             let (node, at) = receipt.identity();
-            let relay = self.relays.entry(node).or_insert(RelayMinute {
+            let relay = self.relays.entry(node).or_insert_with(|| RelayMinute {
                 first: at,
+                previous_reported_at: receipt.previous_reported_at(),
                 last: at,
                 load: None,
             });
             // A delayed pair can land in one minute. The first receipt ends
             // prior silence and the last starts the next freshness window.
-            relay.first = relay.first.min(at);
+            if at < relay.first {
+                relay.first = at;
+                relay.previous_reported_at = receipt.previous_reported_at();
+            }
             relay.last = relay.last.max(at);
             if let Some(sample) = receipt.sample() {
                 relay.load.get_or_insert_default().record(sample);

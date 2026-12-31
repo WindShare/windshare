@@ -126,7 +126,7 @@ impl History {
         let range = Range::Days;
         let start = range.start(now);
         Ok(
-            Bucket::preview(store, range, start, &self.frames(now))?
+            Bucket::preview(store, range, start, &self.frames(store, now))?
                 .report(range, start, now, None),
         )
     }
@@ -138,7 +138,7 @@ impl History {
         range: Range,
         node: Option<&[u8; 32]>,
     ) -> Result<Report> {
-        let frames = self.frames(now);
+        let frames = self.frames(store, now);
         let mut ranking = capacity::Ranking::default();
         let node = node.map(|id| URL_SAFE_NO_PAD.encode(id));
         let mut periods = Vec::new();
@@ -176,7 +176,7 @@ impl History {
             range.start(start) == start && (range.first(now)..=now).contains(&start),
             Fault::Invalid
         );
-        let frames = self.frames(now);
+        let frames = self.frames(store, now);
         let mut bucket = Bucket::preview(store, range, start, &frames)?;
         let observation = bucket.observation(range, start, now);
         if start < range.start(now) && observation.collected < observation.expected {
