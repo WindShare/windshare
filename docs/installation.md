@@ -132,7 +132,8 @@ Use `--redact` before sharing text or JSON. It hides IPs, interface names,
 probe targets, executable paths, rule details and raw Windows errors.
 `--json` reports `network.relay_scope` and per-check results on stdout.
 Relay checks distinguish proxy responses (`proxy_status`) from relay responses
-(`http_status`). For `proxy_auth`, check your proxy credentials and authentication method.
+(`http_status`). For `proxy_dns_failed`, check the proxy hostname and DNS settings.
+For `proxy_auth`, check your proxy credentials and authentication method.
 Relay paths and queries are always omitted. `profile_number` counts from 1
 in `wind relay list` order, including disabled entries.
 

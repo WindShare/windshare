@@ -1,12 +1,15 @@
 package networkdoctor
 
 import (
+	"context"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -60,7 +63,36 @@ func TestRelay407IdentifiesRespondingHop(t *testing.T) {
 	}
 }
 
+func TestRelayDNSFailureIdentifiesUnresolvedHop(t *testing.T) {
+	target := relayTarget{address: "https://relay.invalid", source: SavedRelay}
+	for _, scheme := range []string{"", "http", "https", "socks5", "socks5h"} {
+		var proxy *url.URL
+		want := DNSFailed
+		if scheme != "" {
+			proxy = &url.URL{Scheme: scheme, Host: "proxy.invalid:9876"}
+			want = ProxyDNSFailed
+		}
+		base := &http.Transport{DialContext: func(_ context.Context, network, address string) (net.Conn, error) {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			dns := &net.DNSError{Name: host, Err: "no such host", IsNotFound: true}
+			return nil, &net.OpError{Op: "dial", Net: network, Err: dns}
+		}}
+		tr := testProxy{Transport: proxyroute.NewTransport(base, time.Second), address: proxy}
+		got := probeRelay(t.Context(), target, tr)
+		tr.CloseIdleConnections()
+		if got.Status != Failed || got.Reason != want || got.Target != "relay.invalid" || got.HTTPStatus != 0 || got.ProxyStatus != 0 {
+			t.Errorf("proxy scheme %q: want %s, got %+v", scheme, want, got)
+		}
+	}
+}
+
 func TestRelayFailuresPreserveHopAndStage(t *testing.T) {
+	proxyDial := func(err error) error {
+		return proxyroute.ConnectFailure(&net.OpError{Op: "proxyconnect", Err: err})
+	}
 	for _, tc := range []struct {
 		cause error
 		stage string
@@ -70,6 +102,10 @@ func TestRelayFailuresPreserveHopAndStage(t *testing.T) {
 		{x509.UnknownAuthorityError{}, "tls", TLSFailed},
 		{&proxyroute.Failure{Problem: proxyroute.Configuration}, "", ProxyConfig},
 		{&proxyroute.Failure{Problem: proxyroute.Connection}, "tcp", ProxyConnection},
+		{proxyDial(context.Canceled), "", Canceled},
+		{proxyDial(context.DeadlineExceeded), "", TimedOut},
+		{proxyDial(os.ErrPermission), "tcp", PermissionDenied},
+		{errors.Join(proxyDial(&net.DNSError{}), errors.New("direct failure")), "", DNSFailed},
 		{errors.New("refused"), "tcp", TCPFailed},
 		{errors.Join(proxyroute.Rejection(http.StatusProxyAuthRequired), errors.New("direct failure")), "", WebSocketFailed},
 	} {

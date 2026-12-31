@@ -261,6 +261,11 @@ func failure(err error) Reason {
 		return TimedOut
 	}
 	if _, ok := errors.AsType[*net.DNSError](err); ok {
+		// The probe target still names the relay when the lookup failed
+		// before reaching the proxy. Only the transport can identify that hop.
+		if proxy := proxyroute.OnlyFailure(err); proxy != nil && proxy.Problem == proxyroute.Connection {
+			return ProxyDNSFailed
+		}
 		return DNSFailed
 	}
 	if errors.Is(err, os.ErrPermission) {

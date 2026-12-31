@@ -79,6 +79,7 @@ const (
 	ProxyCertificate       Reason = Reason(proxyroute.Certificate)
 	ProxyConfig            Reason = Reason(proxyroute.Configuration)
 	ProxyConnection        Reason = Reason(proxyroute.Connection)
+	ProxyDNSFailed         Reason = "proxy_dns_failed"
 	WebSocketFailed        Reason = "websocket_failed"
 	WebSocketRejected      Reason = "websocket_rejected"
 	WebSocketRouteMissing  Reason = "websocket_route_missing"

@@ -250,6 +250,8 @@ func readable(reason networkdoctor.Reason) string {
 		return "could not verify the HTTPS proxy certificate, check the certificate and system clock"
 	case networkdoctor.ProxyConfig:
 		return "invalid proxy settings, check HTTP_PROXY, HTTPS_PROXY or ALL_PROXY"
+	case networkdoctor.ProxyDNSFailed:
+		return "could not resolve the proxy hostname, check the proxy address and DNS settings"
 	case networkdoctor.ProxyConnection:
 		return "could not connect through the proxy, check your network and proxy settings"
 	case networkdoctor.WebSocketRouteMissing:
