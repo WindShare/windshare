@@ -3,7 +3,7 @@ import { durationFormat, SECONDS_PER_MINUTE } from '../duration'
 import { fleetRate, formatRate } from '../fleet/egress'
 import { BITS_PER_MEGABIT } from '../fleet/health'
 import { networkCopy } from '../locales'
-import type { Activity, CollectionMinutes } from './model'
+import type { Activity, CollectionMinutes, HeartbeatGap } from './model'
 import { collectionGap, incomplete, type Group, type Metric, type Point, type Series } from './series'
 
 const MILLIS_PER_SECOND = 1000
@@ -62,9 +62,10 @@ export function trendFormat(locale: Locale, range: Series['range']) {
   const tick = new Intl.DateTimeFormat(locale, range === 'days'
     ? { timeZone: 'UTC', month: 'short', day: 'numeric' }
     : { timeZone: live ? undefined : 'UTC', timeStyle: 'short', hourCycle: 'h23' })
-  const peak = range === 'hours' ? new Intl.DateTimeFormat(locale, {
+  const dateTime = live ? stamp : new Intl.DateTimeFormat(locale, {
     timeZone: 'UTC', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
-  }) : stamp
+  })
+  const peak = range === 'hours' ? dateTime : stamp
   const clock = new Intl.DateTimeFormat(locale, { timeZone: 'UTC', timeStyle: 'short', hourCycle: 'h23' })
 
   function gap({ coverage }: Point) {
@@ -72,7 +73,7 @@ export function trendFormat(locale: Locale, range: Series['range']) {
     const { start, end } = coverage.longest_gap
     const from = clock.format(start * MILLIS_PER_SECOND)
     const to = clock.format(end * MILLIS_PER_SECOND)
-    return t.longestGap + ' ' + from + '–' + (to === '00:00' ? '24:00' : to) + ' UTC'
+    return t.periodGap + ' ' + from + '–' + (to === '00:00' ? '24:00' : to) + ' UTC'
   }
 
   function time({ start, end }: Point) {
@@ -117,6 +118,8 @@ export function trendFormat(locale: Locale, range: Series['range']) {
   const intervals = { live: t.localMinute, hours: t.hourly, days: t.daily }
   return {
     labels, peakLabels: t.peakWindows, value, utilization, time, sources, gap, detail,
+    fleetGap: range === 'days' ? t.dailyGap : t.hourlyGap,
+    gapRange: ({ start, end }: HeartbeatGap) => dateTime.formatRange(start * MILLIS_PER_SECOND, end * MILLIS_PER_SECOND),
     tick: (point: Point) => tick.format((point.end ?? point.start) * MILLIS_PER_SECOND),
     peak: (point: Point) => peak.format(point.start * MILLIS_PER_SECOND),
     interval: intervals[range],

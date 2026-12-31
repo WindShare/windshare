@@ -5,6 +5,44 @@ use serde_json::json;
 const HOUR: u64 = 60 * MINUTE;
 
 #[test]
+fn longest_verified_gap_can_span_two_shorter_period_edges() {
+    let mut authority = fixture();
+    let node = authority.seed_node([1; 32], Zone::Global, "relay");
+    let store = &mut authority.store;
+    let first = MIDNIGHT - 6 * MINUTE;
+    roster::initialize(store, first).unwrap();
+    let mut history = History::new(first);
+    // Each local maximum lasts three minutes. The two-minute edges
+    // touch across midnight, but uncollected minutes must break the run.
+    for offset in [0, 1, 2, 4, 5, 6, 7, 9, 10, 11] {
+        let at = first + offset * MINUTE;
+        history.record(at, Outcome::AccountCreated);
+        commit(&mut history, store, at);
+    }
+    let now = first + 12 * MINUTE;
+    let writes = store.put_count;
+    for range in [Range::Hours, Range::Days] {
+        let report = history.report(store, now, range, Some(&node.key)).unwrap();
+        assert_eq!(
+            json!(report)["longest_gap"],
+            json!({
+                "start": MIDNIGHT - 2 * MINUTE, "end": MIDNIGHT + 2 * MINUTE,
+            })
+        );
+        let current = report.periods.last().unwrap();
+        assert_eq!(
+            json!(current.coverage)["longest_gap"],
+            json!({
+                "start": now - 3 * MINUTE, "end": now,
+            })
+        );
+        let fleet = history.report(store, now, range, None).unwrap();
+        assert!(json!(fleet).get("longest_gap").is_none());
+    }
+    assert_eq!(store.put_count, writes);
+}
+
+#[test]
 fn damaged_lifetimes_do_not_block_metrics_or_backdate_a_repaired_roster() {
     let mut authority = fixture();
     let relay_node = authority.seed_node([1; 32], Zone::Global, "relay");
@@ -207,8 +245,9 @@ fn delayed_flush_uses_member_identity_and_clips_gaps_at_reactivation() {
     let detail = history
         .report(store, now, Range::Days, Some(&b.key))
         .unwrap();
+    assert_eq!(json!(detail.longest_gap), gaps["longest_gap"]);
     assert_eq!(
-        json!(detail.last().unwrap()),
+        json!(detail.periods.last().unwrap()),
         json!(nodes[&b.spec.node_key])
     );
 }

@@ -3,12 +3,12 @@ import { Icon } from '../../ui/Icon'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import { errorRate, trendFormat, type TrendFormat } from './format'
-import { affectedNodes, type Highlight } from './highlights'
+import type { Highlight, IncidentSource } from './highlights'
 import { incidentKeys, primaryIncident, type Incident } from './incidents'
 import { collectionGap, incomplete, type Group, type Metric, type Series, type Summary } from './series'
 import type { HistoryData } from './use-history'
 
-function IncidentTotal({ metric, values, source }: { metric: Incident; values: Summary['values']; source?: Highlight['source'] }) {
+function IncidentTotal({ metric, values, source }: { metric: Incident; values: Summary['values']; source?: IncidentSource }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
   const labels = { errors: t.serverErrors, limited: t.limited + ' (429)', refusals: t.admissionRefusals,
@@ -25,8 +25,19 @@ function HighlightTotal({ highlight, values, fleet, format }: {
   highlight: Highlight; values: Summary['values']; fleet: boolean; format: TrendFormat
 }) {
   const t = useCopy(networkCopy)
-  const { metric, peak } = highlight
-  if (metric === 'missing') return <span title={t.missingScope}>{t.peakMissedReports(affectedNodes(peak))}</span>
+  const { metric } = highlight
+  if (metric === 'missing') {
+    const { gap } = highlight
+    if (gap.scope === 'fleet') return <span title={t.fleetGapScope}>
+      {format.fleetGap} <strong>{format.value('gapMinutes', gap.minutes)}</strong>
+      {' '}<span className="gap-count">· {t.affectedNodes(gap.affectedNodes)}</span>
+    </span>
+    const single = gap.minutes === gap.totalMinutes
+    return <span title={t.missingScope}>
+      {single ? t.heartbeatGap : t.longestGap} <strong>{format.value('gapMinutes', gap.minutes)}</strong>
+      {!single && ' · ' + t.gapTotal + ' ' + format.value('gapMinutes', gap.totalMinutes)}
+    </span>
+  }
   if (metric !== 'high') return <IncidentTotal metric={metric} values={values} source={highlight.source} />
   return <span title={fleet ? t.fleetLoad : t.nodeHighLoad}>
     {fleet ? t.fleetHighTotal : t.nodeHighTotal} <strong>{format.value(metric, values.high!)}</strong>
@@ -59,10 +70,12 @@ export function HistoryHighlights({ data, jump }: {
   return <div className="trend-highlights" role="group" aria-label={t[series.range]}>
     {highlights.map(highlight => {
       const { metric, peak } = highlight
-      return <button key={metric} type="button" data-metric={metric} onClick={() => jump(highlight)}>
+      const run = metric === 'missing' && highlight.gap.scope === 'node' && highlight.gap.longest
+      return <button key={metric} type="button" data-metric={metric}
+        data-isolated={metric === 'missing' && highlight.isolated} onClick={() => jump(highlight)}>
         <HighlightTotal highlight={highlight} values={summary.values} fleet={series.scope === 'fleet'} format={format} />
-        <span className="highlight-time" title={format.time(peak) + ' UTC'}>
-          {t.peakPeriod} {format.peak(peak)} UTC <Icon name="right" size={14} />
+        <span className="highlight-time" title={run ? undefined : format.time(peak) + ' UTC'}>
+          {run ? format.gapRange(run) : t.peakPeriod + ' ' + format.peak(peak)} UTC <Icon name="right" size={14} />
         </span>
       </button>
     })}

@@ -42,6 +42,7 @@ export type Point = {
 export type Series = {
   range: 'live' | HistoryRange
   scope: 'fleet' | 'node'
+  longestGap?: HistoryReport['longest_gap']
   // A null slot predates instance startup. A point without relay data can still have API activity.
   points: (Point | null)[]
 }
@@ -75,6 +76,8 @@ function incidentGap(point: Point) {
 
 export function incidentCoverage(points: Series['points']) {
   const observed = points.filter(point => point !== null)
+  // Even if every batch failed, the loss markers are actionable evidence.
+  if (observed.some(point => point.apiCoverage?.lost)) return 'lost'
   if (!observed.some(({ values }) => values.requests !== undefined || values.sessions !== undefined || values.gapMinutes)) {
     return 'empty'
   }
@@ -153,7 +156,7 @@ export function historySeries(report: HistoryReport, range: HistoryRange, scope:
   // Accounting days can arrive in reverse order and skip dates that aren't available.
   const usage = new Map(report.daily_relay_usage?.map(day => [day.day * SECONDS_PER_DAY, day]))
   return {
-    range, scope,
+    range, scope, longestGap: report.longest_gap,
     points: report.periods.map(period => {
       const point = historyPoint(period, scope)
       const day = scope === 'fleet' && range === 'days' ? usage.get(period.start) : undefined

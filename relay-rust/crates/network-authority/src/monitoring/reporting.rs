@@ -81,10 +81,11 @@ impl Receipts {
     pub fn report(
         self,
         roster: &Roster,
-        node: Option<&[u8; 32]>,
+        subject: &mut Subject<'_>,
         window: Window,
         collection: &Collection,
     ) -> Option<Coverage> {
+        let node = subject.key();
         let restricted = match (node, self.baseline) {
             (Some(_), Baseline::Discarded) => Some(collection.since(window.closed_end())),
             (Some(_), Baseline::Recovered(at)) => Some(collection.since(at)),
@@ -92,7 +93,7 @@ impl Receipts {
         };
         let collection = restricted.as_ref().unwrap_or(collection);
         let mut expected = Minutes::default();
-        let mut longest: Option<Gap> = None;
+        let mut period = GapRuns::default();
         let mut alias = None;
         let mut missed = self.missed;
         let mut tracked = false;
@@ -109,13 +110,13 @@ impl Receipts {
             // infer total silence within proven collection runs. An unknown
             // minute must also split a node's longest confirmed gap.
             for (left, right) in collection.collected.during(from, to) {
-                self.observed.gaps(left, right, |start, end| {
-                    if node.is_none() {
+                self.observed.gaps(left, right, |start, end| match subject {
+                    Subject::Fleet => {
                         missed.insert(URL_SAFE_NO_PAD.encode(id));
-                    } else if longest
-                        .is_none_or(|previous| end - start >= previous.end - previous.start)
-                    {
-                        longest = Some(Gap { start, end });
+                    }
+                    Subject::Node { gaps, .. } => {
+                        period.record(start, end);
+                        gaps.record(start, end);
                     }
                 });
             }
@@ -133,7 +134,7 @@ impl Receipts {
                 },
                 |alias| Detail::Node {
                     alias,
-                    longest_gap: longest,
+                    longest_gap: period.longest,
                 },
             ),
         })
@@ -165,4 +166,50 @@ pub enum Detail {
 pub struct Gap {
     pub start: u64,
     pub end: u64,
+}
+
+pub(super) enum Subject<'a> {
+    Fleet,
+    Node { key: &'a [u8; 32], gaps: GapRuns },
+}
+
+impl<'a> Subject<'a> {
+    pub fn node(key: &'a [u8; 32]) -> Self {
+        Self::Node {
+            key,
+            gaps: GapRuns::default(),
+        }
+    }
+
+    pub fn key(&self) -> Option<&'a [u8; 32]> {
+        match self {
+            Self::Fleet => None,
+            Self::Node { key, .. } => Some(key),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct GapRuns {
+    previous: Option<Gap>,
+    pub longest: Option<Gap>,
+}
+
+impl GapRuns {
+    // Windows arrive in UTC order. Either side of a boundary can be shorter
+    // than its local maximum, so join adjacent verified runs before ranking.
+    fn record(&mut self, start: u64, end: u64) {
+        let start = self
+            .previous
+            .filter(|gap| gap.end == start)
+            .map_or(start, |gap| gap.start);
+        let run = Gap { start, end };
+        self.previous = Some(run);
+        if self
+            .longest
+            .is_none_or(|best| end - start >= best.end - best.start)
+        {
+            self.longest = Some(run);
+        }
+    }
 }

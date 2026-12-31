@@ -95,7 +95,7 @@ impl Instance {
             (None, None) => None,
             (Some(_), Some(_)) => return Err(Fault::Invalid.into()),
         };
-        let rows = self
+        let report = self
             .history
             .borrow()
             .report(store, now, range, node.as_ref())?;
@@ -108,6 +108,8 @@ impl Instance {
         } else {
             None
         };
-        Ok(json!({ "periods": rows, "daily_relay_usage": usage }))
+        let mut response = json!(report);
+        response["daily_relay_usage"] = json!(usage);
+        Ok(response)
     }
 }

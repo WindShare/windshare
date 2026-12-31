@@ -5,7 +5,7 @@ use super::{
     collection::{Collection, CollectionMinutes, Minutes},
     decode_totals, read_totals, record_key,
     refusals::RefusalTotals,
-    reporting::Coverage,
+    reporting::{Coverage, Gap, Subject},
     rollup::{Totals, Traffic},
 };
 use crate::{Fault, Store, fleet::topology::public_key};
@@ -42,7 +42,13 @@ impl History {
         let (prefix, width, _) = Range::Days.layout();
         let start = now / width * width;
         let window = Window { start, width, now };
-        self.read_period(store, self.roster(store)?.as_ref(), prefix, window, None)
+        self.read_period(
+            store,
+            self.roster(store)?.as_ref(),
+            prefix,
+            window,
+            &mut Subject::Fleet,
+        )
     }
 
     pub fn report(
@@ -51,15 +57,30 @@ impl History {
         now: u64,
         range: Range,
         node: Option<&[u8; 32]>,
-    ) -> Result<Vec<Period>> {
+    ) -> Result<Report> {
         let (prefix, width, _) = range.layout();
         let roster = self.roster(store)?;
-        (range.first(now)..=now)
+        let mut subject = node.map_or(Subject::Fleet, Subject::node);
+        let periods = (range.first(now)..=now)
             .step_by(usize::try_from(width)?)
             .map(|start| {
-                self.read_period(store, &roster, prefix, Window { start, width, now }, node)
+                self.read_period(
+                    store,
+                    &roster,
+                    prefix,
+                    Window { start, width, now },
+                    &mut subject,
+                )
             })
-            .collect()
+            .collect::<Result<_>>()?;
+        let longest_gap = match subject {
+            Subject::Fleet => None,
+            Subject::Node { gaps, .. } => gaps.longest,
+        };
+        Ok(Report {
+            periods,
+            longest_gap,
+        })
     }
 
     fn read_period(
@@ -68,8 +89,9 @@ impl History {
         roster: &Roster,
         prefix: &str,
         window: Window,
-        node: Option<&[u8; 32]>,
+        subject: &mut Subject<'_>,
     ) -> Result<Period> {
+        let node = subject.key();
         let mut totals = read_totals(store, &record_key(prefix, window.start, node))?;
         let mut collection = if node.is_some() {
             read_totals(store, &record_key(prefix, window.start, None))?.collection
@@ -77,7 +99,7 @@ impl History {
             std::mem::take(&mut totals.collection)
         };
         self.extend_collection(&mut collection, window.start, window.closed_end());
-        Ok(self.period(roster, window, node, totals, &collection))
+        Ok(self.period(roster, window, subject, totals, &collection))
     }
 
     pub fn compare(
@@ -124,7 +146,13 @@ impl History {
         let mut rows = BTreeMap::new();
         self.extend_collection(&mut collection, start, window.closed_end());
         for (node, totals) in nodes {
-            let period = self.period(&roster, window, Some(&node), totals, &collection);
+            let period = self.period(
+                &roster,
+                window,
+                &mut Subject::node(&node),
+                totals,
+                &collection,
+            );
             if period.relay.is_some() || period.coverage.is_some() {
                 rows.insert(URL_SAFE_NO_PAD.encode(node), period);
             }
@@ -142,10 +170,11 @@ impl History {
         &self,
         roster: &Roster,
         window: Window,
-        node: Option<&[u8; 32]>,
+        subject: &mut Subject<'_>,
         mut totals: Totals,
         collection: &Collection,
     ) -> Period {
+        let node = subject.key();
         // The open minute contributes values but cannot cover an earlier gap.
         // Delayed flushes for closed minutes still count on both sides.
         for (&at, minute) in self.pending.range(window.minutes()) {
@@ -155,7 +184,7 @@ impl History {
             minute.project(node, at, closed, &mut totals);
         }
         let coverage =
-            std::mem::take(&mut totals.receipts).report(roster, node, window, collection);
+            std::mem::take(&mut totals.receipts).report(roster, subject, window, collection);
         let api_coverage = node.is_none().then(|| {
             let mut expected = Minutes::default();
             expected.include(window.start, window.closed_end());
@@ -163,6 +192,13 @@ impl History {
         });
         Period::new(window.start, coverage, api_coverage, totals)
     }
+}
+
+#[derive(Serialize)]
+pub struct Report {
+    pub periods: Vec<Period>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub longest_gap: Option<Gap>,
 }
 
 #[derive(Serialize)]

@@ -85,7 +85,8 @@ fn failed_transactions_are_retried_by_period_without_replaying_or_sealing_open_d
     );
     let mut rows = History::new(now)
         .report(store, now, Range::Hours, None)
-        .unwrap();
+        .unwrap()
+        .periods;
     for n in [2, 1] {
         let period = rows.pop().unwrap();
         assert_eq!(period.api_coverage.unwrap().collected, n);
@@ -124,7 +125,7 @@ fn dropped_batches_remain_distinct_from_empty_and_zero_after_recovery() {
         json!(history.report(store, now, Range::Days, None).unwrap())
     );
     for (range, width) in [(Range::Hours, HOUR), (Range::Days, DAY_SECONDS)] {
-        let mut periods = history.report(store, now, range, None).unwrap();
+        let mut periods = history.report(store, now, range, None).unwrap().periods;
         let current = periods.pop().unwrap();
         assert_eq!(current.api.unwrap().total.requests, count - 1);
         assert_eq!(current.relay.unwrap().traffic.unwrap().egress_bytes, "0");

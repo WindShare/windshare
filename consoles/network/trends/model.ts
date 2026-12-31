@@ -41,8 +41,14 @@ export interface DailyRelayUsage {
 
 export type HistoryRange = 'hours' | 'days'
 
+export interface HeartbeatGap {
+  start: number
+  end: number
+}
+
 export interface HistoryReport {
   periods: Period[]
+  longest_gap?: HeartbeatGap
   daily_relay_usage: DailyRelayUsage[] | null
 }
 
@@ -83,7 +89,7 @@ export type Reporting = {
   sampled_minutes: number
 } & (
   | { scope: 'fleet'; affected_nodes: number }
-  | { scope: 'node'; alias: string; longest_gap: { start: number; end: number } | null }
+  | { scope: 'node'; alias: string; longest_gap: HeartbeatGap | null }
 )
 
 export interface Period {

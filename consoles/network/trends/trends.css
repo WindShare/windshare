@@ -100,9 +100,13 @@
   overflow-wrap: anywhere;
 }
 .trend-highlights button[data-metric="errors"] { --tint: var(--error-surface); color: var(--error-ink); }
-.trend-highlights button[data-metric="high"] { --tint: var(--surface-muted); color: var(--ink); }
+.trend-highlights button[data-metric="high"], .trend-highlights button[data-isolated="true"] {
+  --tint: var(--surface-muted);
+  color: var(--ink);
+}
 .trend-highlights button:enabled:hover { border-color: currentColor; background: var(--tint); }
 .trend-highlights strong { margin-inline-start: .25rem; font-weight: 660; }
+.gap-count { white-space: nowrap; }
 .highlight-time { display: flex; align-items: center; gap: .45rem; font-size: .75rem; font-weight: 460; }
 .highlight-time .icon { margin-inline-start: auto; }
 .trend-highlights button:only-child {

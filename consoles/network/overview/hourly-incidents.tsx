@@ -13,8 +13,9 @@ function Coverage({ data }: { data: HistoryData }) {
   const t = useCopy(networkCopy)
   const coverage = incidentCoverage(data.series.points)
   if (coverage === 'empty') return <small>{t.historyEmpty}</small>
-  if (coverage === 'partial') return <small className="incident-gap">
-    <Icon name="alert" size={15} />{t.incompleteHistory}
+  if (coverage === 'partial' || coverage === 'lost') return <small className="incident-gap">
+    <Icon name="alert" size={15} />
+    {coverage === 'lost' ? t.collectionLost(data.summary.apiCoverage.lost) : t.incompleteHistory}
   </small>
   if (data.highlights.length) return null
   return <small className="incident-clear"><Icon name="check" size={16} />{t.noIncidents}</small>

@@ -42,6 +42,7 @@ fn only_closed_minutes_decide_coverage_even_when_the_open_minute_has_a_rate() {
         history
             .report(store, MIDNIGHT + offset, Range::Hours, node)
             .unwrap()
+            .periods
             .pop()
             .unwrap()
     };
@@ -112,7 +113,8 @@ fn only_closed_minutes_decide_coverage_even_when_the_open_minute_has_a_rate() {
     }
     let mut rows = history
         .report(store, MIDNIGHT + 3600, Range::Hours, None)
-        .unwrap();
+        .unwrap()
+        .periods;
     assert_eq!(rows.pop().unwrap().coverage.unwrap().collection.expected, 0);
     let coverage = rows.pop().unwrap().coverage.unwrap();
     assert_eq!(
@@ -172,6 +174,7 @@ fn comparison_reads_only_one_retained_bucket_and_merges_unflushed_nodes() {
             let detail = history
                 .report(&store, now, range, Some(&[id; 32]))
                 .unwrap()
+                .periods
                 .pop()
                 .unwrap();
             assert_eq!(
@@ -201,7 +204,8 @@ fn crossing_midnight_uses_receipt_time_and_preserves_idle_and_missing_samples() 
     for range in [Range::Days, Range::Hours] {
         let mut rows = History::default()
             .report(store, MIDNIGHT + MINUTE, range, Some(&[1; 32]))
-            .unwrap();
+            .unwrap()
+            .periods;
         let coverage = rows.last().unwrap().coverage.as_ref().unwrap();
         assert_eq!(
             (coverage.collection.expected, coverage.sampled_minutes),
@@ -243,6 +247,7 @@ fn burst_keeps_its_own_capacity_without_inflating_duration_or_fleet_bandwidth() 
             History::default()
                 .report(&auth.store, now, range, node)
                 .unwrap()
+                .periods
                 .pop()
                 .unwrap()
                 .relay
@@ -279,7 +284,8 @@ fn early_heartbeats_keep_short_windows_separate_from_missing_deltas() {
     for (id, expected) in [(1, Some(500)), (2, Some(0)), (3, None)] {
         let mut rows = history
             .report(&Memory::default(), MIDNIGHT, Range::Hours, Some(&[id; 32]))
-            .unwrap();
+            .unwrap()
+            .periods;
         assert!(rows.last().unwrap().coverage.is_none());
         let node = rows.pop().unwrap().relay.unwrap();
         assert_eq!(node.peak_5s.map(|peak| peak.bps), expected);
@@ -304,7 +310,8 @@ fn node_rates_weight_seconds_and_retain_capacity_at_peak() {
     commit(&mut history, &mut store, MIDNIGHT);
     let mut rows = history
         .report(&store, MIDNIGHT + 90, Range::Hours, Some(&[1; 32]))
-        .unwrap();
+        .unwrap()
+        .periods;
     let node = rows.pop().unwrap().relay.unwrap();
     assert_eq!(node.peak_active_sessions, 9);
     assert_eq!(node.peak_resident_shares, 10);
@@ -355,6 +362,7 @@ fn listener_deltas_keep_their_own_coverage_across_relays_and_flushes() {
     let old = History::default()
         .report(&store, now, Range::Hours, Some(&[2; 32]))
         .unwrap()
+        .periods
         .pop()
         .unwrap()
         .relay
@@ -368,7 +376,7 @@ fn listener_deltas_keep_their_own_coverage_across_relays_and_flushes() {
             commit(&mut history, &mut store, now);
         }
         for range in [Range::Hours, Range::Days] {
-            let mut rows = history.report(&store, now, range, None).unwrap();
+            let mut rows = history.report(&store, now, range, None).unwrap().periods;
             let traffic = rows.pop().unwrap().relay.unwrap().traffic.unwrap();
             assert_eq!(traffic.sampled_seconds, 150);
             assert_eq!(traffic.admission_refusals, 10);
@@ -415,11 +423,17 @@ fn fleet_peak_combines_contemporaneous_gauges_and_keeps_all_deltas() {
     }
     let writes = store.put_count;
     let now = MIDNIGHT + 120;
-    let pending = history.report(store, now, Range::Days, None).unwrap();
+    let pending = history
+        .report(store, now, Range::Days, None)
+        .unwrap()
+        .periods;
     assert_eq!(store.put_count, writes);
     commit(&mut history, store, MIDNIGHT);
     commit(&mut history, store, MIDNIGHT + 60);
-    let mut rows = history.report(store, now, Range::Days, None).unwrap();
+    let mut rows = history
+        .report(store, now, Range::Days, None)
+        .unwrap()
+        .periods;
     assert_eq!(
         serde_json::to_value(&pending).unwrap(),
         serde_json::to_value(&rows).unwrap()
@@ -444,7 +458,8 @@ fn fleet_peak_combines_contemporaneous_gauges_and_keeps_all_deltas() {
     history.record(now, Outcome::RelayStatus(relay(2, now, 1, Some(0))));
     let mut rows = history
         .report(&authority.store, now + 60, Range::Hours, None)
-        .unwrap();
+        .unwrap()
+        .periods;
     let coverage = rows.pop().unwrap().coverage.unwrap();
     assert_eq!(
         (
@@ -477,7 +492,8 @@ fn gauges_without_an_interval_replace_only_their_own_relays_snapshot() {
     commit(&mut history, &mut authority.store, MIDNIGHT);
     let mut rows = history
         .report(&authority.store, MIDNIGHT + MINUTE, Range::Hours, None)
-        .unwrap();
+        .unwrap()
+        .periods;
     let coverage = rows.last().unwrap().coverage.as_ref().unwrap();
     assert_eq!(
         (
@@ -518,7 +534,10 @@ fn damaged_node_period_cannot_block_other_summaries_or_truncate_wide_totals() {
     let now = MIDNIGHT + 60;
     history.record(now, Outcome::RelayStatus(relay(1, now, 1, Some(10))));
     commit(&mut history, &mut store, now);
-    let mut rows = history.report(&store, now, Range::Days, None).unwrap();
+    let mut rows = history
+        .report(&store, now, Range::Days, None)
+        .unwrap()
+        .periods;
     let fleet = rows.pop().unwrap().relay.unwrap();
     assert_eq!(
         fleet.traffic.unwrap().egress_bytes,
@@ -584,6 +603,7 @@ fn overview_projects_only_the_current_fleet_day_including_unflushed_minutes() {
     let last = history
         .report(store, now, Range::Days, None)
         .unwrap()
+        .periods
         .pop()
         .unwrap();
     assert_eq!(serde_json::json!(today), serde_json::json!(last));
@@ -623,7 +643,8 @@ fn api_only_batch_survives_rollback_and_expires_without_heartbeats() {
     assert_eq!(store.put_count, 2);
     let mut rows = History::default()
         .report(&store, MIDNIGHT, Range::Hours, None)
-        .unwrap();
+        .unwrap()
+        .periods;
     assert_eq!(rows.len(), 24);
     let row = rows.pop().unwrap();
     assert_eq!(row.start, MIDNIGHT);
@@ -684,7 +705,7 @@ fn service_counts_match_the_live_window_across_committed_and_open_minutes() {
             commit(&mut history, &mut store, now);
         }
         for range in [Range::Hours, Range::Days] {
-            let mut rows = history.report(&store, now, range, None).unwrap();
+            let mut rows = history.report(&store, now, range, None).unwrap().periods;
             let api = serde_json::to_value(rows.pop().unwrap().api.unwrap()).unwrap();
             assert!(api["unclassified"].is_null());
             assert_eq!(api["accounts_created"], 1);
@@ -697,7 +718,10 @@ fn service_counts_match_the_live_window_across_committed_and_open_minutes() {
                     assert_eq!(row[field], expected[field]);
                 }
             }
-            let node = history.report(&store, now, range, Some(&[1; 32])).unwrap();
+            let node = history
+                .report(&store, now, range, Some(&[1; 32]))
+                .unwrap()
+                .periods;
             assert!(node.iter().all(|row| row.api.is_none()));
         }
     }
@@ -721,7 +745,8 @@ fn unclassified_requests_survive_a_mid_period_upgrade_without_being_reassigned()
     }
     let mut rows = history
         .report(&store, MIDNIGHT, Range::Hours, None)
-        .unwrap();
+        .unwrap()
+        .periods;
     let legacy = rows.pop().unwrap().api.unwrap();
     assert!(legacy.services.is_empty());
     assert_eq!(legacy.total.requests, 17);
@@ -731,7 +756,10 @@ fn unclassified_requests_survive_a_mid_period_upgrade_without_being_reassigned()
     history.record(now, Outcome::HandlerError(Service::Login));
     commit(&mut history, &mut store, now);
     for range in [Range::Hours, Range::Days] {
-        let mut rows = History::default().report(&store, now, range, None).unwrap();
+        let mut rows = History::default()
+            .report(&store, now, range, None)
+            .unwrap()
+            .periods;
         let api = rows.pop().unwrap().api.unwrap();
         assert_eq!(api.total.requests, 18);
         assert_eq!(api.total.server_errors, 5);
