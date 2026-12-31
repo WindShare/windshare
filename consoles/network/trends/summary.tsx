@@ -23,8 +23,8 @@ function IncidentTotal({ metric, values, reason }: {
   </span>
 }
 
-function HighlightTotal({ highlight, values, fleet, format }: {
-  highlight: Highlight; values: Summary['values']; fleet: boolean; format: TrendFormat
+export function HighlightTotal({ highlight, data, format, display }: {
+  highlight: Highlight; data: HistoryData; format: TrendFormat; display: 'shortcut' | 'detail'
 }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
@@ -33,17 +33,22 @@ function HighlightTotal({ highlight, values, fleet, format }: {
     const { source, service, rangeCounts } = highlight
     return <span className="error-total" title={t.serverErrorScope}>
       <span>{t.apiSources[source]} · {t.serverErrors}</span>
-      <strong>{errorCount(rangeCounts, locale, 'fraction')}</strong>
-      {service && <span className="error-origin">{t.errorOrigin(t.apiGroups[service])}</span>}
+      <strong>{errorCount(rangeCounts, locale, display === 'shortcut' ? 'count' : 'fraction')}</strong>
+      {display === 'detail' && service && <span className="error-origin">{t.errorOrigin(t.apiGroups[service])}</span>}
     </span>
   }
   if (metric === 'timeout') {
     const { timeout } = highlight
-    return <span title={t.timeoutScope}>{timeout.scope === 'fleet' ? t.heartbeatOverdue : t.totalTimeout}{' '}
-      <strong>{timeout.scope === 'fleet' ? t.affectedNodes(timeout.affectedNodes) : format.value('timeoutSeconds', timeout.totalSeconds)}</strong>
+    if (timeout.scope === 'node') return <span title={t.timeoutScope}>
+      {t.totalTimeout} <strong>{format.value('timeoutSeconds', timeout.totalSeconds)}</strong>
+    </span>
+    return <span title={t.timeoutScope}>
+      {display === 'shortcut' ? t.peakTimeoutNodes : t.heartbeatOverdue} <strong>{t.affectedNodes(timeout.affectedNodes)}</strong>
     </span>
   }
+  const { values } = data.summary
   if (metric !== 'high') return <IncidentTotal metric={metric} values={values} reason={highlight.reason} />
+  const fleet = data.series.scope === 'fleet'
   return <span title={fleet ? t.fleetLoad : t.nodeHighLoad}>
     {fleet ? t.fleetHighTotal : t.nodeHighTotal} <strong>{format.value(metric, values.high!)}</strong>
   </span>
@@ -83,7 +88,7 @@ export function HistoryHighlights({ data, jump }: {
 }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
-  const { highlights, series, summary } = data
+  const { highlights, series } = data
   const format = useMemo(() => trendFormat(locale, series.range), [locale, series.range])
   if (!highlights.length || series.range === 'live') return null
   return <div className="trend-highlights" role="group" aria-label={t[series.range]}>
@@ -96,7 +101,7 @@ export function HistoryHighlights({ data, jump }: {
       const label = t.peakPeriod + ' ' + (amount ? amount + ' · ' : '')
       return <button key={key} type="button" data-metric={metric}
         onClick={() => jump(highlight)}>
-        <HighlightTotal highlight={highlight} values={summary.values} fleet={series.scope === 'fleet'} format={format} />
+        <HighlightTotal highlight={highlight} data={data} format={format} display="detail" />
         <span className="highlight-time" title={format.time(peak) + ' UTC'}>
           <span>{label + format.peak(peak)}&nbsp;UTC</span>
           <Icon name="right" size={14} />
