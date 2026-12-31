@@ -75,8 +75,8 @@ impl Instance {
                 pending.history.borrow().persist(&mut database, start)
             });
             match result {
-                Ok(count) => {
-                    self.history.borrow_mut().committed(start);
+                Ok(next) => {
+                    let count = self.history.borrow_mut().committed(next);
                     tracing::debug!(event = "monitor_minutes_committed", start, attempt, count);
                     return;
                 }

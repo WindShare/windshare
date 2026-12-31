@@ -37,6 +37,7 @@ export interface LastOperationError {
   service: Service
   at: number
   count: number
+  subsequent_successes: number
 }
 export interface Activity extends LiveApi {
   sampled_at: number
@@ -102,7 +103,7 @@ export type Reporting = {
   heartbeat_minutes: number
   sampled_minutes: number
 } & (
-  | { scope: 'fleet'; timed_out_nodes: number }
+  | { scope: 'fleet'; timed_out_nodes: number | null }
   | { scope: 'node'; alias: string; timeout_seconds: number | null }
 )
 
@@ -132,7 +133,7 @@ export interface Period {
 export type Quota = { status: 'unconfigured' } | {
   status: 'available'
   sampled_at: number
-  requests: number
+  invocations: number
   reads: number
   writes: number
   duration: number

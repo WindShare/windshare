@@ -27,17 +27,17 @@ const idleRelay = {
 
 const sampledAt = 10_000
 const operationFor = { accounts: 'account_set_password', login: 'account_login', nodes: 'node_report_usage' }
-function overview({ relays = [node(idleRelay)], listed = ['relay'], api = {}, lastError, ...changes } = {}) {
+function overview({ relays = [node(idleRelay)], listed = ['relay'], api = {}, lastError, minutes = Array(15).fill({}), ...changes } = {}) {
   const directory = { validity: 'current', expiring_certificates: { directory: null, ticket: null } }
   const { service = 'login', ...counts } = api
   const total = { requests: 100, server_errors: 0, rate_limited: 0, challenges: 0, other_4xx: 0, ...counts }
   const last_errors = total.server_errors
-    ? [{ service, operation: operationFor[service], at: sampledAt, count: total.server_errors, ...lastError }] : []
+    ? [{ service, operation: operationFor[service], at: sampledAt, count: total.server_errors, subsequent_successes: 0, ...lastError }] : []
   return currentHealth({
     summary: summarizeNodes(relays, listed), complete: true, stale: false, directory,
     head: { kv_delivery: { state: 'delivered' } },
     activity: { total, services: [{ service, ...total }], window_seconds: 900,
-      sampled_at: sampledAt, last_errors }, ...changes,
+      sampled_at: sampledAt, last_errors, minutes }, ...changes,
   })
 }
 
@@ -56,12 +56,28 @@ test('missing or stale observations cannot establish health', () => {
   assert.deepEqual(cached.incidents, [])
   assert.deepEqual(overview({ complete: false }).regions, [])
   assert.equal(overview({ relays: [] }).observation, 'noRelays')
+  assert.equal(overview({ minutes: [...Array(14).fill({}), null] }).status, 'success')
   for (const changes of [
+    { minutes: [...Array(14).fill(null), {}] }, { relays: [node({ ...idleRelay, breakdown: undefined })] },
     { api: { requests: 0 } }, { relays: [node()] }, { relays: [node({ load: null })] }, { complete: false },
   ]) {
     assert.equal(overview(changes).observation, 'incomplete')
     assert.notEqual(overview(changes).status, 'success')
   }
+})
+
+test('current API failures outrank incomplete data and past errors retain recovery evidence', () => {
+  const api = { server_errors: 1 }
+  const incident = (age, successes) => overview({
+    api, lastError: { at: sampledAt - age, subsequent_successes: successes },
+  })
+  assert.equal(overview({ api, complete: false }).status, 'error')
+  assert.equal(incident(59, 50).status, 'error')
+  assert.equal(incident(60, 1).status, 'warning')
+  const past = incident(60, 2)
+  assert.equal(past.status, 'success')
+  assert.equal(past.incidents[0].state, 'past')
+  assert.equal(past.incidents[0].subsequent_successes, 2)
 })
 
 test('throttling is separate from errors and incomplete data does not mask an incident', () => {

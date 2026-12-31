@@ -53,7 +53,8 @@ test('startup, missing rates and idle relays have distinct observation semantics
 
   const intervals = { sampled_relays: 2, egress_bps: 0, admission_refusals: 0 }
   const idle = { ...minute, relay: { ...minute.relay, intervals } }
-  const activity = { minutes: [null, idle] }
+  assert.equal(summarize(liveSeries({ minutes: [null, idle] }, 2)).coverage, 'partial')
+  const activity = { minutes: [idle, null] }
   const complete = summarize(liveSeries(activity, 2))
   assert.equal(complete.coverage, 'complete')
   assert.equal(complete.values.egress, 0)
@@ -111,14 +112,16 @@ test('an open UTC boundary contributes values without creating a missing observa
 
 test('unobserved minutes and missed heartbeats do not assert a timeout', () => {
   const period = { start: 0, api: apiTotals(3), observation: collection(60, 4),
-    coverage: fleetCoverage(12), relay: { peak_active_sessions: 0 } }
+    coverage: fleetCoverage(56, 56, 56, null), relay: { peak_active_sessions: 0 } }
   const series = historySeries({ periods: [period] }, 'hours', 'fleet')
   const [point] = series.points
   for (const group of ['growth', 'service', 'load']) assert.equal(partialGroup(point, group), true)
-  assert.equal(point.values.timedOutNodes, 0)
+  assert.equal(point.values.timedOutNodes, undefined)
   assert.deepEqual(summarize(series).observation, collection(60, 4))
-  const observed = historyPoint({ ...period, coverage: nodeCoverage(56, 54) }, 'node')
-  assert.equal(observed.values.timeoutSeconds, 0)
+  const observed = historyPoint({ ...period, coverage: { ...nodeCoverage(56, 54), timeout_seconds: null } }, 'node')
+  assert.equal(observed.values.timeoutSeconds, undefined)
+  const confirmed = historyPoint({ ...period, coverage: { ...nodeCoverage(56, 54), timeout_seconds: 18 } }, 'node')
+  assert.equal(confirmed.values.timeoutSeconds, 18)
   assert.equal(observed.observation.collected, 56)
   assert.equal(observed.api, undefined)
   assert.equal(historyPoint({ ...period, coverage: null }, 'node').values.timeoutSeconds, undefined)

@@ -51,7 +51,8 @@
 .health-incidents button.quiet:hover { background: var(--surface-hover); border-color: var(--line); }
 .health-incidents button > span { display: flex; flex-wrap: wrap; align-items: baseline; gap: .2rem .6rem; }
 .health-incidents strong { font-weight: 600; }
-.health-incidents button strong { color: var(--warning-ink); }
+.health-incidents [data-state="recent"] strong { color: var(--error-ink); }
+.health-incidents [data-state="unconfirmed"] strong { color: var(--warning-ink); }
 .overview-empty, .current-issues, .daily-accounts { display: flex; align-items: center; flex-wrap: wrap; }
 .overview-empty { padding: var(--pad); gap: 1rem; justify-content: space-between; }
 .overview-empty p { font-size: .86rem; margin-top: .25rem; }

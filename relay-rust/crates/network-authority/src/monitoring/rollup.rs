@@ -1,13 +1,13 @@
 use super::{
-    FleetMinute, Outcome, RelayWindow,
-    activity::Failures,
+    FleetMinute, Members, Outcome, RelayWindow,
+    activity::Operations,
     api::Breakdown,
     capacity::{Peak, Resolution},
     refusals::RefusalTotals,
 };
 use crate::RelaySample;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, rc::Rc};
 
 const BITS_PER_MEGABIT: u64 = 1_000_000;
 const HIGH_LOAD_BPS_PER_MBPS: u64 = BITS_PER_MEGABIT * 80 / 100;
@@ -158,23 +158,31 @@ impl RelayMinute {
     }
 }
 
-#[derive(Default)]
 pub struct Minute {
-    pub(super) members: std::rc::Rc<super::Members>,
+    pub(super) members: Rc<Members>,
+    pub(super) first_at: u64,
     pub(super) api: Breakdown,
-    pub(super) errors: Failures,
+    pub(super) operations: Operations,
     pub(super) relays: BTreeMap<[u8; 32], RelayMinute>,
 }
 
 impl Minute {
+    pub fn open(members: Rc<Members>, at: u64, outcome: Outcome) -> Self {
+        let mut minute = Self {
+            members,
+            first_at: at,
+            api: Breakdown::default(),
+            operations: Operations::default(),
+            relays: BTreeMap::new(),
+        };
+        minute.record(at, outcome);
+        minute
+    }
+
     pub fn record(&mut self, at: u64, outcome: Outcome) {
+        self.first_at = self.first_at.min(at);
         self.api.record(outcome);
-        if outcome.is_server_error() {
-            self.errors
-                .entry(outcome.operation())
-                .or_default()
-                .record(at);
-        }
+        self.operations.record(at, outcome);
         if let Outcome::RelayStatus(receipt) = outcome {
             let (node, at) = receipt.identity();
             let relay = self.relays.entry(node).or_insert(RelayMinute {

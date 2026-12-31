@@ -20,6 +20,7 @@ pub const MINUTE: u64 = 60;
 const HOUR: u64 = 60 * MINUTE;
 // Bound retries and synchronous catch-up work even if SQLite remains unavailable.
 const MAX_PENDING: usize = 6;
+
 type Members = BTreeMap<String, String>;
 
 #[derive(Clone, Copy)]
@@ -53,7 +54,7 @@ impl Range {
 
 #[derive(Default)]
 pub struct History {
-    sealed_until: u64,
+    cursor: flush::Cursor,
     pending: BTreeMap<u64, Minute>,
     members: Option<Rc<Members>>,
     pruned_hour: Option<u64>,
@@ -99,7 +100,7 @@ impl History {
             _ => now,
         };
         let start = at / MINUTE * MINUTE;
-        if start < self.sealed_until {
+        if start < self.cursor.end {
             tracing::warn!(event = "monitor_late_receipt_discarded", start, now);
             return None;
         }
@@ -109,16 +110,12 @@ impl History {
         }
         // A change after this minute opened must not retroactively change
         // which relays were expected when a deferred write is retried.
-        let mut minute = Minute {
-            members: self.members(store),
-            ..Minute::default()
-        };
-        minute.record(at, outcome);
+        let minute = Minute::open(self.members(store), at, outcome);
         self.pending.insert(start, minute);
         if self.pending.len() > MAX_PENDING
             && let Some((lost, _)) = self.pending.pop_first()
         {
-            self.sealed_until = lost + MINUTE;
+            self.cursor = flush::Cursor::after_loss(lost);
             tracing::warn!(
                 event = "monitor_minute_dropped",
                 start = lost,

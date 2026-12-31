@@ -1,5 +1,5 @@
 use super::{
-    FleetMinute, History, MINUTE, Minute, Operation,
+    FleetMinute, History, MINUTE, Minute, Operation, Outcome,
     api::{Breakdown, Counts, SERVICES, Service, ServiceReport},
 };
 use crate::Store;
@@ -7,18 +7,63 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 const WINDOW: usize = 15;
-pub(super) type Failures = BTreeMap<Operation, Failure>;
 
-#[derive(Default, Clone, Copy, Serialize, Deserialize)]
-pub(super) struct Failure {
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Failure {
     at: u64,
     count: u32,
+    subsequent_successes: u32,
 }
 
-impl Failure {
-    pub fn record(&mut self, at: u64) {
-        self.at = self.at.max(at);
-        self.count = self.count.saturating_add(1);
+// A success-only minute can confirm progress for a failure in an older
+// slot. A new failure supersedes that evidence but keeps the error total.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum Evidence {
+    Successes(u32),
+    Failed(Failure),
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub(super) struct Operations(BTreeMap<Operation, Evidence>);
+
+impl Operations {
+    pub fn record(&mut self, at: u64, outcome: Outcome) {
+        let op = outcome.operation();
+        if outcome.is_server_error() {
+            self.append(
+                op,
+                Evidence::Failed(Failure {
+                    at,
+                    count: 1,
+                    subsequent_successes: 0,
+                }),
+            );
+        } else if outcome.is_success() {
+            // Second-resolution receipts do not establish order within a second.
+            if matches!(self.0.get(&op), Some(Evidence::Failed(last)) if last.at >= at) {
+                return;
+            }
+            self.append(op, Evidence::Successes(1));
+        }
+    }
+
+    fn append(&mut self, op: Operation, later: Evidence) {
+        let current = self.0.entry(op).or_insert(Evidence::Successes(0));
+        match later {
+            Evidence::Successes(count) => {
+                let successes = match current {
+                    Evidence::Successes(n) => n,
+                    Evidence::Failed(last) => &mut last.subsequent_successes,
+                };
+                *successes = successes.saturating_add(count);
+            }
+            Evidence::Failed(mut failure) => {
+                if let Evidence::Failed(old) = current {
+                    failure.count = failure.count.saturating_add(old.count);
+                }
+                *current = Evidence::Failed(failure);
+            }
+        }
     }
 }
 
@@ -27,9 +72,7 @@ pub(super) struct Live {
     pub start: u64,
     relay: Option<FleetMinute>,
     api: Breakdown,
-    errors: Failures,
-    // Only the preceding slot can establish continuity across hibernation.
-    pub latest: BTreeMap<String, u64>,
+    operations: Operations,
 }
 
 pub(super) fn key(start: u64) -> String {
@@ -42,8 +85,7 @@ impl Live {
             start,
             relay: minute.fleet(),
             api: minute.api.clone(),
-            errors: minute.errors.clone(),
-            latest: BTreeMap::new(),
+            operations: minute.operations.clone(),
         }
     }
 
@@ -95,7 +137,7 @@ impl History {
     // is unknown, never an assertion that the service received no traffic.
     pub fn activity(&self, store: &impl Store, now: u64) -> Report {
         let mut api = Breakdown::default();
-        let mut errors = Failures::new();
+        let mut operations = Operations::default();
         let minutes = std::array::from_fn(|index| {
             let first_second = (now / MINUTE).checked_sub((WINDOW - 1 - index) as u64)? * MINUTE;
             let last_second = now.min(first_second + MINUTE - 1);
@@ -105,10 +147,8 @@ impl History {
                 .map(|minute| Live::sample(first_second, minute))
                 .or_else(|| Live::read(store, first_second))?;
             api.add(&slot.api);
-            for (operation, error) in slot.errors {
-                let total = errors.entry(operation).or_default();
-                total.at = error.at;
-                total.count = total.count.saturating_add(error.count);
+            for (operation, evidence) in slot.operations.0 {
+                operations.append(operation, evidence);
             }
             Some(Point {
                 first_second,
@@ -124,12 +164,18 @@ impl History {
                     .collect(),
             })
         });
-        let last_errors = errors
+        let last_errors = operations
+            .0
             .into_iter()
-            .map(|(op, failure)| LastError {
-                operation: op.name(),
-                service: op.service(),
-                failure,
+            .filter_map(|(op, evidence)| {
+                let Evidence::Failed(failure) = evidence else {
+                    return None;
+                };
+                Some(LastError {
+                    operation: op.name(),
+                    service: op.service(),
+                    failure,
+                })
             })
             .collect();
         Report {

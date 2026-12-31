@@ -33,8 +33,8 @@ fn relay(node: u8, at: u64, sessions: u64, bytes: Option<u64>) -> RelaySample {
 }
 
 fn commit(history: &mut History, store: &mut Memory, start: u64) {
-    history.persist(store, start).unwrap();
-    history.committed(start);
+    let next = history.persist(store, start).unwrap();
+    history.committed(next);
 }
 
 #[test]
@@ -587,7 +587,7 @@ fn overview_projects_only_the_current_fleet_day_including_unflushed_minutes() {
     let writes = store.put_count;
     store.reset_reads();
     let today = history.today(store, now).unwrap();
-    assert_eq!(store.read_counts.borrow().len(), 2);
+    assert_eq!(store.read_counts.borrow().len(), 1);
     assert_eq!(store.key_reads(&format!("monitor/d/{MIDNIGHT:020}")), 1);
     assert_eq!(store.put_count, writes);
     let last = history

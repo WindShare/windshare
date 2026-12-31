@@ -70,15 +70,15 @@ The authority serves the signed head at `/.well-known/windshare-network`. A tran
 
 **Node capacity** ranks up to three relays by peak utilization over those hours, using capacity at sample time. Select a relay to inspect that hour. A burst alone adds no high-load time. A dash means no valid heartbeat interval.
 
-**Live** covers 15 UTC minutes including the open minute. Closed samples survive a restart. Missing minutes stay blank. Each relay contributes its latest session count, resident shares and interval rate. Select an error or a 429 peak to inspect service counts in local time. Admin traffic and edge rejections are excluded.
+**Live** covers 15 UTC minutes including the open minute. Closed samples survive a restart. Missing minutes stay blank. An API failure stays red for one minute, then amber until two later successes on the same operation or expiry from the window. Select an error or a 429 peak to inspect service counts in local time. Admin traffic and edge rejections are excluded.
 
-**Network trends** covers 24 UTC hours or 30 UTC days. Select an incident to inspect the busiest period. Fleet timeouts count affected relays. Each relay shows accumulated seconds beyond 180 seconds without a heartbeat during continuous observation. A missing minute resets that timer.
+**Network trends** covers 24 UTC hours or 30 UTC days. Fleet timeouts count affected relays. Each relay accumulates seconds beyond 180 seconds without a heartbeat. The next closed sample includes verified silence within its UTC hour and day. Earlier periods stay untouched. Restarts, dropped batches and membership changes break continuity. A dash means unknown when coverage is partial.
 
 Relay peaks use the higher of the 5-second and heartbeat averages. Fleet peaks use concurrent minute totals of heartbeat averages. High load sums node time above 80% capacity. Egress includes anonymous traffic. Admission and connection refusals are independent counters.
 
 Each active minute writes one live slot, one hour and one day in a separate transaction. Idle minutes schedule no work. A restart can lose uncommitted samples.
 
-**Cloudflare Free** shows estimated account-wide Durable Object usage since midnight UTC. To enable this panel, set the optional deployment secret `ANALYTICS_READ_TOKEN` with Analytics Read access limited to `CLOUDFLARE_ACCOUNT_ID`. The deploy script binds that ID as `ANALYTICS_ACCOUNT_ID`. Queries run on demand and are cached for five minutes.
+**Cloudflare Free** estimates account-wide row and duration budgets since midnight UTC. Raw invocations exclude billing adjustments for WebSockets. Set the optional deployment secret `ANALYTICS_READ_TOKEN` with Analytics Read access limited to `CLOUDFLARE_ACCOUNT_ID`. The deploy script binds that ID as `ANALYTICS_ACCOUNT_ID`. On-demand queries are cached for five minutes.
 
 **Official relay usage** shows seven UTC days, with up to 30 days in **History**. It counts recorded bytes and distinct accounts with positive charges, excluding direct and anonymous traffic. Late reports update the original day. Pruned days are unavailable.
 

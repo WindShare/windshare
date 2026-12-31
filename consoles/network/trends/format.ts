@@ -87,7 +87,15 @@ export function trendFormat(locale: Locale, range: Series['range']) {
   }
 
   function detail(point: Point, group: Group | 'today') {
-    if (collectionGap(point.observation)) return t.incompleteHistory
+    if (point.observation && collectionGap(point.observation)) {
+      const { collected, expected } = point.observation
+      const sampled = t.minutesCollected(collected, expected)
+      if (group === 'load' && point.coverage?.kind === 'period'
+        && point.values.timeoutSeconds === undefined && point.values.timedOutNodes === undefined) {
+        return sampled + ' · ' + t.unknownTimeout
+      }
+      return sampled
+    }
     if (group !== 'growth' && point.coverage && incomplete(point.coverage)) return sources(point)
   }
 

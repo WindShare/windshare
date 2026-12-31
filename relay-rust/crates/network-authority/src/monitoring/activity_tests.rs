@@ -1,5 +1,5 @@
 use super::*;
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[test]
 fn live_slots_survive_restart_preserve_errors_and_expire_by_utc_minute() {
@@ -26,7 +26,7 @@ fn live_slots_survive_restart_preserve_errors_and_expire_by_utc_minute() {
     assert_eq!(restored["minutes"][14]["relay"]["active_sessions"], 2);
     assert_eq!(
         restored["last_errors"],
-        json!([{"at":MIDNIGHT+33,"operation":"registration_send_email","service":"registration","count":2}])
+        json!([{"at":MIDNIGHT+33,"operation":"registration_send_email","service":"registration","count":2, "subsequent_successes":0}])
     );
     let next = MIDNIGHT + 2 * MINUTE;
     cold.record(&store, next, failed);
@@ -83,7 +83,7 @@ fn jitter_does_not_create_timeouts_and_silent_nodes_stay_inspectable() {
     assert_eq!(active["heartbeat_minutes"], 3);
     assert_eq!(active["timeout_seconds"], 0);
     let silent = &rows[URL_SAFE_NO_PAD.encode([2; 32])];
-    assert_eq!(silent["coverage"]["timeout_seconds"], 120);
+    assert_eq!(silent["coverage"]["timeout_seconds"], 61);
     assert!(silent["relay"].is_null());
     assert_eq!(
         json!(history.today(store, end).unwrap())["coverage"]["timed_out_nodes"],
@@ -101,13 +101,184 @@ fn silence_is_not_filled_and_recycled_slots_cannot_prove_an_outage() {
     commit(&mut history, store, MIDNIGHT);
     let writes = store.put_count;
     let later = MIDNIGHT + 16 * MINUTE;
-    assert_eq!(history.persist(store, later - MINUTE).unwrap(), 0);
+    assert!(history.persist(store, later - MINUTE).unwrap().is_none());
     assert_eq!(store.put_count, writes);
+    let mut history = collector();
     history.record(store, later, Outcome::AccountCreated);
     commit(&mut history, store, later);
     let day = json!(history.today(store, later + MINUTE).unwrap());
     assert_eq!(day["observation"], json!({"expected":17,"collected":2}));
-    assert_eq!(day["coverage"]["timed_out_nodes"], 0);
+    assert_eq!(day["coverage"]["timed_out_nodes"], Value::Null);
+    let rows = json!(
+        history
+            .compare(store, later + MINUTE, Range::Hours, MIDNIGHT)
+            .unwrap()
+    );
+    assert_eq!(
+        rows[URL_SAFE_NO_PAD.encode([1; 32])]["coverage"]["timeout_seconds"],
+        Value::Null
+    );
+}
+
+#[test]
+fn operation_evidence_is_ordered_per_route_across_live_slots_and_restart() {
+    let mut store = Memory::default();
+    let mut history = collector();
+    let failed = Outcome::HandlerError(Operation::SendRegistrationEmail);
+    let success = Outcome::Response(Operation::SendRegistrationEmail, 204);
+    for (offset, outcome) in [
+        (1, success),
+        (2, failed),
+        (2, success),
+        (3, Outcome::AccountCreated),
+        (4, Outcome::Response(Operation::SendRegistrationEmail, 429)),
+        (5, success),
+    ] {
+        history.record(&store, MIDNIGHT + offset, outcome);
+    }
+    let errors = |history: &History, store: &Memory, at| {
+        json!(history.activity(store, MIDNIGHT + at))["last_errors"].clone()
+    };
+    assert_eq!(errors(&history, &store, 5)[0]["subsequent_successes"], 1);
+    commit(&mut history, &mut store, MIDNIGHT);
+    let mut history = collector();
+    history.record(&store, MIDNIGHT + MINUTE, success);
+    assert_eq!(
+        errors(&history, &store, MINUTE)[0]["subsequent_successes"],
+        2
+    );
+    commit(&mut history, &mut store, MIDNIGHT + MINUTE);
+    assert_eq!(
+        errors(&collector(), &store, MINUTE * 2)[0]["subsequent_successes"],
+        2
+    );
+    history.record(&store, MIDNIGHT + 2 * MINUTE, failed);
+    let totals = errors(&history, &store, MINUTE * 2);
+    assert_eq!(totals[0]["count"], 2);
+    assert_eq!(totals[0]["subsequent_successes"], 0);
+    assert_eq!(errors(&history, &store, 17 * MINUTE), json!([]));
+}
+
+#[test]
+fn silence_does_not_depend_on_logins_or_idle_writes() {
+    for busy in [false, true] {
+        let mut auth = fixture();
+        auth.seed_node([1; 32], Zone::Global, "relay");
+        let store = &mut auth.store;
+        let mut history = collector();
+        let first = MIDNIGHT + 5;
+        history.record(store, first, relay(1, first, 1, None).into());
+        commit(&mut history, store, MIDNIGHT);
+        let writes = store.put_count;
+        if busy {
+            for index in 1..10 {
+                let at = MIDNIGHT + index * MINUTE;
+                history.record(store, at, Outcome::Response(Operation::Login, 200));
+                commit(&mut history, store, at);
+            }
+        }
+        let at = first + 10 * MINUTE;
+        history.record(store, at, relay(1, at, 0, None).into());
+        let now = MIDNIGHT + 11 * MINUTE;
+        let preview = json!(history.today(store, now).unwrap());
+        // A successful callback in a transaction that rolls back must not
+        // advance the collector or consume the overdue interval.
+        history.persist(&mut store.clone(), now - MINUTE).unwrap();
+        assert_eq!(preview, json!(history.today(store, now).unwrap()));
+        commit(&mut history, store, now - MINUTE);
+        assert_eq!(store.put_count - writes, if busy { 30 } else { 3 });
+        assert_eq!(preview, json!(collector().today(store, now).unwrap()));
+        assert_eq!(preview["coverage"]["timed_out_nodes"], 1);
+        for range in [Range::Hours, Range::Days] {
+            let rows = json!(collector().compare(store, now, range, MIDNIGHT).unwrap());
+            assert_eq!(
+                rows[URL_SAFE_NO_PAD.encode([1; 32])]["coverage"]["timeout_seconds"],
+                420
+            );
+        }
+    }
+}
+
+#[test]
+fn overdue_seconds_never_spill_into_the_wrong_utc_period() {
+    let mut auth = fixture();
+    auth.seed_node([1; 32], Zone::Global, "relay");
+    let store = &mut auth.store;
+    let mut history = collector();
+    let first = MIDNIGHT - 6 * MINUTE;
+    let recovery = MIDNIGHT + 2 * MINUTE;
+    for at in [first, recovery] {
+        history.record(store, at, relay(1, at, 0, None).into());
+        commit(&mut history, store, at);
+    }
+    let id = URL_SAFE_NO_PAD.encode([1; 32]);
+    for (range, width) in [(Range::Hours, 3600), (Range::Days, DAY_SECONDS)] {
+        let read = |start| {
+            let rows = json!(
+                history
+                    .compare(store, recovery + MINUTE, range, start)
+                    .unwrap()
+            );
+            rows[&id]["coverage"]["timeout_seconds"].clone()
+        };
+        assert_eq!(read(MIDNIGHT - width), Value::Null);
+        assert_eq!(read(MIDNIGHT), 120);
+    }
+}
+
+#[test]
+fn losing_an_uncommitted_heartbeat_breaks_the_silence_clock() {
+    let mut auth = fixture();
+    auth.seed_node([1; 32], Zone::Global, "relay");
+    let store = &mut auth.store;
+    let mut history = collector();
+    history.record(store, MIDNIGHT, relay(1, MIDNIGHT, 0, None).into());
+    commit(&mut history, store, MIDNIGHT);
+    let lost = MIDNIGHT + 10 * MINUTE;
+    history.record(store, lost, relay(1, lost, 0, None).into());
+    for i in 1..=6 {
+        history.record(store, lost + i * MINUTE, Outcome::AccountCreated);
+    }
+    commit(&mut history, store, lost + 6 * MINUTE);
+    let rows = json!(
+        history
+            .compare(store, lost + 7 * MINUTE, Range::Hours, MIDNIGHT)
+            .unwrap()
+    );
+    let row = &rows[URL_SAFE_NO_PAD.encode([1; 32])];
+    assert_eq!(row["coverage"]["timeout_seconds"], 3 * MINUTE);
+    assert_eq!(row["coverage"]["heartbeat_minutes"], 1);
+}
+
+#[test]
+fn first_observation_and_reenabled_members_never_owe_the_start_of_the_minute() {
+    for cold in [false, true] {
+        let mut auth = fixture();
+        let mut history = collector();
+        auth.seed_node([1; 32], Zone::Global, "relay");
+        if !cold {
+            history.record(&auth.store, MIDNIGHT - MINUTE, Outcome::AccountCreated);
+            commit(&mut history, &mut auth.store, MIDNIGHT - MINUTE);
+            // Disabling and re-enabling a key leaves an identical roster.
+            history.invalidate_members();
+        }
+        let store = &mut auth.store;
+        for offset in [59, 119, 179] {
+            history.record(store, MIDNIGHT + offset, Outcome::AccountCreated);
+        }
+        let first = MIDNIGHT + 181;
+        history.record(store, first, relay(1, first, 1, None).into());
+        commit(&mut history, store, MIDNIGHT + 3 * MINUTE);
+        let rows = json!(
+            history
+                .compare(store, MIDNIGHT + 4 * MINUTE, Range::Hours, MIDNIGHT)
+                .unwrap()
+        );
+        assert_eq!(
+            rows[URL_SAFE_NO_PAD.encode([1; 32])]["coverage"]["timeout_seconds"],
+            0
+        );
+    }
 }
 
 #[test]

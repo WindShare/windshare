@@ -65,7 +65,7 @@ test('only authenticated admins can request cached daily DO usage', async t => {
   assert.equal(response.status, 200);
   const usage = await response.json();
   assert.ok(usage.sampled_at > 0);
-  assert.deepEqual(usage, { status: 'available', sampled_at: usage.sampled_at, requests: 4, duration: 3.5, reads: 27, writes: 19 });
+  assert.deepEqual(usage, { status: 'available', sampled_at: usage.sampled_at, invocations: 4, duration: 3.5, reads: 27, writes: 19 });
   assert.equal((await read('')).status, 403);
   assert.deepEqual(await (await read(admin.cookie)).json(), usage);
   assert.equal(queries, 2);

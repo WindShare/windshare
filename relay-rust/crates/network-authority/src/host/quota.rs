@@ -86,10 +86,10 @@ async fn query(account: &str, token: &str, now: u64) -> Result<Value> {
     );
     let account = &response["data"]["viewer"]["accounts"][0];
     let usage = &account["durableObjectsPeriodicGroups"][0]["sum"];
-    let requests = &account["durableObjectsInvocationsAdaptiveGroups"][0]["sum"]["requests"];
+    let invocations = &account["durableObjectsInvocationsAdaptiveGroups"][0]["sum"]["requests"];
     ensure!(
         [
-            requests,
+            invocations,
             &usage["duration"],
             &usage["rowsRead"],
             &usage["rowsWritten"]
@@ -99,7 +99,7 @@ async fn query(account: &str, token: &str, now: u64) -> Result<Value> {
         "missing daily analytics"
     );
     Ok(
-        json!({"status":"available","sampled_at":now,"requests":requests,"duration":usage["duration"],
+        json!({"status":"available","sampled_at":now,"invocations":invocations,"duration":usage["duration"],
         "reads":usage["rowsRead"],"writes":usage["rowsWritten"]}),
     )
 }

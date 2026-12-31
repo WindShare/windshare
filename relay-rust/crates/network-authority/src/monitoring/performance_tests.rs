@@ -33,15 +33,15 @@ fn monitoring_baseline() {
             commit(&mut history, store, at);
             samples.push(start.elapsed());
             if offset > 0 {
-                assert_eq!(store.read_counts.borrow().values().sum::<usize>(), 3);
+                assert_eq!(store.read_counts.borrow().values().sum::<usize>(), 2);
                 assert_eq!(store.put_count - writes, 3);
             }
         }
         let bytes = stored_bytes(store);
         samples.sort_unstable();
         println!(
-            "nodes={count} flush_p50={:?} flush_p95={:?} gets=puts={} monitor_bytes={bytes}",
-            samples[30], samples[57], 3
+            "nodes={count} flush_p50={:?} flush_p95={:?} gets=2 puts=3 monitor_bytes={bytes}",
+            samples[30], samples[57]
         );
     }
     for operation in [Operation::Login, Operation::RefreshTicket] {

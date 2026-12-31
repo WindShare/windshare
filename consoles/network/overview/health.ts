@@ -3,6 +3,7 @@ import type { FleetSummary } from '../fleet/health'
 import type { DirectoryRevision, Publication } from '../model'
 import { apiTraffic } from '../trends/api-traffic.ts'
 import type { Activity } from '../trends/model'
+import { missingClosedMinutes } from '../trends/series.ts'
 
 type Observation = {
   summary: FleetSummary
@@ -22,20 +23,37 @@ function publicationHealth(directory: Publication, head: DirectoryRevision) {
   if (delivery.state === 'pending') return 'publishing'
 }
 
+// A single retry is weak evidence on a low-traffic route. Keep the failure
+// visible for a full minute even when other requests succeed immediately.
+const FOLLOW_UP_SUCCESSES = 2
+const priority = { recent: 0, unconfirmed: 1, past: 2 }
+
+function incidentState(minutesAgo: number, successes: number) {
+  if (minutesAgo === 0) return 'recent'
+  return successes >= FOLLOW_UP_SUCCESSES ? 'past' : 'unconfirmed'
+}
+
+function operationIncidents({ last_errors, sampled_at }: Activity) {
+  return last_errors.map(error => {
+    const minutesAgo = Math.floor((sampled_at - error.at) / SECONDS_PER_MINUTE)
+    const state = incidentState(minutesAgo, error.subsequent_successes)
+    return { ...error, minutesAgo, state } as const
+  }).sort((a, b) => priority[a.state] - priority[b.state] || b.at - a.at)
+}
+
 export function currentHealth({ summary, complete, stale, activity, directory, head }: Observation) {
   const { counts, intervals, relays, zones, rows } = summary
   const publicationIssue = publicationHealth(directory, head)
   const api = apiTraffic([activity])
-  const incidents = stale ? [] : activity.last_errors.map(error => ({
-    ...error, minutesAgo: Math.floor((activity.sampled_at - error.at) / SECONDS_PER_MINUTE),
-  })).sort((a, b) => b.at - a.at)
+  const incidents = stale ? [] : operationIncidents(activity)
   // An incomplete page can hide the only accepting relay in a region.
   const regions = complete && !stale ? zones.filter(zone => zone.relays > 0) : []
   const missingCounters = rows.some(row => row.interval && !row.connectionRefusals)
   function dataQuality() {
     if (stale) return 'stale'
     if (complete && !relays) return 'noRelays'
-    if (!complete || counts.awaitingReport || intervals?.sampledRelays !== relays || !activity.total.requests) {
+    if (!complete || counts.awaitingReport || missingCounters || intervals?.sampledRelays !== relays
+      || !activity.total.requests || missingClosedMinutes(activity.minutes)) {
       return 'incomplete'
     }
   }
@@ -43,10 +61,11 @@ export function currentHealth({ summary, complete, stale, activity, directory, h
 
   function severity() {
     if (stale) return
-    if (publicationIssue === 'expired' || regions.some(({ primary }) => !primary.confirmed && !primary.missing)) {
+    if (incidents[0]?.state === 'recent' || publicationIssue === 'expired'
+      || regions.some(({ primary }) => !primary.confirmed && !primary.missing)) {
       return 'error'
     }
-    if (incidents.length || (publicationIssue && publicationIssue !== 'publishing')
+    if (incidents[0]?.state === 'unconfirmed' || (publicationIssue && publicationIssue !== 'publishing')
       || counts.heartbeatOverdue || counts.connectionPressure || counts.highEgress
       || counts.recentRefusals || counts.policySyncPending) return 'warning'
     if (!observation) return 'success'

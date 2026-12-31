@@ -19,12 +19,14 @@ function OperationIncidents({ incidents, inspect }: {
   const visible = expanded ? incidents : incidents.slice(0, VISIBLE_INCIDENTS)
   const overflow = incidents.length - VISIBLE_INCIDENTS
   return <div className="health-incidents">
-    {visible.map(incident => <button type="button" className="quiet" key={incident.operation}
+    {visible.map(incident => <button type="button" className="quiet" key={incident.operation} data-state={incident.state}
       onClick={() => inspect(incident)}>
       <span>
         <strong>{t.apiOperations[incident.operation]}</strong>
         <span>{t.errorEvents(incident.count)}</span>
         <span>{t.lastOperationError(incident.minutesAgo)}</span>
+        {incident.subsequent_successes > 0 && <span>{t.laterSuccesses(incident.subsequent_successes)}</span>}
+        {incident.state === 'unconfirmed' && <span>{t.awaitingRecovery}</span>}
       </span>
       <Icon name="right" size={14} />
     </button>)}
@@ -44,7 +46,9 @@ export function HealthSummary({ health, activity, inspectApi, inspectError }: {
 
   const traffic = activity.total.requests ? <ApiRequests traffic={api} /> : t.noSample
   return <div className="health-summary">
-    {status && <strong className="health-state" data-tone={status} role="status">{t.networkHealth[status]}</strong>}
+    {status && <strong className="health-state" data-tone={status} role="status">
+      {status === 'success' && !api.client.requests ? t.nodesHealthy : t.networkHealth[status]}
+    </strong>}
     {observation && <span role="status">{t.observation[observation]}</span>}
     {regions.length > 0 && <div className="health-regions" title={t.admissionScope}>
       <span>{t.admittingRelays}</span>

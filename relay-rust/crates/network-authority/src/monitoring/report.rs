@@ -18,6 +18,14 @@ pub struct CollectionMinutes {
     pub collected: u64,
 }
 
+impl CollectionMinutes {
+    // A positive value is evidence even in a partial period. Zero requires
+    // uninterrupted observation and at least one eligible closed minute.
+    fn measured_timeout(self, samples: &Samples, value: u64) -> Option<u64> {
+        (value > 0 || (samples.expected > 0 && self.collected == self.expected)).then_some(value)
+    }
+}
+
 #[derive(Serialize)]
 pub struct Coverage {
     pub observed_minutes: u64,
@@ -31,7 +39,7 @@ pub struct Coverage {
 #[serde(tag = "scope", rename_all = "snake_case")]
 pub enum Detail {
     Fleet {
-        timed_out_nodes: usize,
+        timed_out_nodes: Option<u64>,
     },
     Node {
         alias: String,
@@ -53,7 +61,8 @@ impl Samples {
 impl NodeBucket {
     fn report(self, start: u64, observation: CollectionMinutes) -> Period {
         let coverage = self.alias.map(|alias| {
-            let timeout_seconds = (self.coverage.expected > 0).then_some(self.timeout_seconds);
+            let timeout_seconds =
+                observation.measured_timeout(&self.coverage, self.timeout_seconds);
             self.coverage.report(Detail::Node {
                 alias,
                 timeout_seconds,
@@ -67,7 +76,7 @@ impl Bucket {
     fn preview(store: &impl Store, range: Range, start: u64, frames: &[Frame<'_>]) -> Result<Self> {
         let mut bucket = Self::read(store, &range.key(start))?;
         for frame in frames.iter().filter(|f| range.start(f.live.start) == start) {
-            bucket.add(frame);
+            bucket.add(frame, start);
         }
         Ok(bucket)
     }
@@ -92,7 +101,8 @@ impl Bucket {
                 .nodes
                 .values()
                 .filter(|n| n.timeout_seconds > 0)
-                .count();
+                .count() as u64;
+            let timed_out_nodes = observation.measured_timeout(&self.coverage, timed_out_nodes);
             self.coverage.report(Detail::Fleet { timed_out_nodes })
         });
         let api = self.api.report(self.observed > 0);
@@ -105,7 +115,7 @@ impl History {
         let range = Range::Days;
         let start = range.start(now);
         Ok(
-            Bucket::preview(store, range, start, &self.frames(store, now))?
+            Bucket::preview(store, range, start, &self.frames(now))?
                 .report(range, start, now, None),
         )
     }
@@ -117,7 +127,7 @@ impl History {
         range: Range,
         node: Option<&[u8; 32]>,
     ) -> Result<Report> {
-        let frames = self.frames(store, now);
+        let frames = self.frames(now);
         let mut ranking = capacity::Ranking::default();
         let node = node.map(|id| URL_SAFE_NO_PAD.encode(id));
         let mut periods = Vec::new();
@@ -145,7 +155,7 @@ impl History {
             range.start(start) == start && (range.first(now)..=now).contains(&start),
             Fault::Invalid
         );
-        let bucket = Bucket::preview(store, range, start, &self.frames(store, now))?;
+        let bucket = Bucket::preview(store, range, start, &self.frames(now))?;
         let observation = bucket.observation(range, start, now);
         Ok(bucket
             .nodes

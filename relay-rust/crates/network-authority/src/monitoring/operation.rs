@@ -61,4 +61,11 @@ impl Outcome {
     pub(super) fn is_server_error(&self) -> bool {
         matches!(self, Self::Response(_, 500..=599) | Self::HandlerError(_))
     }
+
+    pub(super) fn is_success(&self) -> bool {
+        matches!(
+            self,
+            Self::AccountCreated | Self::RelayStatus(_) | Self::Response(_, 200..=299)
+        )
+    }
 }

@@ -147,7 +147,7 @@ export function historyPoint({ start, coverage, relay, api, observation }: Perio
       // A UTC minute boundary can separate receipts just 61 seconds apart.
       // Only the collector knows how long each relay was actually overdue.
       timeoutSeconds: coverage?.scope === 'node' ? coverage.timeout_seconds ?? undefined : undefined,
-      timedOutNodes: coverage?.scope === 'fleet' && coverage.observed_minutes ? coverage.timed_out_nodes : undefined,
+      timedOutNodes: coverage?.scope === 'fleet' ? coverage.timed_out_nodes ?? undefined : undefined,
       sessions: relay?.peak_active_sessions, shares: relay?.peak_resident_shares,
       high: traffic?.high_load_seconds, pools: relay?.full_pool_samples ?? undefined,
       refusals: traffic?.admission_refusals, connectionRefusals: listener?.total,
@@ -176,10 +176,16 @@ const peaks = ['egress', 'sessions', 'shares'] as const
 const apiMetrics = ['requests', 'errors', 'limited'] as const
 const counters = [...apiMetrics, 'clientRequests', 'nodeRequests', ...relayIncidents, 'created', 'high', 'timeoutSeconds'] as const
 
-function relayCoverage(observed: Point[]): 'none' | 'partial' | 'unknown' | 'collecting' | 'complete' {
+// The current minute may still be waiting for its first request.
+export function missingClosedMinutes(minutes: readonly unknown[]) {
+  return minutes.some((minute, index) => minute === null && index < minutes.length - 1)
+}
+
+function relayCoverage(observed: Point[], points: Series['points']): 'none' | 'partial' | 'unknown' | 'collecting' | 'complete' {
   const reports = observed.flatMap(point => point.coverage ?? [])
   if (reports.some(incomplete) || observed.some(point => collectionGap(point.observation))) return 'partial'
   if (!observed.some(point => point.values.sessions !== undefined)) return 'none'
+  if (missingClosedMinutes(points)) return 'partial'
   if (reports.some(report => report.kind === 'minute') && reports.length < observed.length) return 'partial'
   if (reports.some(report => report.kind === 'minute' && report.enabled === null)) return 'unknown'
   if (reports.some(report => report.kind === 'period' && !report.observed_minutes)) return 'collecting'
@@ -232,7 +238,7 @@ export function summarize({ points }: Series) {
     }
   }
   const peakWindow = observed.find(point => point.nodePeak && point.nodePeak.bps === values.egress)?.nodePeak?.window
-  return { values, peakWindow, coverage: relayCoverage(observed), observed: observed.length, observation, api: apiSummary(observed) }
+  return { values, peakWindow, coverage: relayCoverage(observed, points), observed: observed.length, observation, api: apiSummary(observed) }
 }
 
 export type Summary = ReturnType<typeof summarize>

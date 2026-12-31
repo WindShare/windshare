@@ -9,7 +9,8 @@ import './quota.css'
 
 // Free daily allocations apply to the account, including its other DO namespaces.
 // https://developers.cloudflare.com/durable-objects/platform/pricing/
-const limits = { writes: 100_000, reads: 5_000_000, requests: 100_000, duration: 13_000 } as const
+// Analytics counts WebSocket invocations differently from billable requests.
+const limits = { writes: 100_000, reads: 5_000_000, duration: 13_000 } as const
 const resources = Object.keys(limits) as (keyof typeof limits)[]
 
 function Usage({ api }: { api: AuthorityClient }) {
@@ -41,7 +42,7 @@ function Usage({ api }: { api: AuthorityClient }) {
         <small>{remaining < 0 ? copy.excess : copy.remaining} {number.format(Math.abs(remaining))}</small>
       </div>
     })}</dl>
-    <small>{copy.source} · <DateStamp millis={data.sampled_at * 1000} /></small>
+    <small>{copy.invocations} {number.format(data.invocations)} · {copy.source} · <DateStamp millis={data.sampled_at * 1000} /></small>
   </>
 }
 
