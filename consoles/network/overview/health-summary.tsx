@@ -47,7 +47,7 @@ export function HealthSummary({ health, activity, inspectApi, inspectError }: {
   const traffic = activity.total.requests ? <ApiRequests traffic={api} /> : t.noSample
   return <div className="health-summary">
     {status && <strong className="health-state" data-tone={status} role="status">
-      {status === 'success' && !api.client.requests ? t.nodesHealthy : t.networkHealth[status]}
+      {status === 'success' && health.scope === 'nodes' ? t.nodesHealthy : t.networkHealth[status]}
     </strong>}
     {observation && <span role="status">{t.observation[observation]}</span>}
     {regions.length > 0 && <div className="health-regions" title={t.admissionScope}>

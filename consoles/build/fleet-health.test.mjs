@@ -44,22 +44,41 @@ function overview({ relays = [node(idleRelay)], listed = ['relay'], api = {}, la
 test('healthy reporting relays do not require client traffic', () => {
   const idle = overview({ api: { service: 'nodes', requests: 15 } })
   assert.equal(idle.status, 'success')
+  assert.equal(idle.scope, 'nodes')
   assert.equal(idle.api.client.requests, 0)
   assert.equal(idle.api.nodes.requests, 15)
   assert.equal(overview({ api: { other_4xx: 100 } }).status, 'success')
 })
 
-test('missing or stale observations cannot establish health', () => {
+test('gaps in activity limit the health conclusion to the current node reports', () => {
+  // Receipts at 12:12:59, 12:14:00 and 12:14:59 skip a UTC minute without a missed heartbeat.
+  const minutes = [...Array(13).fill({ requests: 1 }), null, { requests: 2 }]
+  for (const changes of [
+    { minutes, api: { service: 'nodes', requests: 15 } },
+    { minutes },
+    { minutes: [...Array(14).fill(null), {}] },
+    { minutes: Array(15).fill(null), api: { requests: 0 } },
+  ]) {
+    const health = overview(changes)
+    assert.equal(health.status, 'success')
+    assert.equal(health.scope, 'nodes')
+    assert.equal(health.observation, undefined)
+  }
+  assert.equal(overview({ minutes: [...Array(14).fill({}), null] }).scope, 'network')
+  assert.equal(overview({ minutes, api: { server_errors: 1 } }).status, 'error')
+  assert.equal(overview({ minutes, relays: [node({ stale: true })] }).status, 'warning')
+})
+
+test('missing or stale current observations cannot establish health', () => {
   const cached = overview({ stale: true, api: { server_errors: 1 } })
   assert.equal(cached.status, undefined)
   assert.equal(cached.observation, 'stale')
   assert.deepEqual(cached.incidents, [])
   assert.deepEqual(overview({ complete: false }).regions, [])
   assert.equal(overview({ relays: [] }).observation, 'noRelays')
-  assert.equal(overview({ minutes: [...Array(14).fill({}), null] }).status, 'success')
   for (const changes of [
-    { minutes: [...Array(14).fill(null), {}] }, { relays: [node({ ...idleRelay, breakdown: undefined })] },
-    { api: { requests: 0 } }, { relays: [node()] }, { relays: [node({ load: null })] }, { complete: false },
+    { relays: [node({ ...idleRelay, breakdown: undefined })] },
+    { relays: [node()] }, { relays: [node({ load: null })] }, { complete: false },
   ]) {
     assert.equal(overview(changes).observation, 'incomplete')
     assert.notEqual(overview(changes).status, 'success')

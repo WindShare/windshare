@@ -14,6 +14,10 @@ type Observation = {
   head: DirectoryRevision
 }
 
+type Assessment =
+  | { status: 'success'; scope: 'nodes' | 'network' }
+  | { status: 'error' | 'warning' | undefined }
+
 function publicationHealth(directory: Publication, head: DirectoryRevision) {
   if (directory.validity === 'expired') return 'expired'
   const delivery = head.kv_delivery
@@ -49,28 +53,29 @@ export function currentHealth({ summary, complete, stale, activity, directory, h
   // An incomplete page can hide the only accepting relay in a region.
   const regions = complete && !stale ? zones.filter(zone => zone.relays > 0) : []
   const missingCounters = rows.some(row => row.interval && !row.connectionRefusals)
-  function dataQuality() {
+  function snapshotQuality() {
     if (stale) return 'stale'
     if (complete && !relays) return 'noRelays'
-    if (!complete || counts.awaitingReport || missingCounters || intervals?.sampledRelays !== relays
-      || !activity.total.requests || missingClosedMinutes(activity.minutes)) {
-      return 'incomplete'
-    }
+    if (!complete || counts.awaitingReport || missingCounters || intervals?.sampledRelays !== relays) return 'incomplete'
   }
-  const observation = dataQuality()
+  const observation = snapshotQuality()
 
-  function severity() {
-    if (stale) return
+  function assess(): Assessment {
+    if (stale) return { status: undefined }
     if (incidents[0]?.state === 'recent' || publicationIssue === 'expired'
       || regions.some(({ primary }) => !primary.confirmed && !primary.missing)) {
-      return 'error'
+      return { status: 'error' }
     }
     if (incidents[0]?.state === 'unconfirmed' || (publicationIssue && publicationIssue !== 'publishing')
       || counts.heartbeatOverdue || counts.connectionPressure || counts.highEgress
-      || counts.recentRefusals || counts.policySyncPending) return 'warning'
-    if (!observation) return 'success'
+      || counts.recentRefusals || counts.policySyncPending) return { status: 'warning' }
+    if (observation) return { status: undefined }
+    // Heartbeats can straddle a quiet UTC minute. Gaps limit what we can
+    // say about client services without invalidating fresh node reports.
+    const scope = api.client.requests > 0 && !missingClosedMinutes(activity.minutes) ? 'network' : 'nodes'
+    return { status: 'success', scope }
   }
-  return { status: severity(), observation, api, incidents, regions, publicationIssue, missingCounters } as const
+  return { ...assess(), observation, api, incidents, regions, publicationIssue, missingCounters } as const
 }
 
 export type CurrentHealth = ReturnType<typeof currentHealth>
