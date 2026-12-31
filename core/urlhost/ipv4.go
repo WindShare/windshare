@@ -12,6 +12,11 @@ const ipv4Parts = 4
 // Browsers and Rust's url crate rewrite every accepted spelling (127.1,
 // 0x7f.0.0.1, 2130706433, 192.0.2.1.) to its dotted-quad form and refuse the
 // rest of these hosts, such as relay.123 or 192.0.2.256.
+//
+// Callers must first check EndsInNumber(hostname) and call ParseIPv4 only if it
+// returns true; other hosts are domain names. If the hostname is not a valid
+// IPv4 spelling, including when EndsInNumber is false, ParseIPv4 returns
+// ErrInvalidHost and the zero netip.Addr.
 func ParseIPv4(hostname string) (netip.Addr, error) {
 	parts := strings.Split(hostname, ".")
 	if len(parts) > 1 && parts[len(parts)-1] == "" {

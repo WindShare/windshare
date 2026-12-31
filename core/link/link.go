@@ -301,6 +301,7 @@ func parseAbsoluteURL(raw string) (*url.URL, url.Values, error) {
 		port := u.Port()
 		u.Host = ip.String()
 		if port != "" {
+			// Not net.JoinHostPort: production core code must not import net directly (scripts/ci/_coreboundary); IPv4 needs no brackets.
 			u.Host += ":" + port
 		}
 	}
