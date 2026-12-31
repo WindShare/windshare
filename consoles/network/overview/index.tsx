@@ -1,6 +1,5 @@
 import { useMemo, type ReactNode } from 'react'
 import { Icon, type IconName } from '../../ui/Icon'
-import { Badge } from '../../ui/layout'
 import { useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import { FleetTrends } from '../trends'
@@ -8,14 +7,13 @@ import { useFleetTrends } from '../trends/selection'
 import type { HistoryResource } from '../trends/use-history'
 import { directoryHead, visibleFleet } from '../fleet/cache'
 import { summarizeNodes, type FleetSummary } from '../fleet/health'
-import { CurrentIssues } from '../fleet/issues'
 import { FleetEgress, MissingMetric } from '../fleet/metrics'
 import { DirectoryActivity, PublicationStatus } from '../fleet/service'
 import { EnrollLink, FleetTitle } from '../fleet/status'
 import type { Fleet } from '../fleet/use-fleet'
 import { NodeCapacity } from './capacity'
 import { currentHealth } from './health'
-import { HealthSummary } from './health-summary'
+import { HealthSummary, SnapshotActivity } from './health-summary'
 import { HourlyIncidents } from './hourly-incidents'
 import { RelayUsage } from './relay-usage'
 import { AccountQuota } from './quota'
@@ -23,14 +21,10 @@ import { Today } from './today'
 import { ZoneCoverage } from './zone-coverage'
 import './overview.css'
 
-function CurrentMetrics({ summary, complete, missingCounters }: {
-  summary: FleetSummary; complete: boolean; missingCounters: boolean
-}) {
+function CurrentMetrics({ summary }: { summary: FleetSummary }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
-  const { enabled, fresh, load, intervals, relays } = summary
-  const reporting = load?.reportingRelays ?? 0
-  const sampled = intervals?.sampledRelays ?? 0
+  const { enabled, fresh, load, intervals } = summary
   const missing = <MissingMetric label={t.noRelayData} />
   const metrics: { icon: IconName; label: string; title?: string; value: ReactNode }[] = [
     { icon: 'server', label: t.healthyHeartbeats, title: t.heartbeatScope,
@@ -44,13 +38,6 @@ function CurrentMetrics({ summary, complete, missingCounters }: {
       <dt><span className="metric-icon"><Icon name={metric.icon} size={17} /></span>{metric.label}</dt>
       <dd>{metric.value}</dd>
     </div>)}</dl>
-    <div className="actions metric-coverage">
-      {!complete && <a href="#nodes">{t.loadedOnly} <Icon name="right" size={14} /></a>}
-      {reporting < relays && <Badge>{t.relayCoverage(reporting, relays)}</Badge>}
-      {sampled < reporting && <Badge>{t.egressCoverage(sampled, relays)}</Badge>}
-      {missingCounters && <Badge>{t.partialRefusals}</Badge>}
-    </div>
-    <CurrentIssues summary={summary} />
   </section>
 }
 
@@ -70,12 +57,14 @@ export function FleetOverview({ fleet, hourly }: { fleet: Fleet; hourly: History
   return <div className="view overview">
     <FleetTitle title={t.networkOverview} fleet={fleet} />
     <div className="panel overview-snapshot">
-      <HealthSummary health={health} activity={activity} inspectApi={trends.inspectApi} inspectError={trends.inspectError} />
-      {health.publicationIssue && <div className="actions fleet-meta"><PublicationStatus directory={directory} head={head} /></div>}
-      {summary.rows.length ? <CurrentMetrics summary={summary} complete={complete} missingCounters={health.missingCounters} />
+      <HealthSummary health={health} inspectError={trends.inspectError}>
+        {health.publicationIssue && <div className="actions"><PublicationStatus directory={directory} head={head} /></div>}
+      </HealthSummary>
+      {summary.rows.length ? <CurrentMetrics summary={summary} />
         : <div className="overview-empty">
           <div><h2>{t.noNodes}</h2><p>{t.registerHint}</p></div><EnrollLink />
         </div>}
+      <SnapshotActivity health={health} trends={trends} />
     </div>
     <div className="panel overview-history" data-capacity={!!hourly.data?.capacity}>
       <HourlyIncidents history={hourly} inspect={trends.inspectHour} />

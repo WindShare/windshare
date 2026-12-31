@@ -1,68 +1,128 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { Icon } from '../../ui/Icon'
 import { useCopy, useLocale } from '../../ui/use-locale'
+import { NodeIssueLink } from '../fleet/issues'
 import { networkCopy } from '../locales'
 import { activityDuration } from '../trends/format'
-import type { Activity, LastOperationError } from '../trends/model'
+import type { FleetTrendNavigation } from '../trends/selection'
 import { ApiRequests } from '../trends/services'
-import type { CurrentHealth } from './health'
+import type { CurrentHealth, OperationError } from './health'
 import { AdmissionRatio } from './zone-coverage'
+import './health.css'
 
-// A widespread outage should leave room for fleet metrics on the first screen.
-const VISIBLE_INCIDENTS = 3
+type InspectError = FleetTrendNavigation['inspectError']
 
-function OperationIncidents({ incidents, inspect }: {
-  incidents: CurrentHealth['incidents']; inspect: (error: LastOperationError) => void
-}) {
+// Leave room for the four live metrics even when multiple services fail together.
+const VISIBLE_ISSUES = 4
+
+function ErrorEvidence({ error }: { error: OperationError }) {
+  const t = useCopy(networkCopy)
+  return <span className="error-evidence">
+    {t.errorEvents(error.count)} · {t.lastOperationError(error.minutesAgo)}
+    {error.subsequent_successes > 0 && <> · <span>{t.laterSuccesses(error.subsequent_successes)}</span></>}
+  </span>
+}
+
+function CurrentIssues({ issues, inspect }: { issues: CurrentHealth['issues']; inspect: InspectError }) {
   const t = useCopy(networkCopy)
   const [expanded, setExpanded] = useState(false)
-  const visible = expanded ? incidents : incidents.slice(0, VISIBLE_INCIDENTS)
-  const overflow = incidents.length - VISIBLE_INCIDENTS
-  return <div className="health-incidents">
-    {visible.map(incident => <button type="button" className="quiet" key={incident.operation} data-state={incident.state}
-      onClick={() => inspect(incident)}>
-      <span>
-        <strong>{t.apiOperations[incident.operation]}</strong>
-        <span>{t.errorEvents(incident.count)}</span>
-        <span>{t.lastOperationError(incident.minutesAgo)}</span>
-        {incident.subsequent_successes > 0 && <span>{t.laterSuccesses(incident.subsequent_successes)}</span>}
-        {incident.state === 'unconfirmed' && <span>{t.awaitingRecovery}</span>}
-      </span>
-      <Icon name="right" size={14} />
-    </button>)}
-    {overflow > 0 && <button type="button" className="quiet" aria-expanded={expanded}
+  const visible = expanded ? issues : issues.slice(0, VISIBLE_ISSUES)
+  const overflow = issues.length - VISIBLE_ISSUES
+  return <>
+    <div className="health-issues">
+      {visible.map(issue => {
+        if (issue.kind === 'node') return <NodeIssueLink key={issue.reason} reason={issue.reason} affected={issue.affected} />
+        const { state, error } = issue
+        return <button type="button" key={error.operation} className="health-issue"
+          data-tone={state === 'recent' ? 'danger' : 'warning'} onClick={() => inspect(error)}>
+          <span>
+            <strong>{t.apiOperations[error.operation]}</strong>
+            {state === 'unconfirmed' && <span>{t.awaitingRecovery}</span>}
+            <ErrorEvidence error={error} />
+          </span>
+          <Icon name="right" size={15} />
+        </button>
+      })}
+    </div>
+    {overflow > 0 && <button type="button" className="quiet health-more" aria-expanded={expanded}
       onClick={() => setExpanded(!expanded)}>
-      {expanded ? t.fewerIncidents : t.moreIncidents(overflow)}
+      {expanded ? t.fewerIncidents : t.moreIncidents(overflow)} <Icon name="down" size={15} />
     </button>}
+  </>
+}
+
+export function HealthSummary({ health, inspectError, children }: {
+  health: CurrentHealth; inspectError: InspectError; children: ReactNode
+}) {
+  const t = useCopy(networkCopy)
+  const { status, observation, regions, issues } = health
+  return <div className="health-summary">
+    <div className="health-heading">
+      <div className="health-verdict" role="status">
+        {status && <strong className="health-state" data-tone={status}>
+          {status === 'success' && health.scope === 'nodes' ? t.nodesHealthy : t.networkHealth[status]}
+        </strong>}
+        {observation && <span className={status ? 'health-caveat' : 'health-state'}>{t.observation[observation]}</span>}
+      </div>
+      {regions.length > 0 && <div className="health-regions" title={t.admissionScope}>
+        <span>{t.admittingRelays}</span>
+        {regions.map(({ zone, primary }) =>
+          <span key={zone} data-gap={!primary.confirmed} title={!primary.confirmed ? t.noPrimaryConfirmed : undefined}>
+            {!primary.confirmed && <Icon name="alert" size={14} />}{' '}
+            {t.zones[zone]} <strong>{primary.total ? <AdmissionRatio counts={primary} /> : t.canaryOnly}</strong>
+          </span>)}
+      </div>}
+    </div>
+    {children}
+    {issues.length > 0 && <CurrentIssues issues={issues} inspect={inspectError} />}
   </div>
 }
 
-export function HealthSummary({ health, activity, inspectApi, inspectError }: {
-  health: CurrentHealth; activity: Activity; inspectApi: () => void; inspectError: (error: LastOperationError) => void
+function MetricCoverage({ coverage }: { coverage: CurrentHealth['coverage'] }) {
+  const t = useCopy(networkCopy)
+  const { complete, missingCounters, relays, reporting, sampled } = coverage
+  return <div className="metric-coverage">
+    {!complete && <a href="#nodes">{t.loadedOnly} <Icon name="right" size={14} /></a>}
+    {reporting < relays && <span>{t.relayCoverage(reporting, relays)}</span>}
+    {sampled < reporting && <span>{t.egressCoverage(sampled, relays)}</span>}
+    {missingCounters && <span>{t.partialRefusals}</span>}
+  </div>
+}
+
+function PastErrors({ errors, inspect }: { errors: OperationError[]; inspect: InspectError }) {
+  const t = useCopy(networkCopy)
+  const [expanded, setExpanded] = useState(false)
+  return <>
+    <button type="button" className="quiet health-more" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+      {t.pastApiErrors(errors.length)} <Icon name="down" size={15} />
+    </button>
+    {expanded && <div className="past-errors">
+      {errors.map(error => <button type="button" className="quiet" key={error.operation} onClick={() => inspect(error)}>
+        <span>
+          <strong>{t.apiOperations[error.operation]}</strong>
+          <ErrorEvidence error={error} />
+        </span>
+        <Icon name="right" size={15} />
+      </button>)}
+    </div>}
+  </>
+}
+
+export function SnapshotActivity({ health, trends }: {
+  health: CurrentHealth; trends: Pick<FleetTrendNavigation, 'activity' | 'inspectApi' | 'inspectError'>
 }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
-  const { status, observation, regions, api, incidents } = health
-
+  const { api, coverage, observation, pastErrors } = health
+  const { activity, inspectApi, inspectError } = trends
   const traffic = activity.total.requests ? <ApiRequests traffic={api} /> : t.noSample
-  return <div className="health-summary">
-    {status && <strong className="health-state" data-tone={status} role="status">
-      {status === 'success' && health.scope === 'nodes' ? t.nodesHealthy : t.networkHealth[status]}
-    </strong>}
-    {observation && <span role="status">{t.observation[observation]}</span>}
-    {regions.length > 0 && <div className="health-regions" title={t.admissionScope}>
-      <span>{t.admittingRelays}</span>
-      {regions.map(({ zone, primary }) =>
-        <span key={zone} data-gap={!primary.confirmed} title={!primary.confirmed ? t.noPrimaryConfirmed : undefined}>
-          {!primary.confirmed && <Icon name="alert" size={14} />}{' '}
-          {t.zones[zone]} <strong>{primary.total ? <AdmissionRatio counts={primary} /> : t.canaryOnly}</strong>
-        </span>)}
-    </div>}
+  return <div className="snapshot-activity">
+    <MetricCoverage coverage={coverage} />
     <button type="button" className="quiet health-api" onClick={inspectApi}>
       <span>{t.apiRequests} · {activityDuration(activity, locale)}</span>
       {observation === 'stale' ? <strong>{t.apiStale}</strong> : traffic}
       <Icon name="right" size={15} />
     </button>
-    {incidents.length > 0 && <OperationIncidents incidents={incidents} inspect={inspectError} />}
+    {pastErrors.length > 0 && <PastErrors errors={pastErrors} inspect={inspectError} />}
   </div>
 }

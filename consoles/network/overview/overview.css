@@ -1,66 +1,22 @@
 .overview {
-  --spacing: clamp(.85rem, 1.4vw, 1.15rem);
+  --spacing: clamp(.85rem, 1.4vw, 1rem);
   --pad: clamp(1rem, 2.1vw, 1.55rem);
   font-variant-numeric: tabular-nums;
 }
-.workspace:has(> .overview) { padding-block-start: clamp(1rem, 2vw, 1.6rem); }
-.workspace:has(> .overview) .workspace-bar { margin-bottom: clamp(1rem, 2vw, 1.6rem); }
+.workspace:has(> .overview) { padding-block-start: clamp(1rem, 1.5vw, 1.25rem); }
+.workspace:has(> .overview) .workspace-bar { margin-bottom: 1rem; }
 .view.overview > * + * { margin-block-start: var(--spacing); }
 .overview h1 { font-size: clamp(1.6rem, 3vw, 2rem); }
 .overview .fleet-heading { flex: 1; justify-content: space-between; align-items: center; }
 .overview h2 { font-size: 1.08rem; }
-.overview-snapshot .fleet-meta { padding: .85rem var(--pad) 0; }
-.health-summary, .health-state, .health-regions {
-  display: flex; align-items: center; flex-wrap: wrap;
-}
-.health-summary {
-  padding: .5rem var(--pad); gap: .4rem 1.5rem; font-size: .84rem;
-  border-bottom: 1px solid var(--line); color: var(--muted);
-}
-.health-state {
-  gap: .65rem; font-weight: 610; font-size: .96rem;
-}
-.health-state::before {
-  content: ""; width: .55rem; height: .55rem; border-radius: 50%; background: currentColor;
-  box-shadow: 0 0 0 .24rem color-mix(in srgb, currentColor 12%, transparent);
-}
-.health-state[data-tone="success"] { color: var(--success-ink); }
-.health-state[data-tone="error"] { color: var(--error-ink); }
-.health-state[data-tone="warning"],
-.health-regions [data-gap="true"] { color: var(--warning-ink); }
-.health-regions { gap: .35rem 1rem; }
-.health-regions span { white-space: nowrap; }
-.health-regions strong { font-weight: 590; margin-inline-start: .15rem; }
-.health-regions [data-gap="false"] strong { color: var(--ink); }
-.health-summary .health-api {
-  margin-inline: auto -.55rem; text-align: start; font-size: inherit; font-weight: 480;
-  min-height: 2.25rem; padding: .35rem .55rem; gap: .25rem .9rem;
-}
-.health-api > span:first-child { white-space: nowrap; }
-.health-api strong { font-weight: 610; }
-.health-api .api-sources:has(.api-errors) { display: grid; }
-.health-api .api-requests .api-errors { color: inherit; }
-.health-incidents {
-  display: flex; flex-wrap: wrap; gap: .25rem .75rem; width: 100%;
-  padding-top: .45rem; border-top: 1px solid var(--line);
-}
-.health-incidents button.quiet {
-  display: flex; align-items: center; gap: .4rem; min-height: 2.1rem; max-width: 100%;
-  font: inherit; padding: .35rem .55rem; background: var(--surface-muted); text-align: start;
-}
-.health-incidents button.quiet:hover { background: var(--surface-hover); border-color: var(--line); }
-.health-incidents button > span { display: flex; flex-wrap: wrap; align-items: baseline; gap: .2rem .6rem; }
-.health-incidents strong { font-weight: 600; }
-.health-incidents [data-state="recent"] strong { color: var(--error-ink); }
-.health-incidents [data-state="unconfirmed"] strong { color: var(--warning-ink); }
-.overview-empty, .current-issues, .daily-accounts { display: flex; align-items: center; flex-wrap: wrap; }
+.overview-empty, .daily-accounts { display: flex; align-items: center; flex-wrap: wrap; }
 .overview-empty { padding: var(--pad); gap: 1rem; justify-content: space-between; }
 .overview-empty p { font-size: .86rem; margin-top: .25rem; }
 .current-metrics dl, .today dl {
   display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
   row-gap: 1.1rem;
 }
-.current-metrics dl { padding-block: 1.2rem; }
+.current-metrics dl { padding-block: 1.05rem; }
 .current-metrics dl > div, .today dl > div {
   display: grid; grid-template-rows: subgrid; grid-row: span 2; row-gap: 0;
   padding-inline: var(--pad);
@@ -75,18 +31,6 @@
 .current-metrics .egress-unit { letter-spacing: 0; }
 .current-metrics dl > :nth-child(2) .metric-icon { background: var(--lilac); color: var(--lilac-ink); }
 .current-metrics dl > :nth-child(3) .metric-icon { background: var(--sand); color: var(--sand-ink); }
-.metric-coverage { padding: 0 var(--pad) .9rem; font-size: .82rem; }
-.metric-coverage:empty { display: none; }
-.current-issues {
-  padding: .55rem var(--pad); gap: .2rem .65rem; color: var(--muted);
-  font-size: .84rem; border-top: 1px solid var(--line);
-}
-.current-issues a {
-  display: inline-flex; align-items: center; max-width: 100%; min-height: 2.3rem;
-  text-decoration: none; border-radius: 2rem;
-}
-.current-issues .badge { padding: .3rem .55rem .3rem .75rem; font-size: .82rem; overflow-wrap: anywhere; }
-.current-issues a:hover .badge { outline: 1px solid currentColor; }
 .today { border-top: 1px solid var(--line); }
 .hourly-incidents {
   display: flex; align-items: center; flex-wrap: wrap; gap: .65rem 1.25rem;
@@ -160,27 +104,13 @@
 
 @media (max-width: 68rem) {
   .overview-details { grid-template-columns: minmax(0, 1fr); }
-  .health-summary .health-api { width: 100%; justify-content: start; margin-inline: 0; padding-inline: 0; }
-  .health-api .icon { margin-inline-start: auto; }
 }
 @media (max-width: 54rem) {
-  .health-summary { column-gap: .8rem; }
-  .health-regions { gap: .35rem .75rem; }
   .current-metrics dl, .today dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .current-metrics dl > div:nth-child(odd) { border: 0; }
 }
 @media (max-width: 46rem) {
-  .health-summary { padding-block: .45rem .85rem; gap: .35rem .7rem; }
-  .health-summary .health-api {
-    display: grid; grid-template-columns: 1fr auto; row-gap: .45rem;
-    border-top: 1px solid var(--line); border-radius: 0; padding-block: .65rem 0;
-  }
-  .health-api .api-sources { grid-row: 2; grid-column: 1/-1; justify-content: space-between; }
-  .health-api .icon { grid-area: 1 / 2; }
-  .health-incidents button.quiet { width: 100%; justify-content: space-between; min-height: 2.75rem; }
   .zone-body .zone-table :is(th, td) { padding: .35rem .1rem; }
-  .current-issues > span { flex-basis: 100%; }
-  .current-issues a { min-height: 2.65rem; }
 }
 @media (max-width: 44rem) {
   .hourly-incidents .trend-highlights { width: 100%; }

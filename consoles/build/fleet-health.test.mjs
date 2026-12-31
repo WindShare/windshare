@@ -70,10 +70,11 @@ test('gaps in activity limit the health conclusion to the current node reports',
 })
 
 test('missing or stale current observations cannot establish health', () => {
-  const cached = overview({ stale: true, api: { server_errors: 1 } })
+  const cached = overview({ stale: true, relays: [node({ stale: true })], api: { server_errors: 1 } })
   assert.equal(cached.status, undefined)
   assert.equal(cached.observation, 'stale')
-  assert.deepEqual(cached.incidents, [])
+  assert.deepEqual(cached.issues, [])
+  assert.deepEqual(cached.pastErrors, [])
   assert.deepEqual(overview({ complete: false }).regions, [])
   assert.equal(overview({ relays: [] }).observation, 'noRelays')
   for (const changes of [
@@ -91,12 +92,46 @@ test('current API failures outrank incomplete data and past errors retain recove
     api, lastError: { at: sampledAt - age, subsequent_successes: successes },
   })
   assert.equal(overview({ api, complete: false }).status, 'error')
-  assert.equal(incident(59, 50).status, 'error')
-  assert.equal(incident(60, 1).status, 'warning')
+  const recent = incident(59, 50)
+  assert.equal(recent.status, 'error')
+  assert.equal(recent.issues[0].state, 'recent')
+  assert.deepEqual(recent.pastErrors, [])
+  const uncertain = incident(60, 1)
+  assert.equal(uncertain.status, 'warning')
+  assert.equal(uncertain.issues[0].state, 'unconfirmed')
+  assert.deepEqual(uncertain.pastErrors, [])
   const past = incident(60, 2)
   assert.equal(past.status, 'success')
-  assert.equal(past.incidents[0].state, 'past')
-  assert.equal(past.incidents[0].subsequent_successes, 2)
+  assert.deepEqual(past.issues, [])
+  assert.equal(past.pastErrors[0].subsequent_successes, 2)
+  assert.equal(past.api.client.server_errors, 1)
+})
+
+test('concurrent failures keep both sources in reach and group nodes by reason', () => {
+  const relays = [node({ key: 'silent', stale: true }), node({ ...idleRelay, bps: 170_000_000 }),
+    node({ ...idleRelay, key: 'busy', bps: 180_000_000 })]
+  const errors = [
+    { service: 'login', at: sampledAt - 90, subsequent_successes: 1 },
+    { service: 'accounts', at: sampledAt - 75, subsequent_successes: 2 },
+    { service: 'nodes', at: sampledAt - 30, subsequent_successes: 0 },
+  ].map(error => ({ ...error, count: 1, operation: operationFor[error.service] }))
+  const services = errors.map(({ service }) => ({
+    service, requests: 10, server_errors: 1, rate_limited: 0, challenges: 0, other_4xx: 0,
+  }))
+  const health = overview({ relays, activity: {
+    last_errors: errors, sampled_at: sampledAt, services, window_seconds: 900, minutes: Array(15).fill({}),
+    total: { requests: 30, server_errors: 3, rate_limited: 0, challenges: 0, other_4xx: 0 },
+  } })
+  assert.equal(health.status, 'error')
+  assert.equal(health.issues[0].error.operation, 'node_report_usage')
+  assert.deepEqual(health.issues[1], { kind: 'node', reason: 'heartbeatOverdue', affected: relays[0].spec })
+  assert.equal(health.issues[2].error.operation, 'account_login')
+  assert.deepEqual(health.issues[3], { kind: 'node', reason: 'highEgress', affected: 2 })
+  assert.deepEqual(health.pastErrors.map(error => error.operation), ['account_set_password'])
+  assert.equal(health.api.client.server_errors, 2)
+  assert.equal(health.api.nodes.server_errors, 1)
+  assert.equal(health.coverage.reporting, 2)
+  assert.equal(health.coverage.relays, 3)
 })
 
 test('throttling is separate from errors and incomplete data does not mask an incident', () => {
@@ -108,9 +143,9 @@ test('throttling is separate from errors and incomplete data does not mask an in
     const failed = overview({ api: { ...api, server_errors: 2 }, complete: false, lastError: { at: sampledAt - 840 } })
     assert.equal(failed.status, 'warning')
     assert.equal(failed.observation, 'incomplete')
-    assert.equal(failed.incidents[0].service, service)
-    assert.equal(failed.incidents[0].count, 2)
-    assert.equal(failed.incidents[0].minutesAgo, 14)
+    assert.equal(failed.issues[0].error.service, service)
+    assert.equal(failed.issues[0].error.count, 2)
+    assert.equal(failed.issues[0].error.minutesAgo, 14)
   }
 })
 

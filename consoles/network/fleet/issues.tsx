@@ -2,7 +2,7 @@ import { Icon } from '../../ui/Icon'
 import { Badge } from '../../ui/layout'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
-import type { LoadInterval } from '../model'
+import type { LoadInterval, NodeSpec } from '../model'
 import { nodeHref, nodesHref } from '../navigation/routes'
 import { nodeIssues, type FleetSummary, type NodeIssue } from './health'
 
@@ -41,19 +41,12 @@ export function NodeFilters({ summary, selected }: { summary: FleetSummary; sele
   </nav>
 }
 
-export function CurrentIssues({ summary }: { summary: FleetSummary }) {
+export function NodeIssueLink({ reason, affected }: { reason: NodeIssue; affected: NodeSpec | number }) {
   const t = useCopy(networkCopy)
-  const { counts, rows } = summary
-  const active = nodeIssues.filter(issue => counts[issue] > 0)
-  if (!active.length) return null
-  return <nav className="current-issues" aria-label={t.filterNodes}>
-    <span>{t.nodeStatus}</span>
-    {active.map(issue => {
-      const only = counts[issue] === 1 ? rows.find(row => row.issues.includes(issue))?.node.spec : undefined
-      return <a key={issue} href={only ? nodeHref(only.node_key, issue) : nodesHref(issue)}>
-        <Badge tone={issueTones[issue]}>{t[issue]} · <strong>{only?.alias ?? t.affectedNodes(counts[issue])}</strong>
-          <Icon name="right" size={14} /></Badge>
-      </a>
-    })}
-  </nav>
+  const group = typeof affected === 'number'
+  return <a className="button health-issue" data-tone={issueTones[reason]}
+    href={group ? nodesHref(reason) : nodeHref(affected.node_key, reason)}>
+    <span><strong>{group ? t.affectedNodes(affected) : affected.alias}</strong> <span>{t[reason]}</span></span>
+    <Icon name="right" size={15} />
+  </a>
 }

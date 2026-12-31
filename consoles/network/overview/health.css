@@ -1,0 +1,90 @@
+.health-summary, .snapshot-activity {
+  font-size: .86rem; color: var(--muted);
+}
+.health-summary {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: .9rem; padding: .9rem var(--pad);
+  border-bottom: 1px solid var(--line);
+}
+.health-heading, .health-verdict, .health-state, .health-regions, .metric-coverage, .snapshot-activity {
+  display: flex; align-items: center; flex-wrap: wrap; gap: .4rem 1rem;
+}
+.health-heading { justify-content: space-between; }
+.health-state { gap: .7rem; font-weight: 620; font-size: clamp(1.1rem, 1.7vw, 1.25rem); line-height: 1.35; }
+.health-state::before {
+  content: ""; width: .58rem; height: .58rem; border-radius: 50%; background: currentColor;
+  box-shadow: 0 0 0 .25rem color-mix(in srgb, currentColor 12%, transparent);
+}
+.health-state[data-tone="success"] { color: var(--success-ink); }
+.health-state[data-tone="error"] { color: var(--error-ink); }
+.health-state[data-tone="warning"], .health-caveat,
+.health-regions [data-gap="true"], .metric-coverage { color: var(--warning-ink); }
+.health-regions span { white-space: nowrap; }
+.health-regions strong { font-weight: 590; margin-inline-start: .15rem; }
+.health-regions [data-gap="false"] strong { color: var(--ink); }
+
+.health-issues {
+  display: grid; gap: .65rem; grid-template-columns: repeat(auto-fit, minmax(14rem, auto));
+}
+.health-issue {
+  --tint: var(--surface-muted);
+  color: var(--muted); background: color-mix(in srgb, var(--tint) 78%, var(--paper));
+  min-height: 3rem; padding: .65rem .78rem; justify-content: space-between; text-align: start;
+  font-size: inherit; font-weight: 480; transition: background-color .15s var(--ease), border-color .15s var(--ease);
+}
+.health-issue[data-tone="danger"] { --tint: var(--error-surface); color: var(--error-ink); }
+.health-issue[data-tone="warning"] { --tint: var(--warning-surface); color: var(--warning-ink); }
+.health-issue[data-tone="info"] { --tint: var(--lilac); color: var(--lilac-ink); }
+.health-issues .health-issue:hover {
+  background: var(--tint); border-color: color-mix(in srgb, currentColor 30%, transparent);
+}
+.health-issue:only-child { grid-column: 1 / -1; }
+.health-issue > span, .past-errors button > span {
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: .2rem .6rem; overflow-wrap: anywhere;
+}
+.error-evidence { font-size: .82rem; }
+.error-evidence span { display: inline-block; }
+.health-issue strong, .past-errors strong { color: var(--ink); font-weight: 610; }
+.health-summary .health-more { justify-self: start; margin: -.55rem 0 -.55rem -.65rem; }
+.health-more .icon { transition: transform .15s var(--ease); }
+.health-more[aria-expanded="true"] .icon { transform: rotate(180deg); }
+
+.snapshot-activity {
+  padding: .2rem var(--pad); gap: .15rem 1rem; font-size: .83rem; border-top: 1px solid var(--line);
+}
+.metric-coverage { margin-inline-end: auto; padding-block: .4rem; }
+.metric-coverage:empty { display: none; }
+.overview-snapshot button.quiet {
+  min-height: 2.45rem; padding: .45rem .65rem; font-size: inherit; font-weight: 480; text-align: start;
+}
+.snapshot-activity .health-api {
+  margin-inline: -.65rem; justify-content: start; gap: .35rem 1rem;
+}
+.health-api > span:first-child { white-space: nowrap; }
+.health-api strong { font-weight: 610; }
+.health-api .api-requests .api-errors { color: inherit; }
+.snapshot-activity .health-more { margin-inline: auto -.65rem; }
+.past-errors {
+  display: grid; width: 100%; padding-block: .35rem; border-top: 1px solid var(--line);
+}
+.past-errors button { justify-content: space-between; }
+
+@media (min-width: 46rem) {
+  .health-issue:only-child { min-width: min(16rem, 100%); justify-self: start; }
+}
+@media (max-width: 68rem) {
+  .health-issues { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 46rem) {
+  .health-regions { gap: .35rem .75rem; }
+  .snapshot-activity button.health-api {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; width: 100%; margin: 0; padding-inline: 0;
+  }
+  .health-api .api-sources { grid-row: 2; grid-column: 1/-1; }
+  .health-api .icon { grid-area: 1 / 2; }
+  .snapshot-activity .health-more { margin-inline: -.65rem auto; }
+  .overview-snapshot button.quiet { min-height: 2.75rem; }
+}
+@media (max-width: 34rem) {
+  .health-issues { grid-template-columns: minmax(0, 1fr); gap: .4rem; }
+  .health-issue { min-height: 2.75rem; }
+}
