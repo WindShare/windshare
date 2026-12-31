@@ -96,6 +96,13 @@ test('console static assets and non-API routes bypass AccessObject and cache onl
     assert.equal((await worker.fetch(origin + '/', { method: 'POST' })).status, 405);
   }
   assert.equal((await consoleWorker.fetch(origin + '/api/missing')).status, 404);
+  const duplicateType = await consoleWorker.fetch(origin + '/api/enrollments', {
+    method: 'POST',
+    headers: [['Content-Type', 'Application/JSON; charset=utf-8'], ['Content-Type', 'text/plain']],
+    body: '{}',
+  });
+  assert.equal(duplicateType.status, 415);
+  assert.deepEqual(await duplicateType.json(), { error: 'json_required' });
   assert.equal((await consoleWorker.fetch(origin + '/api/session')).status, 401);
   assert.equal((await consoleWorker.fetch(origin + '/api/enrollments', {
     headers: { Cookie: '__Host-windshare_admin=invalid' },

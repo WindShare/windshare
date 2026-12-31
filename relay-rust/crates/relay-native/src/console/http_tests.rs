@@ -252,3 +252,70 @@ async fn abandoned_login_waiting_for_database_does_not_consume_attempt() {
         .unwrap();
     assert_eq!(attempts, 0);
 }
+
+#[test]
+fn split_cookies_preserve_the_first_session_across_unrelated_fields() {
+    let mut headers = HeaderMap::new();
+    headers.append(header::COOKIE, header::HeaderValue::from_static("other=1"));
+    headers.append(
+        header::COOKIE,
+        header::HeaderValue::from_bytes(b"bad=\xff").unwrap(),
+    );
+    assert_eq!(session_cookie(&headers), None);
+    for value in ["first", "second"] {
+        headers.append(header::COOKIE, format!("{COOKIE}={value}").parse().unwrap());
+        assert_eq!(session_cookie(&headers), Some("first"));
+    }
+}
+
+#[test]
+fn malformed_singletons_are_distinct_from_missing_headers_and_keep_csrf_precedence() {
+    let origin = "https://node.example";
+    let check = |headers: &HeaderMap, path: &str| {
+        validate_mutation(headers, path, origin, crate::test_support::connection(1))
+    };
+    let mut headers = HeaderMap::new();
+    headers.append(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    assert_eq!(check(&headers, "/api/enrollments"), Ok(()));
+    for name in ["origin", "sec-fetch-site", "content-type"] {
+        let mut malformed = headers.clone();
+        malformed.insert(name, header::HeaderValue::from_bytes(b"\xff").unwrap());
+        assert_eq!(
+            single_header(&malformed, name),
+            Err(InvalidHeader::InvalidText)
+        );
+        let expected = if name == "content-type" {
+            ConsoleError::new(415, "json_required")
+        } else {
+            ConsoleError::forbidden("cross_site_request")
+        };
+        assert_eq!(
+            check(&malformed, "/api/enrollments"),
+            Err(expected),
+            "{name}"
+        );
+    }
+    headers.append(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/plain"),
+    );
+    assert_eq!(
+        single_header(&headers, "content-type"),
+        Err(InvalidHeader::Duplicate)
+    );
+    assert_eq!(
+        check(&headers, "/api/credentials"),
+        Err(ConsoleError::forbidden("origin_required"))
+    );
+    headers.insert(
+        header::ORIGIN,
+        header::HeaderValue::from_static("https://other.example"),
+    );
+    assert_eq!(
+        check(&headers, "/api/credentials"),
+        Err(ConsoleError::forbidden("cross_site_request"))
+    );
+}

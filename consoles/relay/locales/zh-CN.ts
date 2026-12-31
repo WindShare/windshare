@@ -132,4 +132,6 @@ export const zhCN = {
   invalidName: '请输入一个简短、易于识别的名称。',
   invalidValues: '此节点无法接受提交的值，请检查表单后重试。',
   invalidProxySource: '此节点无法识别客户端来源地址，请检查反向代理的来源 IP 请求头配置。',
+  invalidRequestOrigin: '节点无法验证请求来源。请核对控制台地址，并检查反向代理是否原样转发 Origin 和 Sec-Fetch-Site。',
+  invalidContentType: '节点需要 JSON 请求。请检查反向代理是否只转发了一个值为 application/json 的 Content-Type 请求头。',
 } satisfies typeof en
