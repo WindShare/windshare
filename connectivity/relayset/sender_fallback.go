@@ -3,6 +3,7 @@ package relayset
 import (
 	"context"
 	"slices"
+	"time"
 
 	"github.com/windshare/windshare/connectivity/relayplan"
 )
@@ -217,11 +218,14 @@ func (s *Sender) promoteLocked(f *startupFallback, added, retired []string) {
 	}
 }
 
-func (s *Sender) dialable(c relayplan.Candidate) bool {
+func (s *Sender) standbyRetryAt(c relayplan.Candidate) time.Time {
 	if s.admissions == nil {
-		return c.ServerRetryAt.IsZero()
+		return c.ServerRetryAt
 	}
-	return !s.admissions.deadline(c).After(s.admissions.clock.Now())
+	if until := s.admissions.deadline(c); until.After(s.admissions.clock.Now()) {
+		return until
+	}
+	return time.Time{}
 }
 
 func (s *Sender) zoneSubstituteLocked(f *startupFallback, failed string) string {
@@ -229,7 +233,7 @@ func (s *Sender) zoneSubstituteLocked(f *startupFallback, failed string) string 
 	if c.Source == relayplan.Official && !c.Canary && c.Zone != "" {
 		for _, url := range f.queue {
 			other := f.routes[url]
-			if other.Source == relayplan.Official && !other.Canary && other.Zone == c.Zone && s.dialable(other) {
+			if other.Source == relayplan.Official && !other.Canary && other.Zone == c.Zone && s.standbyRetryAt(other).IsZero() {
 				return url
 			}
 		}
@@ -276,15 +280,32 @@ func (s *Sender) communityFallbackLocked(f *startupFallback) (added, retired []s
 	if reason == "" {
 		return nil, nil, ""
 	}
+	// A sleeping standby may shorten an existing wait, never create one
+	// when login is required. Admissions owns the wait and rechecks it.
+	var next time.Time
+	var earlier string
+	if reason == FallbackReasonOfficialAuthWait && s.admissions != nil {
+		next = nextStartupRetry(s.routes)
+	}
 	for _, url := range f.queue {
 		c := f.routes[url]
-		if c.Source != relayplan.Community || !s.dialable(c) || (replaceLogin || reason == FallbackReasonDiscovery) && !c.Verified {
+		if c.Source != relayplan.Community || (replaceLogin || reason == FallbackReasonDiscovery) && !c.Verified {
+			continue
+		}
+		if until := s.standbyRetryAt(c); !until.IsZero() {
+			if c.Verified && !next.IsZero() && until.Before(next) {
+				earlier, next = url, until
+			}
 			continue
 		}
 		if replaceLogin {
 			return []string{url}, []string{f.active[len(f.active)-1]}, reason
 		}
 		added, retired = s.fitStandbysLocked(f, []string{url}, false)
+		return added, retired, reason
+	}
+	if earlier != "" {
+		added, retired = s.fitStandbysLocked(f, []string{earlier}, true)
 		return added, retired, reason
 	}
 	return nil, nil, ""

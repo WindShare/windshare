@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -233,6 +234,131 @@ func TestCommunityRetryDoesNotHideLogin(t *testing.T) {
 				synctest.Wait()
 				if status := set.Status(); status.Authorization != AuthorizationRequired || !status.StartupRetryAt.IsZero() {
 					t.Fatalf("deadline hid login: %+v", status)
+				}
+			})
+		})
+	}
+}
+
+func pendingLogin() *changingAuthorization {
+	return &changingAuthorization{value: Authorization{State: AuthorizationUserActionRequired}, changed: make(chan struct{})}
+}
+
+func TestLoginAllowsEarlierVerifiedCommunityRetry(t *testing.T) {
+	const (
+		official  = "https://official.example"
+		primary   = "https://a.example"
+		standby   = "https://b.example"
+		standbyID = "wss://b.example/v2/ws"
+		soon      = 30 * time.Second
+	)
+	for _, tc := range []struct {
+		name                 string
+		loginAfter, extendTo time.Duration
+		wantURL              string
+		wantDelay            time.Duration
+	}{
+		{"earlier standby", 0, 0, standby, soon},
+		{"login wins", 5 * time.Second, 0, official, 5 * time.Second},
+		{"another share extends standby wait", 0, 2 * time.Hour, primary, time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				input := relayplan.Input{
+					Now: start,
+					Community: []relayplan.Candidate{
+						{URL: primary, Source: relayplan.Community, Verified: true},
+						{URL: standby, Source: relayplan.Community, Verified: true},
+					},
+					Observations: []relayplan.Observation{{Identity: standbyID, At: start, ServerRetryAt: start.Add(soon)}},
+				}
+				login := pendingLogin()
+				auth := map[string]AuthorizationSource{official: login, "https://other.example": pendingLogin()}
+				for url := range auth {
+					input.Directory.Nodes = append(input.Directory.Nodes, nodedirectory.Node{Relay: url, Roles: []string{"relay"}, Status: nodedirectory.Active})
+				}
+				plan, err := relayplan.Build(input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var deadlines relayretry.Deadlines
+				a := NewNetworkAdmissions(plan, nil, func(id string) time.Time { return deadlines.Until(id, time.Now()) })
+				set := startPlannedAdmissionSender(t, t.Context(), plan, a, func(_ context.Context, url string) (SenderConnection, error) {
+					if url == primary && time.Now().Equal(start) {
+						return retryRefusal(time.Hour)
+					}
+					if url != tc.wantURL || time.Since(start) != tc.wantDelay {
+						t.Errorf("unexpected dial of %s at %v", url, time.Since(start))
+					}
+					return blockingTestConnection(), nil
+				}, auth)
+				synctest.Wait()
+				if st := set.Status(); st.Authorization != AuthorizationOptional || !st.StartupRetryAt.Equal(start.Add(soon)) {
+					t.Fatalf("want optional login and retry in %v, got %+v", soon, st)
+				}
+				if tc.loginAfter > 0 {
+					time.Sleep(tc.loginAfter)
+					login.set(Authorization{State: AuthorizationReady})
+				}
+				if tc.extendTo > 0 {
+					deadlines.Extend(standbyID, start, start.Add(tc.extendTo))
+					time.Sleep(soon)
+					synctest.Wait()
+					if st := set.Status(); st.Authorization != AuthorizationOptional || !st.StartupRetryAt.Equal(start.Add(tc.wantDelay)) {
+						t.Fatalf("extension lost the primary retry: %+v", st)
+					}
+				}
+				if err := set.WaitReady(t.Context()); err != nil || set.ReadyRelayURL() != tc.wantURL || time.Since(start) != tc.wantDelay {
+					t.Fatalf("ready=%s after %v, err=%v", set.ReadyRelayURL(), time.Since(start), err)
+				}
+			})
+		})
+	}
+}
+
+func TestLoginKeepsIneligibleStandbysOutOfRegistration(t *testing.T) {
+	const primary, standby = "https://a.example", "https://b.example"
+	for _, tc := range []struct {
+		name      string
+		delay     time.Duration
+		verified  bool
+		officials int
+	}{
+		{"later deadline", 2 * time.Hour, true, 1},
+		{"unverified", 30 * time.Second, false, 1},
+		{"no spare slot", 30 * time.Second, true, relayplan.MaximumNetworkCandidates - 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				until := start.Add(time.Hour)
+				plan := relayplan.Plan{Network: []relayplan.Candidate{
+					{URL: primary, Source: relayplan.Community, Verified: true, ServerRetryAt: until},
+				}}
+				auth := map[string]AuthorizationSource{}
+				for i := range tc.officials {
+					url := fmt.Sprintf("https://official%d.example", i)
+					plan.Network = append(plan.Network, relayplan.Candidate{URL: url, Source: relayplan.Official})
+					auth[url] = pendingLogin()
+				}
+				plan.Standby = []relayplan.Candidate{{URL: standby, Identity: standby, Source: relayplan.Community, Verified: tc.verified}}
+				a := NewNetworkAdmissions(plan, nil, func(id string) time.Time {
+					if id == standby {
+						return start.Add(tc.delay)
+					}
+					return time.Time{}
+				})
+				set := startPlannedAdmissionSender(t, t.Context(), plan, a, func(_ context.Context, url string) (SenderConnection, error) {
+					t.Errorf("unexpected dial of %s", url)
+					return blockingTestConnection(), nil
+				}, auth)
+				synctest.Wait()
+				if slices.Contains(set.Registrations().Candidates, standby) {
+					t.Fatal("unexpected standby promotion")
+				}
+				if st := set.Status(); st.Authorization != AuthorizationOptional || !st.StartupRetryAt.Equal(until) {
+					t.Fatalf("lost the primary retry: %+v", st)
 				}
 			})
 		})

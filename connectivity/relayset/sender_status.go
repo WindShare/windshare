@@ -28,6 +28,24 @@ func (r routeRegistration) waitingAuthorization() bool {
 	return !r.terminal && (r.state == RegistrationWaitingAuthorization || r.state == RegistrationNeedsUserAuthorization)
 }
 
+// A login or source slot can unblock independently. Only report a server
+// wait when every remaining automatic route is waiting for its deadline.
+func nextStartupRetry(routes map[string]routeRegistration) time.Time {
+	var next time.Time
+	for _, r := range routes {
+		if r.terminal || r.state == RegistrationNeedsUserAuthorization || r.state == RegistrationWaitingSource {
+			continue
+		}
+		if r.serverRetryAt.IsZero() {
+			return time.Time{}
+		}
+		if next.IsZero() || r.serverRetryAt.Before(next) {
+			next = r.serverRetryAt
+		}
+	}
+	return next
+}
+
 // SenderAvailability describes only admission through relays. Existing direct
 // transfers have independent lifetimes and must never be inferred from this count.
 type SenderAvailability struct {
@@ -63,9 +81,8 @@ func (s *Sender) Status() SenderStatus {
 
 func (s *Sender) statusLocked() SenderStatus {
 	availability := SenderAvailability{Total: uint32(len(s.routes)), EverReady: s.everReady}
-	var blocked, quota, proxyAuth, proxyCertificate, throttled uint32
+	var blocked, quota, proxyAuth, proxyCertificate uint32
 	var firstAttempt bool
-	var earliest time.Time
 	for _, route := range s.routes {
 		switch {
 		case route.terminal:
@@ -80,12 +97,7 @@ func (s *Sender) statusLocked() SenderStatus {
 			proxyAuth++
 		case route.state == RegistrationProxyCertificate:
 			proxyCertificate++
-		case !route.serverRetryAt.IsZero():
-			throttled++
-			if earliest.IsZero() || route.serverRetryAt.Before(earliest) {
-				earliest = route.serverRetryAt
-			}
-		case !route.canYield() && !route.retryInFlight():
+		case route.serverRetryAt.IsZero() && !route.canYield() && !route.retryInFlight():
 			firstAttempt = true
 		}
 	}
@@ -111,10 +123,7 @@ func (s *Sender) statusLocked() SenderStatus {
 			status.Authorization = AuthorizationOptional
 		}
 	}
-	// Login can unlock an independent route while all automatic paths wait.
-	if throttled > 0 && throttled+blocked+quota == remaining {
-		status.StartupRetryAt = earliest
-	}
+	status.StartupRetryAt = nextStartupRetry(s.routes)
 	return status
 }
 
