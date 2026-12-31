@@ -22,7 +22,7 @@ pub(super) const SERVICES: [Service; 6] = [
     Service::Nodes,
 ];
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Counts {
     pub requests: u32,
     pub server_errors: u32,
@@ -43,7 +43,7 @@ impl Counts {
 
 // Both windows use fixed slots on the request path. Only the minute flush
 // and console reads need sparse, named rows or day-sized counters.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Breakdown {
     services: [Counts; SERVICES.len()],
     pub accounts_created: u32,
@@ -121,10 +121,6 @@ pub(super) struct ApiRollup {
     accounts_created: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     services: BTreeMap<Service, RequestTotals>,
-    // Pre-upgrade totals have no attribution. Keep them separate even when
-    // a deployment splits an hour or day, and derive the sum only on read.
-    #[serde(flatten)]
-    unclassified: Option<RequestTotals>,
 }
 
 #[derive(Serialize)]
@@ -133,7 +129,6 @@ pub struct ApiReport {
     pub total: RequestTotals,
     pub accounts_created: u64,
     pub services: Vec<ServiceReport<RequestTotals>>,
-    pub unclassified: Option<RequestTotals>,
 }
 
 impl ApiRollup {
@@ -157,11 +152,10 @@ impl ApiRollup {
     }
 
     pub fn report(self, observed: bool) -> Option<ApiReport> {
-        let unclassified = self.unclassified.filter(|counts| counts.requests > 0);
-        if !observed && self.services.is_empty() && unclassified.is_none() {
+        if !observed && self.services.is_empty() {
             return None;
         }
-        let mut total = unclassified.unwrap_or_default();
+        let mut total = RequestTotals::default();
         let mut services = Vec::with_capacity(self.services.len());
         for (service, counts) in self.services {
             total.add(counts);
@@ -171,7 +165,6 @@ impl ApiRollup {
             total,
             accounts_created: self.accounts_created,
             services,
-            unclassified,
         })
     }
 }

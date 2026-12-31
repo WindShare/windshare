@@ -188,6 +188,13 @@ def deploy(args):
         "INITIALIZATION_TOKEN": token,
         "PASSWORD_PEPPER": pepper,
     }
+    # The Worker needs no deployment privileges to read account-wide analytics.
+    if analytics_token := os.environ.get("ANALYTICS_READ_TOKEN", "").strip():
+        account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+        if not re.fullmatch(r"[0-9a-f]{32}", account_id):
+            raise ValueError("ANALYTICS_READ_TOKEN requires a valid CLOUDFLARE_ACCOUNT_ID")
+        secrets_to_upload["ANALYTICS_ACCOUNT_ID"] = account_id
+        secrets_to_upload["ANALYTICS_READ_TOKEN"] = analytics_token
     if origin != host:
         values["AUTHORITY_ORIGIN"] = "https://" + origin
     if address := os.environ.get("EMAIL_FROM", "").strip():

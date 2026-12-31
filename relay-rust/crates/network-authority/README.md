@@ -70,17 +70,15 @@ The authority serves the signed head at `/.well-known/windshare-network`. A tran
 
 **Node capacity** ranks up to three relays by peak utilization over those hours, using capacity at sample time. Select a relay to inspect that hour. A burst alone adds no high-load time. A dash means no valid heartbeat interval.
 
-The live 15-minute window resets on Durable Object restart. Each minute sums the latest sessions, resident shares and valid average rate per relay. A share counts once per host. Refusals include all valid intervals.
+**Live** covers 15 UTC minutes including the open minute. Closed samples survive a restart. Missing minutes stay blank. Each relay contributes its latest session count, resident shares and interval rate. Select an error or a 429 peak to inspect service counts in local time. Admin traffic and edge rejections are excluded.
 
-**Service API** excludes admin traffic and edge rejections. Select a minute or a source’s error or 429 peak to pin the live chart and service counts in local time. **Back to live totals** returns to the rolling window.
+**Network trends** covers 24 UTC hours or 30 UTC days. Select an incident to inspect the busiest period. Fleet timeouts count affected relays. Each relay shows accumulated seconds beyond 180 seconds without a heartbeat during continuous observation. A missing minute resets that timer.
 
-**Network trends** covers 24 UTC hours or 30 UTC days. Highlights open the busiest period (latest on ties). API errors and 429s show services. Heartbeat timeouts, high load, refusals and full pools rank nodes.
+Relay peaks use the higher of the 5-second and heartbeat averages. Fleet peaks use concurrent minute totals of heartbeat averages. High load sums node time above 80% capacity. Egress includes anonymous traffic. Admission and connection refusals are independent counters.
 
-Coverage counts closed UTC minutes when reporting was expected, including Canary and draining relays. Select the longest unverified gap or data loss to compare periods around it. Neither proves a node outage. Heartbeat timeouts count verified silence beyond 180 seconds and reset on collection gaps. Overlapping timeouts count once across the fleet.
+Each active minute writes one live slot, one hour and one day in a separate transaction. Idle minutes schedule no work. A restart can lose uncommitted samples.
 
-Full idle minutes within one collector lifetime count as zero API requests. After the last heartbeat minute, the authority checkpoints silence every five minutes for up to 30 minutes. Restarts leave unverified gaps. Failed writes retry with the next batch. The authority keeps five deferred minutes plus the open minute and marks evicted batches lost on recovery.
-
-A relay peak shows the highest observed 5-second or heartbeat average and the capacity at that time. Fleet peaks use concurrent minute totals of heartbeat averages. High load sums time above 80% of capacity across nodes using heartbeat averages. Egress includes anonymous WebSocket writes. Pool saturation, admission totals and connection refusal categories are sampled independently. Older samples may lack categories or service details.
+**Cloudflare Free** shows estimated account-wide Durable Object usage since midnight UTC. To enable this panel, set the optional deployment secret `ANALYTICS_READ_TOKEN` with Analytics Read access limited to `CLOUDFLARE_ACCOUNT_ID`. The deploy script binds that ID as `ANALYTICS_ACCOUNT_ID`. Queries run on demand and are cached for five minutes.
 
 **Official relay usage** shows seven UTC days, with up to 30 days in **History**. It counts recorded bytes and distinct accounts with positive charges, excluding direct and anonymous traffic. Late reports update the original day. Pruned days are unavailable.
 

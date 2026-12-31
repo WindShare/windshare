@@ -27,122 +27,81 @@ const idleRelay = {
 
 const sampledAt = 10_000
 const operationFor = { accounts: 'account_set_password', login: 'account_login', nodes: 'node_report_usage' }
-function overview({ relays = [node(idleRelay)], listed = ['relay'], api = {}, coverage = 900, lastError, ...changes } = {}) {
+function overview({ relays = [node(idleRelay)], listed = ['relay'], api = {}, lastError, ...changes } = {}) {
   const directory = { validity: 'current', expiring_certificates: { directory: null, ticket: null } }
   const { service = 'login', ...counts } = api
   const total = { requests: 100, server_errors: 0, rate_limited: 0, challenges: 0, other_4xx: 0, ...counts }
   const last_errors = total.server_errors
-    ? [{ service, operation: operationFor[service], at: sampledAt, subsequent_successes: 0, ...lastError }] : []
+    ? [{ service, operation: operationFor[service], at: sampledAt, count: total.server_errors, ...lastError }] : []
   return currentHealth({
     summary: summarizeNodes(relays, listed), complete: true, stale: false, directory,
     head: { kv_delivery: { state: 'delivered' } },
-    activity: { total, services: [{ service, ...total }], covered_seconds: coverage, window_seconds: 900,
+    activity: { total, services: [{ service, ...total }], window_seconds: 900,
       sampled_at: sampledAt, last_errors }, ...changes,
   })
 }
 
-test('a complete quiet window confirms node health without inferring client traffic', () => {
+test('healthy reporting relays do not require client traffic', () => {
   const idle = overview({ api: { service: 'nodes', requests: 15 } })
-  assert.equal(idle.status, 'idle')
+  assert.equal(idle.status, 'success')
   assert.equal(idle.api.client.requests, 0)
   assert.equal(idle.api.nodes.requests, 15)
-  assert.equal(overview({ api: { service: 'nodes' }, coverage: 12 }).status, 'incomplete')
-  assert.equal(overview({ api: { other_4xx: 100 } }).status, 'normal')
-  assert.equal(overview({ api: { challenges: 100 } }).status, 'normal')
+  assert.equal(overview({ api: { other_4xx: 100 } }).status, 'success')
 })
 
-test('health requires comparable intervals and a current, complete roster', () => {
-  assert.equal(overview().status, 'normal')
-  assert.equal(overview({ stale: true }).status, 'stale')
-  assert.equal(overview({ stale: true, api: { server_errors: 1 } }).status, 'stale')
+test('missing or stale observations cannot establish health', () => {
+  const cached = overview({ stale: true, api: { server_errors: 1 } })
+  assert.equal(cached.status, undefined)
+  assert.equal(cached.observation, 'stale')
+  assert.deepEqual(cached.incidents, [])
   assert.deepEqual(overview({ complete: false }).regions, [])
-  assert.equal(overview({ relays: [] }).status, 'noRelays')
+  assert.equal(overview({ relays: [] }).observation, 'noRelays')
   for (const changes of [
-    { api: { requests: 0 } }, { coverage: 0 }, { relays: [node()] }, { relays: [node({ load: null })] },
-    { complete: false, listed: [] }, { relays: [node({ ...idleRelay, breakdown: undefined })] },
-  ]) assert.equal(overview(changes).status, 'incomplete')
-})
-
-test('restrictions never certify a fault or mask a known failure, even during startup', () => {
-  for (const service of ['accounts', 'login', 'nodes']) {
-    const api = { service, rate_limited: 1 }
-    const result = overview({ api })
-    assert.equal(result.status, service === 'nodes' ? 'idle' : 'normal')
-    assert.equal(result.api[service === 'nodes' ? 'nodes' : 'client'].rate_limited, 1)
-    assert.equal(overview({ api, coverage: 10, complete: false }).status, 'incomplete')
-    const failed = overview({ api: { ...api, server_errors: 1 }, coverage: 10, complete: false })
-    assert.equal(failed.status, 'apiErrors')
-    assert.equal(failed.incidents[0].service, service)
+    { api: { requests: 0 } }, { relays: [node()] }, { relays: [node({ load: null })] }, { complete: false },
+  ]) {
+    assert.equal(overview(changes).observation, 'incomplete')
+    assert.notEqual(overview(changes).status, 'success')
   }
 })
 
-test('identical totals distinguish recent errors, unconfirmed recovery and subsequent successes', () => {
-  const api = { requests: 15, server_errors: 1 }
-  const sample = (age, successes, changes) => overview({
-    api, lastError: { at: sampledAt - age, subsequent_successes: successes }, ...changes,
-  })
-  const past = sample(840, 14)
-  assert.equal(past.status, 'normal')
-  assert.equal(past.incidents[0].minutesAgo, 14)
-  assert.equal(past.api.client.server_errors, 1)
-  assert.equal(sample(0, 0).status, 'apiErrors')
-  assert.equal(sample(59, 14).status, 'apiErrors')
-  assert.equal(sample(60, 0).status, 'apiUnconfirmed')
-  assert.equal(sample(60, 1).status, 'apiUnconfirmed')
-  assert.equal(sample(60, 2).status, 'normal')
-  assert.equal(sample(60, 2, { coverage: 90 }).status, 'incomplete')
-  assert.deepEqual(sample(0, 0, { stale: true }).incidents, [])
-
-  const busy = { relays: [node({ ...idleRelay, bps: 180_000_000 })] }
-  assert.equal(sample(0, 0, busy).status, 'apiErrors')
-  assert.equal(sample(60, 0, busy).status, 'highEgress')
-  assert.equal(sample(840, 14, busy).status, 'highEgress')
-})
-
-test('an unresolved operation survives recovery of a sibling service operation', () => {
-  const counts = { requests: 3, server_errors: 1, rate_limited: 0, challenges: 0, other_4xx: 0 }
-  const services = [
-    { service: 'registration', ...counts, requests: 6, server_errors: 2 },
-    { service: 'nodes', ...counts },
-  ]
-  const last_errors = [
-    { service: 'registration', operation: 'account_register', at: sampledAt - 60, subsequent_successes: 2 },
-    { service: 'registration', operation: 'registration_send_email', at: sampledAt - 180, subsequent_successes: 0 },
-    { service: 'nodes', operation: 'node_sync_blocks', at: sampledAt - 10, subsequent_successes: 2 },
-  ]
-  const activity = { total: { ...counts, requests: 9, server_errors: 3 }, services, covered_seconds: 900,
-    window_seconds: 900, sampled_at: sampledAt, last_errors }
-  const health = overview({ activity })
-  assert.equal(health.status, 'apiErrors')
-  assert.deepEqual(health.incidents.map(({ operation, state }) => [operation, state]), [
-    ['node_sync_blocks', 'recent'], ['registration_send_email', 'unconfirmed'], ['account_register', 'past'],
-  ])
-  assert.equal(overview({ activity: { ...activity, sampled_at: sampledAt + 60 } }).status, 'apiUnconfirmed')
+test('throttling is separate from errors and incomplete data does not mask an incident', () => {
+  for (const service of ['accounts', 'login', 'nodes']) {
+    const api = { service, rate_limited: 1 }
+    const result = overview({ api })
+    assert.equal(result.status, 'success')
+    assert.equal(result.api[service === 'nodes' ? 'nodes' : 'client'].rate_limited, 1)
+    const failed = overview({ api: { ...api, server_errors: 2 }, complete: false, lastError: { at: sampledAt - 840 } })
+    assert.equal(failed.status, 'warning')
+    assert.equal(failed.observation, 'incomplete')
+    assert.equal(failed.incidents[0].service, service)
+    assert.equal(failed.incidents[0].count, 2)
+    assert.equal(failed.incidents[0].minutesAgo, 14)
+  }
 })
 
 test('only a complete roster can establish a regional admission gap', () => {
   const cn = { key: 'cn', zone: 'cn', ...idleRelay }
   for (const issue of [{ state: 'canary' }, { state: 'draining' }, { admission: 'disabled' }]) {
     const regional = { relays: [node(idleRelay), node({ ...cn, ...issue })], listed: ['relay', 'cn'] }
-    assert.equal(overview(regional).status, 'noPrimary')
-    assert.equal(overview({ ...regional, complete: false }).status, 'incomplete')
-    assert.equal(overview({ ...regional, api: { rate_limited: 1 } }).status, 'noPrimary')
+    assert.equal(overview(regional).status, 'error')
+    assert.equal(overview({ ...regional, complete: false }).observation, 'incomplete')
+    assert.equal(overview({ ...regional, api: { rate_limited: 1 } }).status, 'error')
   }
-  assert.equal(overview({ listed: [] }).status, 'noPrimary')
-  assert.equal(overview({ relays: [node({ stale: true })] }).status, 'overdue')
+  assert.equal(overview({ listed: [] }).status, 'error')
+  assert.equal(overview({ relays: [node({ stale: true })] }).status, 'warning')
   assert.deepEqual(overview({ stale: true }).regions, [])
 })
 
 test('health distinguishes capacity evidence, refusal counters and directory lifecycle', () => {
   const status = changes => overview({ relays: [node({ ...idleRelay, ...changes })] }).status
-  assert.equal(status({ bps: 180_000_000 }), 'highEgress')
-  assert.equal(status({ breakdown: { ...idleRelay.breakdown, controls: 1 } }), 'refusals')
-  assert.equal(status({ load: { connections: { ...connections, receivers: { ...pool, in_use: 16 } } } }), 'pressure')
-  assert.equal(overview({ head: { kv_delivery: { state: 'failed' } } }).status, 'delivery')
-  assert.equal(overview({ head: { kv_delivery: { state: 'pending' } } }).status, 'publishing')
+  assert.equal(status({ bps: 180_000_000 }), 'warning')
+  assert.equal(status({ breakdown: { ...idleRelay.breakdown, controls: 1 } }), 'warning')
+  assert.equal(status({ load: { connections: { ...connections, receivers: { ...pool, in_use: 16 } } } }), 'warning')
+  assert.equal(overview({ head: { kv_delivery: { state: 'failed' } } }).status, 'warning')
+  assert.equal(overview({ head: { kv_delivery: { state: 'pending' } } }).publicationIssue, 'publishing')
   const directory = { validity: 'current', expiring_certificates: { directory: null, ticket: 12 } }
-  assert.equal(overview({ directory }).status, 'expiring')
-  assert.equal(overview({ directory: { ...directory, validity: 'expired' } }).status, 'expired')
+  assert.equal(overview({ directory }).status, 'warning')
+  assert.equal(overview({ directory: { ...directory, validity: 'expired' } }).status, 'error')
 })
 
 test('only fresh relays contribute load, including draining and dual-role nodes', () => {

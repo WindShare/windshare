@@ -4,7 +4,7 @@ import { useCopy, useLocale } from '../../ui/use-locale'
 import { RefusalBreakdown } from '../fleet/metrics'
 import { networkCopy } from '../locales'
 import { clientOrigin, type ApiIssue, type ApiSummary } from './api-summary'
-import { apiTraffic, clientServices, observedSources, type ApiSource, type ApiTraffic, type TrafficCounts } from './api-traffic'
+import { apiTraffic, clientServices, apiSources, type ApiSource, type ApiTraffic, type TrafficCounts } from './api-traffic'
 import { errorCount, type TrendFormat } from './format'
 import type { Activity, ActivityMinute, ApiPeriod, HistoryRange, Service } from './model'
 import type { Point } from './series'
@@ -12,7 +12,7 @@ import type { Point } from './series'
 export function ApiRequests({ traffic }: { traffic: ApiTraffic }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
-  return <span className="api-sources">{observedSources(traffic).map(source => {
+  return <span className="api-sources">{apiSources.map(source => {
     const counts = traffic[source]
     const { requests, server_errors, rate_limited } = counts
     return <span className="api-requests" key={source}>
@@ -33,7 +33,7 @@ export function RequestSummary({ api, range, format, inspect }: {
   if (live && !Object.values(api.limits).some(Boolean)) return null
   return <div className="trend-totals">
     {!live && <><span>{t[range]}</span><ApiRequests traffic={api.totals} /></>}
-    {observedSources(api.totals).map(source => {
+    {apiSources.map(source => {
       const sample = api.limits[source]
       return sample && <button key={source} type="button" className="quiet limit-peak"
         onClick={() => inspect(sample.peak.start, { source, counter: 'rate_limited' })}>
@@ -61,7 +61,7 @@ export function ServiceTable({ report, time, ref, selected, resume }: {
   const { locale } = useLocale()
   const t = networkCopy[locale]
   if (!report) return <small>{t.noApiSample}</small>
-  const live = !('unclassified' in report)
+  const live = 'total' in report || 'challenges' in report
   const title = resume ? <span className="minute-selection">
     <strong>{t.serviceActivity} · {t.pinnedMinute} · {time}</strong>
     {selected && 'operation' in selected && <span>{t.selectedError} · {t.apiOperations[selected.operation]}</span>}
@@ -105,7 +105,7 @@ export function ServiceTable({ report, time, ref, selected, resume }: {
       <th scope="col">{labels.rate_limited}</th>
       {live && <><th scope="col">{labels.challenges}</th><th scope="col">{labels.other_4xx}</th></>}
     </tr></thead>
-    {observedSources(traffic).map(source => <tbody key={source}>
+    {apiSources.map(source => <tbody key={source}>
       {row({ ...traffic[source], source })}
       {source === 'client' && clients.map(row)}
     </tbody>)}

@@ -12,23 +12,23 @@ const minute = {
   relay: { reporting_relays: 2, active_sessions: 4, resident_shares: 8, intervals: null },
 }
 
-function collection(expected, lost = 0, unknown = 0) {
-  return { expected, collected: expected - lost - unknown, lost, unknown }
+function collection(expected, missing = 0) {
+  return { expected, collected: expected - missing }
 }
 
-function legacyApi(requests, server_errors = 0, rate_limited = 0) {
-  const unclassified = { requests, server_errors, rate_limited }
-  return { ...unclassified, accounts_created: 0, services: [], unclassified }
+function apiTotals(requests, server_errors = 0, rate_limited = 0) {
+  const counts = { requests, server_errors, rate_limited }
+  return { ...counts, accounts_created: 0, services: [{ service: 'login', ...counts }] }
 }
 
-function fleetCoverage(expected, heartbeats = expected, sampled = heartbeats, affected = 0, seconds = 0) {
-  return { scope: 'fleet', collection: collection(expected), heartbeat_minutes: heartbeats, sampled_minutes: sampled,
-    timed_out_nodes: affected, timeout_seconds: expected ? seconds : null }
+function fleetCoverage(expected, heartbeats = expected, sampled = heartbeats, affected = 0) {
+  return { scope: 'fleet', observed_minutes: expected, heartbeat_minutes: heartbeats, sampled_minutes: sampled,
+    timed_out_nodes: affected }
 }
 
 function nodeCoverage(expected, heartbeats = expected, sampled = heartbeats) {
-  return { scope: 'node', alias: 'west', collection: collection(expected), heartbeat_minutes: heartbeats,
-    sampled_minutes: sampled, timeout_seconds: expected ? 0 : null, longest_timeout: null }
+  return { scope: 'node', alias: 'west', observed_minutes: expected, heartbeat_minutes: heartbeats,
+    sampled_minutes: sampled, timeout_seconds: expected ? 0 : null }
 }
 
 test('the overview uses the sampled UTC date even with missing or out-of-order daily usage', () => {
@@ -66,28 +66,28 @@ test('startup, missing rates and idle relays have distinct observation semantics
 
 test('UTC days join sparse usage by date and preserve exact counters without adding daily users or averaging averages', () => {
   const day = 86400
-  const api = { ...legacyApi(5, 1, 2), accounts_created: 1 }
+  const api = { ...apiTotals(5, 1, 2), accounts_created: 1 }
   const relay = {
     peak_active_sessions: 6, peak_resident_shares: 4, full_pool_samples: 2,
     traffic: { peak_egress_bps: 50, average_egress_bps: 21, high_load_seconds: 30, admission_refusals: 3, egress_bytes: '9007199254740993' },
   }
   const fullDay = fleetCoverage(1440)
   const report = {
-    periods: [{ start: day, relay, api, api_coverage: collection(1440), coverage: fullDay },
-      { start: day * 2, relay: null, api: null, api_coverage: collection(1440, 0, 1440),
-        coverage: { ...fleetCoverage(1440, 0), collection: collection(1440, 0, 1440) } },
-      { start: day * 3, relay, api, api_coverage: collection(1440), coverage: fullDay }],
+    periods: [{ start: day, relay, api, observation: collection(1440), coverage: fullDay },
+      { start: day * 2, relay: null, api: null, observation: collection(1440, 1440),
+        coverage: null },
+      { start: day * 3, relay, api, observation: collection(1440), coverage: fullDay }],
     daily_relay_usage: [{ day: 3, bytes: '13', accounts: 4 }, { day: 1, bytes: '0', accounts: 0 }],
   }
   const series = historySeries(report, 'days', 'fleet')
   assert.deepEqual(series.points.map(point => point.values.active), [0, undefined, 4])
   assert.equal(series.points[1].values.errors, undefined)
-  const { values, coverage, apiCoverage } = summarize(series)
-  assert.deepEqual(apiCoverage, collection(4320, 0, 1440))
+  const { values, coverage, observation } = summarize(series)
+  assert.deepEqual(observation, collection(4320, 1440))
   assert.equal(coverage, 'partial')
   assert.deepEqual(values, {
     requests: 10, errors: 2, limited: 4, created: 2, refusals: 6, pools: 4, high: 60,
-    sessions: 6, shares: 4, egress: 50, volume: 18014398509481986n, recorded: 13n, timeoutSeconds: 0,
+    sessions: 6, shares: 4, egress: 50, volume: 18014398509481986n, recorded: 13n,
   })
   const node = summarize(historySeries(report, 'days', 'node'))
   assert.equal(node.values.recorded, undefined)
@@ -96,46 +96,40 @@ test('UTC days join sparse usage by date and preserve exact counters without add
 })
 
 test('an open UTC boundary contributes values without creating a missing observation', () => {
-  const complete = { start: 0, coverage: fleetCoverage(60), api_coverage: collection(60), api: legacyApi(8), relay: { peak_active_sessions: 1 } }
-  const open = { start: 3600, coverage: fleetCoverage(0), api_coverage: collection(0), api: null, relay: null }
+  const complete = { start: 0, coverage: fleetCoverage(60), observation: collection(60), api: apiTotals(8), relay: { peak_active_sessions: 1 } }
+  const open = { start: 3600, coverage: fleetCoverage(0), observation: collection(0), api: null, relay: null }
   const summary = current => summarize(historySeries({ periods: [complete, current] }, 'hours', 'fleet'))
   assert.equal(summary(open).coverage, 'collecting')
-  assert.deepEqual(summary(open).apiCoverage, collection(60))
+  assert.deepEqual(summary(open).observation, collection(60))
   assert.equal(summarize(historySeries({ periods: [open] }, 'hours', 'fleet')).coverage, 'none')
   const sample = { ...open, relay: { peak_active_sessions: 7 } }
   assert.equal(summary(sample).values.sessions, 7)
   assert.equal(summary({ ...sample, coverage: fleetCoverage(1, 1, 0) }).coverage, 'partial')
   assert.equal(summary({ ...open, coverage: fleetCoverage(1, 0) }).coverage, 'partial')
-  assert.equal(summary({ ...open, coverage: null }).values.timeoutSeconds, 0)
+  assert.equal(historyPoint(complete, 'fleet').values.timedOutNodes, 0)
 })
 
-test('partial API minutes, collector losses and heartbeat coverage stay independent', () => {
-  const period = { start: 0, api: legacyApi(3), api_coverage: collection(60, 1, 3),
+test('unobserved minutes and missed heartbeats do not assert a timeout', () => {
+  const period = { start: 0, api: apiTotals(3), observation: collection(60, 4),
     coverage: fleetCoverage(12), relay: { peak_active_sessions: 0 } }
   const series = historySeries({ periods: [period] }, 'hours', 'fleet')
   const [point] = series.points
-  assert.equal(partialGroup(point, 'growth'), true)
-  assert.equal(partialGroup(point, 'service'), true)
-  assert.equal(partialGroup(point, 'load'), false)
-  assert.equal(point.values.errors, 0)
-  assert.equal(point.values.timeoutSeconds, 0)
-  assert.deepEqual(summarize(series).apiCoverage, collection(60, 1, 3))
-  assert.deepEqual(historyHighlights(series), [])
-
-  const observed = historyPoint({ ...period, coverage: { ...nodeCoverage(56, 54), collection: collection(60, 1, 3) } }, 'node')
-  const unknown = historyPoint({ ...period, coverage: { ...nodeCoverage(0), collection: collection(60, 1, 59) } }, 'node')
+  for (const group of ['growth', 'service', 'load']) assert.equal(partialGroup(point, group), true)
+  assert.equal(point.values.timedOutNodes, 0)
+  assert.deepEqual(summarize(series).observation, collection(60, 4))
+  const observed = historyPoint({ ...period, coverage: nodeCoverage(56, 54) }, 'node')
   assert.equal(observed.values.timeoutSeconds, 0)
-  assert.equal(unknown.values.timeoutSeconds, undefined)
-  assert.equal(observed.apiCoverage, undefined)
-  assert.equal(rank(unknown, point, { column: 'timeoutSeconds', direction: 'descending' }), 1)
+  assert.equal(observed.observation.collected, 56)
+  assert.equal(observed.api, undefined)
+  assert.equal(historyPoint({ ...period, coverage: null }, 'node').values.timeoutSeconds, undefined)
 })
 
 test('hourly incidents retain overnight peaks across the UTC daily reset', () => {
   const hour = 3600
   const midnight = 24 * hour
   const period = (start, errors) => ({
-    start, api_coverage: collection(60), relay: null, coverage: null,
-    api: legacyApi(120, errors),
+    start, observation: collection(60), relay: null, coverage: null,
+    api: apiTotals(120, errors),
   })
   const yesterday = period(midnight - 5 * hour, 12)
   const today = period(midnight, 0)
@@ -149,65 +143,41 @@ test('hourly incidents retain overnight peaks across the UTC daily reset', () =>
 })
 
 test('quiet hours require verified collection and measured relay counters, including pool samples', () => {
-  const api = { requests: 120, server_errors: 0, rate_limited: 0, accounts_created: 0 }
+  const api = apiTotals(120)
   const listener = { sampled_seconds: 3600, senders: 0, receivers: 0, controls: 0 }
   const traffic = { high_load_seconds: 0, admission_refusals: 0, egress_bytes: '0', sampled_seconds: 3600, connection_refusals: listener }
   const relay = { peak_active_sessions: 0, full_pool_samples: 0, traffic }
-  const quiet = { start: 0, api_coverage: collection(60), coverage: fleetCoverage(60), relay, api }
-  const open = { start: 3600, api_coverage: collection(0), coverage: fleetCoverage(0), relay: null, api: null }
+  const quiet = { start: 0, observation: collection(60), coverage: fleetCoverage(60), relay, api }
+  const open = { start: 3600, observation: collection(0), coverage: fleetCoverage(0), relay: null, api: null }
   const check = (...periods) => incidentCoverage(historySeries({ periods }, 'hours', 'fleet').points)
   assert.equal(check(open), 'empty')
   assert.equal(check({ ...open, api }), 'partial')
   assert.equal(check(quiet, open), 'complete')
-  const lost = { ...open, api_coverage: collection(60, 60) }
-  assert.equal(check(lost), 'lost')
-  assert.equal(check(quiet, lost), 'lost')
-  assert.equal(check({ ...quiet, api_coverage: collection(60, 0, 1) }), 'unknown')
+  const lost = { ...open, observation: collection(60, 60) }
+  assert.equal(check(lost), 'empty')
+  assert.equal(check(quiet, lost), 'partial')
+  assert.equal(check({ ...quiet, observation: collection(60, 1) }), 'partial')
   assert.equal(check({ ...quiet, coverage: fleetCoverage(60, 60, 59) }), 'partial')
   assert.equal(check({ ...quiet, relay: { ...relay, full_pool_samples: null } }), 'partial')
   for (const connection_refusals of [undefined, { ...listener, sampled_seconds: 60 }]) {
     assert.equal(check({ ...quiet, relay: { ...relay, traffic: { ...traffic, connection_refusals } } }), 'partial')
   }
-  assert.equal(check({ ...quiet, relay: null, api: null, coverage: fleetCoverage(60, 0, 0, 1, 3420) }), 'partial')
+  assert.equal(check({ ...quiet, relay: null, api: null, coverage: fleetCoverage(60, 0, 0, 1) }), 'partial')
 })
 
-test('observation gaps keep both UTC edges and use only measured neighbors for comparison', () => {
-  const hour = 3600
-  const report = (start, lost = 0, unknown = 0) => ({
-    start, coverage: { ...fleetCoverage(60), collection: collection(60, lost, unknown) },
-  })
-  const periods = [report(0), report(hour, 0, 10), report(2 * hour, 0, 10), report(3 * hour, 4)]
-  const unknown = { start: 2 * hour - 600, end: 2 * hour + 600 }
-  const lost = { start: 4 * hour - 240, end: 4 * hour }
-  const input = { periods, longest_gaps: { unknown, lost } }
-  const series = historySeries(input, 'hours', 'fleet')
-  assert.deepEqual(series.gaps, [
-    { kind: 'lost', span: lost, startPeriod: 3 * hour, endPeriod: 3 * hour, before: 2 * hour, after: undefined },
-    { kind: 'unknown', span: unknown, startPeriod: hour, endPeriod: 2 * hour, before: 0, after: 3 * hour },
-  ])
-  assert.deepEqual(historyHighlights(series), [])
-  assert.equal(historySeries(input, 'hours', 'node').gaps, undefined)
-})
-
-test('a silent daily period stays inspectable without selecting an expired or unobserved comparison', () => {
-  const day = 86400
-  const silent = { ...fleetCoverage(1440, 0), collection: collection(1440, 0, 1440), timeout_seconds: null }
-  const periods = [{ start: 2 * day, coverage: silent }, { start: 3 * day, coverage: null }]
-  const unknown = { start: 2 * day, end: 3 * day }
-  const lost = { start: 0, end: day }
-  const series = historySeries({ periods, longest_gaps: { unknown, lost } }, 'days', 'fleet')
-  assert.deepEqual(series.gaps, [
-    { kind: 'unknown', span: unknown, startPeriod: 2 * day, endPeriod: 2 * day, before: undefined, after: undefined },
-  ])
-  assert.equal(summarize(series).values.timeoutSeconds, undefined)
+test('a fresh minute without a heartbeat keeps the most recent live sample selected', () => {
+  const points = [null, { start: 60 }, { start: 120 }, null]
+  assert.equal(selectedIndex(points), 2)
+  assert.equal(selectedIndex(points, 60), 1)
+  assert.equal(selectedIndex([null]), -1)
 })
 
 test('node ranking sorts measured timeouts ahead of partial samples and keeps unknowns last', () => {
   const period = (start, coverage) => ({ start, coverage, api: null, relay: null })
   const fleet = historySeries({ periods: [
     period(0, fleetCoverage(60, 60, 0)),
-    period(3600, fleetCoverage(60, 0, 0, 2, 3420)),
-    period(7200, fleetCoverage(60, 30, 20, 1, 125)),
+    period(3600, fleetCoverage(60, 0, 0, 2)),
+    period(7200, fleetCoverage(60, 30, 20, 1)),
   ] }, 'hours', 'fleet')
   const [highlight] = historyHighlights(fleet)
   assert.equal(highlight.peak.start, 3600)
@@ -219,47 +189,26 @@ test('node ranking sorts measured timeouts ahead of partial samples and keeps un
   assert.equal(historyHighlights({ ...fleet, points: fleet.points.slice(0, 1) }).length, 0)
 })
 
-test('fleet timeouts rank wall seconds, then distinct nodes, then the latest period', () => {
-  const period = (start, seconds, nodes) => ({ start, coverage: fleetCoverage(60, 57, 0, nodes, seconds) })
-  const overnight = period(3600, 40, 1)
-  const delayed = period(7200, 1, 1)
-  const wider = period(10800, 40, 2)
-  const brief = period(14400, 1, 4)
-  const peak = (...periods) => historyHighlights(historySeries({ periods }, 'hours', 'fleet'))[0]
-  assert.equal(peak(overnight, delayed).peak.start, overnight.start)
-  assert.equal(peak(brief, overnight).peak.start, overnight.start)
-  assert.equal(peak(wider, period(18000, 40, 1)).peak.start, wider.start)
-  const winner = peak(wider, period(0, 40, 2), brief)
-  assert.equal(winner.peak.start, wider.start)
-  assert.deepEqual(winner.timeout, { scope: 'fleet', seconds: 40, affectedNodes: 2 })
-  assert.deepEqual(winner.sort, { column: 'timeoutSeconds', direction: 'descending' })
-  assert.equal(winner.group, 'load')
+test('fleet timeouts rank affected nodes then the newest period without counting jitter', () => {
+  const period = (start, nodes) => ({ start, coverage: fleetCoverage(60, 57, 0, nodes) })
+  const errors = { start: 0, api: apiTotals(3, 3) }
+  const issues = (...periods) => historyHighlights(historySeries({ periods: [errors, ...periods] }, 'hours', 'fleet'))
+  assert.deepEqual(issues(period(3600, 0)).map(item => item.metric), ['errors'])
+  const peaks = issues(period(3600, 2), period(7200, 2), period(10800, 1))
+  assert.deepEqual(peaks.map(item => item.metric), ['errors', 'timeout'])
+  assert.equal(peaks[1].peak.start, 7200)
+  assert.deepEqual(peaks[1].timeout, { scope: 'fleet', affectedNodes: 2 })
+  assert.deepEqual(peaks[1].sort, { column: 'timeoutSeconds', direction: 'descending' })
 })
 
-test('jitter and pre-timing history stay out of incidents and API errors precede real timeouts', () => {
-  const errors = { start: 0, api: legacyApi(3, 3) }
-  const highlights = (...periods) => historyHighlights(historySeries({ periods: [errors, ...periods] }, 'hours', 'fleet'))
-  const jitter = { start: 3600, coverage: fleetCoverage(5, 3) }
-  const earlier = { start: 7200, coverage: { ...fleetCoverage(60, 40), timeout_seconds: null } }
-  assert.deepEqual(highlights(jitter, earlier).map(item => item.metric), ['errors'])
-  assert.equal(historyPoint(earlier, 'fleet').values.timeoutSeconds, undefined)
-  const timeout = { start: 10800, coverage: fleetCoverage(60, 56, 56, 2, 61) }
-  assert.deepEqual(highlights(jitter, timeout).map(item => item.metric), ['errors', 'timeout'])
-})
-
-test('node timeouts pin the start of the longest verified run and retain the full observed total', () => {
-  const longest_timeout = { start: 86400 - 120, end: 86400 + 120 }
-  const before = { start: 0, coverage: { ...nodeCoverage(1440, 1429), timeout_seconds: 300, longest_timeout: { start: 60, end: 240 } } }
-  const after = { start: 86400, coverage: { ...nodeCoverage(10, 8), timeout_seconds: 120, longest_timeout: { start: 86400, end: 86520 } } }
-  const unknown = { start: 172800, coverage: { ...nodeCoverage(0), collection: collection(15, 2, 13) } }
-  const series = historySeries({ periods: [unknown, after, before], longest_timeout }, 'days', 'node')
-  const [gap] = historyHighlights(series)
-  assert.deepEqual(gap.timeout, { scope: 'node', seconds: 240, longest: longest_timeout, totalSeconds: 420 })
-  assert.equal(gap.peak.start, before.start)
-  assert.equal(gap.sort, undefined)
-  assert.equal(gap.group, 'load')
-  const quiet = { start: 0, coverage: nodeCoverage(60, 60, 0) }
-  assert.deepEqual(historyHighlights(historySeries({ periods: [quiet, unknown] }, 'days', 'node')), [])
+test('node timeouts select the period with most overdue seconds', () => {
+  const before = { start: 0, coverage: { ...nodeCoverage(1440, 1429), timeout_seconds: 300 } }
+  const after = { start: 86400, coverage: { ...nodeCoverage(10, 8), timeout_seconds: 120 } }
+  const series = historySeries({ periods: [after, before] }, 'days', 'node')
+  const [incident] = historyHighlights(series)
+  assert.deepEqual(incident.timeout, { scope: 'node', seconds: 300 })
+  assert.equal(incident.peak.start, 0)
+  assert.equal(summarize(series).values.timeoutSeconds, 420)
 })
 
 test('rank uses capacity at the winning peak, exact bytes and missing-last ordering', () => {
@@ -280,8 +229,8 @@ test('rank uses capacity at the winning peak, exact bytes and missing-last order
 
 test('peaks are independent, skip gaps and prefer the newest equally busy UTC period', () => {
   const points = [
-    { start: 0, api: legacyApi(3, 3), values: { high: 1500, errors: 3, limited: 0, refusals: 10 } },
-    { start: 3600, api: legacyApi(3, 3), values: { high: 1500, errors: 3, limited: 0, refusals: 1, pools: 2 } },
+    { start: 0, api: apiTotals(3, 3), values: { high: 1500, errors: 3, limited: 0, refusals: 10 } },
+    { start: 3600, api: apiTotals(3, 3), values: { high: 1500, errors: 3, limited: 0, refusals: 1, pools: 2 } },
     { start: 7200, values: { high: 600, pools: 8 } },
     { start: 10800, values: { high: 0 } },
   ]

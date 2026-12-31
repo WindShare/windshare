@@ -8,13 +8,6 @@ import { ApiRequests } from '../trends/services'
 import type { CurrentHealth } from './health'
 import { AdmissionRatio } from './zone-coverage'
 
-const tones = {
-  normal: 'success', idle: 'success', expired: 'error', noPrimary: 'error',
-  apiErrors: 'error', apiUnconfirmed: 'warning',
-  delivery: 'warning', expiring: 'warning', stale: 'warning', overdue: 'warning', pressure: 'warning', highEgress: 'warning',
-  refusals: 'neutral', syncing: 'neutral', publishing: 'neutral', incomplete: 'neutral', noRelays: 'neutral',
-} satisfies Record<CurrentHealth['status'], string>
-
 // A widespread outage should leave room for fleet metrics on the first screen.
 const VISIBLE_INCIDENTS = 3
 
@@ -27,12 +20,11 @@ function OperationIncidents({ incidents, inspect }: {
   const overflow = incidents.length - VISIBLE_INCIDENTS
   return <div className="health-incidents">
     {visible.map(incident => <button type="button" className="quiet" key={incident.operation}
-      data-state={incident.state} onClick={() => inspect(incident)}>
+      onClick={() => inspect(incident)}>
       <span>
         <strong>{t.apiOperations[incident.operation]}</strong>
+        <span>{t.errorEvents(incident.count)}</span>
         <span>{t.lastOperationError(incident.minutesAgo)}</span>
-        {incident.subsequent_successes > 0 && <span>{t.laterSuccesses(incident.subsequent_successes)}</span>}
-        {incident.state === 'unconfirmed' && <strong>{t.awaitingRecovery}</strong>}
       </span>
       <Icon name="right" size={14} />
     </button>)}
@@ -48,10 +40,12 @@ export function HealthSummary({ health, activity, inspectApi, inspectError }: {
 }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
-  const { status, regions, api, incidents } = health
+  const { status, observation, regions, api, incidents } = health
 
+  const traffic = activity.total.requests ? <ApiRequests traffic={api} /> : t.noSample
   return <div className="health-summary">
-    <strong className="health-state" data-tone={tones[status]} role="status">{t.networkHealth[status]}</strong>
+    {status && <strong className="health-state" data-tone={status} role="status">{t.networkHealth[status]}</strong>}
+    {observation && <span role="status">{t.observation[observation]}</span>}
     {regions.length > 0 && <div className="health-regions" title={t.admissionScope}>
       <span>{t.admittingRelays}</span>
       {regions.map(({ zone, primary }) =>
@@ -62,7 +56,7 @@ export function HealthSummary({ health, activity, inspectApi, inspectError }: {
     </div>}
     <button type="button" className="quiet health-api" onClick={inspectApi}>
       <span>{t.apiRequests} · {activityDuration(activity, locale)}</span>
-      {status === 'stale' ? <strong>{t.apiStale}</strong> : <ApiRequests traffic={api} />}
+      {observation === 'stale' ? <strong>{t.apiStale}</strong> : traffic}
       <Icon name="right" size={15} />
     </button>
     {incidents.length > 0 && <OperationIncidents incidents={incidents} inspect={inspectError} />}

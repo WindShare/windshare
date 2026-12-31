@@ -10,7 +10,6 @@ import type { NodeDetails } from '../model'
 import { nodeHref } from '../navigation/routes'
 import type { ApiIssue } from './api-summary'
 import { TrendChart, TrendTotals } from './chart'
-import { GapContext, GapLinks } from './collection/gaps'
 import { NodeComparison, type ComparisonState } from './comparison'
 import { activityDuration, trendFormat, type TrendFormat } from './format'
 import type { Activity, HistoryRange, HistoryTarget } from './model'
@@ -44,10 +43,14 @@ function ScopeNote({ series, group, gaps }: { series: Series; group: Group; gaps
     bandwidth: live ? t.livePeakScope : peakScope,
     load: fleet ? [live ? t.liveLoadScope : t.fleetLoad, t.residentScope].join(' ') : t.nodeHighLoad,
     growth: series.range === 'days' ? t.relayUsageScope : '',
-    service: fleet && !live ? [t.historicalApi, t.serverErrorScope, t.refusalTrend].join(' ') : t.refusalTrend,
+    service: fleet ? [live ? t.activityScope : t.historicalApi, t.serverErrorScope, t.refusalTrend].join(' ') : t.refusalTrend,
   }
   const legend = gaps && t.historyLegend
-  return (notes[group] || legend) && <small>{notes[group]} {legend}</small>
+  if (!notes[group]) return legend && <small>{legend}</small>
+  return <details className="trend-scope">
+    <summary><span>{t.metricScope}{legend && ' · ' + legend}</span><Icon name="down" size={14} /></summary>
+    {notes[group]}
+  </details>
 }
 
 type HistoryView = { api: AuthorityClient; range: HistoryRange } & (
@@ -91,14 +94,12 @@ function Board({ series, summary, board, view }: BoardProps) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
   const format = useMemo(() => trendFormat(locale, series.range), [locale, series.range])
-  const { group: selected, choose } = board
-  const { series: chart, pinned, checked, point, issue, gap, comparison, compare, pin, inspectMinute, inspectSource } = board.resolve(series)
+  const { group: selected, choose, inspectService } = board
+  const { pinned, checked, point, issue, comparison, compare, pin } = board.resolve(series)
   const details = useRef<HTMLDivElement>(null)
   const sourceRow = useRef<HTMLTableRowElement>(null)
   useLayoutEffect(() => { board.reveal(sourceRow.current ?? details.current) }, [board, point])
   const service = selected === 'service'
-  // A whole fleet can fall silent. A dash still needs a selectable period
-  // so the operator can inspect the expected relays without any gauge values.
   const gaps = series.points.some(row => row && partialGroup(row, selected))
   const hasData = (view.kind !== 'live' && gaps)
     || metrics(series, selected).some(key => series.points.some(row => row?.values[key] !== undefined))
@@ -108,20 +109,18 @@ function Board({ series, summary, board, view }: BoardProps) {
   const empty = relayOnly && summary.coverage === 'none' ? t.noRelaySamples : t.historyEmpty
   return <>
     {view.kind === 'live' &&
-      <LiveIncidents summary={summary} series={series} range={view.duration} format={format} inspect={inspectMinute} />}
+      <LiveIncidents summary={summary} series={series} range={view.duration} format={format} inspect={inspectService} />}
     <SummaryStrip series={series} summary={summary} format={format} selected={selected} choose={choose} />
     {hasData && point && <TrendTotals series={series} summary={summary} group={selected} format={format} />}
     {!hasData || !point ? <small role="status">{empty}</small> : <div className="trend-detail" ref={details} tabIndex={-1}>
-      {service && summary.api && <RequestSummary api={summary.api} range={series.range} format={format} inspect={inspectSource} />}
-      {gap && <GapContext gap={gap} format={format} selected={point.start} select={board.selectGapPeriod} />}
-      <TrendChart series={chart} group={selected} format={format} checked={checked} pin={pin}
+      {service && summary.api && <RequestSummary api={summary.api} range={series.range} format={format} inspect={inspectService} />}
+      <TrendChart series={series} group={selected} format={format} checked={checked} pin={pin}
         title={service && series.scope === 'node' ? t.relayIncidents : t.trendGroups[selected]} />
       {view.kind !== 'live' && selected !== 'growth' && <PeriodDetails view={view} point={point} format={format}
         group={selected} comparison={comparison} change={compare} latest={checked === series.points.length - 1} />}
       {service && <ServiceDetails view={view} point={point} issue={issue} ref={sourceRow} format={format}
         resume={pinned ? () => board.inspectLatest('service') : undefined} />}
       <ScopeNote series={series} group={selected} gaps={gaps} />
-      {service && view.kind === 'live' && <small>{t.activityScope} {t.serverErrorScope}</small>}
     </div>}
   </>
 }
@@ -142,7 +141,6 @@ function Historical({ view, board }: { view: HistoryView; board: TrendSelection 
   const history = useHistory(view)
   return <>
     <ReadError error={history.error} retry={history.refresh} />
-    {history.data && view.kind === 'fleet' && <GapLinks data={history.data} inspect={board.jump} />}
     {history.data && <HistoryHighlights data={history.data} jump={board.jump} />}
     <HistoryBoard view={view} board={board} history={history} />
   </>
@@ -187,8 +185,8 @@ export function FleetTrends({ api, nodes, trends, hourly }: {
   const t = networkCopy[locale]
   const { range, setRange, board, activity, series } = trends
   const summary = useMemo(() => summarize(series), [series])
-  const { covered_seconds, window_seconds } = activity
-  const starting = covered_seconds < window_seconds
+  const { window_seconds } = activity
+  const starting = activity.minutes.includes(null)
   const duration = activityDuration(activity, locale)
 
   const view = { kind: 'fleet' as const, api, nodes }

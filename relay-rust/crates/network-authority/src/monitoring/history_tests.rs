@@ -1,24 +1,16 @@
 use super::*;
+#[path = "activity_tests.rs"]
+mod activity;
 #[path = "capacity_tests.rs"]
 mod capacity;
-#[path = "collection_tests.rs"]
-mod collection;
-#[path = "idle_tests.rs"]
-mod idle;
 #[path = "performance_tests.rs"]
 mod performance;
-#[path = "reporting_tests.rs"]
-mod reporting;
-#[path = "timeout_tests.rs"]
-mod timeouts;
-use crate::monitoring::{
-    Activity, History, MINUTE, NodePeak, Operation, Outcome, Range, Service, roster,
-};
+use crate::monitoring::{History, MINUTE, NodePeak, Operation, Outcome, Range};
 
 const MIDNIGHT: u64 = 50 * DAY_SECONDS;
 
-fn collector(started_at: u64) -> History {
-    History::new(std::time::Duration::from_secs(started_at))
+fn collector() -> History {
+    History::default()
 }
 
 fn relay(node: u8, at: u64, sessions: u64, bytes: Option<u64>) -> RelaySample {
@@ -50,8 +42,7 @@ fn only_closed_minutes_decide_coverage_even_when_the_open_minute_has_a_rate() {
     let mut authority = fixture();
     authority.seed_node([1; 32], Zone::Global, "relay");
     let store = &mut authority.store;
-    roster::initialize(store, MIDNIGHT).unwrap();
-    let mut history = collector(MIDNIGHT);
+    let mut history = collector();
     let read = |history: &History, store: &Memory, offset, node| {
         history
             .report(store, MIDNIGHT + offset, Range::Hours, node)
@@ -60,22 +51,11 @@ fn only_closed_minutes_decide_coverage_even_when_the_open_minute_has_a_rate() {
             .pop()
             .unwrap()
     };
-    assert_eq!(
-        read(&history, store, 5, None)
-            .coverage
-            .unwrap()
-            .collection
-            .expected,
-        0
-    );
-    let absent = read(&history, store, MINUTE, None).coverage.unwrap();
-    assert_eq!(
-        (absent.collection.expected, absent.heartbeat_minutes),
-        (1, 0)
-    );
+    assert!(read(&history, store, 5, None).coverage.is_none());
+    assert_eq!(read(&history, store, MINUTE, None).observation.collected, 0);
     for minute in 0..10 {
         let at = MIDNIGHT + minute * MINUTE + 50;
-        history.record(at, Outcome::from(relay(1, at, 1, Some(0))));
+        history.record(store, at, Outcome::from(relay(1, at, 1, Some(0))));
         if minute < 8 {
             commit(&mut history, store, MIDNIGHT + minute * MINUTE);
         }
@@ -83,14 +63,14 @@ fn only_closed_minutes_decide_coverage_even_when_the_open_minute_has_a_rate() {
     for offset in [605, 655] {
         if offset == 655 {
             let at = MIDNIGHT + 650;
-            history.record(at, Outcome::from(relay(1, at, 2, Some(7))));
+            history.record(store, at, Outcome::from(relay(1, at, 2, Some(7))));
         }
         for node in [None, Some(&[1; 32])] {
             let row = read(&history, store, offset, node);
             let coverage = row.coverage.unwrap();
             assert_eq!(
                 (
-                    coverage.collection.expected,
+                    coverage.observed_minutes,
                     coverage.heartbeat_minutes,
                     coverage.sampled_minutes
                 ),
@@ -103,6 +83,7 @@ fn only_closed_minutes_decide_coverage_even_when_the_open_minute_has_a_rate() {
         }
     }
     history.record(
+        store,
         MIDNIGHT + 12 * MINUTE,
         Outcome::from(relay(1, MIDNIGHT + 12 * MINUTE, 3, Some(1))),
     );
@@ -110,30 +91,30 @@ fn only_closed_minutes_decide_coverage_even_when_the_open_minute_has_a_rate() {
         let coverage = read(&history, store, 12 * MINUTE, node).coverage.unwrap();
         assert_eq!(
             (
-                coverage.collection.expected,
+                coverage.observed_minutes,
                 coverage.heartbeat_minutes,
                 coverage.sampled_minutes
             ),
-            (12, 11, 11)
+            (11, 11, 11)
         );
     }
     let late = MIDNIGHT + 11 * MINUTE;
-    history.record(late, Outcome::from(relay(1, late, 1, Some(0))));
+    history.record(store, late, Outcome::from(relay(1, late, 1, Some(0))));
     commit(&mut history, store, MIDNIGHT + 12 * MINUTE);
     for minute in 13..60 {
         let at = MIDNIGHT + minute * MINUTE;
-        history.record(at, Outcome::from(relay(1, at, 3, Some(1))));
+        history.record(store, at, Outcome::from(relay(1, at, 3, Some(1))));
         commit(&mut history, store, at);
     }
     let mut rows = history
         .report(store, MIDNIGHT + 3600, Range::Hours, None)
         .unwrap()
         .periods;
-    assert_eq!(rows.pop().unwrap().coverage.unwrap().collection.expected, 0);
+    assert!(rows.pop().unwrap().coverage.is_none());
     let coverage = rows.pop().unwrap().coverage.unwrap();
     assert_eq!(
         (
-            coverage.collection.expected,
+            coverage.observed_minutes,
             coverage.heartbeat_minutes,
             coverage.sampled_minutes
         ),
@@ -143,11 +124,10 @@ fn only_closed_minutes_decide_coverage_even_when_the_open_minute_has_a_rate() {
 
 #[test]
 fn comparison_reads_only_one_retained_bucket_and_merges_unflushed_nodes() {
-    let mut history = collector(MIDNIGHT - MINUTE);
+    let mut history = collector();
     let mut authority = fixture();
     authority.seed_node([1; 32], Zone::Global, "relay");
     let mut store = authority.store;
-    roster::initialize(&mut store, MIDNIGHT).unwrap();
     for (id, at, bytes) in [
         (4, MIDNIGHT - 1, Some(11)),
         (1, MIDNIGHT, Some(u64::MAX)),
@@ -155,7 +135,7 @@ fn comparison_reads_only_one_retained_bucket_and_merges_unflushed_nodes() {
         (1, MIDNIGHT + MINUTE, Some(8)),
         (3, MIDNIGHT + MINUTE, Some(0)),
     ] {
-        history.record(at, Outcome::from(relay(id, at, 1, bytes)));
+        history.record(&store, at, Outcome::from(relay(id, at, 1, bytes)));
     }
     commit(&mut history, &mut store, MIDNIGHT - MINUTE);
     commit(&mut history, &mut store, MIDNIGHT);
@@ -171,26 +151,23 @@ fn comparison_reads_only_one_retained_bucket_and_merges_unflushed_nodes() {
                 .unwrap()
                 .is_empty()
         );
-        let damaged = key(
-            &format!(
-                "monitor/{}/{MIDNIGHT:020}",
-                if width == 3600 { "h" } else { "d" }
-            ),
-            &[5; 32],
-        );
-        store.records.insert(damaged, "damaged".into());
         store.reset_reads();
         let rows = history.compare(&store, now, range, MIDNIGHT).unwrap();
-        assert!(store.read_counts.borrow().is_empty());
+        assert_eq!(store.read_counts.borrow().values().sum::<usize>(), 1);
         assert_eq!(rows.len(), 3);
         for id in 1..=3 {
             let row = &rows[&URL_SAFE_NO_PAD.encode([id; 32])];
+            store.reset_reads();
             let detail = history
                 .report(&store, now, range, Some(&[id; 32]))
                 .unwrap()
                 .periods
                 .pop()
                 .unwrap();
+            assert_eq!(
+                store.read_counts.borrow().values().sum::<usize>(),
+                usize::try_from(count).unwrap()
+            );
             assert_eq!(
                 serde_json::to_value(row).unwrap(),
                 serde_json::to_value(detail).unwrap()
@@ -205,24 +182,23 @@ fn crossing_midnight_uses_receipt_time_and_preserves_idle_and_missing_samples() 
     let mut authority = fixture();
     authority.seed_node([1; 32], Zone::Global, "relay");
     let store = &mut authority.store;
-    roster::initialize(store, MIDNIGHT - MINUTE).unwrap();
-    let mut history = collector(MIDNIGHT - MINUTE);
+    let mut history = collector();
     let before = relay(1, MIDNIGHT - 1, 5, None);
     let after = relay(1, MIDNIGHT + 1, 0, Some(0));
     for sample in [before, after] {
         let start = history
-            .record(sample.reported_at, Outcome::from(sample))
+            .record(store, sample.reported_at, Outcome::from(sample))
             .unwrap();
         commit(&mut history, store, start);
     }
     for range in [Range::Days, Range::Hours] {
-        let mut rows = collector(MIDNIGHT + MINUTE)
+        let mut rows = collector()
             .report(store, MIDNIGHT + MINUTE, range, Some(&[1; 32]))
             .unwrap()
             .periods;
         let coverage = rows.last().unwrap().coverage.as_ref().unwrap();
         assert_eq!(
-            (coverage.collection.expected, coverage.sampled_minutes),
+            (coverage.observed_minutes, coverage.sampled_minutes),
             (1, 1)
         );
         let idle = rows.pop().unwrap().relay.unwrap();
@@ -241,24 +217,26 @@ fn crossing_midnight_uses_receipt_time_and_preserves_idle_and_missing_samples() 
 #[test]
 fn burst_keeps_its_own_capacity_without_inflating_duration_or_fleet_bandwidth() {
     let mut auth = fixture();
-    let mut history = collector(MIDNIGHT);
+    let mut history = collector();
     for id in [1, 2] {
         auth.seed_node([id; 32], Zone::Global, "relay");
+    }
+    for id in [1, 2] {
         let mut burst = relay(id, MIDNIGHT, 1, Some(125_000_000));
         burst.peak_5s_egress_bps = Some(200_000_000);
         burst.capacity_mbps = 200;
-        history.record(MIDNIGHT, Outcome::from(burst));
+        history.record(&auth.store, MIDNIGHT, Outcome::from(burst));
     }
     commit(&mut history, &mut auth.store, MIDNIGHT);
     let now = MIDNIGHT + 60;
     let mut resized = relay(1, now, 1, Some(150_000_000));
     resized.capacity_mbps = 400;
     resized.peak_5s_egress_bps = Some(20_000_000);
-    history.record(now, Outcome::from(resized));
+    history.record(&auth.store, now, Outcome::from(resized));
     commit(&mut history, &mut auth.store, now);
     for range in [Range::Hours, Range::Days] {
         let read = |node| {
-            collector(now)
+            collector()
                 .report(&auth.store, now, range, node)
                 .unwrap()
                 .periods
@@ -289,11 +267,11 @@ fn burst_keeps_its_own_capacity_without_inflating_duration_or_fleet_bandwidth() 
 
 #[test]
 fn early_heartbeats_keep_short_windows_separate_from_missing_deltas() {
-    let mut history = collector(MIDNIGHT);
+    let mut history = collector();
     for (id, bps) in [(1, Some(500)), (1, Some(100)), (2, Some(0)), (3, None)] {
         let mut sample = relay(id, MIDNIGHT, 1, None);
         sample.peak_5s_egress_bps = bps;
-        history.record(MIDNIGHT, Outcome::from(sample));
+        history.record(&Memory::default(), MIDNIGHT, Outcome::from(sample));
     }
     for (id, expected) in [(1, Some(500)), (2, Some(0)), (3, None)] {
         let mut rows = history
@@ -310,7 +288,7 @@ fn early_heartbeats_keep_short_windows_separate_from_missing_deltas() {
 #[test]
 fn node_rates_weight_seconds_and_retain_capacity_at_peak() {
     let mut store = Memory::default();
-    let mut history = collector(MIDNIGHT);
+    let mut history = collector();
     let mut first = relay(1, MIDNIGHT, 9, Some(6_000_000));
     first.pool_full = Some(false);
     let mut burst = relay(1, MIDNIGHT + 30, 3, Some(4_500_000));
@@ -319,7 +297,7 @@ fn node_rates_weight_seconds_and_retain_capacity_at_peak() {
     let mut resized = relay(1, MIDNIGHT + 90, 1, Some(7_500_000));
     resized.capacity_mbps = 2;
     for sample in [first, burst, resized] {
-        history.record(sample.reported_at, Outcome::from(sample));
+        history.record(&store, sample.reported_at, Outcome::from(sample));
     }
     commit(&mut history, &mut store, MIDNIGHT);
     let mut rows = history
@@ -342,7 +320,7 @@ fn node_rates_weight_seconds_and_retain_capacity_at_peak() {
 #[test]
 fn listener_deltas_keep_their_own_coverage_across_relays_and_flushes() {
     let mut store = Memory::default();
-    let mut history = collector(MIDNIGHT);
+    let mut history = collector();
     let counts = ConnectionRefusals {
         senders: 8,
         receivers: 0,
@@ -370,10 +348,10 @@ fn listener_deltas_keep_their_own_coverage_across_relays_and_flushes() {
         let interval = sample.interval.as_mut().unwrap();
         interval.seconds = NonZeroU64::new(30).unwrap();
         interval.connection_refusals = counters;
-        history.record(at, Outcome::from(sample));
+        history.record(&store, at, Outcome::from(sample));
     }
     commit(&mut history, &mut store, MIDNIGHT);
-    let old = collector(now)
+    let old = collector()
         .report(&store, now, Range::Hours, Some(&[2; 32]))
         .unwrap()
         .periods
@@ -413,7 +391,7 @@ fn listener_deltas_keep_their_own_coverage_across_relays_and_flushes() {
             assert!(breakdown.public.is_none());
         }
     }
-    assert_eq!(store.put_count, 12);
+    assert_eq!(store.put_count, 6);
 }
 
 #[test]
@@ -423,8 +401,7 @@ fn fleet_peak_combines_contemporaneous_gauges_and_keeps_all_deltas() {
         authority.seed_node([id; 32], Zone::Global, "relay");
     }
     let store = &mut authority.store;
-    roster::initialize(store, MIDNIGHT).unwrap();
-    let mut history = collector(MIDNIGHT);
+    let mut history = collector();
     for (node, offset, sessions, bytes) in [
         (1, 0, 10, 900),
         (1, 30, 2, 300),
@@ -433,7 +410,7 @@ fn fleet_peak_combines_contemporaneous_gauges_and_keeps_all_deltas() {
         (2, 100, 6, 750),
     ] {
         let sample = relay(node, MIDNIGHT + offset, sessions, Some(bytes));
-        history.record(sample.reported_at, Outcome::from(sample));
+        history.record(store, sample.reported_at, Outcome::from(sample));
     }
     let writes = store.put_count;
     let now = MIDNIGHT + 120;
@@ -454,7 +431,7 @@ fn fleet_peak_combines_contemporaneous_gauges_and_keeps_all_deltas() {
     );
     let coverage = rows.last().unwrap().coverage.as_ref().unwrap();
     assert_eq!(
-        (coverage.collection.expected, coverage.sampled_minutes),
+        (coverage.observed_minutes, coverage.sampled_minutes),
         (2, 2)
     );
     let total = rows.pop().unwrap().relay.unwrap();
@@ -467,9 +444,12 @@ fn fleet_peak_combines_contemporaneous_gauges_and_keeps_all_deltas() {
     assert_eq!(traffic.admission_refusals, 10);
 
     authority.seed_node([3; 32], Zone::Global, "relay");
-    roster::reconcile(&mut authority.store, now).unwrap();
-    history.invalidate_roster();
-    history.record(now, Outcome::from(relay(2, now, 1, Some(0))));
+    history.invalidate_members();
+    history.record(
+        &authority.store,
+        now,
+        Outcome::from(relay(2, now, 1, Some(0))),
+    );
     let mut rows = history
         .report(&authority.store, now + 60, Range::Hours, None)
         .unwrap()
@@ -477,7 +457,7 @@ fn fleet_peak_combines_contemporaneous_gauges_and_keeps_all_deltas() {
     let coverage = rows.pop().unwrap().coverage.unwrap();
     assert_eq!(
         (
-            coverage.collection.expected,
+            coverage.observed_minutes,
             coverage.heartbeat_minutes,
             coverage.sampled_minutes
         ),
@@ -491,8 +471,7 @@ fn gauges_without_an_interval_replace_only_their_own_relays_snapshot() {
     for id in [1, 2] {
         authority.seed_node([id; 32], Zone::Global, "relay");
     }
-    roster::initialize(&mut authority.store, MIDNIGHT).unwrap();
-    let mut history = collector(MIDNIGHT);
+    let mut history = collector();
     for sample in [
         relay(1, MIDNIGHT, 15, Some(750)),
         relay(2, MIDNIGHT + 20, 2, None),
@@ -501,7 +480,7 @@ fn gauges_without_an_interval_replace_only_their_own_relays_snapshot() {
             ..relay(1, MIDNIGHT + 50, 5, None)
         },
     ] {
-        history.record(sample.reported_at, Outcome::from(sample));
+        history.record(&authority.store, sample.reported_at, Outcome::from(sample));
     }
     commit(&mut history, &mut authority.store, MIDNIGHT);
     let mut rows = history
@@ -511,7 +490,7 @@ fn gauges_without_an_interval_replace_only_their_own_relays_snapshot() {
     let coverage = rows.last().unwrap().coverage.as_ref().unwrap();
     assert_eq!(
         (
-            coverage.collection.expected,
+            coverage.observed_minutes,
             coverage.heartbeat_minutes,
             coverage.sampled_minutes
         ),
@@ -528,25 +507,22 @@ fn gauges_without_an_interval_replace_only_their_own_relays_snapshot() {
 }
 
 #[test]
-fn damaged_node_period_cannot_block_other_summaries_or_truncate_wide_totals() {
+fn damaged_hour_cannot_block_daily_summaries_or_truncate_wide_totals() {
     let mut store = Memory::default();
-    let mut history = collector(MIDNIGHT);
+    let mut history = collector();
     for node in [1, 2] {
         history.record(
+            &store,
             MIDNIGHT,
             Outcome::from(relay(node, MIDNIGHT, 1, Some(u64::MAX))),
         );
     }
     commit(&mut history, &mut store, MIDNIGHT);
-    let node_key = URL_SAFE_NO_PAD.encode([1; 32]);
-    let (_, row) = store
+    store
         .records
-        .iter_mut()
-        .find(|(id, _)| id.ends_with(&node_key))
-        .unwrap();
-    *row = "corrupt".into();
+        .insert(format!("monitor/h/{MIDNIGHT:020}"), "corrupt".into());
     let now = MIDNIGHT + 60;
-    history.record(now, Outcome::from(relay(1, now, 1, Some(10))));
+    history.record(&store, now, Outcome::from(relay(1, now, 1, Some(10))));
     commit(&mut history, &mut store, now);
     let mut rows = history
         .report(&store, now, Range::Days, None)
@@ -561,18 +537,22 @@ fn damaged_node_period_cannot_block_other_summaries_or_truncate_wide_totals() {
 
 #[test]
 fn daily_registrations_match_open_and_committed_minutes_across_utc_midnight() {
-    let mut history = collector(MIDNIGHT - MINUTE);
+    let mut history = collector();
     let mut store = Memory::default();
-    history.record(MIDNIGHT - 1, Outcome::AccountCreated);
+    history.record(&store, MIDNIGHT - 1, Outcome::AccountCreated);
     assert!(history.today(&store, MIDNIGHT).unwrap().api.is_none());
-    history.record(MIDNIGHT, Outcome::Response(Operation::Register, 200));
+    history.record(
+        &store,
+        MIDNIGHT,
+        Outcome::Response(Operation::Register, 200),
+    );
     let today = history.today(&store, MIDNIGHT).unwrap();
     assert_eq!(today.api.unwrap().accounts_created, 0);
     assert!(today.relay.is_none());
-    history.record(MIDNIGHT, Outcome::AccountCreated);
+    history.record(&store, MIDNIGHT, Outcome::AccountCreated);
     commit(&mut history, &mut store, MIDNIGHT);
     let now = MIDNIGHT + MINUTE;
-    history.record(now, Outcome::AccountCreated);
+    history.record(&store, now, Outcome::AccountCreated);
     let read = |history: &History, store: &Memory| {
         history
             .today(store, now)
@@ -591,8 +571,7 @@ fn overview_projects_only_the_current_fleet_day_including_unflushed_minutes() {
     let mut authority = fixture();
     authority.seed_node([1; 32], Zone::Global, "relay");
     let store = &mut authority.store;
-    roster::initialize(store, MIDNIGHT).unwrap();
-    let mut history = collector(MIDNIGHT - MINUTE);
+    let mut history = collector();
     let now = MIDNIGHT + 3 * MINUTE;
     for (at, bytes) in [
         (MIDNIGHT - 1, 90_000_000),
@@ -600,19 +579,16 @@ fn overview_projects_only_the_current_fleet_day_including_unflushed_minutes() {
         (MIDNIGHT + MINUTE, 7_500_000),
         (now, 15_000_000),
     ] {
-        history.record(at, Outcome::from(relay(1, at, 2, Some(bytes))));
-        history.record(at, Outcome::HandlerError(Operation::Login));
+        history.record(store, at, Outcome::from(relay(1, at, 2, Some(bytes))));
+        history.record(store, at, Outcome::HandlerError(Operation::Login));
     }
     commit(&mut history, store, MIDNIGHT - MINUTE);
     commit(&mut history, store, MIDNIGHT);
     let writes = store.put_count;
     store.reset_reads();
     let today = history.today(store, now).unwrap();
-    assert_eq!(store.read_counts.borrow().len(), 1);
-    assert_eq!(
-        store.key_reads(&format!("monitor/d/{MIDNIGHT:020}/fleet")),
-        1
-    );
+    assert_eq!(store.read_counts.borrow().len(), 2);
+    assert_eq!(store.key_reads(&format!("monitor/d/{MIDNIGHT:020}")), 1);
     assert_eq!(store.put_count, writes);
     let last = history
         .report(store, now, Range::Days, None)
@@ -626,11 +602,11 @@ fn overview_projects_only_the_current_fleet_day_including_unflushed_minutes() {
     let coverage = today.coverage.unwrap();
     assert_eq!(
         (
-            coverage.collection.expected,
+            coverage.observed_minutes,
             coverage.heartbeat_minutes,
             coverage.sampled_minutes
         ),
-        (3, 2, 2)
+        (2, 2, 2)
     );
     let traffic = today.relay.unwrap().traffic.unwrap();
     assert_eq!(traffic.egress_bytes, "22500000");
@@ -640,22 +616,24 @@ fn overview_projects_only_the_current_fleet_day_including_unflushed_minutes() {
 
 #[test]
 fn api_only_batch_survives_rollback_and_expires_without_heartbeats() {
-    let mut history = collector(MIDNIGHT);
+    let mut history = collector();
     let mut store = Memory::default();
-    let start = history.record(MIDNIGHT, Outcome::AccountCreated).unwrap();
+    let start = history
+        .record(&store, MIDNIGHT, Outcome::AccountCreated)
+        .unwrap();
     for outcome in [
         Outcome::Response(Operation::ApproveDevice, 200),
         Outcome::Response(Operation::Login, 429),
         Outcome::Response(Operation::SetPassword, 503),
         Outcome::HandlerError(Operation::RefreshTicket),
     ] {
-        assert_eq!(history.record(MIDNIGHT, outcome), None);
+        assert_eq!(history.record(&store, MIDNIGHT, outcome), None);
     }
     assert_eq!(store.put_count, 0);
     history.persist(&mut store.clone(), start).unwrap();
     commit(&mut history, &mut store, start);
-    assert_eq!(store.put_count, 2);
-    let mut rows = collector(MIDNIGHT)
+    assert_eq!(store.put_count, 3);
+    let mut rows = collector()
         .report(&store, MIDNIGHT, Range::Hours, None)
         .unwrap()
         .periods;
@@ -674,16 +652,19 @@ fn api_only_batch_survives_rollback_and_expires_without_heartbeats() {
         (5, 1, 1, 2)
     );
     let later = start + 30 * DAY_SECONDS;
-    let mut history = collector(later);
-    history.record(later, Outcome::Response(Operation::ApproveDevice, 200));
+    let mut history = collector();
+    history.record(
+        &store,
+        later,
+        Outcome::Response(Operation::ApproveDevice, 200),
+    );
     commit(&mut history, &mut store, later);
-    assert_eq!(store.records.len(), 2);
+    assert_eq!(store.records.len(), 3);
 }
 
 #[test]
 fn service_counts_match_the_live_window_across_committed_and_open_minutes() {
-    let mut live = Activity::new(MIDNIGHT);
-    let mut history = collector(MIDNIGHT);
+    let mut history = collector();
     let mut store = Memory::default();
     let now = MIDNIGHT + MINUTE;
     for (at, outcomes) in [
@@ -709,14 +690,13 @@ fn service_counts_match_the_live_window_across_committed_and_open_minutes() {
         ),
     ] {
         for outcome in outcomes {
-            live.record(at, outcome);
-            history.record(at, outcome);
+            history.record(&store, at, outcome);
         }
         if at == MIDNIGHT {
             commit(&mut history, &mut store, at);
         }
     }
-    let live = serde_json::to_value(live.report(now)).unwrap();
+    let live = serde_json::to_value(history.activity(&store, now)).unwrap();
     for committed in [false, true] {
         if committed {
             commit(&mut history, &mut store, now);
@@ -724,7 +704,6 @@ fn service_counts_match_the_live_window_across_committed_and_open_minutes() {
         for range in [Range::Hours, Range::Days] {
             let mut rows = history.report(&store, now, range, None).unwrap().periods;
             let api = serde_json::to_value(rows.pop().unwrap().api.unwrap()).unwrap();
-            assert!(api["unclassified"].is_null());
             assert_eq!(api["accounts_created"], 1);
             let services = api["services"].as_array().unwrap();
             assert_eq!(services.len(), 6);
@@ -743,51 +722,4 @@ fn service_counts_match_the_live_window_across_committed_and_open_minutes() {
         }
     }
     assert_eq!(store.put_count, 6);
-}
-
-#[test]
-fn unclassified_requests_survive_a_mid_period_upgrade_without_being_reassigned() {
-    let mut store = Memory::default();
-    let mut history = collector(MIDNIGHT);
-    let old = serde_json::json!({
-        "api": { "requests": 17, "server_errors": 4, "rate_limited": 2, "accounts_created": 1 },
-        "reporting_minutes": 0, "complete_minutes": 0, "peak_active_sessions": 0,
-        "peak_resident_shares": 0, "full_pool_samples": null, "traffic": null
-    });
-    for unit in ["h", "d"] {
-        store.records.insert(
-            format!("monitor/{unit}/{MIDNIGHT:020}/fleet"),
-            old.to_string(),
-        );
-    }
-    let mut rows = history
-        .report(&store, MIDNIGHT, Range::Hours, None)
-        .unwrap()
-        .periods;
-    let legacy = rows.pop().unwrap().api.unwrap();
-    assert!(legacy.services.is_empty());
-    assert_eq!(legacy.total.requests, 17);
-    assert!(rows.pop().unwrap().api.is_none());
-
-    let now = MIDNIGHT + MINUTE;
-    history.record(now, Outcome::HandlerError(Operation::Login));
-    commit(&mut history, &mut store, now);
-    for range in [Range::Hours, Range::Days] {
-        let mut rows = collector(now)
-            .report(&store, now, range, None)
-            .unwrap()
-            .periods;
-        let api = rows.pop().unwrap().api.unwrap();
-        assert_eq!(api.total.requests, 18);
-        assert_eq!(api.total.server_errors, 5);
-        assert_eq!(api.accounts_created, 1);
-        assert_eq!(api.services.len(), 1);
-        assert_eq!(api.services[0].service, Service::Login);
-        assert_eq!(api.services[0].counts.server_errors, 1);
-        assert_eq!(api.services[0].counts.rate_limited, 0);
-        let unclassified = api.unclassified.unwrap();
-        assert_eq!(unclassified.requests, 17);
-        assert_eq!(unclassified.server_errors, 4);
-        assert_eq!(unclassified.rate_limited, 2);
-    }
 }

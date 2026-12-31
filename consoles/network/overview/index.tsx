@@ -18,6 +18,7 @@ import { currentHealth } from './health'
 import { HealthSummary } from './health-summary'
 import { HourlyIncidents } from './hourly-incidents'
 import { RelayUsage } from './relay-usage'
+import { AccountQuota } from './quota'
 import { Today } from './today'
 import { ZoneCoverage } from './zone-coverage'
 import './overview.css'
@@ -86,6 +87,7 @@ export function FleetOverview({ fleet, hourly }: { fleet: Fleet; hourly: History
       {summary.relays > 0 && <ZoneCoverage summary={summary} complete={complete} />}
       <RelayUsage snapshot={snapshot} />
     </div>
+    <AccountQuota api={fleet.api} />
     <DirectoryActivity directory={directory} head={head} />
   </div>
 }

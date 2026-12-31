@@ -36,14 +36,13 @@ export interface LastOperationError {
   operation: ApiOperation
   service: Service
   at: number
-  subsequent_successes: number
+  count: number
 }
 export interface Activity extends LiveApi {
   sampled_at: number
   last_errors: LastOperationError[]
   minutes: (ActivityMinute | null)[]
   window_seconds: number
-  covered_seconds: number
   total: RequestCounts
 }
 export interface DailyRelayUsage {
@@ -55,13 +54,6 @@ export interface DailyRelayUsage {
 export type HistoryRange = 'hours' | 'days'
 export type HistoryTarget = { id: string; alias?: string; enrolled: boolean; start: number }
 
-export interface TimeSpan {
-  start: number
-  end: number
-}
-
-export type GapKind = 'lost' | 'unknown'
-
 export interface CapacityLeader {
   node_key: string
   alias: string | null
@@ -71,9 +63,7 @@ export interface CapacityLeader {
 
 export interface HistoryReport {
   periods: Period[]
-  capacity?: { leaders: CapacityLeader[]; partial: boolean }
-  longest_timeout?: TimeSpan
-  longest_gaps?: Partial<Record<GapKind, TimeSpan>>
+  capacity?: { leaders: CapacityLeader[] }
   daily_relay_usage: DailyRelayUsage[] | null
 }
 
@@ -84,10 +74,9 @@ export interface Comparison {
 export interface ApiPeriod extends ApiCounts {
   accounts_created: number
   services: (ApiCounts & { service: Service })[]
-  unclassified: ApiCounts | null
 }
 
-export type ApiReport = LiveApi | ApiPeriod
+export type ApiReport = Activity | ActivityMinute | ApiPeriod
 
 interface SampledCount {
   count: number
@@ -106,24 +95,21 @@ export interface RefusalTotals {
 export interface CollectionMinutes {
   expected: number
   collected: number
-  lost: number
-  unknown: number
 }
 
 export type Reporting = {
-  collection: CollectionMinutes
+  observed_minutes: number
   heartbeat_minutes: number
   sampled_minutes: number
-  timeout_seconds: number | null
 } & (
   | { scope: 'fleet'; timed_out_nodes: number }
-  | { scope: 'node'; alias: string; longest_timeout: TimeSpan | null }
+  | { scope: 'node'; alias: string; timeout_seconds: number | null }
 )
 
 export interface Period {
   start: number
   coverage: Reporting | null
-  api_coverage?: CollectionMinutes
+  observation: CollectionMinutes
   api: ApiPeriod | null
   relay: {
     peak_active_sessions: number
@@ -141,4 +127,13 @@ export interface Period {
       connection_refusals?: RefusalTotals
     } | null
   } | null
+}
+
+export type Quota = { status: 'unconfigured' } | {
+  status: 'available'
+  sampled_at: number
+  requests: number
+  reads: number
+  writes: number
+  duration: number
 }

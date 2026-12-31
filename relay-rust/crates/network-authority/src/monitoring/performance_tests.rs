@@ -7,7 +7,7 @@ use std::{hint::black_box, time::Instant};
 #[test]
 #[ignore = "local monitoring performance baseline"]
 fn monitoring_baseline() {
-    for count in [1, 16, MAX_NODES] {
+    for count in [1, 20, MAX_NODES] {
         let mut authority = fixture();
         let ids = (0..count).map(|id| {
             let mut key = [1; 32];
@@ -18,15 +18,14 @@ fn monitoring_baseline() {
             authority.seed_node(id, Zone::Global, "relay");
         }
         let store = &mut authority.store;
-        roster::initialize(store, MIDNIGHT).unwrap();
-        let mut history = collector(MIDNIGHT);
+        let mut history = collector();
         let mut samples = Vec::new();
         for offset in 0..60 {
             let at = MIDNIGHT + offset * MINUTE;
             for id in ids.clone() {
                 let mut sample = relay(id[0], at, 1, Some(1024));
                 sample.node = id;
-                history.record(at, sample.into());
+                history.record(store, at, sample.into());
             }
             store.reset_reads();
             let writes = store.put_count;
@@ -34,30 +33,16 @@ fn monitoring_baseline() {
             commit(&mut history, store, at);
             samples.push(start.elapsed());
             if offset > 0 {
-                let rows = 2 * (count + 1);
-                assert_eq!(store.read_counts.borrow().values().sum::<usize>(), rows);
-                assert_eq!(store.put_count - writes, rows);
+                assert_eq!(store.read_counts.borrow().values().sum::<usize>(), 3);
+                assert_eq!(store.put_count - writes, 3);
             }
         }
         let bytes = stored_bytes(store);
         samples.sort_unstable();
         println!(
             "nodes={count} flush_p50={:?} flush_p95={:?} gets=puts={} monitor_bytes={bytes}",
-            samples[30],
-            samples[57],
-            2 * (count + 1)
+            samples[30], samples[57], 3
         );
-        let writes = store.put_count;
-        store.reset_reads();
-        let start = Instant::now();
-        while let Some(end) = history.next_idle_checkpoint() {
-            commit(&mut history, store, end - MINUTE);
-        }
-        let elapsed = start.elapsed();
-        let puts = store.put_count - writes;
-        let gets = store.read_counts.borrow().values().sum::<usize>();
-        let growth = stored_bytes(store) - bytes;
-        println!("nodes={count} idle_30m={elapsed:?} gets={gets} puts={puts} added_bytes={growth}");
     }
     for operation in [Operation::Login, Operation::RefreshTicket] {
         request_baseline(operation);
@@ -74,8 +59,7 @@ fn stored_bytes(store: &Memory) -> usize {
 }
 
 fn request_baseline(operation: Operation) {
-    let mut history = collector(MIDNIGHT);
-    let mut activity = Activity::new(MIDNIGHT);
+    let mut history = collector();
     let secret = setup_secret(1);
     let verifier = test_verifier("correct");
     let mut samples = [Vec::new(), Vec::new()];
@@ -95,13 +79,12 @@ fn request_baseline(operation: Operation) {
             black_box(session.unwrap());
             if monitored {
                 let outcome = Outcome::Response(operation, 200);
-                activity.record(MIDNIGHT, outcome);
-                history.record(MIDNIGHT, outcome);
+                history.record(&authority.store, MIDNIGHT, outcome);
             }
             samples[usize::from(monitored)].push(start.elapsed());
         }
     }
-    black_box((history, activity));
+    black_box(history);
     for (monitored, mut times) in samples.into_iter().enumerate() {
         times.sort_unstable();
         println!(

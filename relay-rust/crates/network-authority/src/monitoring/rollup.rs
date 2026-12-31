@@ -1,11 +1,9 @@
 use super::{
-    FleetMinute, Outcome, Range, RelayWindow,
-    api::{ApiRollup, Breakdown},
-    capacity::{Capacity, Peak, Resolution},
-    collection::Collection,
+    FleetMinute, Outcome, RelayWindow,
+    activity::Failures,
+    api::Breakdown,
+    capacity::{Peak, Resolution},
     refusals::RefusalTotals,
-    reporting::Receipts,
-    roster::Roster,
 };
 use crate::RelaySample;
 use serde::{Deserialize, Serialize};
@@ -16,19 +14,7 @@ const HIGH_LOAD_BPS_PER_MBPS: u64 = BITS_PER_MEGABIT * 80 / 100;
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Totals {
-    pub api: ApiRollup,
-    #[serde(default, skip_serializing_if = "Capacity::is_empty")]
-    pub capacity: Capacity,
     pub reporting_minutes: u64,
-    #[serde(default, skip_serializing_if = "Collection::is_empty")]
-    pub collection: Collection,
-    // Earlier receipts mixed verified gaps with gaps of unknown origin.
-    #[serde(
-        default,
-        rename = "verified_receipts",
-        skip_serializing_if = "Receipts::is_empty"
-    )]
-    pub receipts: Receipts,
     pub peak_active_sessions: u64,
     pub peak_resident_shares: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -174,13 +160,21 @@ impl RelayMinute {
 
 #[derive(Default)]
 pub struct Minute {
+    pub(super) members: std::rc::Rc<super::Members>,
     pub(super) api: Breakdown,
+    pub(super) errors: Failures,
     pub(super) relays: BTreeMap<[u8; 32], RelayMinute>,
 }
 
 impl Minute {
-    pub fn record(&mut self, outcome: Outcome) {
+    pub fn record(&mut self, at: u64, outcome: Outcome) {
         self.api.record(outcome);
+        if outcome.is_server_error() {
+            self.errors
+                .entry(outcome.operation())
+                .or_default()
+                .record(at);
+        }
         if let Outcome::RelayStatus(receipt) = outcome {
             let (node, at) = receipt.identity();
             let relay = self.relays.entry(node).or_insert(RelayMinute {
@@ -198,27 +192,21 @@ impl Minute {
         }
     }
 
-    pub(super) fn project(
-        &self,
-        range: Range,
-        scope: Option<&[u8; 32]>,
-        at: u64,
-        closed: Option<&Roster>,
-        into: &mut Totals,
-    ) {
-        if let Some(node) = scope {
-            if let Some(relay) = self.relays.get(node) {
-                if let Some(load) = &relay.load {
-                    into.add_node(load);
-                }
-                if closed.is_some_and(|roster| roster.expected(node, at)) {
-                    into.receipts.observe(at, relay.sampled());
-                }
-            }
-        } else {
-            into.add_fleet(self, range);
-            if let Some(roster) = closed.filter(|_| !self.relays.is_empty()) {
-                into.receipts.fleet(at, roster, self);
+    pub(super) fn fleet(&self) -> Option<FleetMinute> {
+        let mut fleet = FleetMinute::default();
+        for load in self.relays.values().filter_map(|relay| relay.load.as_ref()) {
+            fleet.add_relay(load.window);
+        }
+        (fleet.reporting_relays > 0).then_some(fleet)
+    }
+}
+
+impl RelayMinute {
+    pub(super) fn project(&self, totals: &mut Totals, peak: &mut Option<Peak>) {
+        if let Some(load) = &self.load {
+            totals.add_node(load);
+            if let Some(candidate) = load.utilization {
+                candidate.merge(peak);
             }
         }
     }
@@ -251,24 +239,14 @@ impl Totals {
         }
     }
 
-    fn add_fleet(&mut self, minute: &Minute, range: Range) {
-        self.api.add(&minute.api);
+    pub(super) fn add_fleet(&mut self, minute: &Minute) {
+        let Some(fleet) = minute.fleet() else { return };
         let loads = minute
             .relays
-            .iter()
-            .filter_map(|(key, relay)| Some((key, relay.load.as_ref()?)));
-        let mut fleet = FleetMinute::default();
-        for (key, relay) in loads.clone() {
-            fleet.add_relay(relay.window);
-            self.add_pools(relay);
-            if matches!(range, Range::Hours)
-                && let Some(peak) = relay.utilization
-            {
-                self.capacity.observe(key, peak, relay.traffic.as_ref());
-            }
-        }
-        if fleet.reporting_relays == 0 {
-            return;
+            .values()
+            .filter_map(|relay| relay.load.as_ref());
+        for load in loads.clone() {
+            self.add_pools(load);
         }
         self.add_gauges(fleet.active_sessions, fleet.resident_shares);
         if let Some(rates) = fleet.intervals {
@@ -278,7 +256,7 @@ impl Totals {
                 .minute_bps_sum
                 .saturating_add(u128::from(rates.egress_bps));
             traffic.sampled_minutes = traffic.sampled_minutes.saturating_add(1);
-            for (_, relay) in loads {
+            for relay in loads {
                 if let Some(volume) = &relay.traffic {
                     traffic.add_volume(volume);
                 }

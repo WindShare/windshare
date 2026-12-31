@@ -38,14 +38,8 @@ function HighlightTotal({ highlight, values, fleet, format }: {
   }
   if (metric === 'timeout') {
     const { timeout } = highlight
-    if (timeout.scope === 'fleet') return <span title={t.fleetTimeoutScope}>
-      {format.fleetTimeout} <strong>{format.value('timeoutSeconds', timeout.seconds)}</strong>
-      {' '}<span className="timeout-count">· {t.affectedNodes(timeout.affectedNodes)}</span>
-    </span>
-    const single = timeout.seconds === timeout.totalSeconds
-    return <span title={t.timeoutScope}>
-      {single ? t.heartbeatOverdue : t.longestTimeout} <strong>{format.value('timeoutSeconds', timeout.seconds)}</strong>
-      {!single && ' · ' + t.timeoutTotal + ' ' + format.value('timeoutSeconds', timeout.totalSeconds)}
+    return <span title={t.timeoutScope}>{t.heartbeatOverdue}{' '}
+      <strong>{timeout.scope === 'fleet' ? t.affectedNodes(timeout.affectedNodes) : format.value('timeoutSeconds', timeout.seconds)}</strong>
     </span>
   }
   if (metric !== 'high') return <IncidentTotal metric={metric} values={values} reason={highlight.reason} />
@@ -94,14 +88,13 @@ export function HistoryHighlights({ data, jump }: {
   return <div className="trend-highlights" role="group" aria-label={t[series.range]}>
     {highlights.map(highlight => {
       const { metric, peak } = highlight
-      const run = metric === 'timeout' && highlight.timeout.scope === 'node' && highlight.timeout.longest
       const key = metric === 'errors' ? metric + '-' + highlight.source : metric
       const label = metric === 'errors' ? t.peakPeriod + ' ' + highlight.peakCounts.server_errors.toLocaleString(locale) + ' · ' : t.peakPeriod + ' '
       return <button key={key} type="button" data-metric={metric}
         onClick={() => jump(highlight)}>
         <HighlightTotal highlight={highlight} values={summary.values} fleet={series.scope === 'fleet'} format={format} />
-        <span className="highlight-time" title={run ? undefined : format.time(peak) + ' UTC'}>
-          <span>{run ? format.timeoutRange(run) : label + format.peak(peak)}&nbsp;UTC</span>
+        <span className="highlight-time" title={format.time(peak) + ' UTC'}>
+          <span>{label + format.peak(peak)}&nbsp;UTC</span>
           <Icon name="right" size={14} />
         </span>
       </button>
@@ -123,7 +116,7 @@ function Sparkline({ series, metric }: { series: Series; metric: Metric }) {
       if (n === undefined) return <path key={index} d={`M${x} ${HEIGHT - 1}h2`} />
       const height = n ? Math.max(MIN_HEIGHT, HEIGHT * Number(n) / peak) : 1
       return <rect key={index} x={x} width={STRIDE - 1} y={HEIGHT - height} height={height} rx="1"
-        data-gap={relay ? point?.coverage && incomplete(point.coverage) : collectionGap(point?.apiCoverage)} />
+        data-gap={collectionGap(point?.observation) || (relay && point?.coverage && incomplete(point.coverage))} />
     })}
   </svg>
 }
@@ -135,7 +128,7 @@ export function SummaryStrip({ series, summary, selected, choose, format }: {
 }) {
   const t = useCopy(networkCopy)
   const fleet = series.scope === 'fleet'
-  const { values, coverage, apiCoverage } = summary
+  const { values, coverage, observation } = summary
   const cards: Card[] = [
     { group: 'bandwidth', metric: 'egress', label: summary.peakWindow ? t.peakWindows[summary.peakWindow] : t.peakEgress },
     { group: 'load', metric: 'sessions', label: t.peakSessions },
@@ -150,8 +143,8 @@ export function SummaryStrip({ series, summary, selected, choose, format }: {
   }
   const hints = { none: selected === 'service' ? t.noRelaySamples : null, partial: t.partialCoverage,
     unknown: t.unknownCoverage, complete: null, collecting: null }
-  const sparseApi = collectionGap(apiCoverage)
-  const coverageNote = [hints[coverage], sparseApi && t.apiCollected(apiCoverage.collected, apiCoverage.expected)].filter(Boolean).join(' · ')
+  const sparse = collectionGap(observation)
+  const coverageNote = sparse ? t.minutesCollected(observation.collected, observation.expected) : hints[coverage]
 
   return <>
     <div className="trend-groups" data-scope={series.scope}>
@@ -168,6 +161,6 @@ export function SummaryStrip({ series, summary, selected, choose, format }: {
         </button>
       })}
     </div>
-    {coverageNote && <small className="trend-coverage" data-gap={coverage === 'partial' || sparseApi}>{coverageNote}</small>}
+    {coverageNote && <small className="trend-coverage" data-gap={coverage === 'partial' || sparse}>{coverageNote}</small>}
   </>
 }

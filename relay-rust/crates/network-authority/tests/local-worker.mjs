@@ -376,9 +376,10 @@ export async function fixture(
       outboundService: async request => {
         requests.push(request.url);
         assert.equal(request.headers.get('Cookie'), null);
-        assert.equal(request.headers.get('Authorization'), null);
         assert.equal(request.headers.get('X-CSRF-Token'), null);
         const url = new URL(request.url);
+        const analytics = url.href === 'https://api.cloudflare.com/client/v4/graphql' && extra.ANALYTICS_READ_TOKEN;
+        assert.equal(request.headers.get('Authorization'), analytics ? 'Bearer ' + analytics : null);
         if (outbound) {
           const custom = await outbound(request, url);
           if (custom) return custom;

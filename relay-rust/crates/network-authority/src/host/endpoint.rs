@@ -10,6 +10,7 @@ pub(super) enum Endpoint {
     Admin(Admin),
     Mail(mail::Route),
     Community,
+    Quota,
     Discovery(Discovery),
     Fleet(fleet::Route),
 }
@@ -123,6 +124,7 @@ impl Endpoint {
             (Method::Post, "/v1/admin/logout") => Self::Admin(Admin::Logout),
             (Method::Post, "/v1/admin/password") => Self::Admin(Admin::Password),
             (Method::Get, "/v1/admin/console") => Self::Admin(Admin::Console),
+            (Method::Get, "/v1/admin/quota") => Self::Quota,
             (Method::Get, "/v1/admin/history") => Self::Admin(Admin::History),
             (Method::Post, "/v1/admin/public-mail/verify") => Self::Admin(Admin::VerifyPublicMail),
             (Method::Patch, "/v1/admin/settings") => Self::Admin(Admin::Settings),
@@ -178,7 +180,8 @@ impl Endpoint {
                 (Access::Browser, Authority("admin_login"))
             }
             Self::Admin(Admin::Logout) => (Access::AdminSession, Authority("admin_logout")),
-            Self::Admin(
+            Self::Quota
+            | Self::Admin(
                 Admin::Password
                 | Admin::Console
                 | Admin::History
@@ -234,6 +237,7 @@ impl Endpoint {
             Self::Admin(Admin::Logout) => TraceOnly("admin_logout"),
             Self::Admin(Admin::Password) => TraceOnly("admin_change_password"),
             Self::Admin(Admin::Console) => TraceOnly("admin_console"),
+            Self::Quota => TraceOnly("admin_quota"),
             Self::Admin(Admin::History) => TraceOnly("admin_history"),
             Self::Admin(Admin::VerifyPublicMail) => TraceOnly("admin_verify_public_mail"),
             Self::Admin(Admin::Settings) => TraceOnly("admin_update_settings"),

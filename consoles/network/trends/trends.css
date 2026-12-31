@@ -165,3 +165,12 @@
   .trend-ranges button, .trend-toolbar .trend-ranges button, .trend-alert button, .minute-selection .quiet, .trend-highlights button,
   .trend-totals .limit-peak { min-height: 2.75rem; }
 }
+
+.trend-scope { color: var(--muted); font-size: .82rem; line-height: 1.6; }
+.trends .trend-scope summary {
+  display: inline-flex; width: fit-content; min-height: 2rem; padding: .2rem .35rem; gap: .4rem; align-items: center;
+}
+.trends .trend-scope:not([open]) summary > .icon { transform: none; }
+.trends .trend-scope[open] summary > .icon { transform: rotate(180deg); }
+.trend-scope summary:is(:hover, :focus-visible) { color: var(--accent); }
+.trend-scope[open] summary { margin-block-end: .3rem; }

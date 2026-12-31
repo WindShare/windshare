@@ -1,152 +1,218 @@
 use super::{
-    HOUR, History, MINUTE, Range, Roster, bucket_key, collection::Collection, read_totals,
-    record_key, roster, runs::Interval, timeouts::Clock,
+    HOUR, History, MINUTE, Minute, Range,
+    activity::{self, Live},
+    api::ApiRollup,
+    capacity::Peak,
+    rollup::{RelayMinute, Totals},
 };
-use crate::{Store, store::save};
+use crate::{
+    Store,
+    nodes::REPORT_STALE_SECONDS,
+    store::{load, save},
+};
 use anyhow::Result;
-use std::collections::BTreeSet;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-// The first checkpoint must outlast the three-minute freshness allowance.
-// Bound the extra idle lifetime even if the entire fleet disappears overnight.
-const IDLE_CHECKPOINT: u64 = 5 * MINUTE;
-const MAX_IDLE_OBSERVATION: u64 = 30 * MINUTE;
+// The entire fleet shares a row per period. Its size depends on membership,
+// never on the number of heartbeats, outages, or API requests.
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct Bucket {
+    pub api: ApiRollup,
+    pub fleet: Totals,
+    pub coverage: Samples,
+    pub observed: u64,
+    pub nodes: BTreeMap<String, NodeBucket>,
+}
 
-impl History {
-    pub fn next_idle_checkpoint(&self) -> Option<u64> {
-        let stop = self.last_relay_end? + MAX_IDLE_OBSERVATION;
-        (self.sealed_until < stop).then(|| (self.sealed_until + IDLE_CHECKPOINT).min(stop))
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct NodeBucket {
+    pub alias: Option<String>,
+    pub totals: Totals,
+    pub peak: Option<Peak>,
+    pub coverage: Samples,
+    pub timeout_seconds: u64,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct Samples {
+    pub expected: u64,
+    pub heartbeats: u64,
+    pub sampled: u64,
+}
+
+impl Samples {
+    fn observe(&mut self, received: bool, sampled: bool) {
+        self.expected += 1;
+        self.heartbeats += u64::from(received);
+        self.sampled += u64::from(sampled);
     }
+}
 
-    // The preview and the transaction must use precisely the same evidence.
-    // Open and startup minutes may contribute values but never prove silence.
-    pub(super) fn extend_collection(
-        &self,
-        into: &mut Collection,
-        roster: &Roster,
-        start: u64,
-        end: u64,
-    ) {
-        if end <= self.sealed_until {
-            return;
-        }
-        for (from, to) in self.lost.during(start, end) {
-            into.lost.include(from, to);
-        }
-        let first = self.sealed_until.max(self.clock.since);
-        for span in self.lost.gaps(first, end) {
-            let from = start.max(span.start);
-            if from >= span.end {
+pub(super) struct Frame<'a> {
+    pub live: Live,
+    minute: &'a Minute,
+    closed: bool,
+    nodes: BTreeMap<String, Reading<'a>>,
+}
+
+#[derive(Default)]
+struct Reading<'a> {
+    alias: Option<String>,
+    receipt: Option<&'a RelayMinute>,
+    timeout: u64,
+}
+
+impl<'a> Frame<'a> {
+    fn new(start: u64, minute: &'a Minute, closed: bool, previous: Option<&Live>) -> Self {
+        let mut live = Live::sample(start, minute);
+        let mut nodes: BTreeMap<_, _> = minute
+            .relays
+            .iter()
+            .map(|(id, relay)| {
+                (
+                    URL_SAFE_NO_PAD.encode(id),
+                    Reading {
+                        receipt: Some(relay),
+                        ..Reading::default()
+                    },
+                )
+            })
+            .collect();
+        for (id, name) in minute.members.iter() {
+            let reading = nodes.entry(id.clone()).or_default();
+            reading.alias = Some(name.clone());
+            if !closed {
                 continue;
             }
-            into.collected.include(from, span.end);
-            let clock = if span.start == first {
-                &self.clock
-            } else {
-                &Clock::new(span.start)
-            };
-            clock.project(
-                Interval {
-                    start: from,
-                    end: span.end,
-                },
-                self.pending.range(span.start..span.end),
-                roster,
-                into.timeouts.get_or_insert_default(),
+            // Missing minutes break evidence. Natural minute boundaries and
+            // retries must never turn a 61-second interval into an outage.
+            let baseline = previous
+                .and_then(|slot| slot.latest.get(id))
+                .copied()
+                .unwrap_or(start);
+            let end = reading
+                .receipt
+                .map_or(start + MINUTE, |receipt| receipt.first);
+            reading.timeout =
+                end.saturating_sub(start.max(baseline.saturating_add(REPORT_STALE_SECONDS)));
+            live.latest.insert(
+                id.clone(),
+                reading.receipt.map_or(baseline, |receipt| receipt.last),
             );
+        }
+        Self {
+            live,
+            minute,
+            closed,
+            nodes,
+        }
+    }
+}
+
+impl Bucket {
+    pub fn read(store: &impl Store, key: &str) -> Result<Self> {
+        match load::<Self>(store, key) {
+            Ok(bucket) => Ok(bucket.unwrap_or_default()),
+            Err(error) if error.is::<serde_json::Error>() => {
+                tracing::warn!(event="monitor_period_discarded",key,%error);
+                Ok(Self::default())
+            }
+            Err(error) => Err(error),
         }
     }
 
-    // A later timer may finish first. Drain only closed minutes through its
-    // deadline, merging retries into one read/write per affected projection.
+    pub fn add(&mut self, frame: &Frame<'_>) {
+        self.api.add(&frame.minute.api);
+        self.fleet.add_fleet(frame.minute);
+        self.observed += u64::from(frame.closed);
+        let mut expected = false;
+        let mut received = true;
+        let mut sampled = true;
+        for (id, reading) in &frame.nodes {
+            let node = self.nodes.entry(id.clone()).or_default();
+            if let Some(receipt) = reading.receipt {
+                receipt.project(&mut node.totals, &mut node.peak);
+            }
+            if let Some(alias) = &reading.alias {
+                node.alias = Some(alias.clone());
+                if frame.closed {
+                    let valid = reading.receipt.is_some_and(RelayMinute::sampled);
+                    node.coverage.observe(reading.receipt.is_some(), valid);
+                    node.timeout_seconds += reading.timeout;
+                    expected = true;
+                    received &= reading.receipt.is_some();
+                    sampled &= valid;
+                }
+            }
+        }
+        if expected {
+            self.coverage.observe(received, sampled);
+        }
+    }
+}
+
+impl History {
+    // Preview and commit apply the same bounded sequence of minutes. Do not
+    // synthesize empty intervals or schedule any I/O for a silent fleet.
+    pub(super) fn frames(&self, store: &impl Store, until: u64) -> Vec<Frame<'_>> {
+        let mut frames: Vec<Frame<'_>> = Vec::new();
+        for (&start, minute) in self.pending.range(..=until) {
+            let previous = start.checked_sub(MINUTE);
+            let closed = start + MINUTE <= until;
+            // An open minute contributes gauges, never a timeout. Previewing
+            // it needs only the requested period, even after a cold start.
+            let saved = if closed && frames.is_empty() {
+                previous.and_then(|at| Live::read(store, at))
+            } else {
+                None
+            };
+            let last = frames
+                .last()
+                .map(|f| &f.live)
+                .or(saved.as_ref())
+                .filter(|f| Some(f.start) == previous);
+            frames.push(Frame::new(start, minute, closed, last));
+        }
+        frames
+    }
+
     pub fn persist(&self, store: &mut impl Store, through: u64) -> Result<usize> {
         if through < self.sealed_until {
             return Ok(0);
         }
-        let count = self.pending.range(..=through).count();
-        let roster = self.roster(store)?;
-        let prune = self.pruned_hour != Some(through / HOUR);
-        if prune {
-            roster::prune(store, through)?;
-        }
-        for range in [Range::Hours, Range::Days] {
-            let (prefix, width, _) = range.layout();
-            let first = range.first(through);
-            if prune {
-                store.delete_range(prefix, &bucket_key(prefix, first))?;
+        let frames = self.frames(store, through + MINUTE);
+        let mut count = 0;
+        for frame in frames.iter().filter(|f| f.closed) {
+            let at = frame.live.start;
+            for range in [Range::Hours, Range::Days] {
+                let key = range.key(at);
+                let mut bucket = Bucket::read(store, &key)?;
+                bucket.add(frame);
+                save(store, &key, &bucket)?;
             }
-            // A quiet period owes one fleet row even if there are no event
-            // batches. Bound catch-up by retention, not the length of the gap.
-            let oldest = first.max(self.sealed_until / width * width);
-            for start in (oldest..=through).step_by(usize::try_from(width)?) {
-                let end = (start + width).min(through + MINUTE);
-                self.write_period(store, range, start, end, &roster)?;
+            save(store, &activity::key(at), &frame.live)?;
+            count += 1;
+        }
+        if count > 0 && self.pruned_hour != Some(through / HOUR) {
+            for range in [Range::Hours, Range::Days] {
+                let first = range.first(through);
+                if first > 0 {
+                    // delete_range includes both endpoints.
+                    store.delete_range(range.layout().0, &range.key(first - 1))?;
+                }
             }
         }
         Ok(count)
     }
 
-    fn write_period(
-        &self,
-        store: &mut impl Store,
-        range: Range,
-        start: u64,
-        end: u64,
-        roster: &Roster,
-    ) -> Result<()> {
-        let (prefix, _, _) = range.layout();
-        let minutes = self.pending.range(start..end);
-        let nodes: BTreeSet<_> = minutes.clone().flat_map(|(_, m)| m.relays.keys()).collect();
-        for scope in std::iter::once(None).chain(nodes.into_iter().map(Some)) {
-            let id = record_key(prefix, start, scope);
-            let mut totals = read_totals(store, &id)?;
-            if scope.is_none() {
-                let before = totals.collection.timeouts.as_ref().map_or(0, |t| t.seconds);
-                self.extend_collection(&mut totals.collection, roster, start, end);
-                if let Some(timeouts) = &totals.collection.timeouts
-                    && timeouts.seconds > before
-                {
-                    tracing::debug!(
-                        event = "monitor_timeouts_projected",
-                        id,
-                        end,
-                        added_seconds = timeouts.seconds - before,
-                        period_nodes = timeouts.nodes.len()
-                    );
-                }
-            }
-            for (&at, minute) in minutes.clone() {
-                let verified = (at >= self.clock.since).then_some(roster);
-                minute.project(range, scope, at, verified, &mut totals);
-            }
-            save(store, &id, &totals)?;
-        }
-        Ok(())
-    }
-
-    // Only the outer transactionSync result confirms that every projection
-    // and loss marker was committed. A callback returning Ok is insufficient.
+    // Only a successful outer transactionSync guarantees the writes committed.
     pub fn committed(&mut self, through: u64) {
-        if through < self.sealed_until {
-            return;
-        }
-        let end = through + MINUTE;
-        if let Some((_, until)) = self.lost.during(self.sealed_until, end).last() {
-            self.clock = Clock::new(until);
-        }
-        self.lost = self.lost.since(end);
-        self.sealed_until = end;
-        self.pruned_hour = Some(through / HOUR);
-        while let Some((&at, minute)) = self.pending.first_key_value() {
-            if at > through {
-                break;
-            }
-            if !minute.relays.is_empty() {
-                self.last_relay_end = Some(at + MINUTE);
-                if at >= self.clock.since {
-                    self.clock.advance(at, minute);
-                }
-            }
-            self.pending.pop_first();
+        if through >= self.sealed_until {
+            self.sealed_until = through + MINUTE;
+            self.pruned_hour = Some(through / HOUR);
+            self.pending.retain(|&at, _| at > through);
         }
     }
 }

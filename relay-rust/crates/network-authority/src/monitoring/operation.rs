@@ -1,16 +1,12 @@
 use super::api::Service;
 use crate::RelayReceipt;
 
-// One closed vocabulary gives each operation a dense recovery slot, its
-// existing trace name and exactly one service for historical aggregation.
 macro_rules! operations {
     ($($variant:ident => ($service:ident, $name:literal)),+ $(,)?) => {
-        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Deserialize, serde::Serialize)]
         pub enum Operation { $($variant),+ }
 
         impl Operation {
-            pub(super) const COUNT: usize = [$(Self::$variant),+].len();
-
             pub const fn name(self) -> &'static str {
                 match self { $(Self::$variant => $name),+ }
             }
@@ -64,12 +60,5 @@ impl Outcome {
 
     pub(super) fn is_server_error(&self) -> bool {
         matches!(self, Self::Response(_, 500..=599) | Self::HandlerError(_))
-    }
-
-    pub(super) fn is_success(&self) -> bool {
-        matches!(
-            self,
-            Self::AccountCreated | Self::RelayStatus(_) | Self::Response(_, 200..=299)
-        )
     }
 }

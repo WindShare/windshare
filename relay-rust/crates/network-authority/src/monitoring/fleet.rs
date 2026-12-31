@@ -1,5 +1,5 @@
 use crate::RelaySample;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 // The caller defines the window (rolling or UTC). Keep only the fields that
 // contribute to a fleet point, even when retaining one receipt per second.
@@ -46,7 +46,7 @@ impl RelayWindow {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct FleetMinute {
     pub reporting_relays: usize,
     pub active_sessions: u64,
@@ -54,7 +54,7 @@ pub struct FleetMinute {
     pub intervals: Option<IntervalTotals>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct IntervalTotals {
     pub sampled_relays: usize,
     pub egress_bps: u64,

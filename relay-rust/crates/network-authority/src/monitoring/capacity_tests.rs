@@ -11,18 +11,18 @@ fn summary(history: &History, store: &Memory, now: u64) -> Value {
 #[test]
 fn concurrent_bursts_keep_separate_peaks_and_never_change_fleet_rates() {
     let mut auth = fixture();
-    let mut history = collector(MIDNIGHT);
+    let mut history = collector();
     for id in [1, 2] {
         auth.seed_node([id; 32], Zone::Global, "relay");
+    }
+    for id in [1, 2] {
         let mut sample = relay(id, MIDNIGHT, 1, Some(125_000_000));
         sample.peak_5s_egress_bps = Some(200_000_000);
         sample.capacity_mbps = 200;
-        history.record(MIDNIGHT, sample.into());
+        history.record(&auth.store, MIDNIGHT, sample.into());
     }
     let store = &mut auth.store;
-    roster::initialize(store, MIDNIGHT).unwrap();
     let live = summary(&history, store, MIDNIGHT);
-    assert_eq!(live["partial"], false);
     let rows = live["leaders"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     for (id, row) in [1, 2].into_iter().zip(rows) {
@@ -57,7 +57,7 @@ fn concurrent_bursts_keep_separate_peaks_and_never_change_fleet_rates() {
     assert!(
         reads
             .iter()
-            .all(|(key, count)| key.ends_with("/fleet") && *count == 1)
+            .all(|(key, count)| key.starts_with("monitor/h/") && *count == 1)
     );
     drop(reads);
     assert_eq!(store.put_count, writes);
@@ -74,7 +74,7 @@ fn concurrent_bursts_keep_separate_peaks_and_never_change_fleet_rates() {
 
 #[test]
 fn peak_ratio_survives_resize_and_duration_includes_hours_outside_the_leaders() {
-    let mut history = collector(MIDNIGHT);
+    let mut history = collector();
     let mut store = Memory::default();
     for (id, bytes) in [
         (1, 6_750_000),
@@ -82,7 +82,7 @@ fn peak_ratio_survives_resize_and_duration_includes_hours_outside_the_leaders() 
         (3, 7_250_000),
         (4, 7_000_000),
     ] {
-        history.record(MIDNIGHT, relay(id, MIDNIGHT, 1, Some(bytes)).into());
+        history.record(&store, MIDNIGHT, relay(id, MIDNIGHT, 1, Some(bytes)).into());
     }
     commit(&mut history, &mut store, MIDNIGHT);
     let early = summary(&history, &store, MIDNIGHT + MINUTE);
@@ -102,7 +102,7 @@ fn peak_ratio_survives_resize_and_duration_includes_hours_outside_the_leaders() 
         resized,
         relay(2, next, 1, Some(7_500_000)),
     ] {
-        history.record(sample.reported_at, sample.into());
+        history.record(&store, sample.reported_at, sample.into());
     }
     let live = summary(&history, &store, next + 30);
     let rows = live["leaders"].as_array().unwrap();
@@ -119,7 +119,7 @@ fn peak_ratio_survives_resize_and_duration_includes_hours_outside_the_leaders() 
     assert_eq!(rows[1]["peak"]["start"], next);
     assert_eq!(rows[2]["node_key"], URL_SAFE_NO_PAD.encode([3; 32]));
     commit(&mut history, &mut store, next);
-    let cold = collector(next + MINUTE);
+    let cold = collector();
     assert_eq!(summary(&cold, &store, next + MINUTE), live);
     let expired = summary(&cold, &store, MIDNIGHT + DAY_SECONDS);
     assert_eq!(expired["leaders"][0]["high_load_seconds"], 60);
@@ -127,24 +127,16 @@ fn peak_ratio_survives_resize_and_duration_includes_hours_outside_the_leaders() 
 }
 
 #[test]
-fn missing_intervals_are_distinct_from_zero_and_unindexed_traffic_is_partial() {
-    let mut history = collector(MIDNIGHT);
-    let mut store = Memory::default();
-    history.record(MIDNIGHT, relay(1, MIDNIGHT, 1, Some(7_500_000)).into());
-    commit(&mut history, &mut store, MIDNIGHT);
-    let key = format!("monitor/h/{MIDNIGHT:020}/fleet");
-    let mut old: Value = serde_json::from_str(&store.records[&key]).unwrap();
-    old.as_object_mut().unwrap().remove("capacity");
-    store.records.insert(key, old.to_string());
-    let now = MIDNIGHT + MINUTE;
-    assert_eq!(summary(&history, &store, now), Value::Null);
+fn missing_intervals_are_distinct_from_zero() {
+    let mut history = collector();
+    let store = Memory::default();
+    let now = MIDNIGHT;
     let mut burst = relay(2, now, 1, None);
     burst.peak_5s_egress_bps = Some(1_500_000);
     for sample in [burst, relay(3, now, 1, Some(0)), relay(4, now, 1, None)] {
-        history.record(now, sample.into());
+        history.record(&store, now, sample.into());
     }
     let data = summary(&history, &store, now);
-    assert_eq!(data["partial"], true);
     let rows = data["leaders"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["high_load_seconds"], Value::Null);

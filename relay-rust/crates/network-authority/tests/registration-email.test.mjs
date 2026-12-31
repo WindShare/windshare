@@ -272,6 +272,9 @@ test('the Worker isolates registration email challenges while tracking retries',
   const updated = await patchSettings({ daily_bytes: daily_bytes + 1 });
   assert.equal(updated.value.registration_mode, 'email');
   assert.equal(updated.value.settings.daily_bytes, daily_bytes + 1);
+  // Closed UTC minutes survive a restart, including a minute that closed
+  // while the mail binding was being rotated above.
+  const baseline = (await call('/v1/admin/console', undefined, { method: 'GET', admin: true })).value.activity;
   const pending = { ...alice, client_secret: randomBytes(32).toString('base64url') };
   assert.equal((await register(undefined, undefined, { status: 503, clientSecret: pending.client_secret })).kind,
     'registration_unavailable');
@@ -289,8 +292,10 @@ test('the Worker isolates registration email challenges while tracking retries',
   assert.equal(restored.value.profile.email, alice.email);
   const restarted = (await call('/v1/admin/console', undefined, { method: 'GET', admin: true })).value;
   assert.equal(restarted.account_count, afterRecovery.account_count + 1);
-  assert.equal(restarted.activity.accounts_created, 0);
-  assert.deepEqual(restarted.activity.total, {
+  assert.equal(restarted.activity.accounts_created, baseline.accounts_created);
+  const delta = Object.fromEntries(Object.entries(restarted.activity.total)
+    .map(([key, count]) => [key, count - baseline.total[key]]));
+  assert.deepEqual(delta, {
     requests: 5, server_errors: 3, rate_limited: 0, challenges: 0, other_4xx: 1,
   });
   assert.deepEqual(await mail.unread(), []);

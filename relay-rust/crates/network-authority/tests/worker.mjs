@@ -101,10 +101,7 @@ test('the local Worker preserves account and node policy across signed reports a
   assert.equal(consoleState.today.relay, null);
   assert.equal(consoleState.activity.window_seconds, 900);
   assert.equal(consoleState.activity.minutes.length, 15);
-  assert.equal(consoleState.activity.minutes.at(-1).last_second, consoleState.activity.sampled_at);
-  assert.equal(consoleState.activity.minutes.at(-1).requests, 0);
-  assert.deepEqual(consoleState.activity.minutes.at(-1).services, []);
-  assert.ok(consoleState.activity.covered_seconds < consoleState.activity.window_seconds);
+  assert.ok(consoleState.activity.minutes.every(point => point === null));
   assert.deepEqual(consoleState.blocks, { version: 0, shares: [], accounts: [] });
   assert.equal(consoleState.restrictions, undefined);
   await call('/v1/admin/settings', { registration: 'automatic' }, { admin: true, method: 'PATCH' });
@@ -190,6 +187,9 @@ test('the local Worker preserves account and node policy across signed reports a
   assert.equal(fleet.today.start, fleet.activity.sampled_at - fleet.activity.sampled_at % 86400);
   assert.equal(fleet.activity.accounts_created, 1, 'a registration retry must not count twice');
   assert.equal(fleet.activity.total.requests, 6);
+  await call('/v1/admin/quota', undefined, { method: 'GET', status: 403 });
+  const quota = await call('/v1/admin/quota', undefined, adminGet);
+  assert.deepEqual(quota.value, { status: 'unconfigured' });
   const history = '/v1/admin/history?range=';
   await call(history + 'hours', undefined, { method: 'GET', status: 403 });
   await call(history + 'week', undefined, { ...adminGet, status: 400 });

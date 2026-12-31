@@ -80,7 +80,6 @@ function Table({ report, nodes, format, sort, change, inspect }: TableProps & { 
             {alias ?? id.slice(0, 10) + '…'} <Icon name="right" size={15} />
           </button>
           {point.coverage && incomplete(point.coverage) && <small>{format.sources(point)}</small>}
-          {!!point.values.timeoutSeconds && <small>{format.timeout(point)}</small>}
         </th>
         {columns.map(key => <td key={key} data-label={labels[key]} data-metric={key}
           data-incident={hasIncident(key, point)}>

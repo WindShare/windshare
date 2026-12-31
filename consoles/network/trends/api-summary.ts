@@ -1,4 +1,4 @@
-import { apiTraffic, clientServices, observedSources, type ApiSource } from './api-traffic.ts'
+import { apiTraffic, clientServices, apiSources, type ApiSource } from './api-traffic.ts'
 import type { ApiCounts, ApiOperation, ApiReport, Service } from './model'
 import type { Point } from './series'
 
@@ -30,7 +30,7 @@ export function apiSummary(points: Point[]) {
   const totals = apiTraffic(reports)
   const errors: (Sample & { source: ApiSource })[] = []
   const limits: Partial<Record<ApiSource, Sample>> = {}
-  for (const source of observedSources(totals)) {
+  for (const source of apiSources) {
     let error: Sample | undefined
     for (const { peak, traffic } of periods) {
       const sample = { peak, counts: traffic[source] }

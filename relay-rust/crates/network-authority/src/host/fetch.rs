@@ -45,6 +45,14 @@ pub(super) async fn fetch_public(
     req.headers_mut()
         .and_then(|headers| headers.set("Accept", accept))
         .map_err(|error| FetchError::Transport(error.to_string()))?;
+    send_bounded(req, limit, timeout_ms).await
+}
+
+pub(super) async fn send_bounded(
+    req: Request,
+    limit: usize,
+    timeout_ms: u32,
+) -> Result<Vec<u8>, FetchError> {
     let signal = web_sys::AbortSignal::timeout_with_u32(timeout_ms);
     let mut response = Fetch::Request(req)
         .send_with_signal(&signal.into())

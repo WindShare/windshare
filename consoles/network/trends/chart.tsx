@@ -3,7 +3,7 @@ import { Bytes } from '../../ui/layout'
 import { useCopy } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import type { TrendFormat } from './format'
-import { metrics, partialGroup, samplesFor, type Group, type Metric, type Series, type Summary } from './series'
+import { metrics, partialGroup, samplesFor, selectedIndex, type Group, type Metric, type Series, type Summary } from './series'
 import './chart.css'
 
 const MIN_BAR_PERCENT = 5
@@ -83,13 +83,12 @@ export function TrendChart({ series, group, format, title, checked, pin }: Chart
   const columns = useMemo(() => describe(series, group, format, t.noSample), [series, group, format, t.noSample])
   // Scrubbing previews the bars only. All tables read the board's selected period.
   const [hovered, hover] = useState<number | null>(null)
-  const latest = columns.length - 1
+  const latest = selectedIndex(series.points)
   const preview = hovered === null ? -1 : columns.findIndex(column => column?.start === hovered)
   const current = preview < 0 ? checked ?? latest : preview
   const point = columns[current]
   const liveService = series.range === 'live' && group === 'service'
   const pinVisible = series.range !== 'live' || liveService
-  const snapshot = liveService && checked !== undefined ? series.points[latest]?.end : undefined
   if (!point) {
     return <small role="status">{t.historyEmpty}</small>
   }
@@ -113,7 +112,7 @@ export function TrendChart({ series, group, format, title, checked, pin }: Chart
   return <>
     <div className="trend-chart" data-group={group} data-rows={point.bars.length}>
       <div className="trend-heading">
-        <span>{format.interval}{snapshot !== undefined && ' · ' + format.snapshot(snapshot)}</span>
+        <span>{format.interval}</span>
         {point.sources && <span className="trend-sources" data-gap={point.partial}>{point.sources}</span>}
         <strong>{pinVisible && preview >= 0 && current !== checked && t.preview + ' · '}{point.time}</strong>
       </div>
@@ -130,12 +129,12 @@ export function TrendChart({ series, group, format, title, checked, pin }: Chart
                 : <line x2="100%" y1="100%" y2="100%" data-missing={n === undefined} />}
             </svg>)}
           </label>
-          : <span key={'missing' + index} className="trend-missing" title={t.beforeStart} onPointerEnter={() => hover(null)} />)}
+          : <span key={'missing' + index} className="trend-missing" title={t.noSample} onPointerEnter={() => hover(null)} />)}
       </div>
       <div className="trend-values">{point.bars.map(({ key, n, text }) =>
         <strong key={key} data-metric={key} data-positive={!!n}><Amount n={n} text={text} /></strong>)}</div>
       <div className="trend-ticks" aria-hidden="true">
-        <span>{columns[0]?.tick}</span><span>{columns[Math.floor(latest / 2)]?.tick}</span><span>{columns[latest]?.tick}</span>
+        <span>{columns[0]?.tick}</span><span>{columns[Math.floor(columns.length / 2)]?.tick}</span><span>{columns.at(-1)?.tick}</span>
       </div>
     </div>
   </>

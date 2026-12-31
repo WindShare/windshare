@@ -1,29 +1,66 @@
-#[path = "relay_history.rs"]
-mod relay_history;
-
 use super::{
-    FleetMinute, Operation, Outcome,
+    FleetMinute, History, MINUTE, Minute, Operation,
     api::{Breakdown, Counts, SERVICES, Service, ServiceReport},
 };
-use relay_history::RelayHistory;
-use serde::Serialize;
+use crate::Store;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-const WINDOW_MINUTES: usize = 15;
-const SECONDS_PER_MINUTE: usize = 60;
-const WINDOW_SECONDS: usize = WINDOW_MINUTES * SECONDS_PER_MINUTE;
+const WINDOW: usize = 15;
+pub(super) type Failures = BTreeMap<Operation, Failure>;
 
-fn bucket_index(second: u64) -> usize {
-    usize::try_from(second % WINDOW_SECONDS as u64).expect("bounded second index")
+#[derive(Default, Clone, Copy, Serialize, Deserialize)]
+pub(super) struct Failure {
+    at: u64,
+    count: u32,
 }
 
-#[derive(Clone, Default)]
-struct Bucket {
-    second: u64,
+impl Failure {
+    pub fn record(&mut self, at: u64) {
+        self.at = self.at.max(at);
+        self.count = self.count.saturating_add(1);
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct Live {
+    pub start: u64,
+    relay: Option<FleetMinute>,
     api: Breakdown,
+    errors: Failures,
+    // Only the preceding slot can establish continuity across hibernation.
+    pub latest: BTreeMap<String, u64>,
 }
 
-#[derive(Default, Debug, PartialEq, Eq, Serialize)]
-struct Minute {
+pub(super) fn key(start: u64) -> String {
+    format!("monitor/live/{:02}", start / MINUTE % WINDOW as u64)
+}
+
+impl Live {
+    pub fn sample(start: u64, minute: &Minute) -> Self {
+        Self {
+            start,
+            relay: minute.fleet(),
+            api: minute.api.clone(),
+            errors: minute.errors.clone(),
+            latest: BTreeMap::new(),
+        }
+    }
+
+    pub fn read(store: &impl Store, start: u64) -> Option<Self> {
+        let key = key(start);
+        match crate::store::load::<Self>(store, &key) {
+            Ok(value) => value.filter(|sample| sample.start == start),
+            Err(error) => {
+                tracing::warn!(event="monitor_live_unavailable",start,%error);
+                None
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Point {
     first_second: u64,
     last_second: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -34,147 +71,75 @@ struct Minute {
     services: Vec<ServiceReport<Counts>>,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Serialize)]
 struct LastError {
     operation: &'static str,
     service: Service,
-    at: u64,
-    subsequent_successes: u32,
+    #[serde(flatten)]
+    failure: Failure,
 }
 
 #[derive(Serialize)]
 pub struct Report {
     sampled_at: u64,
-    window_seconds: usize,
-    covered_seconds: u64,
+    window_seconds: u64,
     accounts_created: u32,
     total: Counts,
     services: [ServiceReport<Counts>; SERVICES.len()],
     last_errors: Vec<LastError>,
-    // Oldest first. None is outside this instance's lifetime, distinct from an idle minute.
-    minutes: [Option<Minute>; WINDOW_MINUTES],
+    minutes: [Option<Point>; WINDOW],
 }
 
-/// One ring per authority instance. Timestamped slots expire without timers,
-/// writes to storage, or a sweep after a long idle period.
-pub struct Activity {
-    started_at: u64,
-    buckets: Box<[Bucket]>,
-    // A failure and all subsequent successes expire in that order. Only
-    // the latest failure per operation needs a slot outside the service ring.
-    last_errors: [Option<LastError>; Operation::COUNT],
-    relays: RelayHistory,
-}
-
-impl Activity {
-    pub fn new(now: u64) -> Self {
-        Self {
-            started_at: now,
-            buckets: vec![Bucket::default(); WINDOW_SECONDS].into_boxed_slice(),
-            last_errors: [None; Operation::COUNT],
-            relays: RelayHistory::new(),
-        }
-    }
-
-    pub fn record(&mut self, now: u64, outcome: Outcome) {
-        let bucket = &mut self.buckets[bucket_index(now)];
-        if bucket.second != now {
-            *bucket = Bucket {
-                second: now,
-                ..Bucket::default()
-            };
-        }
-        bucket.api.record(outcome);
-        self.record_recovery(now, &outcome);
-        if let Outcome::RelayStatus(crate::RelayReceipt::Sample(sample)) = outcome {
-            self.relays.record(sample);
-        }
-    }
-
-    fn record_recovery(&mut self, now: u64, outcome: &Outcome) {
-        let operation = outcome.operation();
-        let slot = &mut self.last_errors[operation as usize];
-        if outcome.is_server_error() {
-            *slot = Some(LastError {
-                operation: operation.name(),
-                service: operation.service(),
-                at: now,
-                subsequent_successes: 0,
-            });
-        } else if let Some(error) = slot
-            && now > error.at
-        {
-            // Requests completing in the same second have no reliable order.
-            if now - error.at >= WINDOW_SECONDS as u64 {
-                *slot = None;
-            } else if outcome.is_success() {
-                error.subsequent_successes = error.subsequent_successes.saturating_add(1);
+impl History {
+    // UTC minute keys stay stable while polling. A missing or recycled slot
+    // is unknown, never an assertion that the service received no traffic.
+    pub fn activity(&self, store: &impl Store, now: u64) -> Report {
+        let mut api = Breakdown::default();
+        let mut errors = Failures::new();
+        let minutes = std::array::from_fn(|index| {
+            let first_second = (now / MINUTE).checked_sub((WINDOW - 1 - index) as u64)? * MINUTE;
+            let last_second = now.min(first_second + MINUTE - 1);
+            let slot = self
+                .pending
+                .get(&first_second)
+                .map(|minute| Live::sample(first_second, minute))
+                .or_else(|| Live::read(store, first_second))?;
+            api.add(&slot.api);
+            for (operation, error) in slot.errors {
+                let total = errors.entry(operation).or_default();
+                total.at = error.at;
+                total.count = total.count.saturating_add(error.count);
             }
-        }
-    }
-
-    fn samples(&self, first: u64, last: u64) -> impl Iterator<Item = &Bucket> {
-        (first..=last).filter_map(|second| {
-            let bucket = &self.buckets[bucket_index(second)];
-            (bucket.second == second).then_some(bucket)
-        })
-    }
-
-    pub fn report(&self, now: u64) -> Report {
-        let covered_seconds = now
-            .saturating_sub(self.started_at)
-            .min(WINDOW_SECONDS as u64);
-        let mut window = Breakdown::default();
-        let mut minutes = [const { None }; WINDOW_MINUTES];
-        // Anchoring to the sample keeps each bar aligned with the rolling totals.
-        // Both endpoints count: a request can complete in the startup second.
-        let ages = (0..=covered_seconds).step_by(SECONDS_PER_MINUTE);
-        for (slot, age) in minutes.iter_mut().rev().zip(ages) {
-            let last_second = now - age;
-            let first_second = last_second
-                .saturating_sub(SECONDS_PER_MINUTE as u64 - 1)
-                .max(now - covered_seconds);
-            let mut minute = Breakdown::default();
-            for bucket in self.samples(first_second, last_second) {
-                minute.add(&bucket.api);
-            }
-            window.add(&minute);
-            *slot = Some(Minute {
+            Some(Point {
                 first_second,
                 last_second,
-                relay: None,
-                total: minute.total(),
-                accounts_created: minute.accounts_created,
-                // Idle minutes still carry an empty list, distinct from a pre-start slot.
-                services: minute
+                relay: slot.relay,
+                total: slot.api.total(),
+                accounts_created: slot.api.accounts_created,
+                services: slot
+                    .api
                     .rows()
                     .into_iter()
                     .filter(|row| row.counts.requests > 0)
                     .collect(),
-            });
-        }
-        self.relays.summarize(&mut minutes);
-        let seconds = now.saturating_sub(WINDOW_SECONDS as u64 - 1)..=now;
-        let last_errors = self
-            .last_errors
-            .iter()
-            .flatten()
-            .filter(|error| seconds.contains(&error.at))
-            .copied()
+            })
+        });
+        let last_errors = errors
+            .into_iter()
+            .map(|(op, failure)| LastError {
+                operation: op.name(),
+                service: op.service(),
+                failure,
+            })
             .collect();
         Report {
             sampled_at: now,
-            window_seconds: WINDOW_SECONDS,
-            covered_seconds,
-            accounts_created: window.accounts_created,
-            total: window.total(),
-            services: window.rows(),
+            window_seconds: WINDOW as u64 * MINUTE,
+            accounts_created: api.accounts_created,
+            total: api.total(),
+            services: api.rows(),
             last_errors,
             minutes,
         }
     }
 }
-
-#[cfg(test)]
-#[path = "activity_tests.rs"]
-mod tests;

@@ -48,9 +48,7 @@ fn directory(store: &mut Database, env: &Env) -> Result<Publication> {
     if let Some(head) = Publication::load(store)? {
         return Ok(head);
     }
-    let head = import_directory(store, env)?;
-    crate::monitoring::roster::reconcile(store, super::now_seconds())?;
-    Ok(head)
+    import_directory(store, env)
 }
 fn import_directory(
     store: &mut Database,
@@ -132,16 +130,15 @@ impl NetworkAuthority {
         let result = self.transact(move |service, env| {
             let mut receipt = dispatch(service, env, route, &ctx, &bytes)?;
             if matches!(route, Route::Enroll | Route::Manage) {
-                crate::monitoring::roster::reconcile(
-                    &mut service.store,
-                    service.environment.now(),
-                )?;
                 instance
                     .observations
                     .stamp(&mut service.store, &mut receipt)?;
             }
             Ok(receipt)
         });
+        if result.is_ok() && matches!(route, Route::Enroll | Route::Manage) {
+            self.instance.history.borrow_mut().invalidate_members();
+        }
         // A failed renewal transaction cannot strand the last committed head in SQLite.
         match route.reconcile_policy() {
             PostCommitReconcile::AlwaysAudit => {
@@ -158,12 +155,7 @@ impl NetworkAuthority {
             PostCommitReconcile::OnCommitPending | PostCommitReconcile::None => {}
         }
         match result {
-            Ok(value) => {
-                if matches!(route, Route::Enroll | Route::Manage) {
-                    self.instance.history.borrow().invalidate_roster();
-                }
-                Response::from_json(&value)
-            }
+            Ok(value) => Response::from_json(&value),
             Err(error) => error.downcast_ref::<Fault>().map_or_else(
                 || {
                     tracing::error!(event="fleet_command_failed",%error);

@@ -38,6 +38,39 @@ async function initAdmin(worker) {
   };
 }
 
+test('only authenticated admins can request cached daily DO usage', async t => {
+  const extra = { ANALYTICS_ACCOUNT_ID: 'account', ANALYTICS_READ_TOKEN: 'analytics-test' };
+  let queries = 0;
+  const { worker } = await fixture(t, extra, {
+    outbound: async (request, url) => {
+      if (url.href !== 'https://api.cloudflare.com/client/v4/graphql') return;
+      queries++;
+      assert.equal(request.method, 'POST');
+      const { variables } = await request.json();
+      assert.equal(variables.account, extra.ANALYTICS_ACCOUNT_ID);
+      assert.match(variables.date, /^\d{4}-\d\d-\d\d$/);
+      if (queries === 1) return Response.json({ errors: [{ message: 'sensitive upstream detail' }] });
+      return Response.json({ data: { viewer: { accounts: [{
+        durableObjectsPeriodicGroups: [{ sum: { duration: 3.5, rowsRead: 27, rowsWritten: 19 } }],
+        durableObjectsInvocationsAdaptiveGroups: [{ sum: { requests: 4 } }],
+      }] } } });
+    },
+  });
+  const admin = await initAdmin(worker);
+  const read = cookie => worker.fetch('https://localhost/v1/admin/quota', { headers: { Cookie: cookie } });
+  const failed = await read(admin.cookie);
+  assert.equal(failed.status, 503);
+  assert.doesNotMatch(await failed.text(), /sensitive/);
+  const response = await read(admin.cookie);
+  assert.equal(response.status, 200);
+  const usage = await response.json();
+  assert.ok(usage.sampled_at > 0);
+  assert.deepEqual(usage, { status: 'available', sampled_at: usage.sampled_at, requests: 4, duration: 3.5, reads: 27, writes: 19 });
+  assert.equal((await read('')).status, 403);
+  assert.deepEqual(await (await read(admin.cookie)).json(), usage);
+  assert.equal(queries, 2);
+});
+
 test('discover_node enforces SSRF, DNS, redirect, size, and role/identity guards at the Worker edge', async t => {
   let customOutbound = null;
   const { worker, requests, enrollment, authority, release } = await fixture(

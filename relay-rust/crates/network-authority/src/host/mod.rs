@@ -13,10 +13,10 @@ mod history;
 mod limits;
 mod mail;
 mod maintenance;
+mod quota;
 mod routes;
 mod storage;
 mod telemetry;
-use crate::monitoring::Activity;
 use crate::{Authority, Environment, Fault, MailDisabled, PepperRing, Signing, WorkIssuance};
 use api::Reply;
 use endpoint::Endpoint;
@@ -76,15 +76,13 @@ impl Environment for WorkerEnvironment {
 struct Instance {
     observations: fleet::Observations,
     work_issuance: RefCell<WorkIssuance>,
-    activity: RefCell<Activity>,
     history: RefCell<crate::monitoring::History>,
-    observing_idle: Cell<bool>,
 }
 
 impl Instance {
     fn add_metrics(&self, snapshot: &mut serde_json::Value, database: &Database) {
         let now = now_seconds();
-        snapshot["activity"] = serde_json::json!(self.activity.borrow().report(now));
+        snapshot["activity"] = serde_json::json!(self.history.borrow().activity(database, now));
         snapshot["today"] = match self.history.borrow().today(database, now) {
             Ok(period) => serde_json::json!(period),
             Err(error) => {
@@ -113,6 +111,7 @@ pub struct NetworkAuthority {
     instance: Rc<Instance>,
     schema_ready: Cell<bool>,
     delivery: Rc<fleet::DeliveryQueue>,
+    quota: quota::Cache,
 }
 impl NetworkAuthority {
     pub(super) fn database(&self) -> anyhow::Result<Database> {
@@ -124,10 +123,6 @@ impl NetworkAuthority {
             // A failed metrics bootstrap must not block login or ticket issuance.
             if let Err(error) = crate::usage::daily::initialize(&mut database, now_seconds()) {
                 tracing::warn!(event = "relay_usage_initialization_failed", %error);
-            }
-            if let Err(error) = crate::monitoring::roster::initialize(&mut database, now_seconds())
-            {
-                tracing::warn!(event = "monitor_roster_initialization_failed", %error);
             }
             // Bindings are immutable for this instance. Observe a rotation even
             // if the first request under the new sender never asks for email.
@@ -195,20 +190,13 @@ impl NetworkAuthority {
                 .map_err(|reason| *reason),
             peppers,
         };
-        self.instance
-            .observations
-            .transaction(|| {
-                storage::transaction(&self.state, move || {
-                    let mut authority =
-                        Authority::with_sends(database, environment, signing, registration_sends)?;
-                    action(&mut authority, &env)
-                })
+        self.instance.observations.transaction(|| {
+            storage::transaction(&self.state, move || {
+                let mut authority =
+                    Authority::with_sends(database, environment, signing, registration_sends)?;
+                action(&mut authority, &env)
             })
-            .inspect_err(|_| {
-                // A console read can bootstrap the directory and see that roster
-                // before transactionSync confirms the import.
-                self.instance.history.borrow().invalidate_roster();
-            })
+        })
     }
 
     async fn handle(&self, mut request: Request, endpoint: Endpoint) -> Result<Reply> {
@@ -220,6 +208,7 @@ impl NetworkAuthority {
             return Response::error("request too large", 413).map(Reply::Standard);
         };
         match endpoint {
+            Endpoint::Quota => return self.account_quota(&request).await.map(Reply::Standard),
             Endpoint::Mail(route) => {
                 let context = routes::Context::new(&request, &self.env, endpoint)?;
                 return self
@@ -263,7 +252,6 @@ impl NetworkAuthority {
 impl DurableObject for NetworkAuthority {
     fn new(state: State, env: Env) -> Self {
         telemetry::install(&env);
-        let started = worker::Date::now().as_millis();
         Self {
             state: Rc::new(state),
             mailer: mail::VerificationMailer::from_env(&env),
@@ -274,14 +262,11 @@ impl DurableObject for NetworkAuthority {
             instance: Rc::new(Instance {
                 observations: fleet::Observations::default(),
                 work_issuance: RefCell::default(),
-                activity: RefCell::new(Activity::new(started / MILLIS_PER_SECOND)),
-                observing_idle: Cell::new(false),
-                history: RefCell::new(crate::monitoring::History::new(
-                    std::time::Duration::from_millis(started),
-                )),
+                history: RefCell::default(),
             }),
             schema_ready: Cell::new(false),
             delivery: Rc::default(),
+            quota: quota::Cache::default(),
         }
     }
     async fn fetch(&self, request: Request) -> Result<Response> {
@@ -293,7 +278,6 @@ impl DurableObject for NetworkAuthority {
         // can still roll back, and email delivery may suspend between requests.
         if let Some(outcome) = endpoint.operation().outcome(&result) {
             let now = now_seconds();
-            self.instance.activity.borrow_mut().record(now, outcome);
             self.record_history(now, outcome);
         }
         result.map(|reply| match reply {

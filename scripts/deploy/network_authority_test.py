@@ -123,6 +123,8 @@ class DeployReleaseConsistencyTests(unittest.TestCase):
             if "--config" in cmd:
                 path = Path(cmd[cmd.index("--config") + 1])
                 configs.append(tomllib.loads(path.read_text(encoding="utf-8")))
+                secrets = Path(cmd[cmd.index("--secrets-file") + 1])
+                self.uploaded_secrets = json.loads(secrets.read_text(encoding="utf-8"))
 
         with (
             patch.object(DEPLOY, "CRATE", crate),
@@ -186,6 +188,19 @@ class DeployReleaseConsistencyTests(unittest.TestCase):
             self.assertNotIn("DIRECTORY_ORIGIN", config["vars"])
             self.assertNotIn("send_email", config)
             self.assertNotIn("EMAIL_FROM", config["vars"])
+
+    def test_analytics_only_uses_a_dedicated_read_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            crate, args = self._stage_deploy(Path(tmp))
+            auth = {"CLOUDFLARE_API_TOKEN": "deploy-key", "CLOUDFLARE_ACCOUNT_ID": "a" * 32}
+            self._capture_deployment(crate, args, **auth)
+            self.assertNotIn("ANALYTICS_READ_TOKEN", self.uploaded_secrets)
+            self.assertNotIn("ANALYTICS_ACCOUNT_ID", self.uploaded_secrets)
+            config, commands = self._capture_deployment(crate, args, **auth, ANALYTICS_READ_TOKEN="read-key")
+            self.assertEqual(self.uploaded_secrets["ANALYTICS_READ_TOKEN"], "read-key")
+            self.assertEqual(self.uploaded_secrets["ANALYTICS_ACCOUNT_ID"], auth["CLOUDFLARE_ACCOUNT_ID"])
+            self.assertNotIn("deploy-key", self.uploaded_secrets.values())
+            self.assertNotIn("read-key", str((config, commands)))
 
     def test_email_binding_is_scoped_to_the_configured_sender(self):
         with tempfile.TemporaryDirectory() as tmp:
