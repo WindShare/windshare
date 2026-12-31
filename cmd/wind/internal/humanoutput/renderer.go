@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/windshare/windshare/cmd/wind/internal/command"
 	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
@@ -115,13 +116,21 @@ func (renderer *Renderer) RenderSharingSubject(subject SharingSubject) {
 }
 
 func (renderer *Renderer) RenderStartupRetry(at time.Time) {
+	renderer.startupNotice("Relays busy. Automatic retry after " + at.Local().Format(time.DateTime))
+}
+
+func (renderer *Renderer) RenderOptionalLogin() {
+	renderer.startupNotice("To use official relays instead, press Ctrl+C, run " + command.Name + " account login <username>, then share again.")
+}
+
+func (renderer *Renderer) startupNotice(message string) {
 	if renderer == nil {
 		return
 	}
 	renderer.mu.Lock()
 	defer renderer.mu.Unlock()
 	if renderer.mainVisible(renderer.capabilities.Snapshot()) {
-		renderer.insert(statusLine("", "Relays busy. Automatic retry after "+at.Local().Format(time.DateTime), terminalcanvas.StyleMuted))
+		renderer.insert(statusLine("", message, terminalcanvas.StyleMuted))
 	}
 }
 

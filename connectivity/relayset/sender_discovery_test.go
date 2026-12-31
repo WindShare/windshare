@@ -271,8 +271,8 @@ func TestLateStandbyDoesNotHideLoginOrReplaceAResumedRoute(t *testing.T) {
 				official.publish(RegistrationNeedsUserAuthorization)
 				cached.publish(RegistrationRetrying)
 				synctest.Wait()
-				if set.Status().Authorization != NoAuthorizationAction {
-					t.Fatal("retryable registration prompted for login")
+				if set.Status().Authorization != AuthorizationOptional {
+					t.Fatal("retrying a cached peer should offer login without requiring it")
 				}
 				close(cached.ready)
 				synctest.Wait()
@@ -287,6 +287,46 @@ func TestLateStandbyDoesNotHideLoginOrReplaceAResumedRoute(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLoginAlongsideIndependentStartupRetries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		plan := relayplan.Plan{Network: []relayplan.Candidate{
+			{URL: "official", Source: relayplan.Official},
+			{URL: "limited", Identity: "limited", Source: relayplan.Community},
+			{URL: "other", Identity: "other", Source: relayplan.Community},
+		}}
+		official, limited, other := pendingStartupRegistration(), pendingStartupRegistration(), pendingStartupRegistration()
+		routes := map[string]*waitingRegistration{"official": official, "limited": limited, "other": other}
+		deadlines := map[string]time.Time{"limited": time.Now().Add(time.Minute)}
+		a := NewNetworkAdmissions(plan, nil, func(id string) time.Time { return deadlines[id] })
+		set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
+			return routes[url], nil
+		}, &SenderStartup{Admissions: a})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanupSet(t, set)
+		synctest.Wait()
+		check := func(action AuthorizationAction, at time.Time) {
+			t.Helper()
+			if got := set.Status(); got.Authorization != action || !got.StartupRetryAt.Equal(at) {
+				t.Fatalf("want action %v and deadline %v, got %+v", action, at, got)
+			}
+		}
+		official.publish(RegistrationNeedsUserAuthorization)
+		limited.publish(RegistrationRetryAfter)
+		check(NoAuthorizationAction, time.Time{})
+		other.publish(RegistrationRetrying)
+		check(AuthorizationOptional, time.Time{})
+		other.publish(RegistrationPending)
+		check(AuthorizationOptional, time.Time{})
+		deadlines["other"] = time.Now().Add(3 * time.Second)
+		other.publish(RegistrationRetryAfter)
+		check(AuthorizationOptional, deadlines["other"])
+		official.publish(RegistrationAvailable)
+		check(NoAuthorizationAction, time.Time{})
+	})
 }
 
 func TestFullOfficialWaveYieldsToVerifiedDiscoveryBeforeRequestingLogin(t *testing.T) {

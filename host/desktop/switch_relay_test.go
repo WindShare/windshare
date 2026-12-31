@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
@@ -17,11 +18,13 @@ import (
 func TestSwitchRelayReusesSelectionAfterJoiningUnpublishedAttempt(t *testing.T) {
 	a, original, starts := fixture(t)
 	original.state.Startup = engine.ShareAuthorizationOptional
+	original.state.StartupRetryAt = time.Now().Add(time.Minute)
 	original.state.Authorization = &engine.ShareAuthorization{Kind: engine.ShareOfficialAuthorization}
 	create := createRequest()
 	a.execute(create)
 	waiting := awaitShare(t, a, create.OperationID, func(s Share) bool { return s.State == AwaitingAuthorization })
-	if waiting.TaskID != string(original.ID()) || waiting.URL != "" || !a.snapshot().active() {
+	if waiting.TaskID != string(original.ID()) || waiting.URL != "" || !a.snapshot().active() ||
+		waiting.RelayAlternatives == nil || waiting.RelayAlternatives.RetryLocal != original.state.StartupRetryAt.Local().Format(time.DateTime) {
 		t.Fatalf("authorization wait lost the underlying task: %+v", waiting)
 	}
 

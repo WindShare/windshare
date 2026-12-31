@@ -28,7 +28,10 @@ struct ActiveShareDemand {
 const fn is_official_authorization_wait(share: &Share) -> bool {
     matches!(
         share.state,
-        ShareState::AwaitingAuthorization(ShareAuthorization::Official)
+        ShareState::AwaitingAuthorization {
+            authorization: ShareAuthorization::Official,
+            ..
+        }
     )
 }
 

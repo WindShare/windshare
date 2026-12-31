@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/windshare/windshare/adapters/filesystem"
 	"github.com/windshare/windshare/connectivity/relayplan"
@@ -22,11 +23,14 @@ const (
 )
 
 func TestShareAuthorizationWaitsForCurrentCommunityRound(t *testing.T) {
-	for _, outcome := range []string{"verified", "exhausted", "stopped"} {
+	for _, outcome := range []string{"verified", "throttled", "exhausted", "stopped"} {
 		t.Run(outcome, func(t *testing.T) {
 			source := filesystem.ShareSource([]string{t.TempDir()})
 			synctest.Test(t, func(t *testing.T) {
-				round := make(communityRound, 1)
+				round := communityRound{proofs: make(chan relayplan.Candidate, 1)}
+				if outcome == "throttled" {
+					round.peer = &retryingPeer{ready: make(chan struct{})}
+				}
 				app, err := engine.New(engine.Config{Share: engine.ShareDependencies{
 					PollNetwork: func(ctx context.Context, _ func()) { <-ctx.Done() },
 					Relays:      round.relays,
@@ -59,10 +63,14 @@ func TestShareAuthorizationWaitsForCurrentCommunityRound(t *testing.T) {
 					t.Fatalf("early authorization: startup=%v state=%v action=%v", snapshot.Startup, snapshot.State, snapshot.Authorization)
 				}
 				switch outcome {
-				case "verified":
-					round <- relayplan.Candidate{URL: communityRelay, Source: relayplan.Community, Verified: true}
+				case "verified", "throttled":
+					round.proofs <- relayplan.Candidate{URL: communityRelay, Identity: communityRelay, Source: relayplan.Community, Verified: true}
+					if round.peer != nil {
+						synctest.Wait()
+						round.peer.retryThenPublish(t, task)
+					}
 				case "exhausted":
-					close(round)
+					close(round.proofs)
 				case "stopped":
 					task.StopShare()
 				}
@@ -82,7 +90,7 @@ func TestShareAuthorizationWaitsForCurrentCommunityRound(t *testing.T) {
 				if err != nil || required != (outcome == "exhausted") {
 					t.Fatalf("required=%v error=%v", required, err)
 				}
-				if outcome == "verified" && (!slices.Equal(ready.InitialAdmissions, []string{communityRelay}) ||
+				if !required && (!slices.Equal(ready.InitialAdmissions, []string{communityRelay}) ||
 					!slices.Contains(ready.Capability.Relays, communityRelay)) {
 					t.Fatalf("admitted=%v link relays=%v", ready.InitialAdmissions, ready.Capability.Relays)
 				}
@@ -91,7 +99,11 @@ func TestShareAuthorizationWaitsForCurrentCommunityRound(t *testing.T) {
 	}
 }
 
-type communityRound chan relayplan.Candidate
+type communityRound struct {
+	proofs     chan relayplan.Candidate
+	peer       *retryingPeer
+	admissions *relayset.NetworkAdmissions
+}
 
 func (round communityRound) standbys(ctx context.Context) iter.Seq[[]relayplan.Candidate] {
 	return func(yield func([]relayplan.Candidate) bool) {
@@ -100,8 +112,9 @@ func (round communityRound) standbys(ctx context.Context) iter.Seq[[]relayplan.C
 		}
 		select {
 		case <-ctx.Done():
-		case peer, ok := <-round:
+		case peer, ok := <-round.proofs:
 			if ok {
+				round.admissions.BindCommunity(peer)
 				yield([]relayplan.Candidate{peer})
 			}
 		}
@@ -110,17 +123,73 @@ func (round communityRound) standbys(ctx context.Context) iter.Seq[[]relayplan.C
 
 func (round communityRound) relays(ctx context.Context, _ []relayprofile.Registration) (engine.ShareRelays, error) {
 	plan := relayplan.Plan{Network: []relayplan.Candidate{{URL: officialRelay, Source: relayplan.Official}}}
+	round.admissions = relayset.NewNetworkAdmissions(plan, nil, func(id string) time.Time {
+		if id == communityRelay && round.peer != nil {
+			return round.peer.until
+		}
+		return time.Time{}
+	})
 	dial := func(_ context.Context, url string) (relayset.SenderEndpoint, error) {
 		if url == officialRelay {
 			return startupEndpoint{relayset.RegistrationNeedsUserAuthorization}, nil
 		}
+		if round.peer != nil {
+			return round.peer, nil
+		}
 		return startupEndpoint{relayset.RegistrationAvailable}, nil
 	}
-	sender, err := relayset.NewPlannedSender(ctx, plan, dial, &relayset.SenderStartup{CommunityStandbys: round.standbys})
+	sender, err := relayset.NewPlannedSender(ctx, plan, dial, &relayset.SenderStartup{
+		Admissions: round.admissions, CommunityStandbys: round.standbys,
+	})
 	if err != nil {
 		return nil, err
 	}
 	return startupRelays{sender}, nil
+}
+
+type retryingPeer struct {
+	startupEndpoint
+	report func(relayset.RegistrationUpdate)
+	until  time.Time
+	ready  chan struct{}
+}
+
+func (p *retryingPeer) ObserveRegistration(report func(relayset.RegistrationUpdate)) {
+	p.report = report
+}
+
+func (p *retryingPeer) WaitReady(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-p.ready:
+		return nil
+	}
+}
+
+func (p *retryingPeer) retryThenPublish(t *testing.T, task *engine.ShareTask) {
+	t.Helper()
+	check := func(want time.Time) {
+		t.Helper()
+		synctest.Wait()
+		s := task.Snapshot()
+		if s.State != engine.TaskRunning || s.Startup != engine.ShareAuthorizationOptional ||
+			s.Authorization == nil || !s.StartupRetryAt.Equal(want) {
+			t.Fatalf("expected login alongside retry %v, got %+v", want, s)
+		}
+	}
+	check(time.Time{})
+	for range 5 {
+		const delay = 30 * time.Second
+		p.until = time.Now().Add(delay)
+		p.report(relayset.RegistrationUpdate{State: relayset.RegistrationRetryAfter, RetryAt: p.until})
+		check(p.until)
+		time.Sleep(delay)
+		p.report(relayset.RegistrationUpdate{State: relayset.RegistrationPending})
+		check(time.Time{})
+	}
+	p.report(relayset.RegistrationUpdate{State: relayset.RegistrationAvailable})
+	close(p.ready)
 }
 
 type startupRelays struct{ *relayset.Sender }

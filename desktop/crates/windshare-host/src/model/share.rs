@@ -80,6 +80,11 @@ pub enum ShareAuthorization {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct RelayAlternatives {
+    pub retry_local: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct RelayAvailability {
     pub available: u32,
     pub total: u32,
@@ -129,6 +134,7 @@ impl RelayAvailability {
 pub enum ShareState {
     AwaitingAuthorization {
         authorization: ShareAuthorization,
+        relay_alternatives: Option<RelayAlternatives>,
     },
     AwaitingConfiguration {
         blocking: CreationBlock,

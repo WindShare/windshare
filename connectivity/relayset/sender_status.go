@@ -68,6 +68,7 @@ func (s *Sender) Status() SenderStatus {
 func (s *Sender) statusLocked() SenderStatus {
 	availability := SenderAvailability{Total: uint32(len(s.routes)), EverReady: s.everReady}
 	var blocked, proxyAuth, proxyCertificate uint32
+	var firstAttempt bool
 	for _, route := range s.routes {
 		switch {
 		case route.terminal:
@@ -80,6 +81,8 @@ func (s *Sender) statusLocked() SenderStatus {
 			proxyAuth++
 		case route.state == RegistrationProxyCertificate:
 			proxyCertificate++
+		case !route.canYield() && !route.retryInFlight():
+			firstAttempt = true
 		}
 	}
 	// A single rejected proxy must not interrupt an independent viable path.
@@ -94,27 +97,28 @@ func (s *Sender) statusLocked() SenderStatus {
 	if !s.startupOpenLocked() || s.awaitingDiscoverySnapshotLocked() {
 		return status
 	}
-	switch {
-	case blocked > 0 && blocked == remaining:
-		// An empty first batch permits a prompt. Only the end of this round
-		// rules out a late proof that could publish without user action.
-		if s.cancelDiscovery != nil {
-			status.Authorization = AuthorizationOptional
-		} else {
+	if blocked > 0 {
+		switch {
+		case blocked == remaining && s.cancelDiscovery == nil:
 			status.Authorization = AuthorizationRequired
+		case !firstAttempt || s.lastAuthorization == AuthorizationOptional:
+			// Let a fresh handshake win silently. Once offered, keep login
+			// available through subsequent dials so an open dialog stays usable.
+			status.Authorization = AuthorizationOptional
 		}
-	case s.admissions != nil:
+	}
+	if s.admissions != nil && blocked < remaining && !firstAttempt {
 		status.StartupRetryAt = s.admissions.startupRetryAt(s.routes)
 	}
 	return status
 }
 
-// A deadline is useful to the user only if no other live route can publish
-// sooner. Ordinary backoff, pending verification and login are distinct waits.
+// Report the earliest server deadline only when it gates every automatic
+// route. Signing in can unlock another route independently of this wait.
 func (a *NetworkAdmissions) startupRetryAt(routes map[string]routeRegistration) time.Time {
 	var earliest time.Time
 	for url, route := range routes {
-		if route.terminal {
+		if route.terminal || route.state == RegistrationNeedsUserAuthorization {
 			continue
 		}
 		if !route.canYield() {
@@ -180,7 +184,7 @@ func (s *Sender) transitionRegistrationLocked(url string, registration routeRegi
 			retired = true
 		}
 	}
-	s.notifyObserverLocked()
+	s.publishStatusLocked()
 	return notifyFallback, retired
 }
 
@@ -193,9 +197,16 @@ func (s *Sender) hasOtherNonTerminalRouteLocked(excluded string) bool {
 	return false
 }
 
-func (s *Sender) notifyObserverLocked() {
-	if !s.stopping && s.ctx.Err() == nil && s.observer != nil {
-		s.observer(s.statusLocked())
+// Record transitions even before the engine subscribes. Reading Status or
+// installing a different observer must not affect whether login stays offered.
+func (s *Sender) publishStatusLocked() {
+	if s.stopping || s.ctx.Err() != nil {
+		return
+	}
+	status := s.statusLocked()
+	s.lastAuthorization = status.Authorization
+	if s.observer != nil {
+		s.observer(status)
 	}
 }
 

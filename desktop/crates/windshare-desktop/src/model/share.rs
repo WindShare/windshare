@@ -211,7 +211,10 @@ pub enum ShareSource {
 
 #[derive(Clone)]
 pub enum ShareState {
-    AwaitingAuthorization(windshare_host::ShareAuthorization),
+    AwaitingAuthorization {
+        authorization: windshare_host::ShareAuthorization,
+        relay_alternatives: Option<windshare_host::RelayAlternatives>,
+    },
     AwaitingConfiguration {
         blocking: windshare_host::CreationBlock,
         error: Option<ShareError>,
@@ -291,7 +294,7 @@ impl Share {
             | ShareState::Stopped { error, .. }
             | ShareState::Cancelled { error }
             | ShareState::Failed { error, .. } => error.as_ref(),
-            ShareState::AwaitingAuthorization(_)
+            ShareState::AwaitingAuthorization { .. }
             | ShareState::Live { .. }
             | ShareState::Stopping { .. } => None,
         }
@@ -309,7 +312,7 @@ impl Share {
 
     pub const fn authorization(&self) -> Option<&windshare_host::ShareAuthorization> {
         match &self.state {
-            ShareState::AwaitingAuthorization(authorization) => Some(authorization),
+            ShareState::AwaitingAuthorization { authorization, .. } => Some(authorization),
             ShareState::Failed { authorization, .. } => authorization.as_ref(),
             _ => None,
         }
@@ -391,13 +394,17 @@ impl Share {
 
     pub const fn status(&self) -> (Text, Tone) {
         match self.state {
-            ShareState::AwaitingAuthorization(_) => (Text::AuthorizationRequired, Tone::Peach),
+            ShareState::AwaitingAuthorization {
+                relay_alternatives: Some(_),
+                ..
+            }
+            | ShareState::Preparing { .. } => (Text::PreparingLink, Tone::Peach),
+            ShareState::AwaitingAuthorization { .. } => (Text::AuthorizationRequired, Tone::Peach),
             ShareState::AwaitingConfiguration { .. } => (Text::SharingSetup, Tone::Peach),
             ShareState::AwaitingNetwork { blocking, .. } => match blocking.recovery {
                 RecoveryAction::CheckProxySettings => (Text::CheckProxySettings, Tone::Peach),
                 _ => (Text::NetworkUnavailable, Tone::Peach),
             },
-            ShareState::Preparing { .. } => (Text::PreparingLink, Tone::Peach),
             ShareState::Live { .. } => (Text::Sharing, Tone::Mint),
             ShareState::Stopped {
                 reason: windshare_host::StopReason::ShareIdleExpired,
@@ -424,7 +431,15 @@ impl Share {
 
     pub const fn control(&self) -> (Text, Icon, Action) {
         match &self.state {
-            ShareState::AwaitingAuthorization(authorization)
+            ShareState::AwaitingAuthorization {
+                relay_alternatives: Some(_),
+                ..
+            } => (
+                Text::SettingsAccount,
+                Icon::Settings,
+                Action::ConfigureShare(self.id),
+            ),
+            ShareState::AwaitingAuthorization { authorization, .. }
             | ShareState::Failed {
                 authorization: Some(authorization),
                 ..

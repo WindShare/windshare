@@ -206,14 +206,23 @@ func drainQueuedObservations(observations <-chan engine.Observation, runtime *co
 // when the share can no longer publish without user intervention.
 func awaitShareStartup(current *engine.ShareTask, renderer *humanoutput.Renderer) (engine.ShareReady, error, bool) {
 	var announced time.Time
+	var loginOffered bool
 	for {
 		changed := current.Changes()
 		snapshot := current.Snapshot()
 		switch snapshot.Startup {
 		case engine.SharePreparing, engine.ShareAuthorizationOptional:
-			if at := snapshot.StartupRetryAt; !at.IsZero() && !at.Equal(announced) {
-				renderer.RenderStartupRetry(at)
-				announced = at
+			if at := snapshot.StartupRetryAt; !at.IsZero() && snapshot.State == engine.TaskRunning {
+				if !at.Equal(announced) {
+					renderer.RenderStartupRetry(at)
+					announced = at
+				}
+				// A pending proof alone should never interrupt a successful
+				// anonymous startup with account instructions.
+				if snapshot.Startup == engine.ShareAuthorizationOptional && !loginOffered {
+					renderer.RenderOptionalLogin()
+					loginOffered = true
+				}
 			}
 		case engine.ShareReadyReached:
 			return snapshot.Ready, nil, false

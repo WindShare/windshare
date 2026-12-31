@@ -119,8 +119,14 @@ pub fn update_share(
                 return;
             }
             match &task.state {
-                HostState::AwaitingAuthorization { authorization } => {
-                    share.state = ShareState::AwaitingAuthorization(authorization.clone());
+                HostState::AwaitingAuthorization {
+                    authorization,
+                    relay_alternatives,
+                } => {
+                    share.state = ShareState::AwaitingAuthorization {
+                        authorization: authorization.clone(),
+                        relay_alternatives: relay_alternatives.clone(),
+                    };
                 }
                 HostState::AwaitingConfiguration { blocking, .. } => {
                     share.state = ShareState::AwaitingConfiguration {

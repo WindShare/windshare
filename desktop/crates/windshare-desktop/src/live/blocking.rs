@@ -68,6 +68,7 @@ impl Desktop {
         theme: Theme,
         share: &Share,
         authorization: &windshare_host::ShareAuthorization,
+        alternatives: Option<&windshare_host::RelayAlternatives>,
         cx: &Context<Self>,
     ) -> Div {
         if let Some(progress) = self.setup_blocked_share(theme, share, cx) {
@@ -119,15 +120,21 @@ impl Desktop {
                 .max_w(px(BLOCKED_CARD_WIDTH))
                 .p(px(28.))
                 .gap(px(20.))
-                .child(theme.heading(locale.text(Text::AuthorizationRequired), 24.))
+                .child(theme.heading(locale.text(share.status().0), 24.))
                 .child(theme.label(share.display_name(), 16.))
                 .when(official, |card| {
                     card.child(theme.caption(locale.text(if paused {
                         Text::EmailRegistrationUnavailable
+                    } else if alternatives.is_some() {
+                        Text::TryingOtherRelays
                     } else {
                         Text::OfficialAuthorizationRequired
                     })))
                 })
+                .when_some(
+                    alternatives.and_then(|a| a.retry_local.as_deref()),
+                    |card, at| card.child(theme.caption(locale.relay_retry(at))),
+                )
                 .child(actions.child(Self::button(
                     "cancel-authorization",
                     locale.text(Text::Cancel),

@@ -307,7 +307,14 @@ type ShareIdle struct {
 	CanExtend bool  `json:"can_extend"`
 }
 
+// RelayAlternatives keeps an account action available while other relays can
+// still publish. A local backoff or pending proof has no server deadline.
+type RelayAlternatives struct {
+	RetryLocal string `json:"retry_local,omitempty"`
+}
+
 type Share struct {
+	RelayAlternatives *RelayAlternatives         `json:"relay_alternatives,omitempty"`
 	StartupRetryLocal string                     `json:"startup_retry_local,omitempty"`
 	Idle              *ShareIdle                 `json:"idle,omitempty"`
 	OperationID       string                     `json:"operation_id"`

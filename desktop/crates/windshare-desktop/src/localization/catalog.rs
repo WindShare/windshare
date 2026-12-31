@@ -275,6 +275,7 @@ messages! {
     ReturnToSetup => ("Return to setup", "返回正在进行的设置"),
     SetupNeedsAttention => ("Setup needs attention", "设置需要处理"),
     AuthorizationRequired => ("Authorization required", "需要授权"),
+    TryingOtherRelays => ("Trying other relays. You can also sign in to use the official network.", "正在尝试其他中转，也可以登录使用官方网络。"),
     OfficialAuthorizationRequired => ("The official network requires account authorization. You can also use your own relay.", "官方网络需要账号授权，也可以使用自托管中转。"),
     RelayAnonymousDisallowed => ("These official relays do not allow anonymous shares. Create an account or sign in, then retry.", "这些官方中转不支持匿名分享。请创建或登录账号后重试。"),
     RelayAccountVerificationRequired => ("Unable to verify your account, and these official relays require sign-in. Refresh your account or retry.", "暂时无法验证账号，且当前官方中转需要登录账号。请刷新账号或稍后重试。"),

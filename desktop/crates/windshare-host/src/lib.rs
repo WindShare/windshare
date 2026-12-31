@@ -30,7 +30,7 @@ mod supershare;
 pub use config_failure::{
     ConfigAccessOp, ConfigFailure, ConfigFailureKind, ConfigFailureReason, ConfigPathOrigin,
 };
-pub use model::ShareAuthorization;
+pub use model::{RelayAlternatives, ShareAuthorization};
 pub use setup::{
     ApprovalLimit, DeviceApproval, InstallationOffer, PendingRelay, PreferenceEdit, RelayMode,
     RelayOperation, RelayPreferences, RelayRecovery, SavedRelay, ServiceLogin, Setup, SetupContext,

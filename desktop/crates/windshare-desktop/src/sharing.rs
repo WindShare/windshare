@@ -86,8 +86,17 @@ impl Desktop {
                     return column().into_any_element();
                 };
                 match &share.state {
-                    ShareState::AwaitingAuthorization(authorization) => self
-                        .authorization_share(theme, share, authorization, cx)
+                    ShareState::AwaitingAuthorization {
+                        authorization,
+                        relay_alternatives,
+                    } => self
+                        .authorization_share(
+                            theme,
+                            share,
+                            authorization,
+                            relay_alternatives.as_ref(),
+                            cx,
+                        )
                         .into_any_element(),
                     ShareState::AwaitingConfiguration { blocking, .. }
                     | ShareState::AwaitingNetwork { blocking, .. } => self

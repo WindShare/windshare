@@ -198,12 +198,18 @@ fn degraded_and_denied_states_surface_on_ambient_pages_only() {
 #[test]
 fn official_authorization_wait_excludes_self_hosted_and_non_waiting_shares() {
     assert!(is_official_authorization_wait(&share(
-        ShareState::AwaitingAuthorization(ShareAuthorization::Official),
+        ShareState::AwaitingAuthorization {
+            authorization: ShareAuthorization::Official,
+            relay_alternatives: None
+        },
     )));
     assert!(!is_official_authorization_wait(&share(
-        ShareState::AwaitingAuthorization(ShareAuthorization::SelfHosted {
-            relay_url: "https://relay.example".into(),
-        }),
+        ShareState::AwaitingAuthorization {
+            authorization: ShareAuthorization::SelfHosted {
+                relay_url: "https://relay.example".into(),
+            },
+            relay_alternatives: None
+        },
     )));
     assert!(!is_official_authorization_wait(&share(
         ShareState::Preparing {

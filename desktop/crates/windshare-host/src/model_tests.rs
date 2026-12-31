@@ -220,11 +220,13 @@ fn waits_for_official_authorization_covers_live_and_repeated_waits() {
         "official",
         ShareState::AwaitingAuthorization {
             authorization: ShareAuthorization::Official,
+            relay_alternatives: None,
         },
     );
     let self_hosted = accepted(
         "self-hosted",
         ShareState::AwaitingAuthorization {
+            relay_alternatives: None,
             authorization: ShareAuthorization::SelfHosted {
                 relay_url: "https://relay.example".into(),
             },

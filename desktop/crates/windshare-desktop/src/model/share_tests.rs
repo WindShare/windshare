@@ -216,9 +216,10 @@ fn non_configuration_states_have_no_configuration_recovery() {
         (Text::RetryConnection, Icon::Refresh, Action::ResumeShare(7))
     ));
 
-    let auth = share_with(ShareState::AwaitingAuthorization(
-        ShareAuthorization::Official,
-    ));
+    let auth = share_with(ShareState::AwaitingAuthorization {
+        authorization: ShareAuthorization::Official,
+        relay_alternatives: None,
+    });
     assert_eq!(auth.configuration_recovery(), None);
     assert!(matches!(
         auth.control(),

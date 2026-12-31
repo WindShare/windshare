@@ -67,7 +67,7 @@ func (s *Sender) lookupStandbysLocked(f *startupFallback) {
 			}
 			f.standbys = nil
 			notify := s.applyStandbysLocked(f, peers)
-			s.notifyObserverLocked()
+			s.publishStatusLocked()
 			s.mu.Unlock()
 			if notify != nil {
 				notify()
@@ -127,5 +127,5 @@ func (s *Sender) finishDiscoveryLocked() {
 	s.cancelDiscovery = nil
 	s.releaseIdleStartupLocked()
 	s.finishPendingLocked()
-	s.notifyObserverLocked()
+	s.publishStatusLocked()
 }

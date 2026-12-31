@@ -56,6 +56,7 @@ type Sender struct {
 	stopping              bool
 	frozen                bool
 	observer              func(SenderStatus)
+	lastAuthorization     AuthorizationAction
 	everReady             bool
 	firstReady            string
 	ready                 chan struct{}
@@ -290,7 +291,7 @@ func (s *Sender) FreezeRegistrations(keep func(string) bool) SenderRegistrations
 		}
 	}
 	if retired {
-		s.notifyObserverLocked()
+		s.publishStatusLocked()
 	}
 	return s.registrationsLocked()
 }

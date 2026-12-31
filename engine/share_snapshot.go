@@ -76,26 +76,28 @@ func (current *ShareTask) controllerSnapshot() ShareSnapshot {
 	status, hasStatus := current.controller.RelayStatus()
 	_, err, settled := current.controller.Startup()
 	switch {
-	case settled:
+	case settled && err != nil:
 		snapshot.Startup = ShareStartupFailed
 		snapshot.StartupError = err
-		if err == nil {
-			ready, projectionErr := current.Ready(context.Background())
+	case settled:
+		ready, projectionErr := current.Ready(context.Background())
+		if projectionErr != nil {
+			snapshot.Startup = ShareStartupFailed
 			snapshot.StartupError = projectionErr
-			if projectionErr == nil {
-				snapshot.Startup = ShareReadyReached
-				snapshot.Ready = ready
-				snapshot.Idle = current.controller.IdleStatus()
-			}
+		} else {
+			snapshot.Startup = ShareReadyReached
+			snapshot.Ready = ready
+			snapshot.Idle = current.controller.IdleStatus()
 		}
-	case status.Authorization != relayset.NoAuthorizationAction:
-		snapshot.Startup = ShareAuthorizationOptional
-		if status.Authorization == relayset.AuthorizationRequired {
-			snapshot.Startup = ShareAuthorizationRequired
-		}
-		snapshot.Authorization = &ShareAuthorization{Kind: ShareOfficialAuthorization}
 	default:
 		snapshot.StartupRetryAt = status.StartupRetryAt
+		if status.Authorization != relayset.NoAuthorizationAction {
+			snapshot.Startup = ShareAuthorizationOptional
+			if status.Authorization == relayset.AuthorizationRequired {
+				snapshot.Startup = ShareAuthorizationRequired
+			}
+			snapshot.Authorization = &ShareAuthorization{Kind: ShareOfficialAuthorization}
+		}
 	}
 	if hasStatus && status.Availability.Total > 0 {
 		value := relayAvailability(status.Availability)

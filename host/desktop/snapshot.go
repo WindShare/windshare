@@ -178,14 +178,19 @@ func projectTask(view *Share, current running) {
 
 func projectTaskSnapshot(view *Share, current running, state engine.ShareSnapshot) {
 	view.TaskID, view.State = string(current.task.ID()), Preparing
+	var retryLocal string
+	if !state.StartupRetryAt.IsZero() && state.State == engine.TaskRunning {
+		retryLocal = state.StartupRetryAt.Local().Format(time.DateTime)
+	}
 	switch state.Startup {
 	case engine.SharePreparing:
-		if !state.StartupRetryAt.IsZero() && state.State != engine.TaskStopping {
-			view.StartupRetryLocal = state.StartupRetryAt.Local().Format(time.DateTime)
-		}
+		view.StartupRetryLocal = retryLocal
 	case engine.ShareAuthorizationOptional, engine.ShareAuthorizationRequired:
 		view.State = AwaitingAuthorization
 		view.Authorization = state.Authorization
+		if state.Startup == engine.ShareAuthorizationOptional && state.State == engine.TaskRunning {
+			view.RelayAlternatives = &RelayAlternatives{RetryLocal: retryLocal}
+		}
 	case engine.ShareReadyReached:
 		projectShareReady(view, current, state.Ready)
 	case engine.ShareStartupFailed:
@@ -198,6 +203,7 @@ func projectTaskSnapshot(view *Share, current running, state engine.ShareSnapsho
 		view.URL = ""
 		view.BackupURL = ""
 		view.Authorization = nil
+		view.RelayAlternatives = nil
 	}
 	if state.Result == nil && view.State == Sharing && state.Idle.Timeout > 0 {
 		view.Idle = &ShareIdle{Hours: uint8(state.Idle.Timeout / time.Hour), CanExtend: state.Idle.CanExtend}
