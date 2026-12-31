@@ -80,9 +80,7 @@ func newSender(parent context.Context, urls []string, fallback *startupFallback,
 	}
 	all := slices.Clone(urls)
 	if fallback != nil {
-		for _, wave := range fallback.standbyWaves {
-			all = append(all, wave...)
-		}
+		all = append(all, fallback.queue...)
 	}
 	seen := make(map[string]bool, len(all))
 	for _, url := range all {
@@ -131,7 +129,7 @@ func (s *Sender) run(ctx context.Context, url string, dial SenderFactory) {
 	}
 	if err == nil {
 		endpoint.ObserveRegistration(func(update RegistrationUpdate) {
-			s.setRegistration(url, routeRegistration{state: update.State, retryAt: update.RetryAt})
+			s.setRegistration(url, routeRegistration{state: update.State, serverRetryAt: update.ServerRetryAt})
 		})
 		err = endpoint.WaitReady(ctx)
 	}
@@ -157,7 +155,7 @@ func (s *Sender) prepareEndpoint(ctx context.Context, url string, dial SenderFac
 		if !deferred || endpoint != nil || s.admissions == nil {
 			return endpoint, err
 		}
-		s.setRegistration(url, routeRegistration{state: registrationProbeDeferred, retryAt: wait.Until})
+		s.setRegistration(url, routeRegistration{state: RegistrationDeferred, serverRetryAt: wait.Until})
 		clock := s.admissions.clock
 		if err := clock.Wait(ctx, max(0, wait.Until.Sub(clock.Now())), nil); err != nil {
 			return nil, err
@@ -201,7 +199,7 @@ func (s *Sender) startupOpenLocked() bool {
 }
 
 // A quota notification may depend on an unrelated share ending. Keep
-// listening while another route or this round's discovery can make progress,
+// listening while another route or a community lookup can make progress,
 // but never strand the caller waiting for that unrelated share to close.
 func (s *Sender) settleStartupLocked() {
 	defer s.publishStatusLocked()
@@ -226,12 +224,7 @@ func (s *Sender) endStartupLocked() {
 	if s.cancelDiscovery != nil {
 		s.cancelDiscovery()
 	}
-	if s.startup != nil {
-		for standby := range s.startup.suspended {
-			s.retireRouteLocked(standby)
-		}
-		s.startup = nil
-	}
+	s.startup = nil
 }
 
 func (s *Sender) recordRegistrationFailureLocked(url string, err error) func() {

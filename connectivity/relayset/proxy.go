@@ -12,18 +12,9 @@ const (
 	awaitProxyCertificate
 )
 
-// A sender can wait for a proxy repair after registration. Receiver failover
-// instead depends on the lifetime of the whole receive operation.
+// The proxy can renew its certificate or restore credentials while a share is
+// live. Keep admitted routes recoverable without holding up a new share or join.
 func proxyRecovery(err error, generation uint64) proxyDisposition {
-	problem := proxyProblem(err)
-	if generation == 0 && problem.waitingForRepair() {
-		return stopProxyRoute
-	}
-	return problem
-}
-
-// Proxy failures have the same meaning before and after admission.
-func proxyProblem(err error) proxyDisposition {
 	failure := proxyroute.OnlyFailure(err)
 	if failure == nil {
 		return normalRecovery
@@ -31,11 +22,13 @@ func proxyProblem(err error) proxyDisposition {
 	if !failure.RequiresAction() {
 		return retryProxyConnection
 	}
-	switch failure.Problem {
-	case proxyroute.Authentication:
-		return awaitProxyAuthentication
-	case proxyroute.Certificate:
-		return awaitProxyCertificate
+	if generation > 0 {
+		switch failure.Problem {
+		case proxyroute.Authentication:
+			return awaitProxyAuthentication
+		case proxyroute.Certificate:
+			return awaitProxyCertificate
+		}
 	}
 	return stopProxyRoute
 }
@@ -63,15 +56,14 @@ func (recovery *ReceiverRecovery) ReconnectCause() error {
 	var cause error
 	var shared proxyDisposition
 	for _, route := range recovery.routes {
-		if route.stop != nil || route.refusal != nil {
+		if route.disabled != nil || route.stop != nil {
 			continue
 		}
-		problem := route.backoff.cause
-		wait := proxyProblem(problem)
+		wait := proxyRecovery(route.backoff.cause, route.generation)
 		if !wait.waitingForRepair() || cause != nil && wait != shared {
 			return nil
 		}
-		shared, cause = wait, problem
+		shared, cause = wait, route.backoff.cause
 	}
 	return cause
 }

@@ -3,7 +3,6 @@ package relayset
 import (
 	"context"
 	"errors"
-	"iter"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -85,16 +84,12 @@ func TestDiscoverySettlesBeforeRequestingUserAuthorization(t *testing.T) {
 }
 
 func delayedCommunityStandby(release <-chan struct{}) *SenderStartup {
-	return &SenderStartup{CommunityStandbys: func(ctx context.Context) iter.Seq[[]relayplan.Candidate] {
-		return func(yield func([]relayplan.Candidate) bool) {
-			if !yield(nil) {
-				return
-			}
-			select {
-			case <-ctx.Done():
-			case <-release:
-				yield([]relayplan.Candidate{{URL: "late", Source: relayplan.Community, Verified: true}})
-			}
+	return &SenderStartup{CommunityStandbys: func(ctx context.Context) []relayplan.Candidate {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-release:
+			return []relayplan.Candidate{{URL: "late", Source: relayplan.Community, Verified: true}}
 		}
 	}}
 }
@@ -105,7 +100,7 @@ func TestCommunityReserveDuringOfficialWait(t *testing.T) {
 		state RegistrationState
 	}{
 		{"deferred", RegistrationDeferred},
-		{"server backoff", RegistrationRetryAfter},
+		{"retrying", RegistrationRetrying},
 		{"waiting for authorization", RegistrationWaitingAuthorization},
 		{"login required", RegistrationNeedsUserAuthorization},
 	} {
@@ -152,9 +147,9 @@ func TestOfficialFailureDoesNotProbeDuringCommunityHandshake(t *testing.T) {
 			DiscoverCommunity: func(context.Context) (relayplan.Candidate, bool) {
 				return relayplan.Candidate{URL: "peer", Source: relayplan.Community, Verified: true}, true
 			},
-			CommunityStandbys: func(context.Context) iter.Seq[[]relayplan.Candidate] {
-				t.Error("a second seed could start a cold probe during the first peer's handshake")
-				return func(func([]relayplan.Candidate) bool) {}
+			CommunityStandbys: func(context.Context) []relayplan.Candidate {
+				t.Error("unnecessary lookup during the first peer's handshake")
+				return nil
 			},
 		}
 		set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
@@ -188,16 +183,11 @@ func TestPublicationCancelsStandbyLookupWithoutWaiting(t *testing.T) {
 			DiscoverCommunity: func(context.Context) (relayplan.Candidate, bool) {
 				return relayplan.Candidate{URL: "peer", Source: relayplan.Community, Verified: true}, true
 			},
-			CommunityStandbys: func(ctx context.Context) iter.Seq[[]relayplan.Candidate] {
-				return func(yield func([]relayplan.Candidate) bool) {
-					if !yield(nil) {
-						return
-					}
-					close(looking)
-					<-ctx.Done()
-					close(canceled)
-					yield([]relayplan.Candidate{{URL: "late", Source: relayplan.Community, Verified: true}})
-				}
+			CommunityStandbys: func(ctx context.Context) []relayplan.Candidate {
+				close(looking)
+				<-ctx.Done()
+				close(canceled)
+				return []relayplan.Candidate{{URL: "late", Source: relayplan.Community, Verified: true}}
 			},
 		}
 		set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
@@ -298,11 +288,9 @@ func TestLoginAlongsideIndependentStartupRetries(t *testing.T) {
 		}}
 		official, limited, other := pendingStartupRegistration(), pendingStartupRegistration(), pendingStartupRegistration()
 		routes := map[string]*waitingRegistration{"official": official, "limited": limited, "other": other}
-		deadlines := map[string]time.Time{"limited": time.Now().Add(time.Minute)}
-		a := NewNetworkAdmissions(plan, nil, func(id string) time.Time { return deadlines[id] })
 		set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
 			return routes[url], nil
-		}, &SenderStartup{Admissions: a})
+		}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -315,15 +303,15 @@ func TestLoginAlongsideIndependentStartupRetries(t *testing.T) {
 			}
 		}
 		official.publish(RegistrationNeedsUserAuthorization)
-		limited.publish(RegistrationRetryAfter)
+		limited.observer(RegistrationUpdate{State: RegistrationRetrying, ServerRetryAt: time.Now().Add(time.Minute)})
 		check(NoAuthorizationAction, time.Time{})
 		other.publish(RegistrationRetrying)
 		check(AuthorizationOptional, time.Time{})
 		other.publish(RegistrationPending)
 		check(AuthorizationOptional, time.Time{})
-		deadlines["other"] = time.Now().Add(3 * time.Second)
-		other.publish(RegistrationRetryAfter)
-		check(AuthorizationOptional, deadlines["other"])
+		soon := time.Now().Add(3 * time.Second)
+		other.observer(RegistrationUpdate{State: RegistrationRetrying, ServerRetryAt: soon})
+		check(AuthorizationOptional, soon)
 		official.publish(RegistrationAvailable)
 		check(NoAuthorizationAction, time.Time{})
 	})

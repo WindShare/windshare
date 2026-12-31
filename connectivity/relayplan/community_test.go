@@ -520,45 +520,7 @@ func TestThrottledConfiguredRouteAllowsVerifiedCommunityFallback(t *testing.T) {
 	}
 }
 
-func TestSoftFallbackPreservesEarliestDeadlineOutsideLastSlot(t *testing.T) {
-	in := Input{Now: time.Now()}
-	observe := func(url string, delay time.Duration) {
-		fact := communityObservation(t, in, url)
-		fact.CooldownUntil = in.Now.Add(time.Minute)
-		if delay > 0 {
-			fact.ServerRetryAt = in.Now.Add(delay)
-		}
-		in.Observations = append(in.Observations, fact)
-	}
-	for i := range MaximumEndpoints - 1 {
-		url := fmt.Sprintf("https://own%d.example", i)
-		in.Configured = append(in.Configured, url)
-		observe(url, time.Minute)
-	}
-	limited, soft := planNode(0, "global"), planNode(1, "cn")
-	in.Directory.Nodes = []nodedirectory.Node{limited, soft}
-	observe(limited.Relay, 3*time.Second)
-	observe(soft.Relay, 0)
-	check := func(first, retry string) {
-		t.Helper()
-		p := selected(t, in)
-		if len(p.Network) != 1 || p.Network[0].URL != first || len(p.Standby) != 1 || p.Standby[0].URL != retry {
-			t.Fatalf("network=%v standby=%v, want %s before %s", p.Network, p.Standby, first, retry)
-		}
-	}
-	check(soft.Relay, limited.Relay)
-	in.Directory.Nodes = in.Directory.Nodes[:1]
-	peer := Candidate{URL: "https://warm.example", Source: Community, Verified: true}
-	in.Community = []Candidate{peer}
-	observe(peer.URL, 0)
-	check(peer.URL, limited.Relay)
-	earlier := Candidate{URL: "https://early.example", Source: Community, Verified: true}
-	in.Community = append(in.Community, earlier)
-	observe(earlier.URL, time.Second)
-	check(peer.URL, earlier.URL)
-}
-
-func TestRetryReserveSharesTheStandbyBudget(t *testing.T) {
+func TestOnlyVerifiedCommunityRetriesUseRemainingStandbySlots(t *testing.T) {
 	in := Input{Now: time.Now(), NetworkGeneration: "wifi"}
 	for i := range 8 {
 		node := planNode(i, "global")
@@ -578,9 +540,9 @@ func TestRetryReserveSharesTheStandbyBudget(t *testing.T) {
 	}
 	for range 2 {
 		p := selected(t, in)
-		if len(p.Network) != TargetNetworkRegistrations || len(p.Standby) != MaximumNetworkCandidates ||
+		if len(p.Network) != TargetNetworkRegistrations || len(p.Standby) != 1+TargetNetworkRegistrations ||
 			!p.Standby[0].ServerRetryAt.IsZero() || p.Standby[1].URL != "https://peer1.example" ||
-			p.Standby[2].URL != "https://peer2.example" || !p.Standby[3].ServerRetryAt.Equal(in.Now.Add(3*time.Minute)) {
+			p.Standby[2].URL != "https://peer2.example" {
 			t.Fatalf("unexpected bounded retry reserve: %+v", p.Standby)
 		}
 		slices.Reverse(in.Directory.Nodes)

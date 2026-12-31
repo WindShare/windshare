@@ -29,16 +29,16 @@ func activeAlternates(all, selected []Candidate, limit int) []Candidate {
 
 // Starting a community check alongside the official pair must not
 // let self-reported zone, provider or capacity influence selection of that pair.
-func (p *Plan) addCommunity(peers []Candidate, limit int, seen map[string]bool, order selectionOrder) []Candidate {
+func (p *Plan) addCommunity(peers []Candidate, limit int, seen map[string]bool, order selectionOrder) {
 	named, literal, cooled := classifyCommunity(peers, seen, order)
 	if len(named)+len(literal) == 0 {
-		remaining := p.addCooledCommunityFallback(cooled, limit, order)
+		p.addCooledCommunityFallback(cooled, limit, order)
 		// A last-resort retry can race an independent lookup, but an empty
 		// registration plan still needs bootstrap before the sender can run.
 		if len(p.Configured)+len(p.Network) != 0 {
 			p.addDiscoverySeeds(order.communitySeeds, seen)
 		}
-		return remaining
+		return
 	}
 	order.rankCommunity(named)
 	order.rankCommunity(literal)
@@ -59,7 +59,7 @@ func (p *Plan) addCommunity(peers []Candidate, limit int, seen map[string]bool, 
 	}
 	p.appendCommunityWaves(limit, named, literal)
 	p.Standby = append(p.Standby, deferred...)
-	return cooled
+	p.reserveVerifiedRetries(cooled, limit, order)
 }
 
 func (p *Plan) addDiscoverySeeds(seeds []string, seen map[string]bool) {
@@ -80,8 +80,7 @@ func (p Plan) UncooledCommunityCandidates() []Candidate {
 	})
 }
 
-// CommunityStandbySlots bounds the entire reserve, not each notification.
-// Cached standbys already have their own registration lifecycle.
+// Cached standbys already occupy part of the share's community reserve.
 func (p Plan) CommunityStandbySlots() int {
 	slots := min(TargetNetworkRegistrations, MaximumEndpoints-len(p.Configured))
 	for _, c := range p.Standby {
@@ -138,19 +137,20 @@ func normalizeCommunityCandidate(c Candidate, identity string, order selectionOr
 	return c
 }
 
-func (p *Plan) addCooledCommunityFallback(cooled []Candidate, limit int, order selectionOrder) []Candidate {
+func (p *Plan) addCooledCommunityFallback(cooled []Candidate, limit int, order selectionOrder) {
 	// A local cooldown can yield in fallback. A server deadline cannot, so
 	// sleeping directory routes alone are no reason to exclude a peer.
 	dialable := func(c Candidate) bool { return c.ServerRetryAt.IsZero() }
 	if len(cooled) == 0 || slices.ContainsFunc(p.Configured, dialable) || slices.ContainsFunc(p.Network, dialable) {
-		return cooled
+		p.reserveVerifiedRetries(cooled, limit, order)
+		return
 	}
 	var softNamed, softLiteral, deferred []Candidate
 	for _, c := range cooled {
 		switch {
 		case len(p.Configured)+len(p.Network) > 0 && !c.Verified:
 			// Supplementing another source's retry must not consume a cold probe.
-			p.filterCooledCommunity(c)
+			p.Decision.Filters = append(p.Decision.Filters, Filter{c.URL, "community_cooldown"})
 		case !c.ServerRetryAt.IsZero():
 			deferred = append(deferred, c)
 		case c.IPLiteral:
@@ -160,47 +160,40 @@ func (p *Plan) addCooledCommunityFallback(cooled []Candidate, limit int, order s
 		}
 	}
 	if len(softNamed)+len(softLiteral)+len(deferred) == 0 {
-		return nil
+		return
 	}
 	p.Decision.CooldownFallback = true
 	order.rankCooledCommunity(softNamed)
 	order.rankCooledCommunity(softLiteral)
 	order.rankCooledCommunity(deferred)
 	if len(p.Network) > 0 {
-		directory := p.Network
-		p.Network = retryWave(directory, slices.Concat(softNamed, softLiteral, deferred), limit)
-		// An immediately usable peer may displace the only directory retry.
-		p.Standby = append(p.Standby, p.missingRetry(directory, deferred)...)
-		return nil
+		// Rank once at planning time. Each selected route owns its retry
+		// clock from here on, even if another share extends the deadline.
+		peers := slices.Concat(softNamed, softLiteral, deferred)
+		p.Network = append(p.Network, peers[:min(len(peers), TargetNetworkRegistrations)]...)
+		slices.SortStableFunc(p.Network, func(a, b Candidate) int {
+			return a.ServerRetryAt.Compare(b.ServerRetryAt)
+		})
+		p.Network = p.Network[:min(limit, len(p.Network))]
+		return
 	}
 	// Keep server-requested backoffs behind immediately dialable soft-cooled
 	// waves so a sleeping Retry-After cannot stall an active fallback wave.
 	p.appendCommunityWaves(limit, softNamed, softLiteral, deferred)
-	return nil
 }
 
-// Deferred routes yield immediately to standby waves. Give independent retry
-// timers a single bounded wave so a later batch cannot retire the earliest one.
-func retryWave(directory, peers []Candidate, limit int) []Candidate {
-	peers = peers[:min(len(peers), TargetNetworkRegistrations)]
-	width := min(limit, len(directory)+len(peers))
-	wave := make([]Candidate, 0, width)
-	for range width {
-		// Preserve each source's ranking, including directory diversity on near ties.
-		if len(directory) == 0 || len(peers) > 0 && compareServerRetry(peers[0], directory[0]) < 0 {
-			wave = append(wave, peers[0])
-			peers = peers[1:]
-		} else {
-			wave = append(wave, directory[0])
-			directory = directory[1:]
-		}
-	}
-	return wave
-}
-
-func (p *Plan) filterCooledCommunity(cooled ...Candidate) {
+// A verified peer can still be useful if the ready routes fail. Never
+// spend extra cold probes or expand a full reserve to wait for a deadline.
+func (p *Plan) reserveVerifiedRetries(cooled []Candidate, limit int, order selectionOrder) {
+	order.rankCooledCommunity(cooled)
+	slots := min(limit-len(p.Standby), TargetNetworkRegistrations)
 	for _, c := range cooled {
-		p.Decision.Filters = append(p.Decision.Filters, Filter{c.URL, "community_cooldown"})
+		if c.Verified && !c.ServerRetryAt.IsZero() && slots > 0 {
+			slots--
+			p.Standby = append(p.Standby, c)
+		} else {
+			p.Decision.Filters = append(p.Decision.Filters, Filter{c.URL, "community_cooldown"})
+		}
 	}
 }
 

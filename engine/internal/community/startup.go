@@ -2,7 +2,6 @@ package community
 
 import (
 	"context"
-	"iter"
 	"slices"
 	"sync/atomic"
 
@@ -15,7 +14,7 @@ import (
 // every consumer observes the same verified identity.
 type Startup struct {
 	Lookup   func(context.Context) (relayplan.Candidate, relayprofile.Registration)
-	Standbys func(context.Context) iter.Seq[[]relayplan.Candidate]
+	Standbys func(context.Context) []relayplan.Candidate
 	resolved atomic.Pointer[[]Relay]
 }
 

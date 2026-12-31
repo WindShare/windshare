@@ -146,10 +146,29 @@ func TestBlockedProxyDoesNotDelayIndependentReceiver(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer set.Close()
+		set.Close()
 		if time.Since(start) != 0 {
 			t.Fatalf("healthy path waited %s", time.Since(start))
 		}
+		// Losing the direct route must not turn an initial proxy rejection
+		// into a background credential check.
+		attempts := 0
+		cfg.Dial = func(ctx context.Context, req relayv2.ReceiverConfig) (ReceiverConnection, error) {
+			if req.RelayBaseURL == proxied {
+				t.Error("retried a rejected proxy during replacement")
+				return nil, proxyroute.Rejection(http.StatusProxyAuthRequired)
+			}
+			attempts++
+			if attempts == 1 {
+				return nil, errors.New("temporary outage")
+			}
+			return dial(ctx, req)
+		}
+		replacement, err := owner.Replace(t.Context(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replacement.Close()
 	})
 }
 

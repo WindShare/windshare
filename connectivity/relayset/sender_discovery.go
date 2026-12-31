@@ -2,25 +2,39 @@ package relayset
 
 import (
 	"context"
+	"slices"
 
 	"github.com/windshare/windshare/connectivity/relayplan"
 )
 
-func (s *Sender) awaitingDiscoverySnapshotLocked() bool {
-	f := s.startup
-	return s.cancelDiscovery != nil && f != nil && (f.discover != nil || f.standbys != nil)
+func (s *Sender) startDiscoveryLocked(f *startupFallback) {
+	s.lookupCommunityLocked(f, func(ctx context.Context) []relayplan.Candidate {
+		c, ok := f.discover(ctx)
+		if !ok {
+			return nil
+		}
+		return []relayplan.Candidate{c}
+	})
 }
 
-func (s *Sender) startDiscoveryLocked(f *startupFallback) {
-	ctx := s.beginDiscoveryLocked()
+// Lookups count as pending work so the last refusal cannot end startup
+// before an independent community proof arrives.
+func (s *Sender) lookupCommunityLocked(f *startupFallback, lookup func(context.Context) []relayplan.Candidate) {
+	ctx, cancel := context.WithCancel(s.ctx)
+	s.cancelDiscovery = cancel
+	s.pendingRegistrations++
 	s.workers.Go(func() {
-		c, ok := f.discover(ctx)
+		peers := lookup(ctx)
+		cancel()
 		s.mu.Lock()
+		s.cancelDiscovery = nil
 		var notify func()
 		if s.startupOpenLocked() {
-			notify = s.applyDiscoveryLocked(f, c, ok)
+			notify = s.offerCommunityLocked(f, peers)
 		}
-		s.finishDiscoveryLocked()
+		s.releaseIdleStartupLocked()
+		s.settleStartupLocked()
+		s.finishPendingLocked()
 		s.mu.Unlock()
 		if notify != nil {
 			notify()
@@ -28,23 +42,39 @@ func (s *Sender) startDiscoveryLocked(f *startupFallback) {
 	})
 }
 
-func (s *Sender) applyDiscoveryLocked(f *startupFallback, c relayplan.Candidate, ok bool) func() {
+func (s *Sender) offerCommunityLocked(f *startupFallback, peers []relayplan.Candidate) func() {
+	foreground := f.discover != nil
 	f.discover = nil
-	if !ok || !s.acceptReferralLocked(f, c) {
-		f.standbys = nil
+	var urls []string
+	for _, c := range peers {
+		_, active := s.routes[c.URL]
+		_, planned := f.routes[c.URL]
+		if c.Source != relayplan.Community || !c.Verified || c.URL == "" || active || planned {
+			continue
+		}
+		f.routes[c.URL] = c
+		urls = append(urls, c.URL)
+	}
+	if len(urls) == 0 {
+		f.lookupStandbys = nil
 		return nil
 	}
-	if len(f.active) < f.limit {
+	if foreground && len(f.active) < f.limit {
 		before := f.active
-		s.commitWaveLocked(f, []string{c.URL}, nil)
-		return f.notification(FallbackReasonDiscovery, before, []string{c.URL})
+		s.promoteLocked(f, urls, nil)
+		return f.notification(FallbackReasonDiscovery, before, urls)
 	}
-	return s.offerStandbysLocked(f, []relayplan.Candidate{c})
+	// Let the planned dialable routes go first, ahead of sleeping backups.
+	i := len(f.queue)
+	for i > 0 && !f.routes[f.queue[i-1]].ServerRetryAt.IsZero() {
+		i--
+	}
+	f.queue = slices.Insert(f.queue, i, urls...)
+	return s.advanceWaveLocked("", false)
 }
 
 // A yielding community route releases its reserve immediately. Otherwise
-// consider the whole set after promoting known alternatives: consuming a
-// second seed can start a cold check while the first peer is still dialing.
+// leave the cache alone until the planned routes have had a chance to dial.
 func (s *Sender) needsCommunityReserveLocked(f *startupFallback, url string) bool {
 	if f.routes[url].Source == relayplan.Community {
 		return true
@@ -55,76 +85,4 @@ func (s *Sender) needsCommunityReserveLocked(f *startupFallback, url string) boo
 		}
 	}
 	return true
-}
-
-func (s *Sender) lookupStandbysLocked(f *startupFallback) {
-	ctx := s.beginDiscoveryLocked()
-	standbys := f.standbys
-	s.workers.Go(func() {
-		for peers := range standbys(ctx) {
-			s.mu.Lock()
-			if !s.startupOpenLocked() {
-				s.mu.Unlock()
-				break
-			}
-			f.standbys = nil
-			notify := s.applyStandbysLocked(f, peers)
-			s.publishStatusLocked()
-			s.mu.Unlock()
-			if notify != nil {
-				notify()
-			}
-		}
-		s.mu.Lock()
-		f.standbys = nil
-		s.finishDiscoveryLocked()
-		s.mu.Unlock()
-	})
-}
-
-func (s *Sender) applyStandbysLocked(f *startupFallback, peers []relayplan.Candidate) func() {
-	var verified []relayplan.Candidate
-	for _, c := range peers {
-		if s.acceptReferralLocked(f, c) {
-			verified = append(verified, c)
-			if len(verified) == f.limit {
-				break
-			}
-		}
-	}
-	return s.offerStandbysLocked(f, verified)
-}
-
-// Once all slots are occupied, a foreground referral competes under the
-// same rules as a verified result from the captured refresh.
-func (s *Sender) offerStandbysLocked(f *startupFallback, verified []relayplan.Candidate) func() {
-	f.addStandbys(verified)
-	return s.advanceWaveLocked("", false)
-}
-
-func (s *Sender) acceptReferralLocked(f *startupFallback, c relayplan.Candidate) bool {
-	_, active := s.routes[c.URL]
-	_, planned := f.routes[c.URL]
-	if c.Source != relayplan.Community || !c.Verified || c.URL == "" || active || planned {
-		return false
-	}
-	f.routes[c.URL] = c
-	return true
-}
-
-// Lookups keep startup alive if every known endpoint fails immediately.
-// Neither pool access nor admission binding may hold the sender lock.
-func (s *Sender) beginDiscoveryLocked() context.Context {
-	ctx, cancel := context.WithCancel(s.ctx)
-	s.cancelDiscovery = cancel
-	s.pendingRegistrations++
-	return ctx
-}
-
-func (s *Sender) finishDiscoveryLocked() {
-	s.cancelDiscovery()
-	s.cancelDiscovery = nil
-	s.releaseIdleStartupLocked()
-	s.settleStartupLocked()
-	s.finishPendingLocked()
 }

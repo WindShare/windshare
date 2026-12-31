@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"iter"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -22,20 +21,11 @@ import (
 	"github.com/windshare/windshare/engine/relayprofile"
 )
 
-func afterEmptyStandbySnapshot(startup *relayset.SenderStartup, release func()) {
+func onStandbyLookup(startup *relayset.SenderStartup, release func()) {
 	standbys := startup.CommunityStandbys
-	startup.CommunityStandbys = func(ctx context.Context) iter.Seq[[]relayplan.Candidate] {
-		return func(yield func([]relayplan.Candidate) bool) {
-			for peers := range standbys(ctx) {
-				if !yield(peers) {
-					return
-				}
-				// The sender must see an empty reserve before the next result arrives.
-				if len(peers) == 0 {
-					release()
-				}
-			}
-		}
+	startup.CommunityStandbys = func(ctx context.Context) []relayplan.Candidate {
+		release()
+		return standbys(ctx)
 	}
 }
 
@@ -179,11 +169,9 @@ func TestSecondSeedDuringCommunityRegistration(t *testing.T) {
 		{"verified before refusal", "draining", true, refuse},
 		{"still discovering after refusal", "draining", false, refuse},
 		{"registration deferred", "draining", false, deferRegistration},
-		{"foreground discovery", "valid", false, refuse},
 		{"publish without waiting", "draining", false, publish},
 		{"foreground success", "valid", false, publish},
 		{"no more candidates", "draining", false, emptySeed},
-		{"foreground exhausted", "valid", false, emptySeed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := fixtureRuntimeWithDirectory(t, fixtureDirectoryEntry(t, tc.directory))
@@ -210,7 +198,7 @@ func TestSecondSeedDuringCommunityRegistration(t *testing.T) {
 			admissions := relayset.NewNetworkAdmissions(sel.Plan, nil, r.ServerRetryAt)
 			startup := sel.SenderStartup(admissions, diagnostics.Sink{})
 			if !tc.beforeRefusal && tc.outcome != publish && startup.CommunityStandbys != nil {
-				afterEmptyStandbySnapshot(startup, seed.unblock)
+				onStandbyLookup(startup, seed.unblock)
 			}
 			refused := errors.New("first registration refused")
 			set, err := relayset.NewPlannedSender(ctx, sel.Plan, func(ctx context.Context, url string) (relayset.SenderEndpoint, error) {
@@ -317,7 +305,7 @@ func TestLateCommunityVerificationDuringStartup(t *testing.T) {
 			defer sel.ReleaseAuthorization()
 			admissions := relayset.NewNetworkAdmissions(sel.Plan, nil, r.ServerRetryAt)
 			startup := sel.SenderStartup(admissions, diagnostics.Sink{})
-			afterEmptyStandbySnapshot(startup, sync.OnceFunc(func() { close(g.release) }))
+			onStandbyLookup(startup, sync.OnceFunc(func() { close(g.release) }))
 			refusal := errors.New("first registration refused")
 			var attempts atomic.Int32
 			set, err := relayset.NewPlannedSender(ctx, sel.Plan, func(ctx context.Context, url string) (relayset.SenderEndpoint, error) {

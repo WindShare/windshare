@@ -96,7 +96,7 @@ type Pool struct {
 	warmProbes       chan struct{}
 	verifyProbes     chan struct{}
 	inflight         map[probeKey]*verification
-	seedChecks       map[string]*seedSample
+	seedChecks       map[string]bool
 	discoveryChanged chan struct{}
 }
 
@@ -119,7 +119,7 @@ func NewWithDeadlines(path string, client Client, now func() time.Time, sink dia
 		warmProbes:     make(chan struct{}, fanout),
 		verifyProbes:   make(chan struct{}, fanout),
 		inflight:       make(map[probeKey]*verification),
-		seedChecks:     make(map[string]*seedSample),
+		seedChecks:     make(map[string]bool),
 	}
 	if path != "" {
 		p.path = filepath.Join(statefile.StateDirectory(path), "community-peers.json")
@@ -163,21 +163,17 @@ func readBounded(r io.Reader, n int) ([]byte, error) {
 	return b, err
 }
 func (p *Pool) accept(raw json.RawMessage, source string) bool {
-	return p.acceptIdentity(raw, source) != ""
-}
-
-func (p *Pool) acceptIdentity(raw json.RawMessage, source string) string {
 	d, err := serviceauthority.InspectGossip(raw, p.now())
 	if err == nil {
 		_, err = p.client.RelayOrigin(d.RelayBaseURL())
 	}
 	if err != nil {
 		p.trace("community_descriptor_rejected", source, err.Error())
-		return ""
+		return false
 	}
 	if !d.OffersCommunityService() {
 		p.rejectNonCommunity(d, source)
-		return ""
+		return false
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -185,18 +181,15 @@ func (p *Pool) acceptIdentity(raw json.RawMessage, source string) string {
 	old, ok := p.peers[key]
 	if ok && old.d.NodeKey != d.NodeKey && old.host.until.After(p.now()) {
 		p.trace("community_descriptor_rejected", source, "endpoint_bound_to_live_key")
-		return ""
+		return false
 	}
 	if ok && old.d.ExpiresAt >= d.ExpiresAt {
-		if old.d.NodeKey == d.NodeKey {
-			return key
-		}
-		return ""
+		return old.d.NodeKey == d.NodeKey
 	}
 	if !ok && len(p.peers) >= maximumPeers {
 		oldest := evictionCandidate(p.peers, p.now())
 		if oldest == "" {
-			return ""
+			return false
 		}
 		delete(p.peers, oldest)
 		p.trace("community_descriptor_evicted", oldest, "capacity")
@@ -220,7 +213,7 @@ func (p *Pool) acceptIdentity(raw json.RawMessage, source string) string {
 		failures:                old.failures,
 	}
 	p.trace("community_descriptor_accepted", source, key)
-	return key
+	return true
 }
 
 func (p *Pool) rejectNonCommunity(d serviceauthority.GossipDescriptor, source string) {
@@ -297,41 +290,41 @@ func (p *Pool) Candidates(scope Scope) []relayplan.Candidate {
 	return result
 }
 
-func (p *Pool) sample(ctx context.Context, target string) ([]string, error) {
+func (p *Pool) sample(ctx context.Context, target string) error {
 	origin, err := p.client.RelayOrigin(target)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin.JoinPath(exchangePath).String(), nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	resp, err := p.http.Do(req)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, errors.New(resp.Status)
+		return errors.New(resp.Status)
 	}
 	data, err := readBounded(resp.Body, sampleSize*(serviceauthority.MaximumDescriptorBytes+1)+2)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	var entries []json.RawMessage
 	if json.Unmarshal(data, &entries) != nil || len(entries) > sampleSize {
-		return nil, serviceauthority.ErrFormat
+		return serviceauthority.ErrFormat
 	}
-	var accepted []string
+	accepted := false
 	for _, entry := range entries {
-		if id := p.acceptIdentity(entry, target); id != "" {
-			accepted = append(accepted, id)
+		if p.accept(entry, target) {
+			accepted = true
 		}
 	}
-	if len(accepted) == 0 {
-		return nil, errors.New("empty or outdated discovery sample")
+	if !accepted {
+		return errors.New("empty or outdated discovery sample")
 	}
-	return accepted, nil
+	return nil
 }

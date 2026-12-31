@@ -26,8 +26,9 @@ const receiverRetryDelay = 250 * time.Millisecond
 
 var ErrReceiverAuthentication = errors.New("receiver relay authentication failed")
 
-// Supersession ends the race without evidence of a connection failure.
-// Only ordinary candidates can follow the winner into lane attachment.
+// errInitialHandshakeSuperseded reports that another relay published the
+// session while this endpoint was racing its initial handshake. The endpoint
+// itself is healthy and transitions to demand-driven lane attachment.
 var errInitialHandshakeSuperseded = errors.New("initial relay handshake superseded")
 
 // errRelayLaneClosed covers a closed receiver lane whose connection recorded no
@@ -37,8 +38,8 @@ var errInitialHandshakeSuperseded = errors.New("initial relay handshake supersed
 // SettlementNotice (relayv2.ErrSessionRetired).
 var errRelayLaneClosed = fmt.Errorf("relay lane closed: %w", relayv2.ErrClosed)
 
-func receiverEndpointRetryable(err error) bool {
-	if proxyProblem(err) == stopProxyRoute {
+func receiverEndpointRetryable(err error, generation uint64) bool {
+	if proxyRecovery(err, generation) == stopProxyRoute {
 		return false
 	}
 	if session.PeerStopped(err) {
@@ -156,7 +157,7 @@ func newReceiver(ctx context.Context, config ReceiverConfig, candidates receiver
 	eligible, waveID, err := config.recovery.startWave(candidates)
 	receiver := &Receiver{
 		config: config, shareID: share, waveID: waveID, candidates: candidates, window: window,
-		joining: receiverJoin{discovering: discovering, routes: make(map[string]joinRoute, len(eligible))},
+		joining: receiverJoin{discovering: discovering, routes: make(map[string]error, len(eligible))},
 	}
 	if err != nil && (!discovering || isShareWideJoinTerminal(err)) {
 		receiver.traceSelection(false)
@@ -168,11 +169,11 @@ func newReceiver(ctx context.Context, config ReceiverConfig, candidates receiver
 	receiver.ctx, receiver.cancel = context.WithCancel(ctx)
 	receiver.initialCtx, receiver.cancelInitial = context.WithCancelCause(receiver.ctx)
 	receiver.ready = make(chan struct{})
-	config.recovery.mu.Lock()
 	receiver.mu.Lock()
-	receiver.startCandidatesLocked(eligible)
+	for _, endpoint := range eligible {
+		receiver.startRoute(endpoint)
+	}
 	receiver.mu.Unlock()
-	config.recovery.mu.Unlock()
 	if candidates.discoveryPending() {
 		if len(eligible) == 0 && !candidates.refreshDue() {
 			receiver.traceSelection(false)
@@ -254,10 +255,9 @@ func (receiver *Receiver) run(url string) {
 	var last error
 	defer func() { receiver.finishInitial(url, last) }()
 	var failures uint32
-	lifetime := receiver.ctx
 	first := true
 	for {
-		if err := receiver.attemptError(lifetime); err != nil {
+		if err := receiver.attemptError(receiver.ctx); err != nil {
 			if last == nil {
 				last = err
 			}
@@ -266,15 +266,15 @@ func (receiver *Receiver) run(url string) {
 		// First attempts may add a lane even after publication. Redials on
 		// an established session require actual transfer demand.
 		if !first && receiver.current() != nil {
-			if err := receiver.waitForDemand(lifetime); err != nil {
+			if err := receiver.waitForDemand(receiver.ctx); err != nil {
 				return
 			}
 		}
 		first = false
 		var lane admittedLane
-		dial, connection, err := receiver.tryEndpoint(url, &lane)
+		attempt, connection, err := receiver.tryEndpoint(url, &lane)
 		if err == nil {
-			err = receiver.serveConnectedLane(url, dial.attempt, connection, lane)
+			err = receiver.serveConnectedLane(url, attempt, connection, lane)
 			started = clock.Now()
 			failures = 0
 		}
@@ -283,35 +283,29 @@ func (receiver *Receiver) run(url string) {
 		}
 		if errors.Is(err, errInitialHandshakeSuperseded) {
 			// Supersession is neither a failed dial nor a cooldown.
-			recovery.observe(url, dial.attempt, ReceiverRecoverySuperseded, 0, receiver.current(), nil)
-			if dial.standby != nil {
-				return
-			}
+			recovery.observe(url, attempt, ReceiverRecoverySuperseded, 0, receiver.current(), nil)
 			started = clock.Now()
 			failures = 0
 			continue
 		}
-		recovery.mu.Lock()
-		lifetime = receiver.retryLifetimeLocked(url, err)
-		recovery.mu.Unlock()
-		if lifetime == nil {
+		if !recovery.endpointRetryable(url, err) {
 			last = err
-			recovery.observe(url, dial.attempt, ReceiverRecoveryTerminal, 0, receiver.current(), err)
+			recovery.observe(url, attempt, ReceiverRecoveryTerminal, 0, receiver.current(), err)
 			return
 		}
 		if receiver.ctx.Err() != nil && last != nil {
 			return
 		}
 		last = err
-		if !receiver.waitRouteRetry(lifetime, url, err, started, failures) {
+		if !receiver.waitRouteRetry(url, err, started, failures) {
 			return
 		}
 		failures++
 	}
 }
 
-func (receiver *Receiver) waitRouteRetry(ctx context.Context, url string, cause error, started time.Time, failures uint32) bool {
-	if receiver.attemptError(ctx) != nil {
+func (receiver *Receiver) waitRouteRetry(url string, cause error, started time.Time, failures uint32) bool {
+	if receiver.attemptError(receiver.ctx) != nil {
 		return false
 	}
 	recovery := receiver.config.recovery
@@ -323,7 +317,7 @@ func (receiver *Receiver) waitRouteRetry(ctx context.Context, url string, cause 
 			return false
 		}
 	}
-	if runtime == nil && !receiver.prepareJoinRetry(url) {
+	if runtime == nil && !recovery.canRetry(url) {
 		return false
 	}
 	delay := recovery.scheduleEndpointRetry(url, recovery.retryPace(started, failures), runtime)
@@ -333,13 +327,13 @@ func (receiver *Receiver) waitRouteRetry(ctx context.Context, url string, cause 
 		if receiver.waitInitial(delay, nil) == nil && receiver.resumeJoin() {
 			return true
 		}
-		if ctx.Err() != nil || receiver.current() == nil {
+		if receiver.current() == nil {
 			return false
 		}
 		// A sibling winning during backoff must not shorten this deadline.
 		delay = resumeAt.Sub(clock.Now())
 	}
-	return delay <= 0 || clock.Wait(ctx, delay, nil) == nil
+	return delay <= 0 || clock.Wait(receiver.ctx, delay, nil) == nil
 }
 
 func (receiver *Receiver) serveConnectedLane(url string, attempt uint32, connection ReceiverConnection, lane admittedLane) error {
@@ -366,34 +360,23 @@ func (receiver *Receiver) waitForReadyRuntime() *receiversession.Runtime {
 	return runtime
 }
 
-func (receiver *Receiver) tryEndpoint(url string, lane *admittedLane) (receiverDial, ReceiverConnection, error) {
+func (receiver *Receiver) tryEndpoint(url string, lane *admittedLane) (uint32, ReceiverConnection, error) {
 	if err := receiver.attemptError(receiver.ctx); err != nil {
-		return receiverDial{}, nil, err
+		return 0, nil, err
 	}
 	recovery := receiver.config.recovery
-	dial, err := recovery.begin(url)
+	attempt, err := recovery.begin(url)
 	if err != nil {
-		return dial, nil, err
+		return attempt, nil, err
 	}
 	runtime := receiver.current()
 	// A slow stop response belongs to the dial that requested it. Another
 	// endpoint can start a new round before this one receives a reply.
 	waveID := receiver.round()
-	recovery.observe(url, dial.attempt, ReceiverRecoveryConnecting, 0, runtime, nil)
-	lifetime := receiver.ctx
-	if dial.standby != nil {
-		lifetime = receiver.initialCtx
-	}
-	ctx, cancel := recovery.options.TimeoutContext(lifetime, receiverAttemptTimeout)
+	recovery.observe(url, attempt, ReceiverRecoveryConnecting, 0, runtime, nil)
+	ctx, cancel := recovery.options.TimeoutContext(receiver.ctx, receiverAttemptTimeout)
 	connection, err := receiver.connectAttempt(ctx, url, lane)
 	cancel()
-	// Losing the race says nothing about proxy repair. Keep the backup parked
-	// on the next ordinary reconnect, even if the dial was already in flight.
-	if dial.standby != nil && (errors.Is(err, errInitialHandshakeSuperseded) ||
-		errors.Is(err, context.Canceled) && errors.Is(context.Cause(lifetime), errInitialHandshakeSuperseded)) {
-		recovery.recordDialFailure(url, dial.standby, waveID)
-		return dial, connection, errInitialHandshakeSuperseded
-	}
 	// Only a dial started before publication can supply a join reply.
 	// A secondary lane affects routing, never the proof that a share ended.
 	switch {
@@ -408,7 +391,7 @@ func (receiver *Receiver) tryEndpoint(url string, lane *admittedLane) (receiverD
 		recovery.connectedLocked(receiver.waveID)
 		recovery.mu.Unlock()
 	}
-	return dial, connection, err
+	return attempt, connection, err
 }
 
 // retiredLaneError names why a served lane ended. Explicit transport and

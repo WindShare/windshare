@@ -70,8 +70,8 @@ type receiverStopReport struct {
 
 func (recovery *ReceiverRecovery) rejectionLocked(endpoint string, now time.Time) error {
 	route := recovery.routeLocked(endpoint)
-	if route.refusal != nil {
-		return route.refusal
+	if route.disabled != nil {
+		return route.disabled
 	}
 	if route.stop != nil {
 		if now.Before(route.stop.probeAt) {
@@ -152,7 +152,7 @@ func (recovery *ReceiverRecovery) allRelaysStopped(candidates []string, waveID u
 	for _, endpoint := range candidates {
 		route := recovery.routeLocked(endpoint)
 		report := route.stop
-		if route.refusal != nil || report == nil || report.waveID != waveID || !now.Before(report.probeAt) {
+		if route.disabled != nil || report == nil || report.waveID != waveID || !now.Before(report.probeAt) {
 			return false
 		}
 	}
@@ -168,7 +168,7 @@ func (recovery *ReceiverRecovery) recheckStopsLocked(candidates []string, waveID
 	var skipped []string
 	for _, endpoint := range candidates {
 		route := recovery.routeLocked(endpoint)
-		if route.refusal != nil || route.standby() {
+		if route.disabled != nil {
 			continue
 		}
 		if route.stop == nil {

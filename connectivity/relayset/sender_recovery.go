@@ -160,8 +160,8 @@ func (lifecycle *SenderLifecycle) runRegistrationAttempt(caller, recovery contex
 	}
 	// Publish the HTTP deadline before announcing the route's wait. Sibling
 	// shares and the startup snapshot must see the same retry time.
-	retryAt := lifecycle.scheduleRetry(event, schedule, proxy)
-	return lifecycle.markRetrying(proxy, retryAt)
+	lifecycle.scheduleRetry(event, schedule, proxy)
+	return lifecycle.markRetrying(proxy)
 }
 
 func nextAttemptNumber(attempt uint32) uint32 {
@@ -171,7 +171,7 @@ func nextAttemptNumber(attempt uint32) uint32 {
 	return attempt + 1
 }
 
-func (lifecycle *SenderLifecycle) markRetrying(proxy proxyDisposition, retryAt time.Time) error {
+func (lifecycle *SenderLifecycle) markRetrying(proxy proxyDisposition) error {
 	lifecycle.mu.Lock()
 	defer lifecycle.mu.Unlock()
 	if lifecycle.stopping {
@@ -181,15 +181,11 @@ func (lifecycle *SenderLifecycle) markRetrying(proxy proxyDisposition, retryAt t
 		lifecycle.setRegistrationLocked(proxy.registrationWait(RegistrationPending))
 		return nil
 	}
-	state := RegistrationRetrying
-	if !lifecycle.serverRetryAt.IsZero() {
-		state = RegistrationRetryAfter
-	}
-	lifecycle.updateRegistrationLocked(RegistrationUpdate{State: state, RetryAt: retryAt})
+	lifecycle.updateRegistrationLocked(RegistrationUpdate{State: RegistrationRetrying, ServerRetryAt: lifecycle.serverRetryAt})
 	return nil
 }
 
-func (lifecycle *SenderLifecycle) scheduleRetry(event *Attempt, schedule *recoverySchedule, proxy proxyDisposition) time.Time {
+func (lifecycle *SenderLifecycle) scheduleRetry(event *Attempt, schedule *recoverySchedule, proxy proxyDisposition) {
 	now := lifecycle.config.Clock.Now()
 	schedule.slow = schedule.slow || !now.Add(schedule.delay).Before(schedule.deadline)
 	// Once the proxy is repaired, unrelated failures still get their
@@ -204,7 +200,6 @@ func (lifecycle *SenderLifecycle) scheduleRetry(event *Attempt, schedule *recove
 		lifecycle.observeRecoveryAttempt(waiting)
 		schedule.waitingAnnounced = true
 	}
-	return now.Add(event.NextDelay)
 }
 
 func (lifecycle *SenderLifecycle) beginAttempt(ctx context.Context) (AttemptPermit, error) {
@@ -217,7 +212,7 @@ func (lifecycle *SenderLifecycle) beginAttempt(ctx context.Context) (AttemptPerm
 	deferred := false
 	permit, err := lifecycle.config.Attempts.Begin(ctx, func(until time.Time) {
 		deferred = true
-		lifecycle.reportUpdate(RegistrationUpdate{State: RegistrationDeferred, RetryAt: until})
+		lifecycle.reportUpdate(RegistrationUpdate{State: RegistrationDeferred, ServerRetryAt: until})
 	})
 	if deferred && err == nil {
 		lifecycle.reportRegistration(RegistrationPending)

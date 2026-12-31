@@ -2,7 +2,6 @@ package networkruntime
 
 import (
 	"context"
-	"iter"
 	"slices"
 
 	"github.com/windshare/windshare/connectivity/relayplan"
@@ -25,17 +24,12 @@ func (s Selection) SenderStartup(admissions *relayset.NetworkAdmissions, sink di
 		}
 	}
 	if s.Discovery != nil && s.Discovery.Standbys != nil {
-		startup.CommunityStandbys = func(ctx context.Context) iter.Seq[[]relayplan.Candidate] {
-			return func(yield func([]relayplan.Candidate) bool) {
-				for peers := range s.Discovery.Standbys(ctx) {
-					for _, peer := range peers {
-						admissions.BindCommunity(peer)
-					}
-					if !yield(peers) {
-						return
-					}
-				}
+		startup.CommunityStandbys = func(ctx context.Context) []relayplan.Candidate {
+			peers := s.Discovery.Standbys(ctx)
+			for _, peer := range peers {
+				admissions.BindCommunity(peer)
 			}
+			return peers
 		}
 	}
 	if sink.Enabled() {
@@ -56,30 +50,23 @@ type shareDiscovery struct {
 	scope     community.Scope
 	scheduled []relayplan.Candidate
 	slots     int
-	round     *community.RelayRound
 	startup   community.Startup
 }
 
-func (r *Runtime) startupDiscovery(input relayplan.Input, scope community.Scope, initial relayplan.Plan, round *community.RelayRound) *community.Startup {
-	if round == nil {
+func (r *Runtime) startupDiscovery(input relayplan.Input, scope community.Scope, initial relayplan.Plan, pending bool) *community.Startup {
+	slots := initial.CommunityStandbySlots()
+	if len(initial.DiscoverySeeds) == 0 && (!pending || slots == 0) {
 		return nil
 	}
 	input.CommunitySeeds = initial.DiscoverySeeds
 	d := &shareDiscovery{
-		runtime: r, input: input, scope: scope, round: round,
-		scheduled: initial.NetworkCandidates(), slots: initial.CommunityStandbySlots(),
-	}
-	for _, c := range d.scheduled {
-		round.Exclude(c.Identity)
+		runtime: r, input: input, scope: scope,
+		scheduled: initial.NetworkCandidates(), slots: slots,
 	}
 	if len(input.CommunitySeeds) > 0 {
 		d.startup.Lookup = d.discover
-	} else if d.slots == 0 || !round.Pending() {
-		return nil
 	}
-	// A captured refresh can supply the first community peer even when
-	// there is nothing for this share to look up in the foreground.
-	if d.slots > 0 {
+	if slots > 0 {
 		d.startup.Standbys = d.standbys
 	}
 	return &d.startup
@@ -112,7 +99,12 @@ func (d *shareDiscovery) eligible(peers []relayplan.Candidate) []relayplan.Candi
 
 func (d *shareDiscovery) discover(ctx context.Context) (relayplan.Candidate, relayprofile.Registration) {
 	r := d.runtime
-	c, ok := d.round.Discover(ctx, d.input.CommunitySeeds, d.eligible)
+	peers := r.community.Discover(ctx, d.scope, d.input.CommunitySeeds, d.eligible)
+	var c relayplan.Candidate
+	ok := len(peers) != 0
+	if ok {
+		c = peers[0]
+	}
 	if r.diagnostics.Enabled() {
 		fields := networkendpoint.RelayDiagnosticFields(c.URL)
 		fields["share_sequence"] = diagnostics.Uint(d.input.ShareSequence)
@@ -127,33 +119,21 @@ func (d *shareDiscovery) discover(ctx context.Context) (relayplan.Candidate, rel
 	return c, r.communityRegistration(c, d.scope.Origin)
 }
 
-func (d *shareDiscovery) standbys(ctx context.Context) iter.Seq[[]relayplan.Candidate] {
-	return func(yield func([]relayplan.Candidate) bool) {
-		r := d.runtime
-		remaining := d.slots
-		for candidates := range d.round.Standbys(ctx, d.eligible) {
-			if d.scope.Generation != r.generation() {
-				return
-			}
-			peers := make([]community.Relay, min(remaining, len(candidates)))
-			for i := range peers {
-				c := candidates[i]
-				peers[i] = community.Relay{Candidate: c, Registration: r.communityRegistration(c, d.scope.Origin)}
-			}
-			bound := d.startup.Bind(ctx, peers)
-			remaining -= len(bound)
-			if r.diagnostics.Enabled() {
-				r.diagnostics.Emit(diagnostics.New("share_community_standbys", diagnostics.Fields{
-					"share_sequence":     diagnostics.Uint(d.input.ShareSequence),
-					"network_generation": diagnostics.Text(d.input.NetworkGeneration),
-					"bound":              diagnostics.Int(int64(len(bound))),
-					"remaining_slots":    diagnostics.Int(int64(remaining)),
-					"discovery_pending":  diagnostics.Bool(d.round.Pending()),
-				}).At(r.now()))
-			}
-			if !yield(bound) || remaining == 0 {
-				return
-			}
-		}
+func (d *shareDiscovery) standbys(ctx context.Context) []relayplan.Candidate {
+	r := d.runtime
+	candidates := r.community.Discover(ctx, d.scope, nil, d.eligible)
+	peers := make([]community.Relay, min(d.slots, len(candidates)))
+	for i := range peers {
+		c := candidates[i]
+		peers[i] = community.Relay{Candidate: c, Registration: r.communityRegistration(c, d.scope.Origin)}
 	}
+	bound := d.startup.Bind(ctx, peers)
+	if r.diagnostics.Enabled() {
+		r.diagnostics.Emit(diagnostics.New("share_community_standbys", diagnostics.Fields{
+			"share_sequence":     diagnostics.Uint(d.input.ShareSequence),
+			"network_generation": diagnostics.Text(d.input.NetworkGeneration),
+			"bound":              diagnostics.Int(int64(len(bound))),
+		}).At(r.now()))
+	}
+	return bound
 }

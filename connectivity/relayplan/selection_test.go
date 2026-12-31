@@ -46,8 +46,7 @@ func TestCooldownReservesOnlyMissingSlots(t *testing.T) {
 	input.Observations[1].CooldownReason = CooldownNodeRejected
 	input.Observations[2].CooldownUntil = input.Now.Add(15 * time.Second)
 	plan := selected(t, input)
-	if plan.Decision.CooldownFallback || len(plan.Network) != 2 || plan.Network[0].URL != nodes[0].Relay || plan.Network[1].URL != nodes[3].Relay ||
-		len(plan.Decision.Filters) != 2 || len(plan.Standby) != 1 || plan.Standby[0].URL != nodes[1].Relay {
+	if plan.Decision.CooldownFallback || len(plan.Network) != 2 || plan.Network[0].URL != nodes[0].Relay || plan.Network[1].URL != nodes[3].Relay || len(plan.Decision.Filters) != 3 {
 		t.Fatal("ready plus earliest dialable transient backup", plan)
 	}
 	for _, f := range plan.Decision.Filters {
@@ -58,8 +57,7 @@ func TestCooldownReservesOnlyMissingSlots(t *testing.T) {
 	input.Observations[2].CooldownUntil = input.Now
 	input.Observations[2].Admitted = true
 	plan = selected(t, input)
-	if len(plan.Network) != 2 || len(plan.Decision.Filters) != 2 || !plan.Network[1].CooldownUntil.IsZero() ||
-		len(plan.Standby) != 1 || plan.Standby[0].URL != nodes[1].Relay {
+	if len(plan.Network) != 2 || len(plan.Decision.Filters) != 3 || !plan.Network[1].CooldownUntil.IsZero() {
 		t.Fatal("sufficient ready nodes", plan)
 	}
 	for i := range MaximumEndpoints - 1 {

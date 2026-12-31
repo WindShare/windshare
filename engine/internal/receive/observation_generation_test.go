@@ -3,27 +3,11 @@ package receive
 import (
 	"testing"
 
-	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/connectivity/v2peer"
 	"github.com/windshare/windshare/engine/internal/task"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
 )
-
-func TestStandbyFailureRefreshesReconnectingSessionWithoutDetailedEvents(t *testing.T) {
-	var changes int
-	observation := newObservation(task.Control{StateChanged: func() { changes++ }}, false, nil)
-	failure := relayset.ReceiverRecoveryObservation{Phase: relayset.ReceiverRecoveryTerminal}
-	observation.receiverRecovery(failure)
-	if changes != 0 {
-		t.Fatal("initial refusal notified a reconnect")
-	}
-	failure.Reconnecting = true
-	observation.receiverRecovery(failure)
-	if changes != 1 {
-		t.Fatal("standby refusal did not refresh the reconnect cause")
-	}
-}
 
 type testRelayObservationSource struct {
 	endpoint    v2.RelayEndpoint

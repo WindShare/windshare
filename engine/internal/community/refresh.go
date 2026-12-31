@@ -38,7 +38,6 @@ type refreshCycle struct {
 	result RefreshResult
 	done   chan struct{}
 	scope  Scope
-	relays []*verification
 }
 
 // advanceScope records a newer non-empty scope without letting a delayed
@@ -275,13 +274,9 @@ func verificationKey(scope Scope, d serviceauthority.GossipDescriptor) probeKey 
 	return probeKey{scope, d.RelayEndpoint, d.NodeKey, d.Services.Relay && d.PublicRelay == serviceauthority.RelayAnonymous}
 }
 
-type probe struct {
-	done chan struct{}
-	err  error
-}
-
 type verification struct {
-	probe
+	done   chan struct{}
+	err    error
 	key    probeKey
 	host   hostObservation
 	cached bool
@@ -362,11 +357,7 @@ func (p *Pool) beginCheck(ctx context.Context, scope Scope, identity string, min
 	if b, failed := entry.failureState(scope, now); failed && b.blocksVerification(now) {
 		return nil, errors.New("community verification backed off")
 	}
-	running := p.startProbeLocked(scope, entry, lane)
-	if lane == probeLaneBackground && running.key.relay && p.cycle != nil {
-		p.cycle.relays = append(p.cycle.relays, running)
-	}
-	return running, nil
+	return p.startProbeLocked(scope, entry, lane), nil
 }
 
 func (p *Pool) probeRetryAt(entry peer, scope Scope, lane probeLane, now time.Time) time.Time {
@@ -388,7 +379,7 @@ func (p *Pool) startProbeLocked(scope Scope, entry peer, lane probeLane) *verifi
 	if running := p.inflight[key]; running != nil {
 		return running
 	}
-	running := &verification{probe: probe{done: make(chan struct{})}, key: key}
+	running := &verification{done: make(chan struct{}), key: key}
 	if until := p.probeRetryAt(entry, scope, lane, p.now()); !until.IsZero() {
 		running.err = &relayretry.Deferred{Until: until}
 		close(running.done)

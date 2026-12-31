@@ -118,26 +118,22 @@ type Attempt struct {
 
 type RegistrationState uint8
 
-// RetryAt is the lifecycle's next scheduled attempt. A local wake can advance
-// it, but admission must still enforce the server's latest Retry-After.
+// Local backoff stays private to the lifecycle. Only a server deadline
+// explains to the user why the share must wait.
 type RegistrationUpdate struct {
-	State   RegistrationState
-	RetryAt time.Time
+	State         RegistrationState
+	ServerRetryAt time.Time
 }
 
 const (
 	RegistrationPending RegistrationState = iota
 	RegistrationNeedsUserAuthorization
 	RegistrationWaitingAuthorization
-	// A cold verification has no lifecycle or admission gate to suspend yet.
-	registrationProbeDeferred
 	// A shared deadline or an outstanding check can delay even the first dial.
 	RegistrationDeferred
 	// Unlike a bounded check, local quota may never become available.
 	RegistrationWaitingSource
-	// Both waits end at RegistrationPending before a fresh handshake.
 	RegistrationRetrying
-	RegistrationRetryAfter
 	RegistrationProxyAuth
 	RegistrationProxyCertificate
 	RegistrationAvailable

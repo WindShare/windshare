@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"errors"
-	"iter"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -118,36 +117,28 @@ type communityRound struct {
 	admissions *relayset.NetworkAdmissions
 }
 
-func (round communityRound) standbys(ctx context.Context) iter.Seq[[]relayplan.Candidate] {
-	return func(yield func([]relayplan.Candidate) bool) {
-		if !yield(nil) {
-			return
+func (round communityRound) standbys(ctx context.Context) []relayplan.Candidate {
+	select {
+	case <-ctx.Done():
+		return nil
+	case peer, ok := <-round.proofs:
+		if !ok {
+			return nil
 		}
-		select {
-		case <-ctx.Done():
-		case peer, ok := <-round.proofs:
-			if ok {
-				round.admissions.BindCommunity(peer)
-				peers := []relayplan.Candidate{peer}
-				if round.refused != nil {
-					standby := relayplan.Candidate{URL: rejectedStandby, Identity: rejectedStandby, Source: relayplan.Community, Verified: true}
-					round.admissions.BindCommunity(standby)
-					peers = append(peers, standby)
-				}
-				yield(peers)
-			}
+		round.admissions.BindCommunity(peer)
+		peers := []relayplan.Candidate{peer}
+		if round.refused != nil {
+			standby := relayplan.Candidate{URL: rejectedStandby, Identity: rejectedStandby, Source: relayplan.Community, Verified: true}
+			round.admissions.BindCommunity(standby)
+			peers = append(peers, standby)
 		}
+		return peers
 	}
 }
 
 func (round communityRound) relays(ctx context.Context, _ []relayprofile.Registration) (engine.ShareRelays, error) {
 	plan := relayplan.Plan{Network: []relayplan.Candidate{{URL: officialRelay, Source: relayplan.Official}}}
-	round.admissions = relayset.NewNetworkAdmissions(plan, nil, func(id string) time.Time {
-		if id == communityRelay && round.peer != nil {
-			return round.peer.until
-		}
-		return time.Time{}
-	})
+	round.admissions = relayset.NewNetworkAdmissions(plan, nil, nil)
 	dial := func(_ context.Context, url string) (relayset.SenderEndpoint, error) {
 		if url == rejectedStandby {
 			close(round.refused)
@@ -173,7 +164,6 @@ func (round communityRound) relays(ctx context.Context, _ []relayprofile.Registr
 type retryingPeer struct {
 	startupEndpoint
 	report func(relayset.RegistrationUpdate)
-	until  time.Time
 	ready  chan struct{}
 }
 
@@ -204,9 +194,9 @@ func (p *retryingPeer) retryThenPublish(t *testing.T, task *engine.ShareTask) {
 	check(time.Time{})
 	for range 5 {
 		const delay = 30 * time.Second
-		p.until = time.Now().Add(delay)
-		p.report(relayset.RegistrationUpdate{State: relayset.RegistrationRetryAfter, RetryAt: p.until})
-		check(p.until)
+		until := time.Now().Add(delay)
+		p.report(relayset.RegistrationUpdate{State: relayset.RegistrationRetrying, ServerRetryAt: until})
+		check(until)
 		time.Sleep(delay)
 		p.report(relayset.RegistrationUpdate{State: relayset.RegistrationPending})
 		check(time.Time{})

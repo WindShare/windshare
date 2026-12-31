@@ -148,14 +148,14 @@ func (lifecycle *SenderLifecycle) waitForSource(ctx context.Context, source Sour
 		return source.Failure
 	}
 	if lifecycle.generation != 0 {
-		if err := lifecycle.markRetrying(proxy, time.Time{}); err != nil {
+		if err := lifecycle.markRetrying(proxy); err != nil {
 			return err
 		}
 	}
 	if source.Failure != nil {
 		delay := max(lifecycle.retryDelay(senderRelayRetryInitial, proxy.waitingForRepair()), source.RetryAfter)
 		if lifecycle.generation == 0 {
-			lifecycle.reportUpdate(RegistrationUpdate{State: RegistrationDeferred, RetryAt: lifecycle.config.Clock.Now().Add(delay)})
+			lifecycle.reportRegistration(RegistrationDeferred)
 		}
 		return lifecycle.config.Clock.Wait(ctx, delay, lifecycle.wake)
 	}

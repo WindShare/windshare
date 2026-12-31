@@ -7,20 +7,16 @@ import (
 )
 
 type routeRegistration struct {
-	state    RegistrationState
-	retryAt  time.Time
-	terminal bool
+	state         RegistrationState
+	serverRetryAt time.Time
+	terminal      bool
 	// A fresh pending notification ends a wait, but cannot erase a
 	// registration failure already observed for this share.
 	attemptFailed bool
 }
 
-func (state RegistrationState) reportsFailedAttempt() bool {
-	return state == RegistrationRetrying || state == RegistrationRetryAfter
-}
-
 func (r routeRegistration) canYield() bool {
-	return r.terminal || r.state.reportsFailedAttempt() || r.state == registrationProbeDeferred ||
+	return r.terminal || r.state == RegistrationRetrying ||
 		r.state == RegistrationDeferred || r.state == RegistrationWaitingSource
 }
 
@@ -67,8 +63,9 @@ func (s *Sender) Status() SenderStatus {
 
 func (s *Sender) statusLocked() SenderStatus {
 	availability := SenderAvailability{Total: uint32(len(s.routes)), EverReady: s.everReady}
-	var blocked, quota, proxyAuth, proxyCertificate uint32
+	var blocked, quota, proxyAuth, proxyCertificate, throttled uint32
 	var firstAttempt bool
+	var earliest time.Time
 	for _, route := range s.routes {
 		switch {
 		case route.terminal:
@@ -83,6 +80,11 @@ func (s *Sender) statusLocked() SenderStatus {
 			proxyAuth++
 		case route.state == RegistrationProxyCertificate:
 			proxyCertificate++
+		case !route.serverRetryAt.IsZero():
+			throttled++
+			if earliest.IsZero() || route.serverRetryAt.Before(earliest) {
+				earliest = route.serverRetryAt
+			}
 		case !route.canYield() && !route.retryInFlight():
 			firstAttempt = true
 		}
@@ -96,7 +98,7 @@ func (s *Sender) statusLocked() SenderStatus {
 		availability.ProxyProblem = proxyroute.Certificate
 	}
 	status := SenderStatus{Availability: availability}
-	if !s.startupOpenLocked() || s.awaitingDiscoverySnapshotLocked() {
+	if !s.startupOpenLocked() || s.startup != nil && s.startup.discover != nil {
 		return status
 	}
 	if blocked > 0 {
@@ -109,81 +111,25 @@ func (s *Sender) statusLocked() SenderStatus {
 			status.Authorization = AuthorizationOptional
 		}
 	}
-	if s.admissions != nil && blocked < remaining && !firstAttempt {
-		status.StartupRetryAt = s.admissions.startupRetryAt(s.routes)
+	// Login can unlock an independent route while all automatic paths wait.
+	if throttled > 0 && throttled+blocked+quota == remaining {
+		status.StartupRetryAt = earliest
 	}
 	return status
 }
 
-// Report the earliest server deadline only when it gates every automatic
-// route. Signing in can unlock another route independently of this wait.
-func (a *NetworkAdmissions) startupRetryAt(routes map[string]routeRegistration) time.Time {
-	var earliest time.Time
-	for url, route := range routes {
-		if route.terminal || route.state == RegistrationNeedsUserAuthorization || route.state == RegistrationWaitingSource {
-			continue
-		}
-		if !route.canYield() {
-			return time.Time{}
-		}
-		candidate, _ := a.route(url)
-		until := a.deadline(candidate)
-		if !until.After(a.clock.Now()) {
-			return time.Time{}
-		}
-		if route.retryAt.After(until) {
-			until = route.retryAt
-		}
-		if earliest.IsZero() || until.Before(earliest) {
-			earliest = until
-		}
-	}
-	return earliest
-}
-
 func (s *Sender) setRegistration(url string, registration routeRegistration) {
 	s.mu.Lock()
-	notifyFallback := s.setRegistrationLocked(url, registration)
+	notifyFallback, _ := s.transitionRegistrationLocked(url, registration, false)
 	s.mu.Unlock()
 	if notifyFallback != nil {
 		notifyFallback()
 	}
 }
 
-func (s *Sender) setRegistrationLocked(url string, registration routeRegistration) func() {
-	if f := s.startup; f != nil {
-		if previous, ok := f.suspended[url]; ok {
-			return s.updateSuspendedLocked(url, previous, registration)
-		}
-	}
-	notifyFallback, _ := s.transitionRegistrationLocked(url, registration, false)
-	return notifyFallback
-}
-
-// A source release or an early wake can change the winner without any
-// transition on the selected endpoints. While the admission gate is closed,
-// retain a real deadline so simultaneous timers keep the plan's tie-break.
-func (s *Sender) updateSuspendedLocked(url string, previous, next routeRegistration) func() {
-	if next.state == RegistrationPending {
-		next.retryAt = s.admissions.clock.Now()
-		if !previous.retryAt.IsZero() && previous.retryAt.Before(next.retryAt) {
-			next.retryAt = previous.retryAt
-		}
-	}
-	next.attemptFailed = previous.attemptFailed || next.state.reportsFailedAttempt()
-	if !s.startupOpenLocked() || previous == next {
-		return nil
-	}
-	s.startup.suspended[url] = next
-	notify := s.advanceWaveLocked("", false)
-	s.releaseIdleStartupLocked()
-	s.publishStatusLocked()
-	return notify
-}
-
 func (s *Sender) transitionRegistrationLocked(url string, registration routeRegistration, shareIncompatible bool) (func(), bool) {
 	current, exists := s.routes[url]
-	registration.attemptFailed = current.attemptFailed || registration.state.reportsFailedAttempt()
+	registration.attemptFailed = current.attemptFailed || registration.state == RegistrationRetrying
 	if !exists || current == registration || current.terminal {
 		return nil, false
 	}

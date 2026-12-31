@@ -103,7 +103,6 @@ const (
 
 type admissionState struct {
 	eligible, admitted bool
-	standby            bool
 	softUntil          time.Time
 	health             candidateHealth
 }
@@ -162,10 +161,6 @@ func (a *NetworkAdmissions) Control(url string) AttemptControl {
 func (a *NetworkAdmissions) route(url string) (relayplan.Candidate, int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.routeLocked(url)
-}
-
-func (a *NetworkAdmissions) routeLocked(url string) (relayplan.Candidate, int) {
 	for i, candidate := range a.candidates {
 		if candidate.URL == url {
 			return candidate, i
@@ -227,36 +222,6 @@ func (a *NetworkAdmissions) BindCommunity(c relayplan.Candidate) {
 	a.states = append(a.states, admissionState{softUntil: c.CooldownUntil})
 }
 
-// A deadline may expire between the sender's snapshot and Begin. Claim the
-// whole substitution or leave it alone. A permit won by Begin is irrevocable.
-func (a *NetworkAdmissions) suspend(urls []string) bool {
-	if len(urls) == 0 {
-		return true
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	for _, url := range urls {
-		_, index := a.routeLocked(url)
-		if index < 0 || a.states[index].admitted || a.states[index].eligible {
-			return false
-		}
-	}
-	for _, url := range urls {
-		_, index := a.routeLocked(url)
-		a.states[index].standby = true
-	}
-	a.notify()
-	return true
-}
-
-func (a *NetworkAdmissions) resume(url string) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	_, index := a.routeLocked(url)
-	a.states[index].standby = false
-	a.notify()
-}
-
 func (c admissionControl) Begin(ctx context.Context, onDeferred func(time.Time)) (AttemptPermit, error) {
 	a := c.owner
 	var reported time.Time
@@ -275,7 +240,7 @@ func (c admissionControl) Begin(ctx context.Context, onDeferred func(time.Time))
 		server := a.deadline(a.candidates[c.index])
 		now := a.clock.Now()
 		delay := max(state.softUntil.Sub(now), server.Sub(now))
-		if eligible := !state.standby && delay <= 0; state.eligible != eligible {
+		if eligible := delay <= 0; state.eligible != eligible {
 			state.eligible = eligible
 			a.notify()
 		}
