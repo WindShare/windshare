@@ -17,36 +17,14 @@
 .history-ranges button:enabled:hover { background: var(--surface-hover); color: var(--ink); }
 .history-ranges button[aria-pressed="true"] { background: var(--paper); color: var(--ink); border-color: var(--line); }
 .history .activity-trends { border-block: 1px solid var(--line); padding-block: .75rem; }
-.history .trend-heading { align-items: baseline; }
-.history .trend-heading > :last-child { color: var(--ink); font-weight: 610; }
-.history .trend-sources[data-gap="true"] { color: var(--warning-ink); }
-.history .trend-columns label[data-gap="true"] {
-  box-shadow: inset 0 2px var(--sand-ink);
-  border-start-start-radius: .12rem;
-  border-start-end-radius: .12rem;
-}
 .history .trend-columns :is([data-metric="high"], [data-metric="pools"]) { fill: var(--sand-ink); }
 .history .trend-columns :is([data-metric="average"], [data-metric="accounts"]) { fill: var(--lilac-ink); }
 .history .trend-columns [data-metric="recorded"] { fill: var(--map-ink); }
 .history .trend-values { min-width: 14ch; }
 .history .trend-values strong { font-weight: 560; }
-.history .trend-ticks {
-  display: flex;
-  justify-content: space-between;
-  grid-column: 2;
-  color: var(--muted);
-  font-size: .74rem;
-}
 .history .trend-labels span, .history .trend-values strong { border-bottom: 1px solid var(--line); }
 .history .trend-labels span:last-child, .history .trend-values strong:last-child { border-bottom: 0; }
 .history .trend-labels span, .history .trend-values strong { line-height: 2rem; }
 @media (max-width: 42rem) {
-  .history .activity-trends { --row: 3rem; grid-template-columns: minmax(0, 1fr); padding-inline: 0; }
-  .history :is(.trend-labels, .trend-values, .trend-columns) { grid-area: 2 / 1; }
-  .history :is(.trend-labels, .trend-values) { z-index: 1; align-items: start; pointer-events: none; }
-  .history .trend-columns svg { align-self: end; height: 42%; margin-bottom: .25rem; }
-  .history .trend-columns label[data-gap="true"] { box-shadow: inset 0 -2px var(--sand-ink); }
-  .history .trend-sources { order: 1; flex-basis: 100%; }
-  .history .trend-ticks { grid-column: 1; }
   .history .trend-labels span, .history .trend-values strong { line-height: 1.6; border-bottom: 0; }
 }

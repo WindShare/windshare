@@ -1,3 +1,4 @@
+mod fleet;
 mod rollup;
 
 use crate::{
@@ -6,6 +7,7 @@ use crate::{
     store::{key, load, save},
 };
 use anyhow::Result;
+pub use fleet::{FleetMinute, RelayWindow};
 pub use rollup::Outcome;
 use rollup::{Api, Minute, Totals, Traffic};
 use serde::Serialize;

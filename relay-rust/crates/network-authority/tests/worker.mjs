@@ -199,7 +199,7 @@ test('the local Worker preserves account and node policy across signed reports a
   assert.equal(daily.periods.find(p => p.relay).relay.peak_active_sessions, 0);
   const minutes = fleet.activity.minutes.filter(Boolean);
   assert.deepEqual(minutes.flatMap(minute => minute.relay ?? []), [
-    { reporting_relays: 1, active_sessions: 0, intervals: null },
+    { reporting_relays: 1, active_sessions: 0, resident_shares: 0, intervals: null },
   ]);
   for (const key of ['requests', 'server_errors', 'rate_limited', 'accounts_created']) {
     const total = key === 'accounts_created' ? fleet.activity.accounts_created : fleet.activity.total[key];

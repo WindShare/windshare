@@ -1,34 +1,11 @@
 use super::{Minute, WINDOW_SECONDS};
-use crate::{RelaySample, fleet::topology::MAX_NODES};
+use crate::{RelaySample, fleet::topology::MAX_NODES, monitoring::RelayWindow};
 use hashlink::LruCache;
-use serde::Serialize;
 use std::collections::VecDeque;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-pub(super) struct RelayMinute {
-    pub reporting_relays: usize,
-    pub active_sessions: u64,
-    pub intervals: Option<IntervalTotals>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-pub(super) struct IntervalTotals {
-    pub sampled_relays: usize,
-    pub egress_bps: u64,
-    pub admission_refusals: u64,
-}
 
 struct Point {
     reported_at: u64,
-    sessions: u64,
-    interval: Option<Traffic>,
-}
-
-// The rolling fleet chart needs only the totals. Keep per-node diagnostics
-// out of the history, which can hold one point per node per second.
-struct Traffic {
-    average_egress_bps: u64,
-    admission_refusals: u64,
+    relay: RelayWindow,
 }
 
 // Keep receipt times until a read anchors the rolling minutes. Fixed wall-clock
@@ -44,11 +21,7 @@ impl RelayHistory {
     pub(super) fn record(&mut self, sample: RelaySample) {
         let point = Point {
             reported_at: sample.reported_at,
-            sessions: sample.active_sessions,
-            interval: sample.interval.map(|i| Traffic {
-                average_egress_bps: i.average_egress_bps(),
-                admission_refusals: i.admission_refusals,
-            }),
+            relay: sample.into(),
         };
         let Some(points) = self.0.get_mut(&sample.node) else {
             self.0.insert(sample.node, VecDeque::from([point]));
@@ -65,7 +38,7 @@ impl RelayHistory {
         if let Some(last) = points.back_mut()
             && point.reported_at == last.reported_at
         {
-            last.sessions = point.sessions;
+            last.relay.append(point.relay);
             return;
         }
         points.push_back(point);
@@ -75,32 +48,16 @@ impl RelayHistory {
         for (_, points) in &self.0 {
             let mut samples = points.iter().peekable();
             for minute in minutes.iter_mut().flatten() {
-                let mut sessions = None;
-                let mut egress = None;
-                let mut refusals = 0_u64;
+                let mut relay = None;
                 while let Some(point) = samples.next_if(|p| p.reported_at <= minute.last_second) {
-                    if point.reported_at < minute.first_second {
-                        continue;
-                    }
-                    // Gauges contribute once per relay. Each valid refusal
-                    // delta belongs only to the minute in which it arrived.
-                    sessions = Some(point.sessions);
-                    if let Some(interval) = &point.interval {
-                        egress = Some(interval.average_egress_bps);
-                        refusals = refusals.saturating_add(interval.admission_refusals);
+                    if point.reported_at >= minute.first_second {
+                        relay
+                            .get_or_insert_with(RelayWindow::default)
+                            .append(point.relay);
                     }
                 }
-                if let Some(count) = sessions {
-                    let total = minute.relay.get_or_insert_default();
-                    total.reporting_relays += 1;
-                    total.active_sessions = total.active_sessions.saturating_add(count);
-                    if let Some(bps) = egress {
-                        let rates = total.intervals.get_or_insert_default();
-                        rates.sampled_relays += 1;
-                        rates.egress_bps = rates.egress_bps.saturating_add(bps);
-                        rates.admission_refusals =
-                            rates.admission_refusals.saturating_add(refusals);
-                    }
+                if let Some(window) = relay {
+                    minute.relay.get_or_insert_default().add_relay(window);
                 }
             }
         }

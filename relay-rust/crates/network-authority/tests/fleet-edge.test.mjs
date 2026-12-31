@@ -552,7 +552,7 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   assert.deepEqual(await relayMinutes(), []);
   await resetSqlWrites();
   assert.equal((await report()).status, 200);
-  assert.deepEqual(await relayMinutes(), [{ reporting_relays: 1, active_sessions: 5, intervals: null }]);
+  assert.deepEqual(await relayMinutes(), [{ reporting_relays: 1, active_sessions: 5, resident_shares: 1, intervals: null }]);
   assert.deepEqual(await sqlWrites(), { queries: 1, rowsWritten: 1 });
 
   // Removal from the signed head is visible even when both reconciliation and the next read fail.

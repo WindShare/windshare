@@ -1,3 +1,25 @@
+.live-activity.fleet-breakdown summary {
+  display: grid;
+  grid-template-columns: minmax(min-content, 1fr) minmax(0, max-content) max-content;
+  column-gap: clamp(.8rem, 1.8vw, 1.5rem);
+}
+.activity-summary {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: .3rem clamp(.8rem, 2vw, 2rem);
+}
+.activity-summary strong { white-space: nowrap; }
+.activity-summary .egress-unit { font-size: .92em; }
+@media (max-width: 52rem) {
+  .live-activity.fleet-breakdown summary { grid-template-columns: 1fr auto; }
+  .activity-summary {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: 1.2fr 1fr;
+  }
+  .activity-summary > :only-child { grid-column: 1 / -1; }
+}
 .activity-trends {
   --row: 2rem;
   display: grid;
@@ -10,11 +32,21 @@
 .trend-heading {
   grid-column: 1 / -1;
   display: flex;
+  align-items: baseline;
   flex-wrap: wrap;
   justify-content: space-between;
   gap: .25rem;
   color: var(--muted);
   font-size: .78rem;
+}
+.trend-heading > :last-child { color: var(--ink); font-weight: 610; }
+.trend-sources[data-gap="true"] { color: var(--warning-ink); }
+.trend-ticks {
+  display: flex;
+  justify-content: space-between;
+  grid-column: 2;
+  color: var(--muted);
+  font-size: .74rem;
 }
 .trend-labels, .trend-values, .trend-columns label {
   display: grid;
@@ -31,20 +63,29 @@
   user-select: none;
 }
 .trend-columns label {
+  position: relative;
   cursor: pointer;
   border-radius: .4rem;
   padding-inline: 12%;
   transition: background-color .12s var(--ease);
 }
 .trend-columns label[data-current="true"] { background: var(--surface-muted); }
+.trend-columns label[data-gap="true"]::after {
+  content: "";
+  position: absolute;
+  inset: 0 12% auto;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--sand-ink);
+}
 .trend-columns label[data-current="false"] rect { opacity: .78; }
 .trend-columns label:has(:focus-visible) { outline: 2px solid var(--focus); }
 .trend-columns svg { width: 100%; height: 65%; fill: var(--accent); }
 .trend-columns [data-metric="server_errors"] { fill: var(--danger); }
 .trend-columns :is([data-metric="rate_limited"], [data-metric="refusals"]) { fill: var(--sand-ink); }
 .trend-columns [data-metric="egress"] { fill: var(--lilac-ink); }
+.trend-columns [data-metric="shares"] { fill: var(--map-ink); }
 .fleet-breakdown [data-refusals="true"], .fleet-breakdown [data-refusals="true"] strong { color: var(--warning-ink); }
-.relay-trends .egress-unit { font-size: .92em; }
 .trend-columns [data-metric="accounts_created"] { fill: var(--lilac-ink); }
 .trend-columns line { stroke: var(--line); stroke-width: 4; }
 .trend-columns line[data-missing="true"] { stroke: var(--control-border); stroke-dasharray: 3 3; }
@@ -55,11 +96,13 @@
   .activity-trends { padding-inline: 0; font-size: .79rem; }
   .trend-sources { order: 1; flex-basis: 100%; }
 }
-@media (max-width: 36rem) {
+@media (max-width: 42rem) {
   .activity-trends { --row: 3rem; grid-template-columns: minmax(0, 1fr); }
+  .trend-ticks { grid-column: 1; }
   .trend-labels, .trend-values, .trend-columns { grid-area: 2 / 1; }
   .trend-labels, .trend-values { z-index: 1; align-items: start; pointer-events: none; }
   .trend-columns svg { align-self: end; height: 42%; margin-bottom: .25rem; }
+  .trend-columns label[data-gap="true"]::after { inset-block: auto 0; }
   .trend-missing { background: transparent; border-block-end: 1px dashed var(--line); }
   .trend-missing:has(+ label) { border-inline-end: 0; }
 }

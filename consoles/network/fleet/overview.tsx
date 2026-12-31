@@ -95,7 +95,7 @@ export function FleetOverview({ summary, snapshot, head, api }: {
         </div>)}
       </dl>}
       {relays > 0 && <ZoneCoverage zones={summary.zones} complete={complete} />}
-      <RelayActivity activity={activity} relays={relays} />
+      <RelayActivity activity={activity} currentRelays={complete ? relays : null} />
       <ServiceActivity activity={activity} directory={directory} head={head} />
       <RelayUsage days={snapshot.daily_relay_usage} />
       <History api={api} />

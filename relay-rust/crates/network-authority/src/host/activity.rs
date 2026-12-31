@@ -1,8 +1,9 @@
 #[path = "relay_history.rs"]
 mod relay_history;
 
+use crate::monitoring::FleetMinute;
 pub use crate::monitoring::Outcome;
-use relay_history::{RelayHistory, RelayMinute};
+use relay_history::RelayHistory;
 use serde::Serialize;
 
 const WINDOW_MINUTES: usize = 15;
@@ -71,7 +72,7 @@ struct Minute {
     first_second: u64,
     last_second: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    relay: Option<RelayMinute>,
+    relay: Option<FleetMinute>,
     requests: u32,
     server_errors: u32,
     rate_limited: u32,

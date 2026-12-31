@@ -129,8 +129,10 @@ export const zhCN = {
   admissionRefusals: '接入拒绝',
   noRelaySamples: '此时段暂无中转心跳',
   noSample: '无样本',
-  relaySources: (reports: number, intervals: number) => `会话来自 ${number.format(reports)} 个节点 · 带宽与拒绝来自 ${number.format(intervals)} 个节点`,
-  relayTrendScope: '按心跳接收时间统计。每分钟汇总各节点最后上报的会话数和最近有效区间的平均带宽，拒绝次数按区间累加。虚线表示无样本。',
+  relaySources: (reports: number, intervals: number, current: number | null) =>
+    `心跳 ${number.format(reports)} 台 · 有效区间 ${number.format(intervals)} 台`
+    + (current === null ? '' : ` · 当前启用 ${number.format(current)} 台`),
+  relayTrendScope: '每分钟取各节点最新的会话数、驻留分享数和有效区间均速，拒绝次数累加。橙色表示采样不足，虚线表示无样本。',
   activityWindow: (minutes: number) => `近 ${number.format(minutes)} 分钟`,
   sinceStart: (minutes: number, seconds: number) => {
     if (!minutes && !seconds) return '刚刚启动'
@@ -192,7 +194,7 @@ export const zhCN = {
   noEgressData: '暂无有效的带宽样本',
   egressCoverage: (count: number, total: number) => `带宽覆盖 ${number.format(count)} / ${number.format(total)} 个中转节点`,
   residentRecords: '驻留分享记录',
-  residentScope: '同一分享在每个上报的中转节点上各计一次。',
+  residentScope: '同一分享在每个驻留节点上各计一次。',
   noRelayData: '暂无有效的中转节点上报',
   relayCoverage: (fresh: number, total: number) => `中转统计来自 ${number.format(fresh)} / ${number.format(total)} 个中转节点`,
   loadedOnly: '节点统计仅含已加载节点',

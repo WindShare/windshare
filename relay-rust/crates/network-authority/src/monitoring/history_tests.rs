@@ -78,6 +78,7 @@ fn node_rates_weight_seconds_and_retain_capacity_at_peak() {
         .unwrap();
     let node = rows.pop().unwrap().relay.unwrap();
     assert_eq!(node.peak_active_sessions, 9);
+    assert_eq!(node.peak_resident_shares, 10);
     assert_eq!(node.full_pool_samples, Some(1));
     let traffic = node.traffic.unwrap();
     assert_eq!(traffic.peak_egress_bps, 1_200_000);
@@ -125,6 +126,7 @@ fn fleet_peak_combines_contemporaneous_gauges_and_keeps_all_deltas() {
     assert_eq!(traffic.peak_egress_bps, 100);
     assert_eq!(traffic.average_egress_bps, 90);
     assert_eq!(traffic.egress_bytes, "2250");
+    assert_eq!(traffic.admission_refusals, 10);
 
     authority.seed_node([3; 32], Zone::Global, "relay");
     history.invalidate_roster();
@@ -137,6 +139,38 @@ fn fleet_peak_combines_contemporaneous_gauges_and_keeps_all_deltas() {
         .unwrap();
     let total = rows.pop().unwrap().relay.unwrap();
     assert_eq!((total.complete_minutes, total.elapsed_minutes), (2, 3));
+}
+
+#[test]
+fn gauges_without_an_interval_replace_only_their_own_relays_snapshot() {
+    let mut authority = fixture();
+    for id in [1, 2] {
+        authority.seed_node([id; 32], Zone::Global, "relay");
+    }
+    let mut history = History::default();
+    for sample in [
+        relay(1, MIDNIGHT, 15, Some(750)),
+        relay(2, MIDNIGHT + 20, 2, None),
+        RelaySample {
+            resident_shares: 0,
+            ..relay(1, MIDNIGHT + 50, 5, None)
+        },
+    ] {
+        history.record(sample.reported_at, Outcome::RelayStatus(sample));
+    }
+    commit(&mut history, &mut authority.store, MIDNIGHT);
+    let mut rows = history
+        .report(&authority.store, MIDNIGHT + 59, Range::Hours, None)
+        .unwrap();
+    let fleet = rows.pop().unwrap().relay.unwrap();
+    assert_eq!(
+        (fleet.peak_active_sessions, fleet.peak_resident_shares),
+        (7, 3)
+    );
+    assert_eq!(fleet.complete_minutes, 0);
+    let traffic = fleet.traffic.unwrap();
+    assert_eq!(traffic.peak_egress_bps, 100);
+    assert_eq!(traffic.admission_refusals, 2);
 }
 
 #[test]

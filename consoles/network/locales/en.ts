@@ -128,8 +128,10 @@ export const en = {
   admissionRefusals: 'Refusals',
   noRelaySamples: 'No relay heartbeats in this window',
   noSample: 'No sample',
-  relaySources: (reports: number, intervals: number) => `Reporting relays ${number.format(reports)} · Valid intervals from ${number.format(intervals)}`,
-  relayTrendScope: 'Each minute sums the latest session count and valid average rate per relay. Refusals count all valid intervals received that minute. Dashed lines indicate missing samples.',
+  relaySources: (reports: number, intervals: number, current: number | null) =>
+    `${number.format(reports)} reporting · ${number.format(intervals)} with rates`
+    + (current === null ? '' : ` · ${number.format(current)} enabled now`),
+  relayTrendScope: 'Each minute uses the latest counts and valid rate per relay, plus all refusals from valid intervals. Amber marks reduced coverage. Dashes mean no sample.',
   activityWindow: (minutes: number) => `Last ${number.format(minutes)} min`,
   sinceStart: (minutes: number, seconds: number) => {
     if (!minutes && !seconds) return 'Just started'
@@ -191,7 +193,7 @@ export const en = {
   noEgressData: 'No current bandwidth sample',
   egressCoverage: (count: number, total: number) => `Bandwidth from ${number.format(count)} of ${number.format(total)} relays`,
   residentRecords: 'Resident share records',
-  residentScope: 'A share counts once on each reporting relay that hosts it.',
+  residentScope: 'A share counts once per relay hosting it.',
   noRelayData: 'No current relay reports',
   relayCoverage: (fresh: number, total: number) => `Relay totals from ${number.format(fresh)} of ${number.format(total)} relays`,
   loadedOnly: 'Node metrics cover loaded nodes only',

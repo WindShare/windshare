@@ -1,3 +1,4 @@
+use super::{FleetMinute, RelayWindow};
 use crate::RelaySample;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -89,35 +90,33 @@ impl Traffic {
 
 #[derive(Default)]
 pub(super) struct RelayMinute {
-    totals: Totals,
-    sessions: u64,
-    shares: u64,
-    latest_bps: Option<u64>,
+    window: RelayWindow,
+    peak_active_sessions: u64,
+    peak_resident_shares: u64,
+    full_pool_samples: Option<u64>,
+    traffic: Option<Traffic>,
 }
 
 impl RelayMinute {
     fn record(&mut self, sample: RelaySample) {
-        self.sessions = sample.active_sessions;
-        self.shares = sample.resident_shares;
-        let total = &mut self.totals;
-        total.peak_active_sessions = total.peak_active_sessions.max(self.sessions);
-        total.peak_resident_shares = total.peak_resident_shares.max(self.shares);
+        self.window.append(sample.into());
+        // Node peaks can occur at different times, even within a minute.
+        // Keep them for node reports only, never as inputs to a fleet peak.
+        self.peak_active_sessions = self.peak_active_sessions.max(sample.active_sessions);
+        self.peak_resident_shares = self.peak_resident_shares.max(sample.resident_shares);
         if let Some(full) = sample.pool_full {
-            *total.full_pool_samples.get_or_insert(0) += u64::from(full);
+            *self.full_pool_samples.get_or_insert(0) += u64::from(full);
         }
-        let Some(interval) = sample.interval else {
+        let (Some(interval), Some(rates)) = (sample.interval, self.window.intervals) else {
             return;
         };
-        let traffic = total.traffic.get_or_insert_default();
-        let bps = interval.average_egress_bps();
+        let traffic = self.traffic.get_or_insert_default();
+        let bps = rates.latest_egress_bps;
         let seconds = interval.seconds.get();
-        self.latest_bps = Some(bps);
         traffic.observe(bps, Some(sample.capacity_mbps));
         traffic.sampled_seconds += seconds;
         traffic.egress_bytes += u128::from(interval.egress_bytes);
-        traffic.admission_refusals = traffic
-            .admission_refusals
-            .saturating_add(interval.admission_refusals);
+        traffic.admission_refusals = rates.admission_refusals;
         if bps > u64::from(sample.capacity_mbps) * HIGH_LOAD_BPS_PER_MBPS {
             traffic.high_load_seconds += seconds;
         }
@@ -147,7 +146,7 @@ impl Minute {
     pub(super) fn project(&self, scope: Option<&[u8; 32]>, expected: usize, into: &mut Totals) {
         if let Some(node) = scope {
             if let Some(relay) = self.relays.get(node) {
-                into.add_node(&relay.totals);
+                into.add_node(relay);
             }
         } else {
             into.add_fleet(self, expected);
@@ -163,14 +162,14 @@ impl Totals {
         self.peak_resident_shares = self.peak_resident_shares.max(shares);
     }
 
-    fn add_pools(&mut self, other: &Self) {
+    fn add_pools(&mut self, other: &RelayMinute) {
         if let Some(full) = other.full_pool_samples {
             let total = self.full_pool_samples.get_or_insert(0);
             *total = total.saturating_add(full);
         }
     }
 
-    fn add_node(&mut self, other: &Self) {
+    fn add_node(&mut self, other: &RelayMinute) {
         self.add_gauges(
             other.peak_active_sessions,
             other.peak_resident_shares,
@@ -189,31 +188,25 @@ impl Totals {
         if minute.relays.is_empty() {
             return;
         }
-        // A relay may report twice inside one UTC minute. Sum all disjoint
-        // deltas, but only the latest gauge and valid rate from each relay.
-        let (mut sessions, mut shares, mut bps) = (0_u64, 0_u64, 0_u64);
-        let mut sampled = 0;
+        let mut fleet = FleetMinute::default();
         for relay in minute.relays.values() {
-            sessions = sessions.saturating_add(relay.sessions);
-            shares = shares.saturating_add(relay.shares);
-            self.add_pools(&relay.totals);
-            if let Some(rate) = relay.latest_bps {
-                sampled += 1;
-                bps = bps.saturating_add(rate);
-            }
+            fleet.add_relay(relay.window);
+            self.add_pools(relay);
         }
-        self.add_gauges(
-            sessions,
-            shares,
-            sampled == expected && sampled == minute.relays.len(),
-        );
-        if sampled > 0 {
+        let complete = fleet.reporting_relays == expected
+            && fleet
+                .intervals
+                .is_some_and(|i| i.sampled_relays == expected);
+        self.add_gauges(fleet.active_sessions, fleet.resident_shares, complete);
+        if let Some(rates) = fleet.intervals {
             let traffic = self.traffic.get_or_insert_default();
-            traffic.observe(bps, None);
-            traffic.minute_bps_sum = traffic.minute_bps_sum.saturating_add(u128::from(bps));
+            traffic.observe(rates.egress_bps, None);
+            traffic.minute_bps_sum = traffic
+                .minute_bps_sum
+                .saturating_add(u128::from(rates.egress_bps));
             traffic.sampled_minutes = traffic.sampled_minutes.saturating_add(1);
             for relay in minute.relays.values() {
-                if let Some(volume) = &relay.totals.traffic {
+                if let Some(volume) = &relay.traffic {
                     traffic.add_volume(volume);
                 }
             }

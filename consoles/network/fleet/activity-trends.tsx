@@ -18,7 +18,8 @@ function minuteRange(minute: ActivityMinute, time: Intl.DateTimeFormat, partial:
   return last_second - first_second + 1 < SECONDS_PER_MINUTE ? range + ' · ' + partial : range
 }
 
-type Kind = 'relay' | 'service'
+// The activity window covers the fleet even when the node list is paginated.
+export type TrendSource = { kind: 'relay'; currentRelays: number | null } | { kind: 'service' }
 type Metric = {
   key: string
   label: string
@@ -26,7 +27,7 @@ type Metric = {
   format?: (value: number) => string
 }
 
-function metrics(kind: Kind, locale: Locale): Metric[] {
+function metrics(kind: TrendSource['kind'], locale: Locale): Metric[] {
   const t = networkCopy[locale]
   if (kind === 'service') return [
     { key: 'requests', label: t.requests, read: m => m.requests },
@@ -40,13 +41,25 @@ function metrics(kind: Kind, locale: Locale): Metric[] {
       return value + ' ' + unit
     } },
     { key: 'sessions', label: t.zoneSessions, read: m => m.relay?.active_sessions },
+    { key: 'shares', label: t.residentShares, read: m => m.relay?.resident_shares },
     { key: 'refusals', label: t.admissionRefusals, read: m => m.relay?.intervals?.admission_refusals },
   ]
 }
 
-function describeMinutes(minutes: Activity['minutes'], kind: Kind, locale: Locale) {
+function relayCoverage(relay: ActivityMinute['relay'], current: number | null, locale: Locale) {
+  if (!relay) return { sources: networkCopy[locale].noSample, partial: false }
+  const reports = relay.reporting_relays
+  const intervals = relay.intervals?.sampled_relays ?? 0
+  return {
+    sources: networkCopy[locale].relaySources(reports, intervals, current),
+    partial: intervals < reports || (current !== null && reports < current),
+  }
+}
+
+function describeMinutes(minutes: Activity['minutes'], kind: TrendSource['kind'], locale: Locale, currentRelays: number | null) {
   const t = networkCopy[locale]
   const time = new Intl.DateTimeFormat(locale, { timeStyle: 'medium', hourCycle: 'h23' })
+  const ticks = new Intl.DateTimeFormat(locale, { timeStyle: 'short', hourCycle: 'h23' })
   const number = new Intl.NumberFormat(locale)
   // A single failure must stay visible even when request counts are orders of magnitude higher.
   const rows = metrics(kind, locale).map(metric => ({
@@ -61,10 +74,10 @@ function describeMinutes(minutes: Activity['minutes'], kind: Kind, locale: Local
       const height = value ? Math.max(MIN_BAR_PERCENT, 100 * value / peak) : 0
       return { key, label, value: format(value), height }
     })
-    const sources = kind === 'relay' && minute.relay
-      ? t.relaySources(minute.relay.reporting_relays, minute.relay.intervals?.sampled_relays ?? 0) : ''
+    const coverage = kind === 'relay' ? relayCoverage(minute.relay, currentRelays, locale) : undefined
+    const tick = ticks.format(minute.last_second * MILLIS_PER_SECOND)
     const values = bars.map(bar => bar.label + ' ' + (bar.value ?? t.noSample))
-    return { range, bars, sources: kind === 'relay' ? sources : undefined, description: [range, ...values, sources].filter(Boolean).join(', ') }
+    return { range, tick, bars, ...coverage, description: [range, ...values, coverage?.sources].filter(Boolean).join(', ') }
   })
 }
 
@@ -76,10 +89,12 @@ function TrendBar({ metric, height }: { metric: string; height: number | null })
   </svg>
 }
 
-export function ActivityTrends({ minutes, kind }: Pick<Activity, 'minutes'> & { kind: Kind }) {
+export function ActivityTrends(props: Pick<Activity, 'minutes'> & TrendSource) {
+  const { minutes, kind } = props
+  const currentRelays = kind === 'relay' ? props.currentRelays : null
   const { locale } = useLocale()
   const t = networkCopy[locale]
-  const columns = useMemo(() => describeMinutes(minutes, kind, locale), [minutes, kind, locale])
+  const columns = useMemo(() => describeMinutes(minutes, kind, locale, currentRelays), [minutes, kind, locale, currentRelays])
   const title = kind === 'relay' ? t.relayTrends : t.serviceActivity
   return <TrendGrid title={title} interval={t.perMinute} columns={columns} />
 }
@@ -120,7 +135,7 @@ export function TrendGrid({ columns, title, interval }: {
   return <div className="activity-trends">
     <div className="trend-heading">
       <span>{interval}</span>
-      {minute.sources !== undefined && <span className="trend-sources" data-gap={minute.partial}>{minute.sources || t.noSample}</span>}
+      {minute.sources !== undefined && <span className="trend-sources" data-gap={minute.partial}>{minute.sources}</span>}
       <span>{minute.range}</span>
     </div>
     <div className="trend-labels">{minute.bars.map(bar => <span key={bar.key}>{bar.label}</span>)}</div>

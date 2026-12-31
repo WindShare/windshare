@@ -229,6 +229,7 @@ interface RequestCounts {
 interface RelayMinute {
   reporting_relays: number
   active_sessions: number
+  resident_shares: number
   intervals: {
     sampled_relays: number
     egress_bps: number

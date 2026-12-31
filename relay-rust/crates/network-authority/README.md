@@ -66,7 +66,7 @@ The authority serves the signed head at `/.well-known/windshare-network`. A tran
 
 **Drain** stops fresh relay registrations while existing shares can resume and accept receivers. **Disable** withdraws all advertised services. **Remove** retires a disabled node and retains its policy version and permanent alias. Disable and removal require a fresh confirmation of the current policy and zero resident shares, or an explicit early cutoff. Activate can restore a Canary, draining or disabled node. STUN-only nodes always refuse new relay registrations.
 
-**Nodes** shows 15 minutes of activity, reset on Durable Object restart. Expand **Relay trends** for sessions, egress and refusals by heartbeat receipt minute. Rates are interval averages. Dashed lines mean missing samples. **Service API** excludes admin traffic and edge rejections. New accounts exclude retries and recovery.
+**Nodes** shows 15 minutes of activity, reset on Durable Object restart. **Relay trends** sums each relay’s latest sessions, resident shares and valid average rate per rolling minute of receipts. A share counts once per host. Refusals include all valid intervals. Dashed lines mean missing samples. **Service API** excludes admin traffic and edge rejections. New accounts exclude retries and recovery.
 
 **History** shows 24 UTC hours or 30 UTC days for the fleet or one relay. Each valid interval belongs to its receipt minute. Fleet peaks use concurrent minute totals. High load sums relay time above 80% of capacity. Egress includes anonymous WebSocket writes. A full pool is a heartbeat observation, independent of refusals. Open minutes can be lost on restart.
 
