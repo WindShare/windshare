@@ -9,8 +9,6 @@ type Coverage =
   | { kind: 'openMinute' | 'closedMinute'; reporting: number; sampled: number; enabled: number | null }
   | ({ kind: 'period' } & Reporting)
 
-type CoverageStatus = 'none' | 'partial' | 'unknown' | 'collecting' | 'complete'
-
 type Values = {
   egress?: number
   average?: number
@@ -49,55 +47,6 @@ export type Series = {
   range: 'live' | HistoryRange
   scope: 'fleet' | 'node'
   points: (Point | null)[]
-}
-
-export function incomplete(coverage: Coverage) {
-  if (coverage.kind === 'openMinute') return false
-  if (coverage.kind === 'period') return coverage.sampled_minutes < coverage.observed_minutes
-  return coverage.sampled < coverage.reporting
-    || (coverage.enabled !== null && coverage.reporting !== coverage.enabled)
-}
-
-export function collectionGap(minutes?: CollectionMinutes) {
-  return !!minutes && minutes.collected < minutes.expected
-}
-
-export type PeriodState = 'current' | 'awaitingSample' | 'closed'
-
-// A later closed minute settles every preceding gap even if the longest
-// timeout and number of affected relays both stay unchanged.
-export function periodState(points: Series['points'], point: Point): PeriodState {
-  if (points.at(-1)?.start === point.start) return 'current'
-  const seen = point.observation
-  if (seen && seen.collected === seen.expected) return 'closed'
-  return points.some(p => p && p.start > point.start && p.observation?.collected) ? 'closed' : 'awaitingSample'
-}
-
-export function partialGroup(point: Point, group: Group) {
-  return collectionGap(point.observation) || (group !== 'growth' && !!point.coverage && incomplete(point.coverage))
-}
-
-function incidentGap(point: Point) {
-  const { observation, coverage, values } = point
-  if (!observation || partialGroup(point, 'service')) return true
-  if (observation.expected && (values.errors === undefined || values.limited === undefined)) return true
-  // A relay may be absent from the roster for the entire hour. Only
-  // require its counters for closed minutes when it was expected.
-  if (coverage?.kind !== 'period') return values.sessions !== undefined
-  if (!coverage.observed_minutes) return false
-  if (coverage.scope === 'fleet' && coverage.timed_out_nodes === null) return true
-  return values.pools === undefined || values.high === undefined || values.refusals === undefined ||
-    !point.listener || point.listener.partial
-}
-
-export function incidentCoverage(points: Series['points']) {
-  const observed = points.filter(point => point !== null)
-  if (!observed.some(({ values }) => values.requests !== undefined || values.sessions !== undefined || values.timeoutSeconds || values.timedOutNodes)) {
-    return 'empty'
-  }
-  // An open minute can contribute incidents before coverage is known.
-  if (!observed.some(point => point.observation?.collected) || observed.some(incidentGap)) return 'partial'
-  return 'complete'
 }
 
 function apiValues(api: (ApiCounts & { accounts_created: number }) | null) {
@@ -195,29 +144,6 @@ const peaks = ['egress', 'sessions', 'shares'] as const
 const apiMetrics = ['requests', 'errors', 'limited'] as const
 const counters = [...apiMetrics, 'clientRequests', 'nodeRequests', ...relayIncidents, 'created', 'high', 'timeoutSeconds'] as const
 
-// The current minute may still be waiting for its first request.
-export function missingClosedMinutes(minutes: readonly unknown[]) {
-  return minutes.some((minute, index) => minute === null && index < minutes.length - 1)
-}
-
-function liveCoverage(points: Series['points']): CoverageStatus {
-  if (!points.some(point => point?.values.sessions !== undefined)) return 'none'
-  if (missingClosedMinutes(points)) return 'partial'
-  const closed = points.flatMap(point => point?.coverage?.kind === 'closedMinute' ? point.coverage : [])
-  if (!closed.length) return 'collecting'
-  if (closed.some(report => !report.reporting || incomplete(report))) return 'partial'
-  if (closed.some(report => report.enabled === null)) return 'unknown'
-  return 'complete'
-}
-
-function historyCoverage(observed: Point[]): CoverageStatus {
-  const reports = observed.flatMap(point => point.coverage ?? [])
-  if (reports.some(incomplete) || observed.some(point => collectionGap(point.observation))) return 'partial'
-  if (!observed.some(point => point.values.sessions !== undefined)) return 'none'
-  if (reports.some(report => report.kind === 'period' && !report.observed_minutes)) return 'collecting'
-  return 'complete'
-}
-
 // Per-day unique accounts aren't additive. Period averages lack fleet minute weights.
 type Totals = Omit<Values, 'active' | 'average'>
 
@@ -236,21 +162,6 @@ function accumulate(totals: Totals, values: Values) {
   }
 }
 
-export function samplesFor(points: Series['points'], metric: Metric) {
-  let samples = 0
-  let expected = 0
-  for (const point of points) {
-    if (!point || point.coverage?.kind === 'openMinute') continue
-    const { coverage, values } = point
-    if (values[metric] !== undefined) samples++
-    else if (coverage?.kind === 'period' && !coverage.observed_minutes) continue
-    else if (!coverage && point.end === undefined && values.sessions === undefined
-      && (metric === 'volume' || metric === 'high' || metric === 'shares')) continue
-    expected++
-  }
-  return { samples, expected }
-}
-
 export function summarize(series: Series) {
   const observed = series.points.filter(point => point !== null)
   const values: Totals = {}
@@ -264,8 +175,7 @@ export function summarize(series: Series) {
     }
   }
   const peakWindow = observed.find(point => point.nodePeak && point.nodePeak.bps === values.egress)?.nodePeak?.window
-  const coverage = series.range === 'live' ? liveCoverage(series.points) : historyCoverage(observed)
-  return { values, peakWindow, coverage, observed: observed.length, observation, api: apiSummary(observed) }
+  return { values, peakWindow, observed: observed.length, observation, api: apiSummary(observed) }
 }
 
 export type Summary = ReturnType<typeof summarize>

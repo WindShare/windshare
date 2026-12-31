@@ -3,20 +3,34 @@ import { Icon } from '../../ui/Icon'
 import { DateStamp, ReadError } from '../../ui/layout'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
+import { SampleDetails } from '../trends/SampleDetails'
 import { trendFormat } from '../trends/format'
 import type { Inspection } from '../trends/selection'
-import { incidentCoverage } from '../trends/series'
+import { incidentCoverage } from '../trends/sampling'
 import { HistoryHighlights } from '../trends/summary'
 import type { HistoryData, HistoryResource } from '../trends/use-history'
 
 function Coverage({ data }: { data: HistoryData }) {
   const t = useCopy(networkCopy)
-  const coverage = incidentCoverage(data.series.points)
-  if (coverage === 'empty') return <small>{t.historyEmpty}</small>
-  const hasIncidents = data.highlights.length > 0 || !!data.reportedBatchDrops
-  if (coverage === 'partial') return <small>{hasIncidents ? t.incompleteHistory : t.noSampledIncidents}</small>
-  if (hasIncidents) return null
-  return <small className="incident-clear"><Icon name="check" size={16} />{t.noIncidents}</small>
+  const { status, gaps } = incidentCoverage(data.series.points)
+  const { reportedBatchDrops, summary: { observation } } = data
+  const quiet = !data.highlights.length
+  if (status === 'complete' && !reportedBatchDrops) {
+    return quiet && <small className="incident-clear"><Icon name="check" size={16} />{t.noIncidents}</small>
+  }
+  if (status === 'empty' && !reportedBatchDrops) return <small>{t.historyEmpty}</small>
+  if (status === 'collecting' && !reportedBatchDrops) return <small>{t.collectingMinutes}</small>
+  const label = status === 'partial' ? t.partialData : t.collectionLoss
+  return <>
+    {quiet && status === 'empty' && <small>{t.historyEmpty}</small>}
+    {quiet && status === 'partial' && <small>{t.noIncidents}</small>}
+    <SampleDetails label={label}>
+      {[...gaps].map(gap => <span key={gap}>
+        {gap === 'collection' ? t.minutesCollected(observation.collected, observation.expected) : t.incidentGaps[gap]}
+      </span>)}
+      {!!reportedBatchDrops && <span>{t.droppedBatches(reportedBatchDrops)}</span>}
+    </SampleDetails>
+  </>
 }
 
 export function HourlyIncidents({ history, inspect }: {

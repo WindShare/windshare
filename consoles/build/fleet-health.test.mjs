@@ -77,13 +77,32 @@ test('missing or stale current observations cannot establish health', () => {
   assert.deepEqual(cached.pastErrors, [])
   assert.deepEqual(overview({ complete: false }).regions, [])
   assert.equal(overview({ relays: [] }).observation, 'noRelays')
-  for (const changes of [
-    { relays: [node({ ...idleRelay, breakdown: undefined })] },
-    { relays: [node()] }, { relays: [node({ load: null })] }, { complete: false },
-  ]) {
+  for (const changes of [{ relays: [node({ load: null })] }, { complete: false }]) {
     assert.equal(overview(changes).observation, 'incomplete')
     assert.notEqual(overview(changes).status, 'success')
   }
+})
+
+test('first heartbeats and missing refusal counters qualify only their own metrics', () => {
+  const first = overview({ relays: [node()], api: { service: 'nodes' } })
+  assert.equal(first.status, 'success')
+  assert.equal(first.scope, 'nodes')
+  assert.equal(first.observation, undefined)
+  assert.equal(first.coverage.reporting, 1)
+  assert.equal(first.coverage.sampled, 0)
+
+  const relays = [node({ ...idleRelay, breakdown: undefined })]
+  const partial = overview({ relays })
+  assert.equal(partial.status, 'success')
+  assert.equal(partial.scope, 'network')
+  assert.equal(partial.coverage.sampled, 1)
+  assert.equal(partial.coverage.refusalSamples, 0)
+  const mixed = overview({ relays: [...relays, node({ ...idleRelay, key: 'second' })], listed: ['relay', 'second'] })
+  assert.equal(mixed.coverage.refusalSamples, 1)
+  assert.equal(mixed.coverage.sampled, 2)
+  assert.equal(mixed.status, 'success')
+  assert.equal(overview({ relays, api: { server_errors: 1 } }).status, 'error')
+  assert.equal(overview({ relays: [node({ bps: 0, refusals: 1 })] }).status, 'warning')
 })
 
 test('only failures in the last minute raise an API alert, regardless of later traffic', () => {

@@ -2,9 +2,11 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { dailyUsageAt } from '../network/accounting-day.ts'
 import { historyHighlights } from '../network/trends/highlights.ts'
-import { historyPoint, historySeries, incidentCoverage, liveSeries, partialGroup, periodState, samplesFor, selectedIndex, summarize } from '../network/trends/series.ts'
+import { comparisonRefresh } from '../network/trends/comparison/refresh.ts'
+import { incidentCoverage, partialGroup, partialMetric, samplesFor, trendCoverage } from '../network/trends/sampling.ts'
+import { historyPoint, historySeries, liveSeries, selectedIndex, summarize } from '../network/trends/series.ts'
 import { primaryIncident } from '../network/trends/incidents.ts'
-import { hasIncident, rank } from '../network/trends/ranking.ts'
+import { hasIncident, rank } from '../network/trends/comparison/ranking.ts'
 
 const minute = {
   first_second: 1, last_second: 60, requests: 1, server_errors: 0, rate_limited: 0, accounts_created: 0,
@@ -20,10 +22,17 @@ test('a sparse period settles on the first later closed sample', () => {
   const gap = { start: 0, observation: collection(60, 1) }
   const empty = { start: 3600, observation: collection(60, 60) }
   const next = { start: 7200, observation: collection(1) }
-  assert.equal(periodState([gap], gap), 'current')
-  assert.equal(periodState([gap, empty], gap), 'awaitingSample')
-  assert.equal(periodState([gap, empty, next], gap), 'closed')
-  assert.equal(periodState([gap, empty, next], empty), 'closed')
+  const current = comparisonRefresh([gap], gap)
+  const pending = comparisonRefresh([gap, empty], gap)
+  const closed = comparisonRefresh([gap, empty, next], gap)
+  assert.equal(current.poll, true)
+  assert.equal(pending.poll, false)
+  assert.equal(closed.poll, false)
+  assert.notEqual(current.key, pending.key)
+  assert.notEqual(pending.key, closed.key)
+  assert.deepEqual(comparisonRefresh([gap, empty, { ...next, observation: collection(2) }], gap), closed)
+  assert.deepEqual(comparisonRefresh([gap, empty, { ...next, observation: collection(0) }], gap), pending)
+  assert.notEqual(comparisonRefresh([gap, empty, next], empty).key, closed.key)
 })
 
 function apiTotals(requests, server_errors = 0, rate_limited = 0) {
@@ -53,9 +62,10 @@ test('the overview uses the sampled UTC date even with missing or out-of-order d
 })
 
 test('startup, missing rates and idle relays have distinct observation semantics', () => {
-  const first = summarize(liveSeries({ minutes: [null, minute] }, 2))
+  const firstSeries = liveSeries({ minutes: [null, minute] }, 2)
+  const first = summarize(firstSeries)
   assert.equal(first.observed, 1)
-  assert.equal(first.coverage, 'partial')
+  assert.equal(trendCoverage(firstSeries, 'bandwidth'), 'partial')
   assert.equal(first.values.shares, 8)
   assert.equal(first.values.egress, undefined)
   assert.equal(first.values.refusals, undefined)
@@ -63,16 +73,34 @@ test('startup, missing rates and idle relays have distinct observation semantics
 
   const intervals = { sampled_relays: 2, egress_bps: 0, admission_refusals: 0 }
   const idle = { ...minute, relay: { ...minute.relay, intervals } }
-  assert.equal(summarize(liveSeries({ minutes: [null, idle] }, 2)).coverage, 'partial')
+  assert.equal(trendCoverage(liveSeries({ minutes: [null, idle] }, 2), 'bandwidth'), 'partial')
   const activity = { minutes: [idle, null] }
   const complete = summarize(liveSeries(activity, 2))
-  assert.equal(complete.coverage, 'complete')
+  assert.equal(trendCoverage(liveSeries(activity, 2), 'bandwidth'), 'complete')
   assert.equal(complete.values.egress, 0)
   assert.equal(complete.values.refusals, 0)
   assert.equal(complete.values.volume, undefined)
-  assert.equal(summarize(liveSeries(activity, 3)).coverage, 'partial')
-  assert.equal(summarize(liveSeries(activity, null)).coverage, 'unknown')
-  assert.equal(summarize(liveSeries({ minutes: [idle] }, 2)).coverage, 'collecting')
+  assert.equal(trendCoverage(liveSeries(activity, 3), 'bandwidth'), 'partial')
+  assert.equal(trendCoverage(liveSeries(activity, null), 'bandwidth'), 'unknown')
+  assert.equal(trendCoverage(liveSeries({ minutes: [idle] }, 2), 'bandwidth'), 'collecting')
+})
+
+test('a missing interval affects traffic, not live gauges or account growth', () => {
+  const live = liveSeries({ minutes: [minute, null] }, 2)
+  assert.equal(trendCoverage(live, 'bandwidth'), 'partial')
+  assert.equal(trendCoverage(live, 'load'), 'complete')
+  assert.equal(trendCoverage(live, 'growth'), 'complete')
+  const missingRelay = liveSeries({ minutes: [minute, null] }, 3)
+  assert.equal(trendCoverage(missingRelay, 'load'), 'partial')
+  assert.equal(trendCoverage(missingRelay, 'growth'), 'complete')
+  const history = historySeries({ periods: [{
+    start: 0, coverage: fleetCoverage(60, 60, 59), observation: collection(60), api: apiTotals(4),
+    relay: { peak_active_sessions: 1 },
+  }] }, 'hours', 'fleet')
+  assert.equal(trendCoverage(history, 'growth'), 'complete')
+  assert.equal(trendCoverage(history, 'load'), 'partial')
+  assert.equal(partialMetric(history.points[0], 'sessions'), false)
+  assert.equal(partialMetric(history.points[0], 'egress'), true)
 })
 
 test('only closed minutes can leave a relay coverage gap', () => {
@@ -89,15 +117,15 @@ test('only closed minutes can leave a relay coverage gap', () => {
   ]) {
     const series = live(full, current)
     const summary = summarize(series)
-    assert.equal(summary.coverage, 'complete')
+    assert.equal(trendCoverage(series, 'bandwidth'), 'complete')
     assert.equal(summary.values.errors, 1)
     assert.equal(partialGroup(series.points[1], 'load'), false)
     assert.deepEqual(samplesFor(series.points, 'shares'), { samples: 1, expected: 1 })
     const next = live(full, current, null)
-    assert.equal(summarize(next).coverage, afterClose)
+    assert.equal(trendCoverage(next, 'bandwidth'), afterClose)
   }
   assert.deepEqual(samplesFor(live(full, api, null).points, 'shares'), { samples: 1, expected: 2 })
-  assert.equal(summarize(live(api, null)).coverage, 'none')
+  assert.equal(trendCoverage(live(api, null), 'bandwidth'), 'none')
 })
 
 test('UTC days join sparse usage by date and preserve exact counters without adding daily users or averaging averages', () => {
@@ -118,9 +146,9 @@ test('UTC days join sparse usage by date and preserve exact counters without add
   const series = historySeries(report, 'days', 'fleet')
   assert.deepEqual(series.points.map(point => point.values.active), [0, undefined, 4])
   assert.equal(series.points[1].values.errors, undefined)
-  const { values, coverage, observation } = summarize(series)
+  const { values, observation } = summarize(series)
   assert.deepEqual(observation, collection(4320, 1440))
-  assert.equal(coverage, 'partial')
+  assert.equal(trendCoverage(series, 'bandwidth'), 'partial')
   assert.deepEqual(values, {
     requests: 10, errors: 2, limited: 4, created: 2, refusals: 6, pools: 4, high: 60,
     sessions: 6, shares: 4, egress: 50, volume: 18014398509481986n, recorded: 13n,
@@ -134,14 +162,14 @@ test('UTC days join sparse usage by date and preserve exact counters without add
 test('an open UTC boundary contributes values without creating a missing observation', () => {
   const complete = { start: 0, coverage: fleetCoverage(60), observation: collection(60), api: apiTotals(8), relay: { peak_active_sessions: 1 } }
   const open = { start: 3600, coverage: fleetCoverage(0), observation: collection(0), api: null, relay: null }
-  const summary = current => summarize(historySeries({ periods: [complete, current] }, 'hours', 'fleet'))
-  assert.equal(summary(open).coverage, 'collecting')
-  assert.deepEqual(summary(open).observation, collection(60))
-  assert.equal(summarize(historySeries({ periods: [open] }, 'hours', 'fleet')).coverage, 'none')
+  const series = (...periods) => historySeries({ periods }, 'hours', 'fleet')
+  assert.equal(trendCoverage(series(complete, open), 'bandwidth'), 'collecting')
+  assert.deepEqual(summarize(series(complete, open)).observation, collection(60))
+  assert.equal(trendCoverage(series(open), 'bandwidth'), 'none')
   const sample = { ...open, relay: { peak_active_sessions: 7 } }
-  assert.equal(summary(sample).values.sessions, 7)
-  assert.equal(summary({ ...sample, coverage: fleetCoverage(1, 1, 0) }).coverage, 'partial')
-  assert.equal(summary({ ...open, coverage: fleetCoverage(1, 0) }).coverage, 'partial')
+  assert.equal(summarize(series(complete, sample)).values.sessions, 7)
+  assert.equal(trendCoverage(series(complete, { ...sample, coverage: fleetCoverage(1, 1, 0) }), 'bandwidth'), 'partial')
+  assert.equal(trendCoverage(series(complete, { ...open, coverage: fleetCoverage(1, 0) }), 'bandwidth'), 'partial')
   assert.equal(historyPoint(complete, 'fleet').values.timedOutNodes, 0)
 })
 
@@ -187,9 +215,10 @@ test('quiet hours require verified collection and measured relay counters, inclu
   const relay = { peak_active_sessions: 0, full_pool_samples: 0, traffic }
   const quiet = { start: 0, observation: collection(60), coverage: fleetCoverage(60), relay, api }
   const open = { start: 3600, observation: collection(0), coverage: fleetCoverage(0), relay: null, api: null }
-  const check = (...periods) => incidentCoverage(historySeries({ periods }, 'hours', 'fleet').points)
+  const inspect = (...periods) => incidentCoverage(historySeries({ periods }, 'hours', 'fleet').points)
+  const check = (...periods) => inspect(...periods).status
   assert.equal(check(open), 'empty')
-  assert.equal(check({ ...open, api }), 'partial')
+  assert.equal(check({ ...open, api }), 'collecting')
   assert.equal(check(quiet, open), 'complete')
   assert.equal(check(quiet, { ...open, coverage: fleetCoverage(0, 0, 0, null) }), 'complete')
   assert.equal(check({ ...quiet, coverage: fleetCoverage(60, 60, 60, null) }), 'partial')
@@ -197,14 +226,20 @@ test('quiet hours require verified collection and measured relay counters, inclu
   assert.equal(check(lost), 'empty')
   assert.equal(check(quiet, lost), 'partial')
   const report = historySeries({ periods: [quiet], reported_batch_drops: 2 }, 'hours', 'fleet')
-  assert.equal(incidentCoverage(report.points), 'complete')
+  assert.equal(incidentCoverage(report.points).status, 'complete')
   assert.equal(partialGroup(report.points[0], 'service'), false)
   assert.deepEqual(summarize(report).observation, collection(60))
   assert.equal(check({ ...quiet, observation: collection(60, 1) }), 'partial')
   assert.equal(check({ ...quiet, coverage: fleetCoverage(60, 60, 59) }), 'partial')
   assert.equal(check({ ...quiet, relay: { ...relay, full_pool_samples: null } }), 'partial')
   for (const connection_refusals of [undefined, { ...listener, sampled_seconds: 60 }]) {
-    assert.equal(check({ ...quiet, relay: { ...relay, traffic: { ...traffic, connection_refusals } } }), 'partial')
+    const partial = { ...quiet, relay: { ...relay, traffic: { ...traffic, connection_refusals } } }
+    assert.equal(check(partial), 'partial')
+    assert.deepEqual([...inspect(partial).gaps], ['listener'])
+    const series = historySeries({ periods: [partial] }, 'hours', 'fleet')
+    assert.equal(trendCoverage(series, 'service'), 'partial')
+    assert.equal(trendCoverage(series, 'bandwidth'), 'complete')
+    assert.equal(trendCoverage(series, 'load'), 'complete')
   }
   assert.equal(check({ ...quiet, relay: null, api: null, coverage: fleetCoverage(60, 0, 0, 1) }), 'partial')
 })
@@ -224,7 +259,7 @@ test('live relay trends follow closed minutes while incidents and peaks include 
   assert.equal(selectedIndex(series, 'growth'), 1)
   assert.equal(selectedIndex(series, 'bandwidth', 120), 1)
   const summary = summarize(series)
-  assert.equal(summary.coverage, 'complete')
+  assert.equal(trendCoverage(series, 'bandwidth'), 'complete')
   assert.equal(partialGroup(series.points[1], 'bandwidth'), false)
   assert.equal(summary.api.errors[0].peak.start, 120)
   assert.equal(summary.values.refusals, 1)

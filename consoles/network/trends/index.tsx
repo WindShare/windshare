@@ -8,14 +8,15 @@ import { Breakdown } from '../fleet/breakdown'
 import { networkCopy } from '../locales'
 import type { NodeDetails } from '../model'
 import { nodeHref } from '../navigation/routes'
+import { SampleDetails } from './SampleDetails'
 import type { ApiIssue } from './api-summary'
 import { TrendChart, TrendTotals } from './chart'
 import { NodeComparison, type ComparisonState } from './comparison'
+import { partialGroup } from './sampling'
 import { activityDuration, trendFormat, type TrendFormat } from './format'
 import type { Activity, HistoryRange, HistoryTarget } from './model'
 import { useTrendRange, useTrendSelection, type FleetTrendNavigation, type TrendSelection } from './selection'
-import { metrics, partialGroup, periodState, summarize,
-  type Group, type PeriodState, type Point, type Series, type Summary } from './series'
+import { metrics, summarize, type Group, type Point, type Series, type Summary } from './series'
 import { ListenerCounts, RequestSummary, ServiceTable } from './services'
 import { HistoryHighlights, LiveIncidents, SummaryStrip } from './summary'
 import { useHistory, type HistoryResource } from './use-history'
@@ -58,8 +59,8 @@ type HistoryView = { api: AuthorityClient; range: HistoryRange } & (
   | { kind: 'node'; node: string }
 )
 
-function PeriodDetails({ view, point, format, group, period, comparison, change }: {
-  view: HistoryView; point: Point; format: TrendFormat; group: Group; period: PeriodState
+function PeriodDetails({ view, point, format, group, points, comparison, change }: {
+  view: HistoryView; point: Point; format: TrendFormat; group: Group; points: Series['points']
   comparison: ComparisonState; change: (state: ComparisonState) => void
 }) {
   const [selected, inspect] = useState<HistoryTarget>()
@@ -67,7 +68,7 @@ function PeriodDetails({ view, point, format, group, period, comparison, change 
   return <>
     {group === 'service' && <ListenerCounts point={point} time={time} />}
     {view.kind === 'fleet' && <NodeComparison api={view.api} range={view.range} nodes={view.nodes}
-      group={group} point={point} format={format} state={comparison} change={change} period={period} inspect={inspect} />}
+      group={group} point={point} points={points} format={format} state={comparison} change={change} inspect={inspect} />}
     {selected && <NodeHistoryDialog api={view.api} range={view.range} relay={selected} initialGroup={group}
       close={() => inspect(undefined)} />}
   </>
@@ -106,7 +107,7 @@ function Board({ series, summary, board, view }: BoardProps) {
 
   // Daily accounting can still supply recorded bytes when every heartbeat is missing.
   const relayOnly = selected === 'load' || (selected === 'bandwidth' && summary.values.recorded === undefined)
-  const empty = relayOnly && summary.coverage === 'none' ? t.noRelaySamples : t.historyEmpty
+  const empty = relayOnly && summary.values.sessions === undefined ? t.noRelaySamples : t.historyEmpty
   return <>
     {view.kind === 'live' &&
       <LiveIncidents summary={summary} series={series} range={view.duration} format={format} inspect={inspectService} />}
@@ -117,7 +118,7 @@ function Board({ series, summary, board, view }: BoardProps) {
       <TrendChart series={series} group={selected} format={format} index={index} pin={pin} resume={resume}
         title={service && series.scope === 'node' ? t.relayIncidents : t.trendGroups[selected]} />
       {view.kind !== 'live' && selected !== 'growth' && <PeriodDetails view={view} point={point} format={format}
-        group={selected} comparison={comparison} change={compare} period={periodState(series.points, point)} />}
+        group={selected} comparison={comparison} change={compare} points={series.points} />}
       {service && <ServiceDetails view={view} point={point} issue={issue} ref={sourceRow} format={format} resume={resume} />}
       <ScopeNote series={series} group={selected} gaps={gaps} />
     </div>}
@@ -137,9 +138,12 @@ function HistoryBoard({ view, board, history }: { view: HistoryView; board: Tren
 }
 
 function Historical({ view, board }: { view: HistoryView; board: TrendSelection }) {
+  const t = useCopy(networkCopy)
   const history = useHistory(view)
+  const drops = history.data?.reportedBatchDrops
   return <>
     <ReadError error={history.error} retry={history.refresh} />
+    {!!drops && <SampleDetails label={t.collectionLoss}>{t.droppedBatches(drops)}</SampleDetails>}
     {history.data && <HistoryHighlights data={history.data} jump={board.jump} />}
     <HistoryBoard view={view} board={board} history={history} />
   </>

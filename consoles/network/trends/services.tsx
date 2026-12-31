@@ -50,7 +50,7 @@ export function ListenerCounts({ point, time }: { point: Point; time: string }) 
   return <div className="trend-refusals">
     <strong>{t.connectionRefusals} · {time}</strong>
     {listener ? <RefusalBreakdown counts={listener.all} /> : <small>{t.noRefusalData}</small>}
-    {listener?.partial && <small>{t.partialRefusals}</small>}
+    {listener?.partial && <small>{t.incidentGaps.listener}</small>}
   </div>
 }
 

@@ -3,7 +3,7 @@ import { nodeIssues, type FleetSummary, type NodeIssue } from '../fleet/health.t
 import type { DirectoryRevision, NodeSpec, Publication } from '../model'
 import { apiTraffic } from '../trends/api-traffic.ts'
 import type { Activity, LastOperationError } from '../trends/model'
-import { missingClosedMinutes } from '../trends/series.ts'
+import { missingClosedMinutes } from '../trends/sampling.ts'
 
 type Observation = {
   summary: FleetSummary
@@ -62,22 +62,25 @@ function snapshotIssues({ counts, rows }: FleetSummary, activity: Activity) {
   return { issues, pastErrors }
 }
 
+function metricCoverage({ relays, rows, load, intervals }: FleetSummary, complete: boolean) {
+  return {
+    complete, relays, reporting: load?.reportingRelays ?? 0, sampled: intervals?.sampledRelays ?? 0,
+    refusalSamples: rows.filter(row => row.connectionRefusals).length,
+  }
+}
+
 export function currentHealth({ summary, complete, stale, activity, directory, head }: Observation) {
-  const { counts, intervals, relays, zones, rows } = summary
+  const { counts, relays, zones } = summary
   const publicationIssue = publicationHealth(directory, head)
   const api = apiTraffic([activity])
   const { issues, pastErrors } = stale ? { issues: [], pastErrors: [] } : snapshotIssues(summary, activity)
   // An incomplete page can hide the only accepting relay in a region.
   const regions = complete && !stale ? zones.filter(zone => zone.relays > 0) : []
-  const missingCounters = rows.some(row => row.interval && !row.connectionRefusals)
-  const coverage = {
-    complete, missingCounters, relays,
-    reporting: summary.load?.reportingRelays ?? 0, sampled: intervals?.sampledRelays ?? 0,
-  }
   function snapshotQuality() {
     if (stale) return 'stale'
     if (complete && !relays) return 'noRelays'
-    if (!complete || counts.awaitingReport || missingCounters || coverage.sampled !== relays) return 'incomplete'
+    // One fresh heartbeat establishes liveness. Rates and refusal deltas need two comparable reports.
+    if (!complete || counts.awaitingReport) return 'incomplete'
   }
   const observation = snapshotQuality()
 
@@ -95,7 +98,10 @@ export function currentHealth({ summary, complete, stale, activity, directory, h
     const cleanWindow = activity.total.server_errors === 0 && !missingClosedMinutes(activity.minutes)
     return { status: 'success', scope: api.client.requests > 0 && cleanWindow ? 'network' : 'nodes' }
   }
-  return { ...assess(), observation, api, issues, pastErrors, regions, publicationIssue, coverage } as const
+  return {
+    ...assess(), observation, api, issues, pastErrors, regions, publicationIssue,
+    coverage: metricCoverage(summary, complete),
+  } as const
 }
 
 export type CurrentHealth = ReturnType<typeof currentHealth>

@@ -7,7 +7,8 @@ import type { ApiIssue } from './api-summary'
 import { errorCount, trendFormat, type TrendFormat } from './format'
 import { peakPeriod, type Highlight } from './highlights'
 import { primaryIncident, type RelayIncident } from './incidents'
-import { collectionGap, incomplete, type Group, type Metric, type Series, type Summary } from './series'
+import { collectionGap, partialMetric, trendCoverage, type PreviewMetric } from './sampling'
+import type { Group, Series, Summary } from './series'
 import type { HistoryData } from './use-history'
 
 function IncidentTotal({ metric, values, reason }: {
@@ -82,11 +83,10 @@ export function HistoryHighlights({ data, jump }: {
 }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
-  const { highlights, series, summary, reportedBatchDrops } = data
+  const { highlights, series, summary } = data
   const format = useMemo(() => trendFormat(locale, series.range), [locale, series.range])
-  const backlog = reportedBatchDrops ? <small className="monitor-backlog">{t.droppedBatches(reportedBatchDrops)}</small> : null
-  if (!highlights.length || series.range === 'live') return backlog
-  const peaks = <div className="trend-highlights" role="group" aria-label={t[series.range]}>
+  if (!highlights.length || series.range === 'live') return null
+  return <div className="trend-highlights" role="group" aria-label={t[series.range]}>
     {highlights.map(highlight => {
       const { metric, peak } = highlight
       const key = metric === 'errors' ? metric + '-' + highlight.source : metric
@@ -104,16 +104,14 @@ export function HistoryHighlights({ data, jump }: {
       </button>
     })}
   </div>
-  return <>{backlog}{peaks}</>
 }
 
 const STRIDE = 5
 const HEIGHT = 24
 const MIN_HEIGHT = 2
 
-function Sparkline({ series, metric }: { series: Series; metric: Metric }) {
+function Sparkline({ series, metric }: { series: Series; metric: PreviewMetric }) {
   const peak = Math.max(...series.points.map(point => Number(point?.values[metric] ?? 0)))
-  const relay = metric !== 'created' && metric !== 'requests'
   return <svg aria-hidden="true" viewBox={`0 0 ${series.points.length * STRIDE} ${HEIGHT}`} preserveAspectRatio="none">
     {series.points.map((point, index) => {
       const n = point?.values[metric]
@@ -121,19 +119,20 @@ function Sparkline({ series, metric }: { series: Series; metric: Metric }) {
       if (n === undefined) return <path key={index} d={`M${x} ${HEIGHT - 1}h2`} />
       const height = n ? Math.max(MIN_HEIGHT, HEIGHT * Number(n) / peak) : 1
       return <rect key={index} x={x} width={STRIDE - 1} y={HEIGHT - height} height={height} rx="1"
-        data-gap={collectionGap(point?.observation) || (relay && point?.coverage && incomplete(point.coverage))} />
+        data-gap={point && partialMetric(point, metric)} />
     })}
   </svg>
 }
 
-type Card = { group: Group; metric: keyof Summary['values']; label: string }
+type Card = { group: Group; metric: PreviewMetric; label: string }
 
 export function SummaryStrip({ series, summary, selected, choose, format }: {
   series: Series; summary: Summary; selected: Group; choose: (group: Group) => void; format: TrendFormat
 }) {
   const t = useCopy(networkCopy)
   const fleet = series.scope === 'fleet'
-  const { values, coverage, observation } = summary
+  const { values, observation } = summary
+  const coverage = trendCoverage(series, selected)
   const cards: Card[] = [
     { group: 'bandwidth', metric: 'egress', label: summary.peakWindow ? t.peakWindows[summary.peakWindow] : t.peakEgress },
     { group: 'load', metric: 'sessions', label: t.peakSessions },
@@ -146,7 +145,7 @@ export function SummaryStrip({ series, summary, selected, choose, format }: {
     const metric = primaryIncident(values)
     cards.push({ group: 'service', metric, label: format.labels[metric] })
   }
-  const hints = { none: selected === 'service' ? t.noRelaySamples : null, partial: t.partialCoverage,
+  const hints = { none: selected === 'service' ? t.noRelaySamples : null, partial: t.partialData,
     unknown: t.unknownCoverage, complete: null, collecting: null }
   const sparse = collectionGap(observation)
   const coverageNote = sparse ? format.collection(observation) : hints[coverage]
@@ -166,6 +165,6 @@ export function SummaryStrip({ series, summary, selected, choose, format }: {
         </button>
       })}
     </div>
-    {coverageNote && <small className="trend-coverage" data-gap={coverage === 'partial' || sparse}>{coverageNote}</small>}
+    {coverageNote && <small className="trend-coverage">{coverageNote}</small>}
   </>
 }

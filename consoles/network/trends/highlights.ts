@@ -2,7 +2,7 @@ import type { ConnectionRefusals } from '../model'
 import type { ApiSource } from './api-traffic'
 import { relayIncidents } from './incidents.ts'
 import type { ApiCounts, Service } from './model'
-import type { Column, Sort } from './ranking'
+import type { Column, Sort } from './comparison/ranking'
 import { summarize, type Group, type Point, type Series } from './series.ts'
 
 const highlightKeys = [...relayIncidents, 'high'] as const

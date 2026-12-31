@@ -47,7 +47,7 @@
 .incident-heading { align-items: center; flex: 1 1 auto; }
 .incident-heading small { display: inline-flex; gap: .35rem; align-items: center; flex-wrap: wrap; }
 .incident-clear { color: var(--success-ink); font-weight: 540; margin-inline-start: auto; }
-.today-heading [data-gap="true"], .incident-gap { color: var(--warning-ink); }
+.incident-gap { color: var(--warning-ink); }
 .hourly-incidents .read-error { flex-basis: 100%; }
 .hourly-incidents .trend-highlights { min-width: 0; gap: .45rem; }
 .hourly-incidents .trend-highlights:has(> button + button) {

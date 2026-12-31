@@ -3,7 +3,8 @@ import { Bytes } from '../../ui/layout'
 import { useCopy } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import type { TrendFormat } from './format'
-import { isLiveRelayTrend, metrics, partialGroup, samplesFor, type Group, type Metric, type Series, type Summary } from './series'
+import { partialGroup, samplesFor } from './sampling'
+import { isLiveRelayTrend, metrics, type Group, type Metric, type Series, type Summary } from './series'
 import './chart.css'
 
 const MIN_BAR_PERCENT = 5

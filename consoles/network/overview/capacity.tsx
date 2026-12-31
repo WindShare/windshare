@@ -21,12 +21,11 @@ export function NodeCapacity({ data, api, nodes }: { data: HistoryData; api: Aut
   const [selected, inspect] = useState<Selection>()
   const { capacity, summary } = data
   if (!capacity && !selected && summary.values.sessions === undefined && !nodes.some(servesRelay)) return null
-  const partial = summary.coverage === 'partial'
 
   return <section className="node-capacity" aria-label={t.nodeCapacity}>
     <div className="capacity-heading">
       <h2>{t.nodeCapacity}</h2>
-      {!capacity ? <small>{t.noSample}</small> : partial && <small>{t.incompleteHistory}</small>}
+      {!capacity && <small>{t.noSample}</small>}
     </div>
     {capacity && <>
       <span className="capacity-label">{t.peakUtilization}</span>

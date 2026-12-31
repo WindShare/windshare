@@ -1,18 +1,20 @@
 import { useState } from 'react'
-import { Icon } from '../../ui/Icon'
-import { Bytes, ReadError } from '../../ui/layout'
-import { useCopy } from '../../ui/use-locale'
-import type { AuthorityClient } from '../api'
-import { Breakdown } from '../fleet/breakdown'
-import { MissingMetric } from '../fleet/metrics'
-import { useMonitor } from '../fleet/use-monitor'
-import { networkCopy } from '../locales'
-import type { NodeDetails } from '../model'
-import type { TrendFormat } from './format'
-import { primaryIncident } from './incidents'
-import type { Comparison, HistoryRange, HistoryTarget } from './model'
+import { Icon } from '../../../ui/Icon'
+import { Bytes, ReadError } from '../../../ui/layout'
+import { useCopy } from '../../../ui/use-locale'
+import type { AuthorityClient } from '../../api'
+import { Breakdown } from '../../fleet/breakdown'
+import { MissingMetric } from '../../fleet/metrics'
+import { useMonitor } from '../../fleet/use-monitor'
+import { networkCopy } from '../../locales'
+import type { NodeDetails } from '../../model'
+import type { TrendFormat } from '../format'
+import { primaryIncident } from '../incidents'
+import type { Comparison, HistoryRange, HistoryTarget } from '../model'
 import { columns as allColumns, hasIncident, rank, type Column, type Sort } from './ranking'
-import { historyPoint, incomplete, type Group, type PeriodState, type Point } from './series'
+import { comparisonRefresh } from './refresh'
+import { relayGap } from '../sampling'
+import { historyPoint, type Group, type Point, type Series } from '../series'
 import './comparison.css'
 
 function MetricValue({ column, point, format }: { column: Column; point: Point; format: TrendFormat }) {
@@ -79,7 +81,7 @@ function Table({ report, nodes, format, sort, change, inspect }: TableProps & { 
             onClick={() => inspect({ id, alias, enrolled: aliases.has(id), start: point.start })}>
             {alias ?? id.slice(0, 10) + '…'} <Icon name="right" size={15} />
           </button>
-          {point.coverage && incomplete(point.coverage) && <small>{format.sources(point)}</small>}
+          {relayGap(point.coverage, 'traffic') && <small>{format.sources(point)}</small>}
         </th>
         {columns.map(key => <td key={key} data-label={labels[key]} data-metric={key}
           data-incident={hasIncident(key, point)}>
@@ -93,14 +95,13 @@ function Table({ report, nodes, format, sort, change, inspect }: TableProps & { 
 interface Query {
   api: AuthorityClient
   range: HistoryRange
-  period: PeriodState
 }
 
-function PeriodNodes({ api, range, start, period, ...table }: Query & TableProps & { start: number }) {
+function PeriodNodes({ api, range, start, poll, ...table }: Query & TableProps & { start: number; poll: boolean }) {
   const t = useCopy(networkCopy)
   const [report, accept] = useState<Comparison>()
   const { error, refresh } = useMonitor({
-    scope: range + '/' + start, receivedAt: null, watching: period === 'current' || !report,
+    scope: range + '/' + start, receivedAt: null, watching: poll || !report,
     read: signal => api.compareNodes(range, start, signal), accept,
   })
   return <>
@@ -121,12 +122,13 @@ export type ComparisonState =
   | { kind: 'collapsed' | 'expanded'; sort?: Sort }
   | { kind: 'highlight'; sort: Sort }
 
-export function NodeComparison({ point, format, group, nodes, state, change, inspect, ...query }: Query & {
-  point: Point; format: TrendFormat; group: Group; nodes: NodeDetails[]
+export function NodeComparison({ point, points, format, group, nodes, state, change, inspect, ...query }: Query & {
+  point: Point; points: Series['points']; format: TrendFormat; group: Group; nodes: NodeDetails[]
   state: ComparisonState; change: (state: ComparisonState) => void
   inspect: TableProps['inspect']
 }) {
   const t = useCopy(networkCopy)
+  const { key, poll } = comparisonRefresh(points, point)
   const order = state.sort ?? { column: preferredColumn(group, point), direction: 'descending' }
   function toggle(open: boolean) {
     // Only an explicit sort should become a preference when the table is reopened.
@@ -135,7 +137,7 @@ export function NodeComparison({ point, format, group, nodes, state, change, ins
   return <Breakdown className="comparison" title={t.compareNodes} coverage={format.time(point) + ' UTC'} summary={null}
     disclosure={{ open: state.kind !== 'collapsed', toggle }}>
     {order.column === 'timeoutSeconds' && <small>{t.timeoutScope}</small>}
-    <PeriodNodes key={point.start + '/' + query.period} start={point.start} {...query} nodes={nodes} format={format}
+    <PeriodNodes key={query.range + '/' + key} start={point.start} poll={poll} {...query} nodes={nodes} format={format}
       sort={order} change={sort => change({ kind: 'expanded', sort })} inspect={inspect} />
   </Breakdown>
 }

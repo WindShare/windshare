@@ -5,7 +5,8 @@ import { BITS_PER_MEGABIT } from '../fleet/health'
 import { networkCopy } from '../locales'
 import { serverErrorRatio } from './api-traffic'
 import type { Activity, ApiCounts, CollectionMinutes } from './model'
-import { collectionGap, incomplete, type Group, type Metric, type Point, type Series } from './series'
+import { collectionGap, groupRelayGap, unknownTimeout } from './sampling'
+import type { Group, Metric, Point, Series } from './series'
 
 const MILLIS_PER_SECOND = 1000
 const PERCENT_DIGITS = 2
@@ -90,13 +91,12 @@ export function trendFormat(locale: Locale, range: Series['range']) {
     return t.minutesCollected(collected, expected)
   }
 
-  function detail(point: Point, group: Group | 'today') {
-    const { observation, coverage, values } = point
+  function detail(point: Point, group: Group) {
+    const { observation, coverage } = point
     let note
     if (observation && collectionGap(observation)) note = collection(observation)
-    else if (group !== 'growth' && coverage && (coverage.kind === 'openMinute' || incomplete(coverage))) note = sources(point)
-    if (group === 'load' && coverage?.kind === 'period' && coverage.observed_minutes
-      && values.timeoutSeconds === undefined && values.timedOutNodes === undefined) {
+    else if ((coverage?.kind === 'openMinute' && group !== 'growth') || groupRelayGap(coverage, group)) note = sources(point)
+    if (group === 'load' && unknownTimeout(point)) {
       return [note, t.unknownTimeout].filter(Boolean).join(' · ')
     }
     return note

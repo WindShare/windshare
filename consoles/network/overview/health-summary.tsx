@@ -3,6 +3,7 @@ import { Icon } from '../../ui/Icon'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { NodeIssueLink } from '../fleet/issues'
 import { networkCopy } from '../locales'
+import { SampleDetails } from '../trends/SampleDetails'
 import { activityDuration } from '../trends/format'
 import type { FleetTrendNavigation } from '../trends/selection'
 import { ApiRequests } from '../trends/services'
@@ -78,13 +79,17 @@ export function HealthSummary({ health, inspectError, children }: {
 
 function MetricCoverage({ coverage }: { coverage: CurrentHealth['coverage'] }) {
   const t = useCopy(networkCopy)
-  const { complete, missingCounters, relays, reporting, sampled } = coverage
-  return <div className="metric-coverage">
+  const { complete, refusalSamples, relays, reporting, sampled } = coverage
+  const notes = []
+  if (reporting < relays) notes.push(t.relayCoverage(reporting, relays))
+  if (sampled < reporting) notes.push(t.egressCoverage(sampled, relays))
+  if (refusalSamples < sampled) notes.push(t.refusalCoverage(refusalSamples, relays))
+  if (complete && !notes.length) return null
+  if (complete && notes.length === 1) return <span>{notes[0]}</span>
+  return <SampleDetails label={t.partialNodeData}>
     {!complete && <a href="#nodes">{t.loadedOnly} <Icon name="right" size={14} /></a>}
-    {reporting < relays && <span>{t.relayCoverage(reporting, relays)}</span>}
-    {sampled < reporting && <span>{t.egressCoverage(sampled, relays)}</span>}
-    {missingCounters && <span>{t.partialRefusals}</span>}
-  </div>
+    {notes.map(note => <span key={note}>{note}</span>)}
+  </SampleDetails>
 }
 
 function PastErrors({ errors, inspect }: { errors: OperationError[]; inspect: InspectError }) {
@@ -120,7 +125,7 @@ export function SnapshotActivity({ health, trends }: {
   const { activity, inspectApi, inspectError } = trends
   const traffic = activity.total.requests ? <ApiRequests traffic={api} /> : t.noSample
   return <div className="snapshot-activity">
-    <MetricCoverage coverage={coverage} />
+    {observation !== 'stale' && <MetricCoverage coverage={coverage} />}
     <button type="button" className="quiet health-api" onClick={inspectApi}>
       <span>{t.apiRequests} · {activityDuration(activity, locale)}</span>
       {observation === 'stale' ? <strong>{t.apiStale}</strong> : traffic}

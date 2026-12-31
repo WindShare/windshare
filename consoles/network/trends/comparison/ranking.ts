@@ -1,5 +1,5 @@
-import { relayIncidents } from './incidents.ts'
-import type { Point } from './series'
+import { relayIncidents } from '../incidents.ts'
+import type { Point } from '../series'
 
 export const columns = ['timeoutSeconds', 'utilization', 'high', 'volume', 'sessions', ...relayIncidents] as const
 export type Column = typeof columns[number]

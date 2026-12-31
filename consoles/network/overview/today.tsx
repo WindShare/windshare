@@ -5,13 +5,15 @@ import { dailyUsageAt, utcDate } from '../accounting-day'
 import { FleetEgress, MissingMetric } from '../fleet/metrics'
 import { networkCopy } from '../locales'
 import type { Overview } from '../model'
+import { SampleDetails } from '../trends/SampleDetails'
 import { trendFormat, type TrendFormat } from '../trends/format'
-import { historyPoint, partialGroup, type Point } from '../trends/series'
+import { historyPoint, type Point } from '../trends/series'
 
 function Coverage({ point, format }: { point: Point | null; format: TrendFormat }) {
   const t = useCopy(networkCopy)
   if (!point) return <small role="status">{t.todayUnavailable}</small>
-  if (partialGroup(point, 'service')) return <small data-gap="true">{format.detail(point, 'today')}</small>
+  const detail = format.detail(point, 'bandwidth')
+  if (detail) return <SampleDetails label={t.partialData}>{detail}</SampleDetails>
   if (point.coverage?.kind === 'period' && !point.coverage.observed_minutes) return <small>{t.collectingMinutes}</small>
   if (point.values.sessions === undefined) return <small>{t.noRelaySamples}</small>
   return null
