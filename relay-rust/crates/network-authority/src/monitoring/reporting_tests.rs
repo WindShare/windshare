@@ -34,7 +34,7 @@ fn damaged_lifetimes_do_not_block_metrics_or_backdate_a_repaired_roster() {
         (
             coverage.heartbeat_minutes,
             coverage.sampled_minutes,
-            coverage.expected_minutes
+            coverage.collection.expected
         ),
         (1, 1, 1)
     );
@@ -70,7 +70,7 @@ fn silent_unmeasurable_and_idle_relays_have_distinct_histories() {
             let coverage = node(id).coverage.as_ref().unwrap();
             assert_eq!(
                 (
-                    coverage.expected_minutes,
+                    coverage.collection.expected,
                     coverage.heartbeat_minutes,
                     coverage.sampled_minutes
                 ),
@@ -89,14 +89,14 @@ fn silent_unmeasurable_and_idle_relays_have_distinct_histories() {
     assert_eq!(
         json!(today.coverage),
         json!({
-            "scope": "fleet", "affected_nodes": 1, "expected_minutes": 60,
+            "scope": "fleet", "affected_nodes": 1, "collection": {"expected": 60, "collected": 60, "lost": 0, "unknown": 0},
             "heartbeat_minutes": 0, "sampled_minutes": 0
         })
     );
 }
 
 #[test]
-fn whole_fleet_silence_needs_no_batch_and_does_not_rewrite_the_past() {
+fn unobserved_silence_preserves_lifetimes_without_accusing_relays() {
     let mut authority = fixture();
     let mut relay = authority.seed_node([1; 32], Zone::Global, "relay");
     let mut stun = listed_node([2; 32], Zone::Global, "stun");
@@ -128,7 +128,8 @@ fn whole_fleet_silence_needs_no_batch_and_does_not_rewrite_the_past() {
         json!(hour[&id].coverage),
         json!({
             "scope": "node", "alias": relay.spec.alias, "heartbeat_minutes": 0,
-            "sampled_minutes": 0, "expected_minutes": 3, "longest_gap": {"start": start, "end": start + 3 * MINUTE}
+            "collection": {"expected": 3, "collected": 0, "lost": 0, "unknown": 3},
+            "sampled_minutes": 0, "longest_gap": null
         })
     );
     assert!(
@@ -139,7 +140,7 @@ fn whole_fleet_silence_needs_no_batch_and_does_not_rewrite_the_past() {
     );
     let fleet = history.today(store, now).unwrap();
     assert!(fleet.api.is_none() && fleet.relay.is_none());
-    assert_eq!(json!(fleet.coverage)["affected_nodes"], 1);
+    assert_eq!(json!(fleet.coverage)["affected_nodes"], 0);
     let later = MIDNIGHT + 31 * DAY_SECONDS;
     let mut history = History::default();
     history.record(later, Outcome::AccountCreated);
@@ -158,6 +159,12 @@ fn delayed_flush_uses_member_identity_and_clips_gaps_at_reactivation() {
     for offset in [0, 2, 5] {
         let at = MIDNIGHT + offset * MINUTE;
         history.record(at, Outcome::RelayStatus(relay(1, at, 0, Some(0))));
+    }
+    for offset in [1, 3, 4] {
+        history.record(
+            MIDNIGHT + offset * MINUTE,
+            Outcome::Response(Service::Tickets, 200),
+        );
     }
     // A report for a different key cannot make up for B in the previous minute.
     history.record(
@@ -180,13 +187,13 @@ fn delayed_flush_uses_member_identity_and_clips_gaps_at_reactivation() {
     assert_eq!(
         json!(today.coverage),
         json!({
-            "scope": "fleet", "affected_nodes": 2, "expected_minutes": 6,
+            "scope": "fleet", "affected_nodes": 2, "collection": {"expected": 6, "collected": 6, "lost": 0, "unknown": 0},
             "heartbeat_minutes": 1, "sampled_minutes": 1
         })
     );
     let nodes = history.compare(store, now, Range::Days, MIDNIGHT).unwrap();
     let gaps = json!(nodes[&b.spec.node_key].coverage);
-    assert_eq!(gaps["expected_minutes"], 4);
+    assert_eq!(gaps["collection"]["expected"], 4);
     assert_eq!(
         gaps["longest_gap"],
         json!({"start": MIDNIGHT + 4 * MINUTE, "end": now})

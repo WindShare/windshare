@@ -1,7 +1,9 @@
 use super::{
     FLEET, History, MINUTE, NodePeak, Range, Roster,
     api::ApiReport,
-    bucket_key, decode_totals, read_totals, record_key,
+    bucket_key,
+    collection::{Collection, CollectionMinutes, Minutes},
+    decode_totals, read_totals, record_key,
     refusals::RefusalTotals,
     reporting::Coverage,
     rollup::{Totals, Traffic},
@@ -68,8 +70,14 @@ impl History {
         window: Window,
         node: Option<&[u8; 32]>,
     ) -> Result<Period> {
-        let totals = read_totals(store, &record_key(prefix, window.start, node))?;
-        Ok(self.period(roster, window, node, totals))
+        let mut totals = read_totals(store, &record_key(prefix, window.start, node))?;
+        let mut collection = if node.is_some() {
+            read_totals(store, &record_key(prefix, window.start, None))?.collection
+        } else {
+            std::mem::take(&mut totals.collection)
+        };
+        self.extend_collection(&mut collection, window.start, window.closed_end());
+        Ok(self.period(roster, window, node, totals, &collection))
     }
 
     pub fn compare(
@@ -90,6 +98,7 @@ impl History {
         // Historical membership includes retired relays and nodes whose first
         // observation has not been flushed. Today's roster describes neither.
         let mut nodes = BTreeMap::new();
+        let mut collection = Collection::default();
         for (id, _, _, _) in roster.during(None, start, window.end()) {
             nodes.entry(*id).or_default();
         }
@@ -98,6 +107,7 @@ impl History {
                 continue;
             };
             if suffix == FLEET {
+                collection = decode_totals(&id, &raw).collection;
                 continue;
             }
             let Ok(node) = public_key(suffix) else {
@@ -112,8 +122,9 @@ impl History {
             }
         }
         let mut rows = BTreeMap::new();
+        self.extend_collection(&mut collection, start, window.closed_end());
         for (node, totals) in nodes {
-            let period = self.period(&roster, window, Some(&node), totals);
+            let period = self.period(&roster, window, Some(&node), totals, &collection);
             if period.relay.is_some() || period.coverage.is_some() {
                 rows.insert(URL_SAFE_NO_PAD.encode(node), period);
             }
@@ -133,15 +144,24 @@ impl History {
         window: Window,
         node: Option<&[u8; 32]>,
         mut totals: Totals,
+        collection: &Collection,
     ) -> Period {
         // The open minute contributes values but cannot cover an earlier gap.
         // Delayed flushes for closed minutes still count on both sides.
         for (&at, minute) in self.pending.range(window.minutes()) {
-            let closed = (at < window.closed_end()).then_some(roster);
+            let closed = (self.first_full_minute..window.closed_end())
+                .contains(&at)
+                .then_some(roster);
             minute.project(node, at, closed, &mut totals);
         }
-        let coverage = std::mem::take(&mut totals.receipts).report(roster, node, window);
-        Period::new(window.start, coverage, totals)
+        let coverage =
+            std::mem::take(&mut totals.receipts).report(roster, node, window, collection);
+        let api_coverage = node.is_none().then(|| {
+            let mut expected = Minutes::default();
+            expected.include(window.start, window.closed_end());
+            collection.report(&expected)
+        });
+        Period::new(window.start, coverage, api_coverage, totals)
     }
 }
 
@@ -149,6 +169,8 @@ impl History {
 pub struct Period {
     pub start: u64,
     pub coverage: Option<Coverage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_coverage: Option<CollectionMinutes>,
     pub api: Option<ApiReport>,
     pub relay: Option<Relay>,
 }
@@ -177,10 +199,16 @@ pub struct Bandwidth {
 }
 
 impl Period {
-    fn new(start: u64, coverage: Option<Coverage>, totals: Totals) -> Self {
+    fn new(
+        start: u64,
+        coverage: Option<Coverage>,
+        api_coverage: Option<CollectionMinutes>,
+        totals: Totals,
+    ) -> Self {
         Self {
             start,
             coverage,
+            api_coverage,
             api: totals.api.report(),
             relay: (totals.reporting_minutes > 0).then(|| Relay {
                 peak_active_sessions: totals.peak_active_sessions,

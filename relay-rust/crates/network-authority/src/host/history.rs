@@ -1,5 +1,5 @@
 use super::{
-    Instance, NetworkAuthority, now_seconds, routes,
+    Instance, MILLIS_PER_SECOND, NetworkAuthority, now_seconds, routes,
     storage::{self, Database},
 };
 use crate::{
@@ -12,7 +12,7 @@ use std::rc::Rc;
 use wasm_bindgen::prelude::wasm_bindgen;
 
 const RETRY_MS: u32 = 5_000;
-const MILLIS_PER_SECOND: u64 = 1_000;
+const MAX_ATTEMPTS: u8 = 2;
 
 // Workers returns object timer handles, incompatible with worker::Delay.
 #[wasm_bindgen]
@@ -44,24 +44,23 @@ impl NetworkAuthority {
                 .is_err()
             {
                 tracing::warn!(event = "monitor_timer_failed", start);
-                instance.history.borrow_mut().finish(start, false);
                 return;
             }
-            for attempt in 1..=2 {
+            for attempt in 1..=MAX_ATTEMPTS {
                 let pending = Rc::clone(&instance);
                 let mut database = Database::new(&state);
                 let result = storage::transaction(&state, move || {
                     pending.history.borrow().persist(&mut database, start)
                 });
                 match result {
-                    Ok(()) => {
-                        instance.history.borrow_mut().finish(start, true);
-                        tracing::debug!(event = "monitor_minute_committed", start, attempt);
+                    Ok(count) => {
+                        instance.history.borrow_mut().committed(start);
+                        tracing::debug!(event = "monitor_minutes_committed", start, attempt, count);
                         return;
                     }
                     Err(error) => {
                         tracing::warn!(event = "monitor_minute_failed", start, attempt, %error);
-                        if attempt == 1
+                        if attempt < MAX_ATTEMPTS
                             && js_sys::futures::JsFuture::from(wait_ms(RETRY_MS))
                                 .await
                                 .is_err()
@@ -71,7 +70,9 @@ impl NetworkAuthority {
                     }
                 }
             }
-            instance.history.borrow_mut().finish(start, false);
+            // The next nonempty minute will drain the backlog. Avoid keeping
+            // an idle object awake indefinitely during a storage outage.
+            tracing::warn!(event = "monitor_flush_deferred", start);
         });
     }
 }

@@ -45,8 +45,10 @@ async fn read_body(request: &mut Request) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+const MILLIS_PER_SECOND: u64 = 1_000;
+
 fn now_seconds() -> u64 {
-    worker::Date::now().as_millis() / 1000
+    worker::Date::now().as_millis() / MILLIS_PER_SECOND
 }
 
 struct WorkerEnvironment {
@@ -260,6 +262,7 @@ impl NetworkAuthority {
 impl DurableObject for NetworkAuthority {
     fn new(state: State, env: Env) -> Self {
         telemetry::install(&env);
+        let started = worker::Date::now().as_millis();
         Self {
             state: Rc::new(state),
             mailer: mail::VerificationMailer::from_env(&env),
@@ -270,8 +273,10 @@ impl DurableObject for NetworkAuthority {
             instance: Rc::new(Instance {
                 observations: fleet::Observations::default(),
                 work_issuance: RefCell::default(),
-                activity: RefCell::new(Activity::new(now_seconds())),
-                history: RefCell::default(),
+                activity: RefCell::new(Activity::new(started / MILLIS_PER_SECOND)),
+                history: RefCell::new(crate::monitoring::History::new(
+                    started.div_ceil(MILLIS_PER_SECOND),
+                )),
             }),
             schema_ready: Cell::new(false),
             delivery: Rc::default(),

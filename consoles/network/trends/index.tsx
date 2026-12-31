@@ -13,7 +13,7 @@ import { NodeComparison, type ComparisonState } from './comparison'
 import { trendFormat, type TrendFormat } from './format'
 import type { Activity, HistoryRange, HistoryReport } from './model'
 import { useTrendRange, useTrendSelection, type FleetTrendNavigation, type TrendSelection } from './selection'
-import { historySeries, liveSeries, metrics, selectedIndex, summarize,
+import { historySeries, liveSeries, metrics, partialGroup, selectedIndex, summarize,
   type Group, type Point, type Series, type Summary } from './series'
 import { ListenerCounts, ServiceTable } from './services'
 import { HistoryHighlights, LiveIncidents, SummaryStrip } from './summary'
@@ -43,7 +43,7 @@ function ScopeNote({ series, group, gaps }: { series: Series; group: Group; gaps
     growth: series.range === 'days' ? t.relayUsageScope : '',
     service: fleet && !live ? [t.historicalApi, t.serverErrorScope, t.refusalTrend].join(' ') : t.refusalTrend,
   }
-  const legend = gaps && group !== 'growth' && t.historyLegend
+  const legend = gaps && t.historyLegend
   return (notes[group] || legend) && <small>{notes[group]} {legend}</small>
 }
 
@@ -89,7 +89,8 @@ function Board({ series, summary, board, view }: BoardProps) {
   const service = selected === 'service'
   // A whole fleet can fall silent. A dash still needs a selectable period
   // so the operator can inspect the expected relays without any gauge values.
-  const hasData = (view.kind !== 'live' && selected !== 'growth' && summary.coverage === 'partial')
+  const gaps = series.points.some(row => row && partialGroup(row, selected))
+  const hasData = (view.kind !== 'live' && gaps)
     || metrics(series, selected).some(key => series.points.some(row => row?.values[key] !== undefined))
 
   // Daily accounting can still supply recorded bytes when every heartbeat is missing.
@@ -106,7 +107,7 @@ function Board({ series, summary, board, view }: BoardProps) {
         title={service && series.scope === 'node' ? t.relayIncidents : t.trendGroups[selected]} />
       {view.kind !== 'live' && selected !== 'growth' && <PeriodDetails view={view} point={point} format={format}
         group={selected} comparison={comparison} change={board.compare} latest={checked === series.points.length - 1} />}
-      <ScopeNote series={series} group={selected} gaps={summary.coverage === 'partial'} />
+      <ScopeNote series={series} group={selected} gaps={gaps} />
       {service && view.kind === 'live' && <>
         <ServiceTable report={view.activity} time={view.duration} />
         <small>{t.activityScope} {t.serverErrorScope}</small>
@@ -128,7 +129,8 @@ function Historical({ view, board }: { view: HistoryView; board: TrendSelection 
   if (!series || !report) return error ? <ReadError error={error} retry={refresh} />
     : <span className="resource-loading" role="status"><Icon name="loader" />{t.historyLoading}</span>
   const summary = summarize(series)
-  const empty = !series.points.some(point => point && (point.coverage || Object.values(point.values).some(value => value !== undefined)))
+  const empty = !series.points.some(point => point && (point.coverage || point.apiCoverage?.lost ||
+    Object.values(point.values).some(value => value !== undefined)))
   return <>
     <ReadError error={error} retry={refresh} />
     {empty ? <small role="status">{t.historyEmpty}</small> :

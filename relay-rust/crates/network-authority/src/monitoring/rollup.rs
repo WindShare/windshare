@@ -1,6 +1,7 @@
 use super::{
     FleetMinute, Outcome, RelayWindow,
     api::{ApiRollup, Breakdown},
+    collection::Collection,
     refusals::RefusalTotals,
     reporting::Receipts,
     roster::Roster,
@@ -16,7 +17,14 @@ const HIGH_LOAD_BPS_PER_MBPS: u64 = BITS_PER_MEGABIT * 80 / 100;
 pub(super) struct Totals {
     pub api: ApiRollup,
     pub reporting_minutes: u64,
-    #[serde(default, skip_serializing_if = "Receipts::is_empty")]
+    #[serde(default, skip_serializing_if = "Collection::is_empty")]
+    pub collection: Collection,
+    // Earlier receipts mixed verified gaps with gaps of unknown origin.
+    #[serde(
+        default,
+        rename = "verified_receipts",
+        skip_serializing_if = "Receipts::is_empty"
+    )]
     pub receipts: Receipts,
     pub peak_active_sessions: u64,
     pub peak_resident_shares: u64,

@@ -6,21 +6,17 @@ import { dailyUsageAt, utcDate } from '../accounting-day'
 import { FleetEgress, MissingMetric } from '../fleet/metrics'
 import { networkCopy } from '../locales'
 import type { Overview } from '../model'
-import { trendFormat } from '../trends/format'
+import { trendFormat, type TrendFormat } from '../trends/format'
 import { historyHighlights, type Highlight } from '../trends/highlights'
-import type { Period } from '../trends/model'
-import { historyPoint } from '../trends/series'
+import { historyPoint, partialGroup, type Point } from '../trends/series'
 import { HighlightTotal } from '../trends/summary'
 
-function Coverage({ period }: { period: Period | null }) {
+function Coverage({ point, format }: { point: Point | null; format: TrendFormat }) {
   const t = useCopy(networkCopy)
-  if (!period) return <small role="status">{t.todayUnavailable}</small>
-  const { coverage } = period
-  if (coverage?.expected_minutes === 0) return <small>{t.collectingMinutes}</small>
-  if (coverage && coverage.sampled_minutes < coverage.expected_minutes) return <small data-gap="true">
-    {t.historyCoverage(coverage.heartbeat_minutes, coverage.sampled_minutes, coverage.expected_minutes, coverage.scope)}
-  </small>
-  if (!period.relay) return <small>{t.noRelaySamples}</small>
+  if (!point) return <small role="status">{t.todayUnavailable}</small>
+  if (partialGroup(point, 'service')) return <small data-gap="true">{format.detail(point, 'today')}</small>
+  if (point.coverage?.kind === 'period' && !point.coverage.collection.expected) return <small>{t.collectingMinutes}</small>
+  if (point.values.sessions === undefined) return <small>{t.noRelaySamples}</small>
   return null
 }
 
@@ -38,7 +34,7 @@ export function Today({ snapshot, inspect }: { snapshot: Overview; inspect: (hig
     <div className="today-heading">
       <h2>{t.today}</h2>
       <small><time dateTime={utcDate(day)}>{utcDate(day)}</time> UTC</small>
-      <Coverage period={today} />
+      <Coverage point={point} format={format} />
     </div>
     <dl>
       <div title={t.peakScope}><dt>{t.egressBytes}</dt>

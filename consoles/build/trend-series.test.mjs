@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { dailyUsageAt } from '../network/accounting-day.ts'
 import { historyHighlights } from '../network/trends/highlights.ts'
-import { historyPoint, historySeries, liveSeries, selectedIndex, summarize } from '../network/trends/series.ts'
+import { historyPoint, historySeries, liveSeries, partialGroup, selectedIndex, summarize } from '../network/trends/series.ts'
 import { rank } from '../network/trends/ranking.ts'
 
 const minute = {
@@ -10,12 +10,16 @@ const minute = {
   relay: { reporting_relays: 2, active_sessions: 4, resident_shares: 8, intervals: null },
 }
 
+function collection(expected, lost = 0, unknown = 0) {
+  return { expected, collected: expected - lost - unknown, lost, unknown }
+}
+
 function fleetCoverage(expected, heartbeats = expected, sampled = heartbeats, affected = 0) {
-  return { scope: 'fleet', expected_minutes: expected, heartbeat_minutes: heartbeats, sampled_minutes: sampled, affected_nodes: affected }
+  return { scope: 'fleet', collection: collection(expected), heartbeat_minutes: heartbeats, sampled_minutes: sampled, affected_nodes: affected }
 }
 
 function nodeCoverage(expected, heartbeats = expected, sampled = heartbeats) {
-  return { scope: 'node', alias: 'west', expected_minutes: expected, heartbeat_minutes: heartbeats,
+  return { scope: 'node', alias: 'west', collection: collection(expected), heartbeat_minutes: heartbeats,
     sampled_minutes: sampled, longest_gap: heartbeats < expected ? { start: heartbeats * 60, end: expected * 60 } : null }
 }
 
@@ -61,19 +65,21 @@ test('UTC days join sparse usage by date and preserve exact counters without add
   }
   const fullDay = fleetCoverage(1440)
   const report = {
-    periods: [{ start: day, relay, api, coverage: fullDay }, { start: day * 2, relay: null, api: null, coverage: fleetCoverage(1440, 0, 0, 2) },
-      { start: day * 3, relay, api, coverage: fullDay }],
+    periods: [{ start: day, relay, api, api_coverage: collection(1440), coverage: fullDay },
+      { start: day * 2, relay: null, api: null, api_coverage: collection(1440, 0, 1440),
+        coverage: { ...fleetCoverage(1440, 0), collection: collection(1440, 0, 1440) } },
+      { start: day * 3, relay, api, api_coverage: collection(1440), coverage: fullDay }],
     daily_relay_usage: [{ day: 3, bytes: '13', accounts: 4 }, { day: 1, bytes: '0', accounts: 0 }],
   }
   const series = historySeries(report, 'days', 'fleet')
   assert.deepEqual(series.points.map(point => point.values.active), [0, undefined, 4])
   assert.equal(series.points[1].values.errors, undefined)
-  const { values, coverage, apiSamples } = summarize(series)
-  assert.equal(apiSamples, 2)
+  const { values, coverage, apiCoverage } = summarize(series)
+  assert.deepEqual(apiCoverage, collection(4320, 0, 1440))
   assert.equal(coverage, 'partial')
   assert.deepEqual(values, {
     requests: 10, errors: 2, limited: 4, created: 2, refusals: 6, pools: 4, high: 60,
-    sessions: 6, shares: 4, egress: 50, volume: 18014398509481986n, recorded: 13n, gapMinutes: 1440,
+    sessions: 6, shares: 4, egress: 50, volume: 18014398509481986n, recorded: 13n, gapMinutes: 0,
   })
   const node = summarize(historySeries(report, 'days', 'node'))
   assert.equal(node.values.recorded, undefined)
@@ -82,17 +88,38 @@ test('UTC days join sparse usage by date and preserve exact counters without add
 })
 
 test('an open UTC boundary contributes values without creating a missing observation', () => {
-  const complete = { start: 0, coverage: fleetCoverage(60), api: { requests: 8 }, relay: { peak_active_sessions: 1 } }
-  const open = { start: 3600, coverage: fleetCoverage(0), api: null, relay: null }
+  const complete = { start: 0, coverage: fleetCoverage(60), api_coverage: collection(60), api: { requests: 8 }, relay: { peak_active_sessions: 1 } }
+  const open = { start: 3600, coverage: fleetCoverage(0), api_coverage: collection(0), api: null, relay: null }
   const summary = current => summarize(historySeries({ periods: [complete, current] }, 'hours', 'fleet'))
   assert.equal(summary(open).coverage, 'collecting')
-  assert.equal(summary(open).apiPeriods, 1)
+  assert.deepEqual(summary(open).apiCoverage, collection(60))
   assert.equal(summarize(historySeries({ periods: [open] }, 'hours', 'fleet')).coverage, 'none')
   const sample = { ...open, relay: { peak_active_sessions: 7 } }
   assert.equal(summary(sample).values.sessions, 7)
   assert.equal(summary({ ...sample, coverage: fleetCoverage(1, 1, 0) }).coverage, 'partial')
   assert.equal(summary({ ...open, coverage: fleetCoverage(1, 0, 0, 1) }).coverage, 'partial')
   assert.equal(summary({ ...open, coverage: null }).values.gapMinutes, 0)
+})
+
+test('partial API minutes, collector losses and confirmed relay gaps stay independent', () => {
+  const period = { start: 0, api: { requests: 3, server_errors: 0, accounts_created: 0 }, api_coverage: collection(60, 1, 3),
+    coverage: fleetCoverage(12), relay: { peak_active_sessions: 0 } }
+  const series = historySeries({ periods: [period] }, 'hours', 'fleet')
+  const [point] = series.points
+  assert.equal(partialGroup(point, 'growth'), true)
+  assert.equal(partialGroup(point, 'service'), true)
+  assert.equal(partialGroup(point, 'load'), false)
+  assert.equal(point.values.errors, 0)
+  assert.equal(point.values.gapMinutes, 0)
+  assert.deepEqual(summarize(series).apiCoverage, collection(60, 1, 3))
+  assert.deepEqual(historyHighlights(series), [])
+
+  const observed = historyPoint({ ...period, coverage: { ...nodeCoverage(56, 54), collection: collection(60, 1, 3) } }, 'node')
+  const unknown = historyPoint({ ...period, coverage: { ...nodeCoverage(0), collection: collection(60, 1, 59) } }, 'node')
+  assert.equal(observed.values.gapMinutes, 2)
+  assert.equal(unknown.values.gapMinutes, undefined)
+  assert.equal(observed.apiCoverage, undefined)
+  assert.equal(rank(unknown, point, { column: 'gapMinutes', direction: 'descending' }), 1)
 })
 
 test('a missing traffic interval does not create a heartbeat gap or outrank a silent relay', () => {

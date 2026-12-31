@@ -72,7 +72,9 @@ The live 15-minute window resets on Durable Object restart. Each minute sums the
 
 **Network trends** covers 24 UTC hours or 30 UTC days. Highlights open the busiest period (latest on ties). API errors and 429s show services. Missing heartbeats, high load, refusals and full pools rank nodes.
 
-Coverage counts full minutes when relays were expected to report, including Canaries and draining nodes. Fleet minutes require all expected heartbeats or all valid traffic samples, respectively. **Compare nodes** shows each relay’s longest gap. Delays or a monitoring restart can leave gaps even on healthy nodes. Tracking starts when the roster is first recorded.
+API coverage counts closed UTC minutes. Relay coverage uses only minutes when the relay was expected, including Canary and draining nodes. A missing heartbeat requires a verified batch. **Compare nodes** shows the longest confirmed gap. Delayed reports can still cause gaps.
+
+Failed writes retry with the next batch. The authority keeps five deferred minutes plus the open minute. Evicted batches are marked lost on recovery. Minutes without evidence, including restarts and older history, are unverified. Totals include available samples only.
 
 A relay peak shows the highest observed 5-second or heartbeat average and the capacity at that time. Fleet peaks use concurrent minute totals of heartbeat averages. High load sums time above 80% of capacity across nodes using heartbeat averages. Egress includes anonymous WebSocket writes. Pool saturation, admission totals and connection refusal categories are sampled independently. Older samples may lack categories or service details.
 

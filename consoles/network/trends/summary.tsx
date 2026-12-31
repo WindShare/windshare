@@ -3,7 +3,7 @@ import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import { errorRate, type TrendFormat } from './format'
 import { affectedNodes, historyHighlights, incidentKeys, type Highlight, type Incident } from './highlights'
-import { incomplete, type Group, type Metric, type Series, type Summary } from './series'
+import { collectionGap, incomplete, type Group, type Metric, type Series, type Summary } from './series'
 
 function IncidentTotal({ metric, values }: { metric: Incident; values: Summary['values'] }) {
   const { locale } = useLocale()
@@ -75,7 +75,7 @@ function Sparkline({ series, metric }: { series: Series; metric: Metric }) {
       if (n === undefined) return <path key={index} d={`M${x} ${HEIGHT - 1}h2`} />
       const height = n ? Math.max(MIN_HEIGHT, HEIGHT * Number(n) / peak) : 1
       return <rect key={index} x={x} width={STRIDE - 1} y={HEIGHT - height} height={height} rx="1"
-        data-gap={relay && point?.coverage && incomplete(point.coverage)} />
+        data-gap={relay ? point?.coverage && incomplete(point.coverage) : collectionGap(point?.apiCoverage)} />
     })}
   </svg>
 }
@@ -87,7 +87,7 @@ export function SummaryStrip({ series, summary, selected, choose, format }: {
 }) {
   const t = useCopy(networkCopy)
   const fleet = series.scope === 'fleet'
-  const { values, coverage, apiSamples, apiPeriods } = summary
+  const { values, coverage, apiCoverage } = summary
   const cards: Card[] = [
     { group: 'bandwidth', metric: 'egress', label: summary.peakWindow ? t.peakWindows[summary.peakWindow] : t.peakEgress },
     { group: 'load', metric: 'sessions', label: t.peakSessions },
@@ -99,8 +99,8 @@ export function SummaryStrip({ series, summary, selected, choose, format }: {
   else cards.push({ group: 'service', metric: 'refusals', label: t.admissionRefusals })
   const hints = { none: selected === 'service' ? t.noRelaySamples : null, partial: t.partialCoverage,
     unknown: t.unknownCoverage, complete: null, collecting: null }
-  const sparseApi = fleet && apiSamples < apiPeriods
-  const coverageNote = [hints[coverage], sparseApi && 'API · ' + t.samples(apiSamples, apiPeriods)].filter(Boolean).join(' · ')
+  const sparseApi = collectionGap(apiCoverage)
+  const coverageNote = [hints[coverage], sparseApi && t.apiCollected(apiCoverage.collected, apiCoverage.expected)].filter(Boolean).join(' · ')
 
   return <>
     <div className="trend-groups" data-scope={series.scope}>

@@ -3,7 +3,7 @@ import { Bytes } from '../../ui/layout'
 import { useCopy } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import type { TrendFormat } from './format'
-import { incomplete, metrics, samplesFor, type Group, type Metric, type Series, type Summary } from './series'
+import { metrics, partialGroup, samplesFor, type Group, type Metric, type Series, type Summary } from './series'
 import './chart.css'
 
 const MIN_BAR_PERCENT = 5
@@ -23,8 +23,8 @@ function describe(series: Series, group: Group, format: TrendFormat, missing: st
   }
   return series.points.map(point => {
     if (!point) return null
-    const sources = group === 'growth' ? undefined : [format.sources(point), format.gap(point)].filter(Boolean).join(' · ')
-    const partial = group !== 'growth' && point.coverage && incomplete(point.coverage)
+    const sources = format.detail(point, group)
+    const partial = partialGroup(point, group)
     const time = format.time(point)
     const description = [time, sources]
     const bars = rows.map(key => {

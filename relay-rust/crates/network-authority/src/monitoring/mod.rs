@@ -1,16 +1,15 @@
 mod activity;
 mod api;
+mod collection;
 mod fleet;
+mod flush;
 mod refusals;
 mod report;
 mod reporting;
 mod rollup;
 pub mod roster;
 
-use crate::{
-    Store,
-    store::{key, save},
-};
+use crate::{Store, store::key};
 pub use activity::Activity;
 use anyhow::Result;
 pub use api::{Outcome, Service};
@@ -18,12 +17,20 @@ pub use fleet::{FleetMinute, RelayWindow};
 pub use rollup::NodePeak;
 use rollup::{Minute, Totals};
 use roster::Roster;
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 use windshare_relay_access::entitlement::DAY_SECONDS;
 
 pub const MINUTE: u64 = 60;
 const HOUR: u64 = 60 * MINUTE;
 const FLEET: &str = "fleet";
+// Bound both heap use and the work in a synchronous catch-up transaction.
+const MAX_DEFERRED_MINUTES: usize = 5;
+const MAX_PENDING: usize = MAX_DEFERRED_MINUTES + 1;
+const MAX_LOSS_MARKERS: usize = 24 * 60;
 
 #[derive(Clone, Copy)]
 pub enum Range {
@@ -47,7 +54,9 @@ impl Range {
 
 #[derive(Default)]
 pub struct History {
+    first_full_minute: u64,
     pending: BTreeMap<u64, Minute>,
+    lost: BTreeSet<u64>,
     roster: RefCell<Option<Rc<Roster>>>,
     pruned_hour: Option<u64>,
 }
@@ -72,11 +81,21 @@ fn decode_totals(id: &str, raw: &str) -> Totals {
     // relays. Real SQLite failures still roll back the batch for retry.
     serde_json::from_str(raw).unwrap_or_else(|error| {
         tracing::warn!(event = "monitor_period_discarded", id, %error);
-        Totals::default()
+        Totals {
+            receipts: reporting::Receipts::discarded(),
+            ..Totals::default()
+        }
     })
 }
 
 impl History {
+    pub fn new(started_at: u64) -> Self {
+        Self {
+            first_full_minute: started_at.div_ceil(MINUTE) * MINUTE,
+            ..Self::default()
+        }
+    }
+
     pub fn invalidate_roster(&self) {
         self.roster.take();
     }
@@ -101,44 +120,33 @@ impl History {
             _ => now,
         };
         let start = at / MINUTE * MINUTE;
-        let schedule = !self.pending.contains_key(&start);
-        self.pending.entry(start).or_default().record(outcome);
-        schedule.then_some(start)
-    }
-
-    // Called in a dedicated transaction. Only discard the in-memory batch
-    // after the host has confirmed commit, including transactionSync failures.
-    pub fn persist(&self, store: &mut impl Store, start: u64) -> Result<()> {
-        let Some(minute) = self.pending.get(&start) else {
-            return Ok(());
-        };
-        let roster = (!minute.relays.is_empty())
-            .then(|| self.roster(store))
-            .transpose()?;
-        if self.pruned_hour != Some(start / HOUR) {
-            roster::prune(store, start)?;
+        if let Some(minute) = self.pending.get_mut(&start) {
+            minute.record(outcome);
+            return None;
         }
-        for range in [Range::Hours, Range::Days] {
-            let (prefix, width, _) = range.layout();
-            let period = start / width * width;
-            if self.pruned_hour != Some(start / HOUR) {
-                // Time-first keys also expire removed nodes without an inventory.
-                store.delete_range(prefix, &bucket_key(prefix, range.first(start)))?;
-            }
-            for scope in std::iter::once(None).chain(minute.relays.keys().map(Some)) {
-                let id = record_key(prefix, period, scope);
-                let mut totals = read_totals(store, &id)?;
-                minute.project(scope, start, roster.as_deref(), &mut totals);
-                save(store, &id, &totals)?;
+        // A late receipt cannot reconstruct an evicted batch.
+        if self.lost.contains(&start) {
+            tracing::warn!(event = "monitor_late_receipt_discarded", start, now);
+            return None;
+        }
+        let mut minute = Minute::default();
+        minute.record(outcome);
+        self.pending.insert(start, minute);
+        if self.pending.len() > MAX_PENDING
+            && let Some((lost, _)) = self.pending.pop_first()
+        {
+            self.lost.insert(lost);
+            tracing::warn!(
+                event = "monitor_minute_dropped",
+                start = lost,
+                limit = MAX_PENDING
+            );
+            // A forgotten marker degrades to unknown, never a node incident.
+            if self.lost.len() > MAX_LOSS_MARKERS {
+                let expired = self.lost.pop_first();
+                tracing::warn!(event = "monitor_loss_marker_expired", start = ?expired);
             }
         }
-        Ok(())
-    }
-
-    pub fn finish(&mut self, start: u64, committed: bool) {
-        if committed {
-            self.pruned_hour = Some(start / HOUR);
-        }
-        self.pending.remove(&start);
+        Some(start)
     }
 }

@@ -1,82 +1,36 @@
-use super::{MINUTE, report::Window, rollup::Minute, roster::Roster};
+use super::{
+    MINUTE,
+    collection::{Collection, CollectionMinutes, Minutes},
+    report::Window,
+    rollup::Minute,
+    roster::Roster,
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-// Absolute half-open UTC runs usually cost one pair per period. Keeping their
-// positions lets an entirely silent minute be inferred without a timer, a
-// synthetic zero, or a write for every missing node.
+// A corrupt node row erases the local evidence even if the fleet batch is
+// intact. Resume gap attribution only after the first new verified receipt.
 #[derive(Default, Serialize, Deserialize)]
-#[serde(try_from = "Vec<(u64, u64)>")]
-struct Minutes(Vec<(u64, u64)>);
-
-impl TryFrom<Vec<(u64, u64)>> for Minutes {
-    type Error = &'static str;
-
-    fn try_from(runs: Vec<(u64, u64)>) -> Result<Self, Self::Error> {
-        // The binary searches below require sorted, non-overlapping runs.
-        let mut previous = 0;
-        for &(from, to) in &runs {
-            if from < previous
-                || from >= to
-                || !from.is_multiple_of(MINUTE)
-                || !to.is_multiple_of(MINUTE)
-            {
-                return Err("invalid heartbeat minute range");
-            }
-            previous = to;
-        }
-        Ok(Self(runs))
-    }
+enum Baseline {
+    #[default]
+    Intact,
+    Discarded,
+    Recovered(u64),
 }
 
-impl Minutes {
-    fn include(&mut self, start: u64, end: u64) {
-        let first = self.0.partition_point(|&(_, to)| to < start);
-        let last = self.0.partition_point(|&(from, _)| from <= end);
-        if first == last {
-            self.0.insert(first, (start, end));
-        } else {
-            self.0[first] = (start.min(self.0[first].0), end.max(self.0[last - 1].1));
-            self.0.drain(first + 1..last);
-        }
-    }
-
-    fn len(&self) -> u64 {
-        self.0
-            .iter()
-            .map(|&(start, end)| (end - start) / MINUTE)
-            .sum()
-    }
-
-    fn covers(&self, start: u64, end: u64) -> bool {
-        let first = self.0.partition_point(|&(_, to)| to <= start);
-        self.0
-            .get(first)
-            .is_some_and(|&(from, to)| from <= start && end <= to)
-    }
-
-    fn gaps(&self, start: u64, end: u64, mut visit: impl FnMut(u64, u64)) {
-        let mut cursor = start;
-        for &(from, to) in &self.0 {
-            if from >= end {
-                break;
-            }
-            if from > cursor {
-                visit(cursor, from);
-            }
-            cursor = cursor.max(to);
-        }
-        if cursor < end {
-            visit(cursor, end);
-        }
+impl Baseline {
+    fn intact(&self) -> bool {
+        matches!(self, Self::Intact)
     }
 }
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Receipts {
+    #[serde(default, skip_serializing_if = "Baseline::intact")]
+    baseline: Baseline,
     observed: Minutes,
-    sampled: u64,
+    sampled: Minutes,
     #[serde(default)]
     partial: u64,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -84,13 +38,25 @@ pub(super) struct Receipts {
 }
 
 impl Receipts {
+    pub fn discarded() -> Self {
+        Self {
+            baseline: Baseline::Discarded,
+            ..Self::default()
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.observed.0.is_empty()
+        self.observed.is_empty() && self.baseline.intact()
     }
 
     pub fn observe(&mut self, at: u64, sampled: bool) {
+        if matches!(self.baseline, Baseline::Discarded) {
+            self.baseline = Baseline::Recovered(at);
+        }
         self.observed.include(at, at + MINUTE);
-        self.sampled = self.sampled.saturating_add(u64::from(sampled));
+        if sampled {
+            self.sampled.include(at, at + MINUTE);
+        }
     }
 
     pub fn fleet(&mut self, at: u64, roster: &Roster, minute: &Minute) {
@@ -117,7 +83,14 @@ impl Receipts {
         roster: &Roster,
         node: Option<&[u8; 32]>,
         window: Window,
+        collection: &Collection,
     ) -> Option<Coverage> {
+        let restricted = match (node, self.baseline) {
+            (Some(_), Baseline::Discarded) => Some(collection.since(window.closed_end())),
+            (Some(_), Baseline::Recovered(at)) => Some(collection.since(at)),
+            _ => None,
+        };
+        let collection = restricted.as_ref().unwrap_or(collection);
         let mut expected = Minutes::default();
         let mut longest: Option<Gap> = None;
         let mut alias = None;
@@ -128,27 +101,32 @@ impl Receipts {
             // closes. The open minute cannot create or fill a historical gap.
             tracked = true;
             let to = until.min(window.closed_end());
-            if from < to {
-                expected.include(from, to);
-            }
+            expected.include(from, to);
             if node.is_some() {
                 alias = Some(name.to_owned());
-                self.observed.gaps(from, to, |start, end| {
-                    if longest.is_none_or(|previous| end - start >= previous.end - previous.start) {
+            }
+            // Partial fleet minutes already name the missing members. Only
+            // infer total silence within proven collection runs. An unknown
+            // minute must also split a node's longest confirmed gap.
+            for (left, right) in collection.collected.during(from, to) {
+                self.observed.gaps(left, right, |start, end| {
+                    if node.is_none() {
+                        missed.insert(URL_SAFE_NO_PAD.encode(id));
+                    } else if longest
+                        .is_none_or(|previous| end - start >= previous.end - previous.start)
+                    {
                         longest = Some(Gap { start, end });
                     }
                 });
-            } else if from < to && !self.observed.covers(from, to) {
-                // Partial minutes already identify missing members. Intersect
-                // entirely silent spans with each lifetime, not today's roster.
-                missed.insert(URL_SAFE_NO_PAD.encode(id));
             }
         }
-        let expected_minutes = expected.len();
         tracked.then(|| Coverage {
-            expected_minutes,
-            heartbeat_minutes: self.observed.len().saturating_sub(self.partial),
-            sampled_minutes: self.sampled,
+            collection: collection.report(&expected),
+            heartbeat_minutes: self
+                .observed
+                .overlap(&collection.collected)
+                .saturating_sub(self.partial),
+            sampled_minutes: self.sampled.overlap(&collection.collected),
             detail: alias.map_or(
                 Detail::Fleet {
                     affected_nodes: missed.len(),
@@ -164,7 +142,7 @@ impl Receipts {
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct Coverage {
-    pub expected_minutes: u64,
+    pub collection: CollectionMinutes,
     pub heartbeat_minutes: u64,
     pub sampled_minutes: u64,
     #[serde(flatten)]

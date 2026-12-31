@@ -1,5 +1,5 @@
 import type { ConnectionRefusals } from '../model'
-import type { Activity, ApiCounts, HistoryRange, HistoryReport, Period, RefusalTotals, Reporting } from './model'
+import type { Activity, ApiCounts, CollectionMinutes, HistoryRange, HistoryReport, Period, RefusalTotals, Reporting } from './model'
 
 const SECONDS_PER_DAY = 86_400
 
@@ -30,6 +30,7 @@ export type Point = {
   start: number
   end?: number
   api?: Period['api']
+  apiCoverage?: CollectionMinutes
   listener?: { counts: ConnectionRefusals; partial: boolean }
   coverage?: Coverage
   nodePeak?: { window: 'fiveSeconds' | 'heartbeat'; bps: number; capacityMbps: number }
@@ -44,9 +45,18 @@ export type Series = {
 }
 
 export function incomplete(coverage: Coverage) {
-  if (coverage.kind === 'period') return coverage.sampled_minutes < coverage.expected_minutes
+  if (coverage.kind === 'period') return coverage.sampled_minutes < coverage.collection.expected
   return coverage.sampled < coverage.reporting
     || (coverage.enabled !== null && coverage.reporting !== coverage.enabled)
+}
+
+export function collectionGap(minutes?: CollectionMinutes) {
+  return !!minutes && minutes.collected < minutes.expected
+}
+
+export function partialGroup(point: Point, group: Group) {
+  const api = (group === 'growth' || group === 'service') && collectionGap(point.apiCoverage)
+  return api || (group !== 'growth' && !!point.coverage && incomplete(point.coverage))
 }
 
 function apiValues(api: (ApiCounts & { accounts_created: number }) | null) {
@@ -94,18 +104,20 @@ function listenerCounts(report: RefusalTotals, seconds: number): Point['listener
   }
 }
 
-export function historyPoint({ start, coverage, relay, api }: Period, scope: Series['scope']): Point {
+export function historyPoint({ start, coverage, relay, api, api_coverage }: Period, scope: Series['scope']): Point {
   const traffic = relay?.traffic
   const peak = scope === 'node' ? nodePeak(relay) : undefined
   return {
     start, nodePeak: peak, api: scope === 'fleet' ? api : undefined,
+    apiCoverage: scope === 'fleet' ? api_coverage : undefined,
     listener: traffic?.connection_refusals && listenerCounts(traffic.connection_refusals, traffic.sampled_seconds),
     coverage: coverage ? { kind: 'period', ...coverage } : undefined,
     values: {
       ...apiValues(scope === 'fleet' ? api : null),
       egress: peak?.bps ?? traffic?.peak_egress_bps, average: traffic?.average_egress_bps,
       volume: traffic ? BigInt(traffic.egress_bytes) : undefined,
-      gapMinutes: coverage?.expected_minutes ? coverage.expected_minutes - coverage.heartbeat_minutes : undefined,
+      // Without a verified minute even a zero gap would imply a measurement.
+      gapMinutes: coverage?.collection.collected ? coverage.collection.collected - coverage.heartbeat_minutes : undefined,
       sessions: relay?.peak_active_sessions, shares: relay?.peak_resident_shares,
       high: traffic?.high_load_seconds, refusals: traffic?.admission_refusals, pools: relay?.full_pool_samples ?? undefined,
     },
@@ -138,7 +150,7 @@ function relayCoverage(observed: Point[]): 'none' | 'partial' | 'unknown' | 'col
   if (!observed.some(point => point.values.sessions !== undefined)) return 'none'
   if (reports.some(report => report.kind === 'minute') && reports.length < observed.length) return 'partial'
   if (reports.some(report => report.kind === 'minute' && report.enabled === null)) return 'unknown'
-  if (reports.some(report => report.kind === 'period' && !report.expected_minutes)) return 'collecting'
+  if (reports.some(report => report.kind === 'period' && !report.collection.expected)) return 'collecting'
   return 'complete'
 }
 
@@ -167,7 +179,7 @@ export function samplesFor(points: Series['points'], metric: Metric) {
     if (!point) continue
     const { coverage, values } = point
     if (values[metric] !== undefined) samples++
-    else if (coverage?.kind === 'period' && !coverage.expected_minutes) continue
+    else if (coverage?.kind === 'period' && !coverage.collection.expected) continue
     else if (!coverage && point.end === undefined && values.sessions === undefined
       && (metric === 'volume' || metric === 'high' || metric === 'shares')) continue
     expected++
@@ -178,10 +190,19 @@ export function samplesFor(points: Series['points'], metric: Metric) {
 export function summarize({ points }: Series) {
   const observed = points.filter(point => point !== null)
   const values: Totals = {}
-  for (const point of observed) accumulate(values, point.values)
-  const { samples: apiSamples, expected: apiPeriods } = samplesFor(observed, 'requests')
+  const apiCoverage: CollectionMinutes = { expected: 0, collected: 0, lost: 0, unknown: 0 }
+  for (const point of observed) {
+    accumulate(values, point.values)
+    const api = point.apiCoverage
+    if (api) {
+      apiCoverage.expected += api.expected
+      apiCoverage.collected += api.collected
+      apiCoverage.lost += api.lost
+      apiCoverage.unknown += api.unknown
+    }
+  }
   const peakWindow = observed.find(point => point.nodePeak && point.nodePeak.bps === values.egress)?.nodePeak?.window
-  return { values, peakWindow, coverage: relayCoverage(observed), observed: observed.length, apiSamples, apiPeriods }
+  return { values, peakWindow, coverage: relayCoverage(observed), observed: observed.length, apiCoverage }
 }
 
 export type Summary = ReturnType<typeof summarize>

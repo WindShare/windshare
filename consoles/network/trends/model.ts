@@ -70,8 +70,15 @@ export interface RefusalTotals {
   attempt_rate?: SampledCount
 }
 
+export interface CollectionMinutes {
+  expected: number
+  collected: number
+  lost: number
+  unknown: number
+}
+
 export type Reporting = {
-  expected_minutes: number
+  collection: CollectionMinutes
   heartbeat_minutes: number
   sampled_minutes: number
 } & (
@@ -82,6 +89,7 @@ export type Reporting = {
 export interface Period {
   start: number
   coverage: Reporting | null
+  api_coverage?: CollectionMinutes
   api: ApiPeriod | null
   relay: {
     peak_active_sessions: number

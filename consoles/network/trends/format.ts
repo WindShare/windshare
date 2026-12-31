@@ -3,7 +3,8 @@ import { durationFormat, SECONDS_PER_MINUTE } from '../duration'
 import { fleetRate, formatRate } from '../fleet/egress'
 import { BITS_PER_MEGABIT } from '../fleet/health'
 import { networkCopy } from '../locales'
-import type { Metric, Point, Series } from './series'
+import type { CollectionMinutes } from './model'
+import { collectionGap, incomplete, type Group, type Metric, type Point, type Series } from './series'
 
 const MILLIS_PER_SECOND = 1000
 const PERCENT_DIGITS = 2
@@ -70,16 +71,41 @@ export function trendFormat(locale: Locale, range: Series['range']) {
     return end - start + 1 < SECONDS_PER_MINUTE ? span + ' · ' + t.partialMinute : span
   }
 
-  function sources({ coverage, values }: Point) {
+  function collection({ lost, unknown }: CollectionMinutes) {
+    return [lost && t.collectionLost(lost), unknown && t.collectionUnknown(unknown)].filter(Boolean).join(' · ')
+  }
+
+  function apiCollection(api: CollectionMinutes) {
+    return [t.apiCollected(api.collected, api.expected), collection(api)].filter(Boolean).join(' · ')
+  }
+
+  function sources({ coverage, values }: Point, includeCollection = true) {
     if (!coverage) return values.sessions === undefined ? t.noRelaySamples : t.noCoverage
     if (coverage.kind === 'minute') return t.relaySources(coverage.reporting, coverage.sampled, coverage.enabled)
-    if (!coverage.expected_minutes) return t.collectingMinutes
-    return t.historyCoverage(coverage.heartbeat_minutes, coverage.sampled_minutes, coverage.expected_minutes, coverage.scope)
+    const { expected, collected } = coverage.collection
+    if (!expected) return t.collectingMinutes
+    if (collected < expected && coverage.sampled_minutes === collected) {
+      return includeCollection ? collection(coverage.collection) : ''
+    }
+    const counts = collected && t.historyCoverage(coverage.heartbeat_minutes, coverage.sampled_minutes, collected, coverage.scope)
+    return [counts, includeCollection && collection(coverage.collection)].filter(Boolean).join(' · ')
+  }
+
+  function detail(point: Point, group: Group | 'today') {
+    const { apiCoverage, coverage } = point
+    const api = apiCoverage && collectionGap(apiCoverage) ? apiCoverage : undefined
+    if (group === 'growth') return api && apiCollection(api)
+    if (!api || (group !== 'service' && group !== 'today')) return [sources(point), gap(point)].filter(Boolean).join(' · ')
+    if (group === 'today' && (!coverage || !incomplete(coverage))) return apiCollection(api)
+    const shared = coverage?.kind === 'period'
+      && coverage.collection.lost === api.lost && coverage.collection.unknown === api.unknown
+    if (shared && group === 'today') return sources(point)
+    return [sources(point, !shared), apiCollection(api)].filter(Boolean).join(' · ')
   }
 
   const intervals = { live: t.localMinute, hours: t.hourly, days: t.daily }
   return {
-    labels, peakLabels: t.peakWindows, value, utilization, time, sources, gap,
+    labels, peakLabels: t.peakWindows, value, utilization, time, sources, gap, detail,
     tick: (point: Point) => tick.format((point.end ?? point.start) * MILLIS_PER_SECOND),
     interval: intervals[range],
   }

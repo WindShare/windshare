@@ -1,4 +1,6 @@
 use super::*;
+#[path = "collection_tests.rs"]
+mod collection;
 #[path = "reporting_tests.rs"]
 mod reporting;
 use crate::monitoring::{Activity, History, MINUTE, NodePeak, Outcome, Range, Service, roster};
@@ -26,7 +28,7 @@ fn relay(node: u8, at: u64, sessions: u64, bytes: Option<u64>) -> RelaySample {
 
 fn commit(history: &mut History, store: &mut Memory, start: u64) {
     history.persist(store, start).unwrap();
-    history.finish(start, true);
+    history.committed(start);
 }
 
 #[test]
@@ -47,16 +49,22 @@ fn only_closed_minutes_decide_coverage_even_when_the_open_minute_has_a_rate() {
         read(&history, store, 5, None)
             .coverage
             .unwrap()
-            .expected_minutes,
+            .collection
+            .expected,
         0
     );
     let absent = read(&history, store, MINUTE, None).coverage.unwrap();
-    assert_eq!((absent.expected_minutes, absent.heartbeat_minutes), (1, 0));
+    assert_eq!(
+        (absent.collection.expected, absent.heartbeat_minutes),
+        (1, 0)
+    );
     for minute in 0..10 {
         let at = MIDNIGHT + minute * MINUTE + 50;
         history.record(at, Outcome::RelayStatus(relay(1, at, 1, Some(0))));
+        if minute < 8 {
+            commit(&mut history, store, MIDNIGHT + minute * MINUTE);
+        }
     }
-    commit(&mut history, store, MIDNIGHT);
     for offset in [605, 655] {
         if offset == 655 {
             let at = MIDNIGHT + 650;
@@ -67,7 +75,7 @@ fn only_closed_minutes_decide_coverage_even_when_the_open_minute_has_a_rate() {
             let coverage = row.coverage.unwrap();
             assert_eq!(
                 (
-                    coverage.expected_minutes,
+                    coverage.collection.expected,
                     coverage.heartbeat_minutes,
                     coverage.sampled_minutes
                 ),
@@ -79,15 +87,15 @@ fn only_closed_minutes_decide_coverage_even_when_the_open_minute_has_a_rate() {
             );
         }
     }
-    for minute in 12..60 {
-        let at = MIDNIGHT + minute * MINUTE;
-        history.record(at, Outcome::RelayStatus(relay(1, at, 3, Some(1))));
-    }
+    history.record(
+        MIDNIGHT + 12 * MINUTE,
+        Outcome::RelayStatus(relay(1, MIDNIGHT + 12 * MINUTE, 3, Some(1))),
+    );
     for node in [None, Some(&[1; 32])] {
         let coverage = read(&history, store, 12 * MINUTE, node).coverage.unwrap();
         assert_eq!(
             (
-                coverage.expected_minutes,
+                coverage.collection.expected,
                 coverage.heartbeat_minutes,
                 coverage.sampled_minutes
             ),
@@ -96,14 +104,20 @@ fn only_closed_minutes_decide_coverage_even_when_the_open_minute_has_a_rate() {
     }
     let late = MIDNIGHT + 11 * MINUTE;
     history.record(late, Outcome::RelayStatus(relay(1, late, 1, Some(0))));
+    commit(&mut history, store, MIDNIGHT + 12 * MINUTE);
+    for minute in 13..60 {
+        let at = MIDNIGHT + minute * MINUTE;
+        history.record(at, Outcome::RelayStatus(relay(1, at, 3, Some(1))));
+        commit(&mut history, store, at);
+    }
     let mut rows = history
         .report(store, MIDNIGHT + 3600, Range::Hours, None)
         .unwrap();
-    assert_eq!(rows.pop().unwrap().coverage.unwrap().expected_minutes, 0);
+    assert_eq!(rows.pop().unwrap().coverage.unwrap().collection.expected, 0);
     let coverage = rows.pop().unwrap().coverage.unwrap();
     assert_eq!(
         (
-            coverage.expected_minutes,
+            coverage.collection.expected,
             coverage.heartbeat_minutes,
             coverage.sampled_minutes
         ),
@@ -190,7 +204,7 @@ fn crossing_midnight_uses_receipt_time_and_preserves_idle_and_missing_samples() 
             .unwrap();
         let coverage = rows.last().unwrap().coverage.as_ref().unwrap();
         assert_eq!(
-            (coverage.expected_minutes, coverage.sampled_minutes),
+            (coverage.collection.expected, coverage.sampled_minutes),
             (1, 1)
         );
         let idle = rows.pop().unwrap().relay.unwrap();
@@ -412,7 +426,7 @@ fn fleet_peak_combines_contemporaneous_gauges_and_keeps_all_deltas() {
     );
     let coverage = rows.last().unwrap().coverage.as_ref().unwrap();
     assert_eq!(
-        (coverage.expected_minutes, coverage.sampled_minutes),
+        (coverage.collection.expected, coverage.sampled_minutes),
         (2, 2)
     );
     let total = rows.pop().unwrap().relay.unwrap();
@@ -434,7 +448,7 @@ fn fleet_peak_combines_contemporaneous_gauges_and_keeps_all_deltas() {
     let coverage = rows.pop().unwrap().coverage.unwrap();
     assert_eq!(
         (
-            coverage.expected_minutes,
+            coverage.collection.expected,
             coverage.heartbeat_minutes,
             coverage.sampled_minutes
         ),
@@ -467,7 +481,7 @@ fn gauges_without_an_interval_replace_only_their_own_relays_snapshot() {
     let coverage = rows.last().unwrap().coverage.as_ref().unwrap();
     assert_eq!(
         (
-            coverage.expected_minutes,
+            coverage.collection.expected,
             coverage.heartbeat_minutes,
             coverage.sampled_minutes
         ),
@@ -578,7 +592,7 @@ fn overview_projects_only_the_current_fleet_day_including_unflushed_minutes() {
     let coverage = today.coverage.unwrap();
     assert_eq!(
         (
-            coverage.expected_minutes,
+            coverage.collection.expected,
             coverage.heartbeat_minutes,
             coverage.sampled_minutes
         ),
