@@ -28,10 +28,30 @@ test('route, session and body checks precede the authority and keep CORS on reje
     });
     assert.equal(response.status, 403, path);
   }
+  for (const contentType of [
+    [['Content-Type', 'Application/JSON; charset=utf-8'], ['Content-Type', 'text/plain']],
+    [['Content-Type', 'application/json; charset="unterminated']],
+    [['Content-Type', 'application/json; charset=']],
+  ]) {
+    const response = await worker.fetch(origin + '/v1/accounts/login', {
+      method: 'POST',
+      headers: [['Origin', origin], ['CF-Connecting-IP', '192.0.2.15'], ...contentType],
+      body: '{}',
+    });
+    assert.equal(response.status, 415);
+    assert.equal(response.headers.get('Access-Control-Allow-Origin'), origin);
+    assert.equal(response.headers.get('Cache-Control'), 'no-store');
+    assert.deepEqual(await response.json(), { kind: 'json_required' });
+  }
   assert.equal(await forwarded(), 0, 'invalid routes and credentials');
   assert.equal((await post('/v1/node/usage', ' '.repeat(512 * 1024 + 1))).status, 413);
   assert.equal(await forwarded(), 0);
-  assert.equal((await post('/v1/accounts/login')).status, 400);
+  const admitted = await worker.fetch(origin + '/v1/accounts/login', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'Application/JSON;; profile=v1~beta; note="a,b;c"' },
+    body: '{}',
+  });
+  assert.equal(admitted.status, 400);
   const limited = await post('/v1/accounts/login');
   assert.equal(limited.status, 429);
   assert.equal(limited.headers.get('Retry-After'), String(edgeLimits().AUTHORITY_BURSTS.simple.period));

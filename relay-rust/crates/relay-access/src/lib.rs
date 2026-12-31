@@ -13,6 +13,7 @@ pub mod device_login;
 pub mod endpoint;
 pub mod entitlement;
 pub mod governor;
+mod json_content_type;
 pub mod revocations;
 pub mod source;
 pub mod ticket;
@@ -26,6 +27,7 @@ pub use enrollment::{
     CredentialLimit, ENROLLMENT_LIFETIME_MS, Enrollment, EnrollmentState, POLL_INTERVAL_MS, Poll,
     validate_name,
 };
+pub use json_content_type::is_json_content_type;
 
 pub const PRIVATE_PRINCIPAL: &str = "owner";
 pub const ANONYMOUS_PRINCIPAL: &str = "anonymous";

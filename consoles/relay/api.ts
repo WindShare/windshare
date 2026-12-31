@@ -82,7 +82,6 @@ const messages: Readonly<Record<string, FaultMessage>> = {
   invalid_proxy_source: message(relayCopy, 'invalidProxySource'),
   origin_required: message(relayCopy, 'invalidRequestOrigin'),
   cross_site_request: message(relayCopy, 'invalidRequestOrigin'),
-  json_required: message(relayCopy, 'invalidContentType'),
 }
 
 export class RelayClient {
