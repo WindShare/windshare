@@ -291,6 +291,19 @@ func parseAbsoluteURL(raw string) (*url.URL, url.Values, error) {
 	if err := urlhost.Normalize(u); err != nil {
 		return nil, nil, fmt.Errorf("%w: invalid URL host", ErrMalformedLink)
 	}
+	// WHATWG parses a host ending in a number as IPv4. Browsers open 127.1 as
+	// 127.0.0.1 and refuse relay.123, so the implicit relay must use that origin.
+	if hostname := u.Hostname(); !strings.HasPrefix(u.Host, "[") && urlhost.EndsInNumber(hostname) {
+		ip, err := urlhost.ParseIPv4(hostname)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%w: invalid URL host", ErrMalformedLink)
+		}
+		port := u.Port()
+		u.Host = ip.String()
+		if port != "" {
+			u.Host += ":" + port
+		}
+	}
 	// net/url accepts any decimal port, but WHATWG URL rejects values beyond
 	// 16 bits. Accepting them would derive an implicit relay no browser can open.
 	if port := u.Port(); port != "" {

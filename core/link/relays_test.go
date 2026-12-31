@@ -310,3 +310,64 @@ func TestUnicodeFrontendKeepsTheSameImplicitRelayAsItsASCIIForm(t *testing.T) {
 		}
 	}
 }
+
+// Browsers parse a link host whose last label is a number as IPv4: they rewrite
+// shorthand to the dotted-quad origin and refuse any other numeric-ending host.
+// The CLI must connect to the same implicit relay, not a spelling its own relay
+// validation rejects as a host that ends in a number.
+func TestImplicitRelayResolvesIPv4ShorthandLikeBrowser(t *testing.T) {
+	for _, test := range []struct {
+		host string
+		want string
+	}{
+		{"127.1", "https://127.0.0.1"},
+		{"127.1:8443", "https://127.0.0.1:8443"},
+		{"0x7f.1", "https://127.0.0.1"},
+		{"0X7F.0.0.1", "https://127.0.0.1"},
+		{"2130706433", "https://127.0.0.1"},
+		{"1.2.3", "https://1.2.0.3"},
+		{"010.0.0.1", "https://8.0.0.1"},
+		{"0x.1", "https://0.0.0.1"},
+		{"0", "https://0.0.0.0"},
+		{"4294967295", "https://255.255.255.255"},
+		{"192.0.2.1.", "https://192.0.2.1"},
+		{"0x00000000000000000000007f.000000000000000000001", "https://127.0.0.1"},
+		{"\uff11\uff12\uff17.\uff11", "https://127.0.0.1"},
+	} {
+		t.Run(test.host, func(t *testing.T) {
+			full := "https://" + test.host + "/" + testShareID + "#" + testKey
+			got, err := link.Parse(full)
+			if err != nil || !slices.Equal(got.Relays, []string{test.want}) {
+				t.Fatalf("Parse relays=%v error=%v, want [%s]", got.Relays, err, test.want)
+			}
+			bare, key, err := link.Split(full)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := test.want + "/" + testShareID; bare != want {
+				t.Fatalf("Split bare = %q, want %q", bare, want)
+			}
+			merged, err := link.Merge(bare, key)
+			if err != nil || !reflect.DeepEqual(merged, got) {
+				t.Fatalf("Merge(Split) = %+v, %v; want %+v", merged, err, got)
+			}
+		})
+	}
+}
+
+func TestParseRejectsNumericHostsBrowsersRefuse(t *testing.T) {
+	for _, host := range []string{
+		"relay.123", "relay.0x1", "1.2.3.256", "1.2.3.4.5", "0x100000000", "4294967296",
+		"256.0.0.1", "1.65536.1", "99999999999999999999999", "0x10000000000000000", "09.1", "0x1g.1", "1..2", ".1",
+	} {
+		t.Run(host, func(t *testing.T) {
+			full := "https://" + host + "/" + testShareID + "#" + testKey
+			if got, err := link.Parse(full); !errors.Is(err, link.ErrMalformedLink) {
+				t.Fatalf("Parse(%q) relays=%v error=%v; want ErrMalformedLink", host, got.Relays, err)
+			}
+			if _, err := link.Merge("https://"+host+"/"+testShareID, testKey); !errors.Is(err, link.ErrMalformedLink) {
+				t.Fatalf("Merge(%q) error = %v; want ErrMalformedLink", host, err)
+			}
+		})
+	}
+}
