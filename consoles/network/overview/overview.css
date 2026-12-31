@@ -12,25 +12,14 @@
 .overview-empty, .daily-accounts { display: flex; align-items: center; flex-wrap: wrap; }
 .overview-empty { padding: var(--pad); gap: 1rem; justify-content: space-between; }
 .overview-empty p { font-size: .86rem; margin-top: .25rem; }
-.current-metrics dl, .today dl {
+.today dl {
   display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
-  row-gap: 1.1rem;
+  row-gap: .75rem;
 }
-.current-metrics dl { padding-block: 1.05rem; }
-.current-metrics dl > div, .today dl > div {
+.today dl > div {
   display: grid; grid-template-rows: subgrid; grid-row: span 2; row-gap: 0;
   padding-inline: var(--pad);
 }
-.current-metrics dl > div + div { border-inline-start: 1px solid var(--line); }
-.current-metrics dt { display: flex; align-items: center; gap: .65rem; font-size: .88rem; font-weight: 540; }
-.current-metrics dd {
-  margin-top: .55rem; font-size: clamp(1.65rem, 2.8vw, 2.1rem);
-  line-height: 1.15; font-weight: 580; letter-spacing: -.03em; overflow-wrap: anywhere;
-}
-.current-metrics .metric-total { font-size: .66em; font-weight: 490; }
-.current-metrics .egress-unit { letter-spacing: 0; }
-.current-metrics dl > :nth-child(2) .metric-icon { background: var(--lilac); color: var(--lilac-ink); }
-.current-metrics dl > :nth-child(3) .metric-icon { background: var(--sand); color: var(--sand-ink); }
 .today { border-top: 1px solid var(--line); }
 .hourly-incidents {
   display: flex; align-items: center; flex-wrap: wrap; gap: .45rem 1rem; min-width: 0;
@@ -78,7 +67,6 @@
 .incident-actions + .trend-highlights button { background: var(--surface-hover); border-color: var(--line); }
 .hourly-incidents .highlight-time { gap: .2rem; color: var(--muted); }
 .hourly-incidents .trend-highlights strong { display: inline-block; max-width: 100%; }
-.today dl { row-gap: .75rem; }
 .today dt { font-size: .83rem; }
 .today dd {
   margin-top: .15rem; font-size: clamp(1.15rem, 2vw, 1.4rem);
@@ -117,8 +105,7 @@
   }
 }
 @media (max-width: 54rem) {
-  .current-metrics dl, .today dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .current-metrics dl > div:nth-child(odd) { border: 0; }
+  .today dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .hourly-incidents { gap: .25rem .75rem; }
   .incident-heading { flex-basis: 0; }
   .incident-actions { display: contents; }
@@ -142,9 +129,6 @@
   .incident-shortcuts strong { display: inline-block; max-width: 100%; }
   .overview .fleet-title { display: block; }
   .overview .fleet-heading { display: flex; align-items: start; flex-direction: column; }
-  .current-metrics dt { font-size: .8rem; align-items: start; }
-  .current-metrics .metric-icon { display: none; }
-  .current-metrics dd { font-size: 1.5rem; margin-top: .25rem; }
   .today-heading small:nth-of-type(2) { flex-basis: 100%; }
   .incident-heading small:has(+ small) { order: 1; flex-basis: 100%; }
 }

@@ -44,6 +44,11 @@
 .trend-labels { color: var(--muted); }
 .trend-values { text-align: end; }
 .trend-values strong { font-weight: 590; }
+.trend-chart [data-emphasis="true"] { color: var(--accent); font-weight: 660; }
+.trend-labels [data-emphasis="true"] {
+  justify-self: start; background: var(--accent-surface); border-radius: .25rem;
+  box-shadow: 0 0 0 .2rem var(--accent-surface);
+}
 .trend-columns {
   display: grid;
   grid-auto-flow: column;
@@ -74,6 +79,10 @@
 .trend-chart[data-rows="1"] .trend-columns svg { height: 88%; }
 .trend-chart[data-rows="1"] .trend-columns rect { rx: 4px; }
 .trend-columns rect { transition: opacity .12s var(--ease); }
+.trend-columns [data-collecting="true"] rect {
+  fill-opacity: .2; stroke: var(--accent); stroke-width: 2;
+}
+.trend-columns [data-collecting="true"] [data-metric="shares"] rect { stroke: var(--lilac-ink); }
 .trend-columns [data-metric="errors"] { fill: var(--danger); }
 .trend-columns [data-metric="nodeRequests"] { fill: var(--muted); }
 .trend-columns :is([data-metric="refusals"], [data-metric="connectionRefusals"], [data-metric="high"], [data-metric="pools"], [data-metric="timeoutSeconds"]) { fill: var(--sand-ink); }

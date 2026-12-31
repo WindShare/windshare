@@ -3,7 +3,7 @@ import test from 'node:test'
 import { dailyUsageAt } from '../network/accounting-day.ts'
 import { historyHighlights } from '../network/trends/highlights.ts'
 import { comparisonRefresh } from '../network/trends/comparison/refresh.ts'
-import { incidentCoverage, partialGroup, partialMetric, samplesFor, trendCoverage } from '../network/trends/sampling.ts'
+import { incidentCoverage, partialGroup, partialMetric, previewSamples, samplesFor, trendCoverage } from '../network/trends/sampling.ts'
 import { historyPoint, historySeries, liveSeries, selectedIndex, summarize } from '../network/trends/series.ts'
 import { primaryIncident } from '../network/trends/incidents.ts'
 import { hasIncident, rank } from '../network/trends/comparison/ranking.ts'
@@ -101,6 +101,30 @@ test('a missing interval affects traffic, not live gauges or account growth', ()
   assert.equal(trendCoverage(history, 'load'), 'partial')
   assert.equal(partialMetric(history.points[0], 'sessions'), false)
   assert.equal(partialMetric(history.points[0], 'egress'), true)
+})
+
+test('relay previews preserve closed slots and exclude the open minute from the scale', () => {
+  const report = (count, sampled, bps) => ({
+    ...minute, relay: { reporting_relays: count, active_sessions: bps, resident_shares: bps,
+      intervals: { sampled_relays: sampled, egress_bps: bps, admission_refusals: 0 } },
+  })
+  const idle = report(2, 2, 0)
+  const partial = report(2, 1, 10)
+  const open = report(1, 1, 99)
+  const series = liveSeries({ minutes: [idle, null, minute, partial, open] }, 2)
+  assert.deepEqual(previewSamples(series, 'egress'), {
+    kind: 'sampled', peak: 10, samples: [{ value: 0, partial: false }, null, null, { value: 10, partial: true }],
+  })
+  const shares = previewSamples(series, 'shares')
+  assert.deepEqual(shares.samples[2], { value: 8, partial: false })
+  assert.deepEqual(shares.samples[3], { value: 10, partial: false })
+  assert.equal(previewSamples(series, 'sessions').peak, 10)
+  assert.equal(previewSamples(series, 'requests').samples.length, 5)
+  const rolled = liveSeries({ minutes: [open, null] }, 2)
+  assert.deepEqual(previewSamples(rolled, 'shares').samples, [{ value: 99, partial: true }])
+  const starting = liveSeries({ minutes: [null, minute] }, 2)
+  assert.equal(previewSamples(starting, 'egress').kind, 'empty')
+  assert.equal(previewSamples(starting, 'sessions').kind, 'collecting')
 })
 
 test('only closed minutes can leave a relay coverage gap', () => {

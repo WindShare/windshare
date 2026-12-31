@@ -1,0 +1,54 @@
+.current-metrics {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  padding-block: .4rem;
+}
+.current-metrics > * {
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: subgrid; grid-row: span 2;
+  align-items: start; align-content: start; gap: .55rem; min-width: 0; padding: .65rem var(--pad);
+  position: relative; background: transparent; color: var(--ink); border: 0; container-type: inline-size;
+  text-align: start; text-decoration: none; font-variant-numeric: tabular-nums;
+}
+.current-metrics > * + *::before {
+  content: ""; position: absolute; inset: .65rem auto .65rem 0; width: 1px; background: var(--line);
+}
+.current-metrics > a { border-radius: .6rem; transition: background-color .15s var(--ease); }
+.current-metrics :is(a, button):is(:hover, :focus-visible) { background: var(--surface-hover); outline-offset: -2px; }
+.reading-label, .reading-body { display: flex; align-items: center; gap: .65rem; }
+.reading-label { color: var(--muted); font-size: .88rem; font-weight: 540; line-height: 1.4; }
+.reading-label > .icon { margin-inline-start: auto; }
+.current-metrics :is(a, button):is(:hover, :focus-visible) .reading-label { color: var(--accent); }
+.current-metrics [data-metric="shares"] .metric-icon { background: var(--lilac); color: var(--lilac-ink); }
+.current-metrics [data-metric="egress"] .metric-icon { background: var(--sand); color: var(--sand-ink); }
+.reading-body { justify-content: space-between; flex-wrap: wrap; gap: .35rem; }
+.reading-value {
+  font-size: clamp(1.65rem, 2.8vw, 2.1rem); font-weight: 580; letter-spacing: -.03em;
+  line-height: 1.15; overflow-wrap: anywhere;
+}
+.reading-value .metric-total { font-size: .66em; font-weight: 490; }
+.reading-value .egress-unit { letter-spacing: 0; }
+.reading-body small { font-weight: 470; }
+.reading-body .sparkline {
+  /* Reserve a legible minimum before wrapping, then use the room left by the rate and unit. */
+  flex: 1 0 2.25rem; min-width: 0; max-width: min(36%, 5.5rem); height: 1.7rem;
+  fill: var(--accent); opacity: .75;
+}
+[data-metric="shares"] .reading-body .sparkline { fill: var(--lilac-ink); }
+@media (max-width: 54rem) {
+  .current-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .current-metrics > :nth-child(odd)::before { display: none; }
+}
+@media (max-width: 38rem) {
+  .current-metrics > * { gap: .3rem; padding-inline: .85rem; }
+  .reading-label { font-size: .8rem; gap: .3rem; }
+  .reading-label .metric-icon { display: none; }
+  .reading-value { font-size: 1.5rem; }
+  .reading-body .sparkline { height: 1.25rem; }
+}
+@container (max-width: 11rem) {
+  .reading-label { gap: .3rem; }
+  .reading-label .metric-icon { display: none; }
+}
+@container (max-width: 8.65rem) {
+  .reading-body { flex-direction: column; align-items: start; }
+  .reading-body .sparkline { width: 100%; max-width: none; flex: none; }
+}

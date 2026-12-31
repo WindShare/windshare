@@ -117,16 +117,16 @@ function PastErrors({ errors, inspect }: { errors: OperationError[]; inspect: In
 }
 
 export function SnapshotActivity({ health, trends }: {
-  health: CurrentHealth; trends: Pick<FleetTrendNavigation, 'activity' | 'inspectApi' | 'inspectError'>
+  health: CurrentHealth; trends: Pick<FleetTrendNavigation, 'activity' | 'inspectLive' | 'inspectError'>
 }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
   const { api, coverage, observation, pastErrors } = health
-  const { activity, inspectApi, inspectError } = trends
+  const { activity, inspectLive, inspectError } = trends
   const traffic = activity.total.requests ? <ApiRequests traffic={api} /> : t.noSample
   return <div className="snapshot-activity">
     {observation !== 'stale' && <MetricCoverage coverage={coverage} />}
-    <button type="button" className="quiet health-api" onClick={inspectApi}>
+    <button type="button" className="quiet health-api" onClick={() => inspectLive('service')}>
       <span>{t.apiRequests} · {activityDuration(activity, locale)}</span>
       {observation === 'stale' ? <strong>{t.apiStale}</strong> : traffic}
       <Icon name="right" size={15} />

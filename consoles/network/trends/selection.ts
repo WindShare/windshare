@@ -3,13 +3,15 @@ import type { ApiIssue } from './api-summary'
 import type { ComparisonState } from './comparison'
 import type { Highlight } from './highlights'
 import type { Activity, LastOperationError } from './model'
-import { isLiveRelayTrend, liveSeries, selectedIndex, type Group, type Series } from './series'
+import { isLiveRelayTrend, liveRelayGroups, liveSeries, selectedIndex, type Group, type LiveRelayMetric, type Series } from './series'
 
 export type Inspection = Highlight
 
 type Selection =
   | { kind: 'metric'; group: Group; start?: number; comparison: ComparisonState }
   | { kind: 'source'; group: 'service'; start: number; comparison: { kind: 'collapsed' }; issue?: ApiIssue }
+
+type Target = Selection | { kind: 'relay'; metric: LiveRelayMetric }
 
 function initial(group: Group, start?: number): Selection {
   return { kind: 'metric', group, start, comparison: { kind: 'collapsed' } }
@@ -22,7 +24,11 @@ function service(start: number, issue?: ApiIssue): Selection {
 }
 
 export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
-  const [selection, select] = useState(() => initial(group, start))
+  const [target, select] = useState<Target>(() => initial(group, start))
+  // A snapshot opens the matching row, following closed minutes until an
+  // explicit selection replaces the shortcut. It never pins the snapshot time.
+  const emphasis = target.kind === 'relay' ? target.metric : undefined
+  const selection = target.kind === 'relay' ? initial(liveRelayGroups[target.metric]) : target
   const focusFrom = useRef<Element | null>(null)
 
   function choose(next: Group) {
@@ -33,7 +39,7 @@ export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
       ? initial(next, selection.start) : { ...selection, group: next })
   }
 
-  function focus(next: Selection) {
+  function focus(next: Target) {
     focusFrom.current = document.activeElement
     select(next)
   }
@@ -72,7 +78,7 @@ export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
       const followLatest = !liveRelay && series.points.at(-1)?.start === start
       select({ kind: 'metric', group, start: followLatest ? undefined : start, comparison })
     }
-    return { index, point, issue, comparison, compare, pin, resume }
+    return { index, point, issue, comparison, compare, pin, resume, emphasis }
   }
 
   // Wait for the selected range and period to commit before moving focus.
@@ -83,7 +89,8 @@ export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
     if (document.activeElement !== source && (source.isConnected || document.activeElement !== document.body)) return
     target.focus({ preventScroll: true })
     const { top, bottom } = target.getBoundingClientRect()
-    if (top < 0 || bottom > window.innerHeight) target.scrollIntoView({ block: 'issue' in selection && selection.issue ? 'center' : 'start' })
+    const center = emphasis || (selection.kind === 'source' && selection.issue)
+    if (top < 0 || bottom > window.innerHeight) target.scrollIntoView({ block: center ? 'center' : 'start' })
   }
 
   function reset() {
@@ -92,7 +99,8 @@ export function useTrendSelection(group: Group = 'bandwidth', start?: number) {
   }
 
   return { group: selection.group, resolve, reveal, choose, jump, reset, inspectService,
-    inspectLatest: (group: Group) => focus(initial(group)),
+    inspectLatest: (metric: LiveRelayMetric | 'service') =>
+      focus(metric === 'service' ? initial(metric) : { kind: 'relay', metric }),
   }
 }
 
@@ -120,21 +128,21 @@ export function useFleetTrends(activity: Activity, currentRelays: number | null)
     trends.board.jump(target)
   }
 
-  function inspectApi() {
+  function inspectLive(metric: LiveRelayMetric | 'service') {
     trends.setRange('live')
-    trends.board.inspectLatest('service')
+    trends.board.inspectLatest(metric)
   }
 
   function inspectError({ operation, service, at }: LastOperationError) {
     const sample = activity.minutes.find(row => row && row.first_second <= at && at <= row.last_second)
-    if (!sample) return inspectApi()
+    if (!sample) return inspectLive('service')
     trends.setRange('live')
     trends.board.inspectService(sample.first_second, service === 'nodes'
       ? { source: 'nodes', counter: 'server_errors', operation }
       : { source: 'client', counter: 'server_errors', service, operation })
   }
 
-  return { ...trends, activity, series, inspectHour, inspectApi, inspectError }
+  return { ...trends, activity, series, inspectHour, inspectLive, inspectError }
 }
 
 export type FleetTrendNavigation = ReturnType<typeof useFleetTrends>

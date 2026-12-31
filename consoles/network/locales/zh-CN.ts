@@ -226,6 +226,7 @@ export const zhCN = {
     `心跳 ${number.format(reports)} 台 · 有效区间 ${number.format(intervals)} 台`
     + (current === null ? '' : ` · 当前启用 ${number.format(current)} 台`),
   activityWindow: (minutes: number) => `近 ${number.format(minutes)} 分钟`,
+  minutePreview: (minutes: number) => `查看近 ${number.format(minutes)} 分钟趋势。缩略图仅含已结束的分钟。`,
   sampledWindow: (minutes: number) => `已采样 ${number.format(minutes)} 分钟`,
   activityScope: '按分钟汇总，管理操作和边缘层拦截不计入。',
   apiGroup: '来源与服务',
@@ -289,7 +290,6 @@ export const zhCN = {
   capacityUsed: '容量利用率',
   noEgressData: '暂无有效的带宽样本',
   egressCoverage: (count: number, total: number) => `带宽覆盖 ${number.format(count)} / ${number.format(total)} 个中转节点`,
-  residentRecords: '驻留分享记录',
   residentScope: '同一分享在每个驻留节点上各计一次。',
   noRelayData: '暂无有效的中转节点上报',
   relayCoverage: (fresh: number, total: number) => `中转统计来自 ${number.format(fresh)} / ${number.format(total)} 个中转节点`,

@@ -39,7 +39,7 @@ function describe(series: Series, group: Group, format: TrendFormat, missing: st
       const height = n ? Math.max(MIN_BAR_PERCENT, 100 * Number(n) / (maxima.get(scale(key)) ?? 1)) : 0
       return { key, label, height, n, text }
     })
-    return { start: point.start, time, sources, partial, bars, tick, description: description.filter(Boolean).join(', ') }
+    return { start: point.start, time, sources, partial, open, bars, tick, description: description.filter(Boolean).join(', ') }
   })
 }
 
@@ -78,11 +78,12 @@ interface ChartProps {
   resume?: () => void
   series: Series
   group: Group
+  emphasis?: Metric
   format: TrendFormat
   title: string
 }
 
-export function TrendChart({ series, group, format, title, index: selected, pin, resume }: ChartProps) {
+export function TrendChart({ series, group, format, title, index: selected, pin, resume, emphasis }: ChartProps) {
   const t = useCopy(networkCopy)
   const radio = useId()
   const columns = useMemo(() => describe(series, group, format, t.noSample, t.collectingMinutes), [series, group, format, t])
@@ -126,11 +127,13 @@ export function TrendChart({ series, group, format, title, index: selected, pin,
         {point.sources && <span className="trend-sources" data-gap={point.partial}>{point.sources}</span>}
         <strong>{pinVisible && preview >= 0 && current !== checked && t.preview + ' · '}{point.time}</strong>
       </div>
-      <div className="trend-labels">{point.bars.map(bar => <span key={bar.key}>{bar.label}</span>)}</div>
+      <div className="trend-labels">{point.bars.map(bar =>
+        <span key={bar.key} data-emphasis={emphasis === bar.key}>{bar.label}</span>)}</div>
       <div className="trend-columns" role="radiogroup" aria-label={title + ' · ' + format.interval}
         onPointerMove={scrub} onPointerUp={scrub} onPointerLeave={() => hover(null)} onPointerCancel={() => hover(null)}>
         {columns.map((column, index) => column
-          ? <label key={column.start} data-current={index === current} data-gap={column.partial} data-pinned={pinVisible && index === checked}
+          ? <label key={column.start} data-current={index === current} data-gap={column.partial}
+            data-collecting={column.open} data-pinned={pinVisible && index === checked}
             onPointerMove={event => { if (event.pointerType === 'mouse') hover(column.start) }}>
             <input type="radio" name={radio} className="sr-only" aria-label={column.description}
               checked={index === checked} onChange={() => select(index)}
@@ -143,7 +146,7 @@ export function TrendChart({ series, group, format, title, index: selected, pin,
           : <span key={'missing' + index} className="trend-missing" title={t.noSample} onPointerEnter={() => hover(null)} />)}
       </div>
       <div className="trend-values">{point.bars.map(({ key, n, text }) =>
-        <strong key={key} data-metric={key} data-positive={!!n}><Amount n={n} text={text} /></strong>)}</div>
+        <strong key={key} data-metric={key} data-positive={!!n} data-emphasis={emphasis === key}><Amount n={n} text={text} /></strong>)}</div>
       <div className="trend-ticks" aria-hidden="true">
         <span>{columns[0]?.tick}</span><span>{columns[Math.floor(columns.length / 2)]?.tick}</span><span>{columns.at(-1)?.tick}</span>
       </div>

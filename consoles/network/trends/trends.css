@@ -55,8 +55,7 @@
 .trend-preview strong { color: var(--ink); font-weight: 590; font-size: .9rem; overflow-wrap: anywhere; }
 .trend-preview svg { width: 29%; min-width: 1.75rem; height: 1.35rem; fill: var(--accent); opacity: .85; }
 [data-group="growth"] .trend-preview svg { fill: var(--lilac-ink); }
-.trend-preview rect[data-gap="true"] { fill: var(--sand-ink); }
-.trend-preview path { stroke: var(--control-border); }
+.sparkline rect[data-gap="true"] { fill: var(--sand-ink); }
 .sample-details { color: var(--muted); font-size: .8rem; line-height: 1.5; min-width: 0; }
 .sample-details > summary, .fleet-breakdown .sample-details > summary {
   display: inline-flex; align-items: center; gap: .3rem; min-height: 2rem; padding: .15rem .25rem;

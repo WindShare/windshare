@@ -96,11 +96,12 @@ function Board({ series, summary, board, view }: BoardProps) {
   const t = networkCopy[locale]
   const format = useMemo(() => trendFormat(locale, series.range), [locale, series.range])
   const { group: selected, choose, inspectService } = board
-  const { index, point, issue, comparison, compare, pin, resume } = board.resolve(series)
+  const { index, point, issue, comparison, compare, pin, resume, emphasis } = board.resolve(series)
   const details = useRef<HTMLDivElement>(null)
   const sourceRow = useRef<HTMLTableRowElement>(null)
   useLayoutEffect(() => { board.reveal(sourceRow.current ?? details.current) }, [board, point])
   const service = selected === 'service'
+  const title = service && series.scope === 'node' ? t.relayIncidents : t.trendGroups[selected]
   const gaps = series.points.some(row => row && partialGroup(row, selected))
   const hasData = (view.kind !== 'live' && gaps)
     || metrics(series, selected).some(key => series.points.some(row => row?.values[key] !== undefined))
@@ -113,10 +114,11 @@ function Board({ series, summary, board, view }: BoardProps) {
       <LiveIncidents summary={summary} series={series} range={view.duration} format={format} inspect={inspectService} />}
     <SummaryStrip series={series} summary={summary} format={format} selected={selected} choose={choose} />
     {hasData && point && <TrendTotals series={series} summary={summary} group={selected} format={format} />}
-    {!hasData || !point ? <small role="status">{empty}</small> : <div className="trend-detail" ref={details} tabIndex={-1}>
+    {!hasData || !point ? <small role="status">{empty}</small> : <div className="trend-detail" ref={details} tabIndex={-1}
+      role="group" aria-label={emphasis ? format.labels[emphasis] : title}>
       {service && summary.api && <RequestSummary api={summary.api} range={series.range} format={format} inspect={inspectService} />}
-      <TrendChart series={series} group={selected} format={format} index={index} pin={pin} resume={resume}
-        title={service && series.scope === 'node' ? t.relayIncidents : t.trendGroups[selected]} />
+      <TrendChart series={series} group={selected} format={format} index={index} pin={pin} resume={resume} emphasis={emphasis}
+        title={title} />
       {view.kind !== 'live' && selected !== 'growth' && <PeriodDetails view={view} point={point} format={format}
         group={selected} comparison={comparison} change={compare} points={series.points} />}
       {service && <ServiceDetails view={view} point={point} issue={issue} ref={sourceRow} format={format} resume={resume} />}

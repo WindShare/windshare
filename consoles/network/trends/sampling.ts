@@ -1,6 +1,6 @@
 import type { RelayIncident } from './incidents'
 import type { CollectionMinutes } from './model'
-import type { Group, Metric, Point, Series } from './series'
+import { liveRelayGroups, type Group, type LiveRelayMetric, type Metric, type Point, type Series } from './series.ts'
 
 type Source = 'heartbeat' | 'traffic'
 
@@ -32,7 +32,7 @@ function missingListener(point: Point) {
   return !point.listener || point.listener.partial
 }
 
-export type PreviewMetric = 'created' | 'requests' | 'sessions' | 'egress' | RelayIncident
+export type PreviewMetric = 'created' | 'requests' | LiveRelayMetric | RelayIncident
 
 export function partialMetric(point: Point, metric: PreviewMetric) {
   if (collectionGap(point.observation)) return true
@@ -40,10 +40,26 @@ export function partialMetric(point: Point, metric: PreviewMetric) {
     case 'created':
     case 'requests': return false
     case 'sessions':
+    case 'shares':
     case 'pools': return relayGap(point.coverage, 'heartbeat')
     case 'connectionRefusals': return missingListener(point) || relayGap(point.coverage, 'traffic')
     default: return relayGap(point.coverage, 'traffic')
   }
+}
+
+// The latest node snapshot spans minute boundaries. Plotting the open slot
+// beside it would imply a drop every time the first relay checks in.
+export function previewSamples({ range, points }: Series, metric: PreviewMetric) {
+  const slots = range === 'live' && metric in liveRelayGroups ? points.slice(0, -1) : points
+  const samples = slots.map(point => {
+    const value = point?.values[metric]
+    if (!point || value === undefined) return null
+    return { value, partial: partialMetric(point, metric) }
+  })
+  const observed = samples.filter(sample => sample !== null)
+  if (observed.length) return { kind: 'sampled', samples, peak: Math.max(...observed.map(sample => sample.value)) } as const
+  if (points.at(-1)?.values[metric] !== undefined) return { kind: 'collecting' } as const
+  return { kind: 'empty' } as const
 }
 
 // Live load consists of gauges. Historical load also includes high-load

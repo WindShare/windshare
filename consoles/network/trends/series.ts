@@ -181,6 +181,9 @@ export function summarize(series: Series) {
 export type Summary = ReturnType<typeof summarize>
 export type Group = 'bandwidth' | 'load' | 'growth' | 'service'
 
+export const liveRelayGroups = { egress: 'bandwidth', sessions: 'load', shares: 'load' } as const
+export type LiveRelayMetric = keyof typeof liveRelayGroups
+
 export function isLiveRelayTrend(series: Series, group: Group) {
   return series.range === 'live' && (group === 'bandwidth' || group === 'load')
 }

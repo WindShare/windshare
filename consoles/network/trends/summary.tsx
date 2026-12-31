@@ -7,8 +7,9 @@ import type { ApiIssue } from './api-summary'
 import { errorCount, trendFormat, type TrendFormat } from './format'
 import { peakPeriod, type Highlight } from './highlights'
 import { primaryIncident, type RelayIncident } from './incidents'
-import { collectionGap, partialMetric, trendCoverage, type PreviewMetric } from './sampling'
+import { collectionGap, previewSamples, trendCoverage, type PreviewMetric } from './sampling'
 import type { Group, Series, Summary } from './series'
+import { Sparkline } from './Sparkline'
 import type { HistoryData } from './use-history'
 
 function IncidentTotal({ metric, values, reason }: {
@@ -111,24 +112,6 @@ export function HistoryHighlights({ data, jump }: {
   </div>
 }
 
-const STRIDE = 5
-const HEIGHT = 24
-const MIN_HEIGHT = 2
-
-function Sparkline({ series, metric }: { series: Series; metric: PreviewMetric }) {
-  const peak = Math.max(...series.points.map(point => Number(point?.values[metric] ?? 0)))
-  return <svg aria-hidden="true" viewBox={`0 0 ${series.points.length * STRIDE} ${HEIGHT}`} preserveAspectRatio="none">
-    {series.points.map((point, index) => {
-      const n = point?.values[metric]
-      const x = index * STRIDE
-      if (n === undefined) return <path key={index} d={`M${x} ${HEIGHT - 1}h2`} />
-      const height = n ? Math.max(MIN_HEIGHT, HEIGHT * Number(n) / peak) : 1
-      return <rect key={index} x={x} width={STRIDE - 1} y={HEIGHT - height} height={height} rx="1"
-        data-gap={point && partialMetric(point, metric)} />
-    })}
-  </svg>
-}
-
 type Card = { group: Group; metric: PreviewMetric; label: string }
 
 export function SummaryStrip({ series, summary, selected, choose, format }: {
@@ -165,7 +148,7 @@ export function SummaryStrip({ series, summary, selected, choose, format }: {
           <span className="trend-preview"><span>{label} <strong title={value === undefined ? t.noSample : undefined}>
             {value === undefined ? '—' : format.value(metric, value)}
           </strong></span>
-            {value !== undefined && <Sparkline series={series} metric={metric} />}
+            {value !== undefined && <Sparkline preview={previewSamples(series, metric)} />}
           </span>
         </button>
       })}
