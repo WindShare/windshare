@@ -18,10 +18,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
+	p "github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/session/turngrant"
 	"github.com/windshare/windshare/core/urlhost"
-
-	p "github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/engine/relayconfig"
 )
 
@@ -76,6 +76,10 @@ func (r *Resolver) request(ctx context.Context, method, address, token string, b
 	}
 	resp, err := r.options.HTTP.Do(req)
 	if err != nil {
+		if proxy := proxyroute.ConnectFailure(err); proxy != nil {
+			// Session waiters need the classification, never a URL or proxy credentials.
+			return &proxyroute.Failure{Problem: proxy.Problem, Status: proxy.Status}
+		}
 		return errUnavailable
 	}
 	defer resp.Body.Close()

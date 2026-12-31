@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/windshare/windshare/cmd/wind/internal/command"
 	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
@@ -114,6 +115,25 @@ func (renderer *Renderer) RenderSharingSubject(subject SharingSubject) {
 	renderer.insert(formatSharingSubject(subject, SelectSymbols(caps.Unicode)))
 }
 
+func (renderer *Renderer) RenderStartupRetry(at time.Time) {
+	renderer.startupNotice("Relays busy. Automatic retry after " + at.Local().Format(time.DateTime))
+}
+
+func (renderer *Renderer) RenderOptionalLogin() {
+	renderer.startupNotice("To use official relays instead, press Ctrl+C, run " + command.Name + " account login <username>, then share again.")
+}
+
+func (renderer *Renderer) startupNotice(message string) {
+	if renderer == nil {
+		return
+	}
+	renderer.mu.Lock()
+	defer renderer.mu.Unlock()
+	if renderer.mainVisible(renderer.capabilities.Snapshot()) {
+		renderer.insert(statusLine("", message, terminalcanvas.StyleMuted))
+	}
+}
+
 func (renderer *Renderer) RenderIdleTimeout(timeout time.Duration) {
 	if renderer == nil || timeout <= 0 {
 		return
@@ -186,6 +206,9 @@ func (renderer *Renderer) suppressRelayAuthorizationLocked(event engine.RelayAut
 	}
 	// Only the aggregate startup result can ask for action. A single official
 	// route may still be waiting when an independent relay publishes the link.
+	if event.State == serviceauthority.AdmissionTemporaryFailure && event.Failure != nil {
+		return true
+	}
 	if event.Generation == 0 && (isInternalRelayAuthorization(event.State) || event.State == serviceauthority.AdmissionUserActionRequired) {
 		return true
 	}
@@ -243,6 +266,14 @@ func (renderer *Renderer) RenderRelayRecovery(event engine.RelayRecovery, isShar
 		if event.State == engine.RelayRecoveryStarted || event.State == engine.RelayRecoverySuperseded {
 			return
 		}
+		// Only aggregate availability or the final startup result can tell
+		// whether the proxy blocked every route.
+		if isShare && event.Failure != nil && (event.State == engine.RelayRecoveryWaiting || event.Terminal && event.Generation == 0) {
+			switch event.Failure.Code {
+			case engine.FailureProxyUnavailable, engine.FailureProxyAuth, engine.FailureProxyCertificate, engine.FailureProxyConfig:
+				return
+			}
+		}
 		// Before a receiver establishes any session, per-relay terminal failures
 		// belong to initial join admission rather than relay recovery. Suppressing
 		// them in default mode avoids printing a contradictory "Relay recovery
@@ -264,7 +295,8 @@ func (renderer *Renderer) RenderRelayRecovery(event engine.RelayRecovery, isShar
 }
 
 func (renderer *Renderer) RenderRelayAvailability(event engine.RelayAvailability) {
-	if renderer == nil {
+	// Before publication the startup failure owns the actionable diagnosis.
+	if renderer == nil || (!event.EverReady && event.Total > 0 && event.Terminal == event.Total) {
 		return
 	}
 	renderer.mu.Lock()

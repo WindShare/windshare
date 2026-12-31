@@ -439,6 +439,8 @@ fn share_scoped_dialog_stays_open_on_setup_cancel_and_closes_when_share_ends() {
             "op:1",
             ShareState::Preparing {
                 task_id: "task:1".into(),
+                startup_retry_at_ms: None,
+                relay: None,
                 error: None,
             },
         )],
@@ -523,6 +525,7 @@ fn share_scoped_dialog_stays_open_on_setup_cancel_and_closes_when_share_ends() {
         operations: vec![operation_with_state(
             "op:1",
             ShareState::AwaitingAuthorization {
+                relay_alternatives: None,
                 authorization: ShareAuthorization::SelfHosted {
                     relay_url: "https://relay.example".into(),
                 },

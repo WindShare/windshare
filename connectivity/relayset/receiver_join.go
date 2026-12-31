@@ -84,7 +84,7 @@ type receiverJoin struct {
 	discoveryErr error
 }
 
-func (join *receiverJoin) failure(candidates receiverCandidates) *ReceiverJoinFailure {
+func (join *receiverJoin) failureLocked(candidates receiverCandidates, recovery *ReceiverRecovery) *ReceiverJoinFailure {
 	if join.discovering {
 		return nil
 	}
@@ -98,7 +98,7 @@ func (join *receiverJoin) failure(candidates receiverCandidates) *ReceiverJoinFa
 			return nil
 		}
 		failure.causes = append(failure.causes, err)
-		if receiverEndpointRetryable(err) {
+		if receiverEndpointRetryable(err, recovery.routeLocked(endpoint).generation) {
 			failure.retryable = append(failure.retryable, retryableRoute{endpoint: endpoint, cause: err})
 		}
 	}
@@ -143,7 +143,7 @@ func (receiver *Receiver) finishInitial(url string, err error) {
 	} else {
 		receiver.joining.routes[url] = err
 	}
-	failure := receiver.joining.failure(receiver.candidates)
+	failure := receiver.joining.failureLocked(receiver.candidates, recovery)
 	if failure == nil {
 		return
 	}

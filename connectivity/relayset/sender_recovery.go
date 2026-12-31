@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/serviceauthority"
@@ -77,6 +78,7 @@ func (lifecycle *SenderLifecycle) recoverOwned(callerContext context.Context) er
 
 type recoverySchedule struct {
 	deadline         time.Time
+	retryAt          time.Time
 	delay            time.Duration
 	slow             bool
 	waitingAnnounced bool
@@ -91,6 +93,12 @@ func (lifecycle *SenderLifecycle) recoverRegistration(caller, recovery context.C
 		if err := lifecycle.waitForServerRetry(caller, recovery); err != nil {
 			return err
 		}
+		// End both local and server waits before acquiring a permit. A
+		// standby must never mistake a new handshake for its old backoff.
+		if !lifecycle.serverRetryAt.IsZero() || lifecycle.generation == 0 && number > 1 {
+			lifecycle.serverRetryAt = time.Time{}
+			lifecycle.reportRegistration(RegistrationPending)
+		}
 		event := Attempt{
 			ShareInstance: lifecycle.config.Fresh.ShareInstance, Number: number, State: AttemptStarted,
 			Generation: lifecycle.generation, Slow: schedule.slow, Resume: lifecycle.resumeNext,
@@ -101,10 +109,11 @@ func (lifecycle *SenderLifecycle) recoverRegistration(caller, recovery context.C
 		if event.State == AttemptSucceeded {
 			return nil
 		}
-		if event.NextDelay > 0 {
-			if err := lifecycle.config.Clock.Wait(recovery, event.NextDelay, lifecycle.wake); err != nil {
+		if !schedule.retryAt.IsZero() {
+			if err := lifecycle.waitUntil(recovery, schedule.retryAt, lifecycle.wake); err != nil {
 				return lifecycle.attemptCause(caller, recovery, err)
 			}
+			schedule.retryAt = time.Time{}
 			schedule.delay = min(schedule.delay*2, senderRelayRetryMaximum)
 		}
 	}
@@ -124,7 +133,8 @@ func (lifecycle *SenderLifecycle) runRegistrationAttempt(caller, recovery contex
 	lifecycle.observeRecoveryAttempt(*event)
 	dialErr := lifecycle.connectAttempt(caller, recovery, event, admission)
 	cause := lifecycle.recoveryCause(caller, recovery)
-	releaseAttemptPermit(admission.permit, cause, dialErr)
+	proxy := proxyRecovery(dialErr, event.Generation)
+	releaseAttemptPermit(admission.permit, cause, dialErr, proxy)
 	event.Duration = lifecycle.config.Clock.Now().Sub(started)
 	switch {
 	case cause != nil:
@@ -142,14 +152,25 @@ func (lifecycle *SenderLifecycle) runRegistrationAttempt(caller, recovery contex
 		event.State = AttemptAuthorization
 		return nil
 	}
-	if err := lifecycle.terminalDialFailure(event, admission.authorization, dialErr); err != nil {
+	if err := lifecycle.anonymousAccessDenied(event, admission.authorization, dialErr); err != nil {
 		return err
 	}
-	if err := lifecycle.markRetrying(); err != nil {
+	if lifecycle.registrationFailed(event, dialErr, proxy) {
+		return dialErr
+	}
+	if err := lifecycle.recoveryCause(caller, recovery); err != nil {
 		return err
 	}
-	lifecycle.scheduleRetry(event, schedule)
-	return nil
+	// Sibling shares inherit only the server limit. This share also needs
+	// its own backoff to decide whether a standby could connect sooner.
+	lifecycle.scheduleRetry(event, schedule, proxy)
+	problem := proxy.problem()
+	// Give the first fast retry a chance to recover silently. This only
+	// affects the notice, never the retry clock or standby eligibility.
+	if event.Number == 1 && event.NextDelay <= senderRelayRetryInitial && problem == proxyroute.Connection {
+		problem = ""
+	}
+	return lifecycle.markRetrying(problem, schedule.retryAt)
 }
 
 func nextAttemptNumber(attempt uint32) uint32 {
@@ -159,38 +180,39 @@ func nextAttemptNumber(attempt uint32) uint32 {
 	return attempt + 1
 }
 
-func (lifecycle *SenderLifecycle) terminalDialFailure(event *Attempt, authorization Authorization, dialErr error) error {
-	if authErr := lifecycle.anonymousAccessDenied(event, authorization, dialErr); authErr != nil {
-		return authErr
-	}
-	if lifecycle.registrationFailed(event, dialErr) {
-		return dialErr
-	}
-	return nil
-}
-
-func (lifecycle *SenderLifecycle) markRetrying() error {
+func (lifecycle *SenderLifecycle) markRetrying(problem proxyroute.Problem, retryAt time.Time) error {
 	lifecycle.mu.Lock()
 	defer lifecycle.mu.Unlock()
 	if lifecycle.stopping {
 		return ErrStopped
 	}
+	update := RegistrationUpdate{State: RegistrationPending, ProxyProblem: problem}
 	if lifecycle.generation == 0 {
-		lifecycle.setRegistrationLocked(RegistrationRetrying)
+		update.State = RegistrationRetrying
+		if !lifecycle.serverRetryAt.IsZero() {
+			update.ScheduledRetryAt = retryAt
+		}
 	}
+	lifecycle.updateRegistrationLocked(update)
 	return nil
 }
 
-func (lifecycle *SenderLifecycle) scheduleRetry(event *Attempt, schedule *recoverySchedule) {
+func (lifecycle *SenderLifecycle) scheduleRetry(event *Attempt, schedule *recoverySchedule, proxy proxyDisposition) {
 	now := lifecycle.config.Clock.Now()
 	schedule.slow = schedule.slow || !now.Add(schedule.delay).Before(schedule.deadline)
-	event.NextDelay = max(lifecycle.retryDelay(schedule.delay, schedule.slow), event.ServerRetryAt.Sub(now))
+	// Once the proxy is repaired, unrelated failures still get their
+	// original fast recovery window.
+	event.NextDelay = max(lifecycle.retryDelay(schedule.delay, schedule.slow || proxy.waitingForRepair()), event.ServerRetryAt.Sub(now))
+	schedule.retryAt = now.Add(event.NextDelay)
 	// Announce the actual wait crossing the fast window without delaying this retry further.
-	schedule.slow = schedule.slow || !now.Add(event.NextDelay).Before(schedule.deadline)
+	schedule.slow = schedule.slow || !schedule.retryAt.Before(schedule.deadline)
 	lifecycle.observeRecoveryAttempt(*event)
 	if schedule.slow && !schedule.waitingAnnounced {
 		waiting := *event
 		waiting.State, waiting.Failure, waiting.Slow = AttemptWaiting, nil, true
+		if proxy != normalRecovery {
+			waiting.Failure = event.Failure
+		}
 		lifecycle.observeRecoveryAttempt(waiting)
 		schedule.waitingAnnounced = true
 	}
@@ -200,23 +222,35 @@ func (lifecycle *SenderLifecycle) beginAttempt(ctx context.Context) (AttemptPerm
 	if lifecycle.config.Attempts == nil {
 		return nil, nil
 	}
-	return lifecycle.config.Attempts.Begin(ctx)
+	if lifecycle.generation != 0 {
+		return lifecycle.config.Attempts.Begin(ctx, nil)
+	}
+	deferred := false
+	permit, err := lifecycle.config.Attempts.Begin(ctx, func(until time.Time) {
+		deferred = true
+		lifecycle.reportUpdate(RegistrationUpdate{State: RegistrationDeferred, ScheduledRetryAt: until})
+	})
+	if deferred && err == nil {
+		lifecycle.reportRegistration(RegistrationPending)
+	}
+	return permit, err
 }
 
-func releaseAttemptPermit(permit AttemptPermit, cause, dialErr error) {
+func releaseAttemptPermit(permit AttemptPermit, cause, dialErr error, proxy proxyDisposition) {
 	if permit == nil {
 		return
 	}
-	if cause == nil && dialErr != nil && !errors.Is(dialErr, errParked) && !errors.Is(dialErr, errReauthorize) {
+	if proxy == normalRecovery && cause == nil && dialErr != nil && !errors.Is(dialErr, errParked) && !errors.Is(dialErr, errReauthorize) {
 		permit.ReleaseFailed()
 		return
 	}
 	permit.Release()
 }
 
-func (lifecycle *SenderLifecycle) registrationFailed(event *Attempt, failure error) bool {
+func (lifecycle *SenderLifecycle) registrationFailed(event *Attempt, failure error, proxy proxyDisposition) bool {
 	event.State, event.Failure = AttemptFailed, failure
 	lifecycle.resumeNext, event.Terminal = classifyRegistrationFailure(event.Resume, failure)
+	event.Terminal = event.Terminal || proxy == stopProxyRoute
 	// A previously admitted route can return 404 during a proxy restart or 403
 	// during transient proxy/WAF policy reloads. Only an initial, unsent
 	// registration can retire missing routes or Origin-checked 403 refusals.
@@ -239,6 +273,14 @@ func (lifecycle *SenderLifecycle) setTerminalError(err error) {
 	lifecycle.mu.Unlock()
 }
 
+// Synchronous observers may have spent part of the announced wait.
+func (lifecycle *SenderLifecycle) waitUntil(ctx context.Context, at time.Time, wake <-chan struct{}) error {
+	if remaining := at.Sub(lifecycle.config.Clock.Now()); remaining > 0 {
+		return lifecycle.config.Clock.Wait(ctx, remaining, wake)
+	}
+	return nil
+}
+
 // A server deadline belongs to the registration, so it survives a local wake
 // and cancellation of the caller that first received the refusal.
 func (lifecycle *SenderLifecycle) waitForServerRetry(caller, recovery context.Context) error {
@@ -246,11 +288,15 @@ func (lifecycle *SenderLifecycle) waitForServerRetry(caller, recovery context.Co
 		if err := lifecycle.recoveryCause(caller, recovery); err != nil {
 			return err
 		}
-		remaining := lifecycle.serverRetryAt.Sub(lifecycle.config.Clock.Now())
-		if remaining <= 0 {
+		if !lifecycle.serverRetryAt.After(lifecycle.config.Clock.Now()) {
 			return nil
 		}
-		if err := lifecycle.config.Clock.Wait(recovery, remaining, nil); err != nil {
+		// A wake or a new caller has ended local backoff. The remaining
+		// server wait now determines the next attempt.
+		if lifecycle.generation == 0 {
+			lifecycle.reportUpdate(RegistrationUpdate{State: RegistrationRetrying, ScheduledRetryAt: lifecycle.serverRetryAt})
+		}
+		if err := lifecycle.waitUntil(recovery, lifecycle.serverRetryAt, nil); err != nil {
 			return lifecycle.attemptCause(caller, recovery, err)
 		}
 	}
@@ -290,6 +336,9 @@ func (lifecycle *SenderLifecycle) connectAttempt(caller, recovery context.Contex
 	isAnonymousAttempt := authorization.Anonymous || (resume && lifecycle.startupAnonymous)
 	if !lifecycle.allowRecovery() {
 		cancel()
+		if admission.releaseSource != nil {
+			admission.releaseSource()
+		}
 		authorization.Reservation.Finish(serviceauthority.RegistrationNotSent)
 		return ErrStopped
 	}
@@ -299,9 +348,12 @@ func (lifecycle *SenderLifecycle) connectAttempt(caller, recovery context.Contex
 		ResumeToken: lifecycle.config.ResumeToken, Descriptor: descriptor,
 		Dial: dialOptions,
 	})
+	connection.releaseSource = admission.releaseSource
 	finished := lifecycle.config.Clock.Now()
 	attempt.HandshakeDuration = finished.Sub(started)
-	if delay := min(relayv2.RetryAfter(err), 2*senderRelaySlowRetry); delay > 0 {
+	// The slow retry cadence bounds local backoff only. Retry-After is the
+	// earliest time this endpoint can register again, even after a wake.
+	if delay := relayv2.RetryAfter(err); delay > 0 {
 		if until := finished.Add(delay); until.After(lifecycle.serverRetryAt) {
 			lifecycle.serverRetryAt = until
 		}

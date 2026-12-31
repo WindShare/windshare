@@ -7,39 +7,34 @@ import (
 	"github.com/windshare/windshare/connectivity/relayplan"
 )
 
-// If the wave is full, a server-requested backoff can yield its slot before
-// dialing. Never cancel and restart the same URL: late callbacks from its
-// first lifecycle could otherwise retire the new one.
-func (f *startupFallback) reserveDiscoverySlot() string {
-	if len(f.active) == f.limit {
-		for _, url := range slices.Backward(f.active) {
-			if !f.routes[url].ServerRetryAt.IsZero() {
-				f.dropActive(url)
-				return url
-			}
+func (s *Sender) startDiscoveryLocked(f *startupFallback) {
+	s.lookupCommunityLocked(f, func(ctx context.Context) []relayplan.Candidate {
+		c, ok := f.discover(ctx)
+		if !ok {
+			return nil
 		}
-	}
-	return ""
+		return []relayplan.Candidate{c}
+	})
 }
 
-// A lookup keeps startup alive if every known endpoint fails immediately.
-// It never counts as a registration, occupies a dial permit or delays a win.
-func (s *Sender) startDiscoveryLocked(f *startupFallback, deferred string) {
+// Lookups count as pending work so the last refusal cannot end startup
+// before an independent community proof arrives.
+func (s *Sender) lookupCommunityLocked(f *startupFallback, lookup func(context.Context) []relayplan.Candidate) {
 	ctx, cancel := context.WithCancel(s.ctx)
 	s.cancelDiscovery = cancel
 	s.pendingRegistrations++
 	s.workers.Go(func() {
-		defer cancel()
-		c, ok := f.discover(ctx)
+		peers := lookup(ctx)
+		cancel()
 		s.mu.Lock()
 		s.cancelDiscovery = nil
 		var notify func()
-		if ctx.Err() == nil && !s.stopping && !s.frozen && s.firstReady == "" && !s.everReady {
-			notify = s.finishDiscoveryLocked(f, deferred, c, ok)
+		if s.startupOpenLocked() {
+			notify = s.offerCommunityLocked(f, peers)
 		}
 		s.releaseIdleStartupLocked()
+		s.settleStartupLocked()
 		s.finishPendingLocked()
-		s.notifyObserverLocked()
 		s.mu.Unlock()
 		if notify != nil {
 			notify()
@@ -47,27 +42,47 @@ func (s *Sender) startDiscoveryLocked(f *startupFallback, deferred string) {
 	})
 }
 
-func (s *Sender) finishDiscoveryLocked(f *startupFallback, deferred string, c relayplan.Candidate, ok bool) func() {
-	_, active := s.routes[c.URL]
-	_, planned := f.routes[c.URL]
-	next := deferred
-	if ok && c.Source == relayplan.Community && c.Verified && c.URL != "" && !active && !planned {
-		next = c.URL
-		f.routes[next] = c
-		if deferred != "" {
-			f.standbyWaves = append(f.standbyWaves, []string{deferred})
+func (s *Sender) offerCommunityLocked(f *startupFallback, peers []relayplan.Candidate) func() {
+	foreground := f.discover != nil
+	f.discover = nil
+	var urls []string
+	for _, c := range peers {
+		_, active := s.routes[c.URL]
+		_, planned := f.routes[c.URL]
+		if c.Source != relayplan.Community || !c.Verified || c.URL == "" || active || planned {
+			continue
 		}
+		f.routes[c.URL] = c
+		urls = append(urls, c.URL)
 	}
-	if next == "" {
+	if len(urls) == 0 {
+		f.lookupStandbys = nil
 		return nil
 	}
-	var replace string
-	if len(f.active) >= f.limit {
-		replace = s.failedOfficialToRetireLocked(f)
-		if replace == "" {
-			f.standbyWaves = append(f.standbyWaves, []string{next})
-			return s.communityDuringAuthorizationLocked(f)
+	if foreground && len(f.active) < f.limit {
+		before := f.active
+		s.promoteLocked(f, urls, nil)
+		return f.notification(FallbackReasonDiscovery, before, urls)
+	}
+	// Let the planned dialable routes go first, ahead of sleeping backups.
+	i := len(f.queue)
+	for i > 0 && !f.routes[f.queue[i-1]].ServerRetryAt.IsZero() {
+		i--
+	}
+	f.queue = slices.Insert(f.queue, i, urls...)
+	return s.advanceWaveLocked("", false)
+}
+
+// A yielding community route releases its reserve immediately. Otherwise
+// leave the cache alone until the planned routes have had a chance to dial.
+func (s *Sender) needsCommunityReserveLocked(f *startupFallback, url string) bool {
+	if f.routes[url].Source == relayplan.Community {
+		return true
+	}
+	for _, reg := range s.routes {
+		if !reg.canYield() && !reg.waitingAuthorization() && !reg.retryInFlight() {
+			return false
 		}
 	}
-	return s.startAlternativeLocked(f, replace, next, FallbackReasonDiscovery)
+	return true
 }

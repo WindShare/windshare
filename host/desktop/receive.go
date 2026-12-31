@@ -502,6 +502,7 @@ func (a *Application) applyReceiveSessionSnapshotLocked(rec *receiveSessionRecor
 		a.markReceiveSessionConnectedLocked(rec)
 	case engine.ReceiveSessionReconnecting:
 		rec.state = ReceiveSessionReconnecting
+		rec.err = snapshotFailure("receive_reconnecting", snap.ReconnectCause)
 	case engine.ReceiveSessionStopped:
 		a.markReceiveSessionStoppedLocked(rec, snap.Stop, snap.Error)
 	case engine.ReceiveSessionFailed:
@@ -509,15 +510,8 @@ func (a *Application) applyReceiveSessionSnapshotLocked(rec *receiveSessionRecor
 		rec.activeBrowse = nil
 		if snap.Error != nil {
 			rec.err = engineFailure("receive_session_failed", snap.Error)
-		} else if snap.Failure != nil {
-			f := &Failure{Code: "receive_session_failed", EngineCode: string(snap.Failure.Code), Message: string(snap.Failure.Code)}
-			if snap.Failure.Code == engine.FailureDestinationBinding && snap.Failure.DestinationBinding.Valid() {
-				f.DestinationBinding = snap.Failure.DestinationBinding.String()
-			}
-			if snap.Failure.RetryAfter > 0 {
-				f.RetryAfterMs = snap.Failure.RetryAfter.Milliseconds()
-			}
-			rec.err = f
+		} else {
+			rec.err = snapshotFailure("receive_session_failed", snap.Failure)
 		}
 	case engine.ReceiveSessionClosed:
 		rec.activeBrowse = nil

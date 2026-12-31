@@ -28,7 +28,7 @@ func beginCandidates(t *testing.T, a *NetworkAdmissions, plan relayplan.Plan) []
 	t.Helper()
 	var result []AttemptPermit
 	for _, candidate := range plan.Network {
-		permit, err := a.Control(candidate.URL).Begin(t.Context())
+		permit, err := a.Control(candidate.URL).Begin(t.Context(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -67,14 +67,14 @@ func TestAdmissionsUseActualPrimaryAndParkSurplus(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := a.Control(plan.Network[3].URL).Begin(ctx); !errors.Is(err, context.Canceled) {
+	if _, err := a.Control(plan.Network[3].URL).Begin(ctx, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("parked shutdown: %v", err)
 	}
 	a.Control(plan.Network[2].URL).Unavailable()
 	if a.primary != 1 || a.active != 1 {
 		t.Fatal("live backup did not retain admission")
 	}
-	resume, err := a.Control(plan.Network[2].URL).Begin(t.Context())
+	resume, err := a.Control(plan.Network[2].URL).Begin(t.Context(), nil)
 	if err != nil || !resume.Admit() {
 		t.Fatalf("resume after loss: %v", err)
 	}
@@ -159,7 +159,7 @@ func TestDeferredRegistrationHonorsSoftAndServerDeadlines(t *testing.T) {
 					plan.Network[1].ServerRetryAt = start.Add(tc.server)
 				}
 				a := NewNetworkAdmissions(plan, nil, nil)
-				primary, err := a.Control(plan.Network[0].URL).Begin(t.Context())
+				primary, err := a.Control(plan.Network[0].URL).Begin(t.Context(), nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -172,11 +172,19 @@ func TestDeferredRegistrationHonorsSoftAndServerDeadlines(t *testing.T) {
 					}
 				}
 				backup := make(chan AttemptPermit, 1)
+				var announced time.Time
 				go func() {
-					p, _ := a.Control(plan.Network[1].URL).Begin(t.Context())
+					p, _ := a.Control(plan.Network[1].URL).Begin(t.Context(), func(at time.Time) { announced = at })
 					backup <- p
 				}()
 				synctest.Wait()
+				wantPlan := plan.Network[1].ServerRetryAt
+				if tc.server > 0 && !tc.fallback {
+					wantPlan = plan.Network[1].CooldownUntil
+				}
+				if !announced.Equal(wantPlan) {
+					t.Fatalf("initial retry %v, want %v", announced, wantPlan)
+				}
 				if !tc.fallback || tc.server > 0 {
 					expectWaiting(1)
 				}
@@ -188,6 +196,9 @@ func TestDeferredRegistrationHonorsSoftAndServerDeadlines(t *testing.T) {
 					a.Control(plan.Network[0].URL).Unavailable()
 				}
 				synctest.Wait()
+				if tc.server > 0 && !announced.Equal(start.Add(tc.want)) {
+					t.Fatalf("retry after primary decision %v, want %v", announced.Sub(start), tc.want)
+				}
 				if tc.want > 0 {
 					time.Sleep(tc.want - time.Nanosecond)
 					synctest.Wait()
@@ -202,6 +213,40 @@ func TestDeferredRegistrationHonorsSoftAndServerDeadlines(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestExpiredRetryClearsWhileWaitingForCapacity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		plan := admissionFixture()
+		until := time.Now().Add(time.Second)
+		plan.Network[2].ServerRetryAt = until
+		a := NewNetworkAdmissions(plan, nil, nil)
+		for _, candidate := range plan.Network[:relayplan.TargetNetworkRegistrations] {
+			p, err := a.Control(candidate.URL).Begin(t.Context(), nil)
+			if err != nil || !p.Admit() {
+				t.Fatalf("admission failed: %v", err)
+			}
+			p.Release()
+		}
+		plans := make(chan time.Time, 2)
+		ready := make(chan AttemptPermit, 1)
+		go func() {
+			p, _ := a.Control(plan.Network[2].URL).Begin(t.Context(), func(at time.Time) { plans <- at })
+			ready <- p
+		}()
+		if announced := <-plans; !announced.Equal(until) {
+			t.Fatalf("retry=%v, want %v", announced, until)
+		}
+		if next := <-plans; !next.IsZero() || !time.Now().Equal(until) {
+			t.Fatalf("retry=%v at %v, want plan cleared at %v", next, time.Now(), until)
+		}
+		synctest.Wait()
+		if len(ready) != 0 {
+			t.Fatal("server deadline expiry admitted a surplus route")
+		}
+		a.Control(plan.Network[1].URL).Unavailable()
+		(<-ready).Release()
+	})
 }
 
 func TestStandbyDialRechecksConcurrentHTTPDeadline(t *testing.T) {
@@ -223,10 +268,10 @@ func TestStandbyDialRechecksConcurrentHTTPDeadline(t *testing.T) {
 		}
 		a := NewNetworkAdmissions(plan, nil, lookup)
 		done := make(chan AttemptPermit, 1)
-		go func() { p, _ := a.Control(plan.Standby[0].URL).Begin(t.Context()); done <- p }()
+		go func() { p, _ := a.Control(plan.Standby[0].URL).Begin(t.Context(), nil); done <- p }()
 		synctest.Wait()
 		latest.Store(first.Add(time.Second).UnixNano())
-		p, err := a.Control(plan.Network[0].URL).Begin(t.Context())
+		p, err := a.Control(plan.Network[0].URL).Begin(t.Context(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -259,11 +304,11 @@ func TestReleaseFailedDeprioritizesReenteringCandidateUntilHandshakeSucceeds(t *
 			},
 		}
 		a := NewNetworkAdmissions(plan, nil, nil)
-		active0, err := a.Control(plan.Network[0].URL).Begin(t.Context())
+		active0, err := a.Control(plan.Network[0].URL).Begin(t.Context(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		active1, err := a.Control(plan.Network[1].URL).Begin(t.Context())
+		active1, err := a.Control(plan.Network[1].URL).Begin(t.Context(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -273,11 +318,11 @@ func TestReleaseFailedDeprioritizesReenteringCandidateUntilHandshakeSucceeds(t *
 		if active1.Admit() {
 			t.Fatal("released permit admitted")
 		}
-		canary0, err := a.Control(plan.Standby[0].URL).Begin(t.Context())
+		canary0, err := a.Control(plan.Standby[0].URL).Begin(t.Context(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		canary1, err := a.Control(plan.Standby[1].URL).Begin(t.Context())
+		canary1, err := a.Control(plan.Standby[1].URL).Begin(t.Context(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -288,7 +333,7 @@ func TestReleaseFailedDeprioritizesReenteringCandidateUntilHandshakeSucceeds(t *
 
 		retryActive1 := make(chan AttemptPermit, 1)
 		go func() {
-			p, _ := a.Control(plan.Network[1].URL).Begin(t.Context())
+			p, _ := a.Control(plan.Network[1].URL).Begin(t.Context(), nil)
 			retryActive1 <- p
 		}()
 		synctest.Wait()
@@ -305,7 +350,7 @@ func TestReleaseFailedDeprioritizesReenteringCandidateUntilHandshakeSucceeds(t *
 		// Once the backup canary drops and fails to reconnect, the waiting active
 		// can retry, and completing a handshake clears its earlier failure.
 		a.Control(plan.Standby[1].URL).Unavailable()
-		canaryRetry, err := a.Control(plan.Standby[1].URL).Begin(t.Context())
+		canaryRetry, err := a.Control(plan.Standby[1].URL).Begin(t.Context(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -341,7 +386,7 @@ func startPlannedAdmissionSender(
 		cfg.Attempts = admissions.Control(url)
 		cfg.Jitter = func(delay time.Duration) time.Duration { return delay }
 		return NewSenderLifecycle(cfg)
-	}, nil)
+	}, &SenderStartup{Admissions: admissions})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -672,14 +717,14 @@ func TestCandidateFailingOrStoppingBeforeBeginDoesNotBlockBackup(t *testing.T) {
 			},
 		}
 		a := NewNetworkAdmissions(plan, nil, nil)
-		primary, err := a.Control(plan.Network[0].URL).Begin(t.Context())
+		primary, err := a.Control(plan.Network[0].URL).Begin(t.Context(), nil)
 		if err != nil || !primary.Admit() {
 			t.Fatalf("primary admission failed: %v", err)
 		}
 		primary.Release()
 		a.Control(plan.Network[1].URL).Unavailable()
 
-		fallback, err := a.Control(plan.Network[2].URL).Begin(t.Context())
+		fallback, err := a.Control(plan.Network[2].URL).Begin(t.Context(), nil)
 		if err != nil || !fallback.Admit() {
 			t.Fatalf("fallback blocked in Begin/Admit by unstarted candidate: %v", err)
 		}
@@ -703,15 +748,15 @@ func TestCommunityAdmissionTargetMatchesInitialWaveRole(t *testing.T) {
 			var events []Admission
 			a.Observe(func(event Admission) { events = append(events, event) })
 
-			p1, err := a.Control("comm1").Begin(t.Context())
+			p1, err := a.Control("comm1").Begin(t.Context(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			p2, err := a.Control("comm2").Begin(t.Context())
+			p2, err := a.Control("comm2").Begin(t.Context(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			p3, err := a.Control("ip1").Begin(t.Context())
+			p3, err := a.Control("ip1").Begin(t.Context(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -727,7 +772,7 @@ func TestCommunityAdmissionTargetMatchesInitialWaveRole(t *testing.T) {
 
 			waiting := make(chan AttemptPermit, 1)
 			go func() {
-				p, _ := a.Control("ip1").Begin(t.Context())
+				p, _ := a.Control("ip1").Begin(t.Context(), nil)
 				waiting <- p
 			}()
 			synctest.Wait()
@@ -812,11 +857,11 @@ func TestCommunityAdmissionTargetMatchesInitialWaveRole(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				a := NewNetworkAdmissions(tc.plan, nil, nil)
-				p1, err := a.Control("comm1").Begin(t.Context())
+				p1, err := a.Control("comm1").Begin(t.Context(), nil)
 				if err != nil {
 					t.Fatal(err)
 				}
-				p2, err := a.Control("comm2").Begin(t.Context())
+				p2, err := a.Control("comm2").Begin(t.Context(), nil)
 				if err != nil {
 					t.Fatal(err)
 				}

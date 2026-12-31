@@ -52,6 +52,7 @@ type senderRelayObservationCompleter interface {
 type SenderConnection struct {
 	endpoint           SenderTransport
 	finishObservations func()
+	releaseSource      func()
 }
 
 func NewSenderConnection(endpoint SenderTransport) SenderConnection {

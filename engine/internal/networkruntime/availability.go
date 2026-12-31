@@ -3,6 +3,7 @@ package networkruntime
 import (
 	"errors"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/engine/networkdirectory"
 )
 
@@ -12,7 +13,48 @@ var (
 	ErrAliasUnresolved = errors.New("relay alias unresolved")
 )
 
-const NoRelayCandidates networkdirectory.BlockingReason = "no_relay_candidates"
+const (
+	NoRelayCandidates networkdirectory.BlockingReason = "no_relay_candidates"
+	ProxyAuth         networkdirectory.BlockingReason = networkdirectory.BlockingReason(proxyroute.Authentication)
+	ProxyCertificate  networkdirectory.BlockingReason = networkdirectory.BlockingReason(proxyroute.Certificate)
+	ProxyConfig       networkdirectory.BlockingReason = networkdirectory.BlockingReason(proxyroute.Configuration)
+	ProxyUnavailable  networkdirectory.BlockingReason = "proxy_unavailable"
+)
+
+func ProxyReason(problem proxyroute.Problem) networkdirectory.BlockingReason {
+	switch problem {
+	case proxyroute.Authentication, proxyroute.Certificate, proxyroute.Configuration:
+		return networkdirectory.BlockingReason(problem)
+	default:
+		return ProxyUnavailable
+	}
+}
+
+func directoryBlock(blocked *networkdirectory.UnavailableError) *networkdirectory.UnavailableError {
+	if proxy := proxyroute.SharedFailure(blocked.MirrorFailures()); proxy != nil {
+		return &networkdirectory.UnavailableError{Reason: ProxyReason(proxy.Problem), Cause: proxy, RetryAt: blocked.RetryAt}
+	}
+	return blocked
+}
+
+// A missing official source cannot explain why all independent community
+// seeds failed. Preserve distinct directory failures (especially trust errors).
+func proxyBlock(failure *proxyroute.Failure, directoryErr error) *networkdirectory.UnavailableError {
+	blocked, _ := errors.AsType[*networkdirectory.UnavailableError](directoryErr)
+	if directoryErr != nil && blocked == nil {
+		return nil
+	}
+	if blocked != nil && blocked.Reason != networkdirectory.Unprovisioned {
+		if other := proxyroute.SharedFailure(blocked.MirrorFailures()); other == nil || other.Problem != failure.Problem {
+			return nil
+		}
+	}
+	result := unavailable(failure, ProxyReason(failure.Problem))
+	if blocked != nil {
+		result.RetryAt = blocked.RetryAt
+	}
+	return result
+}
 
 // Unavailability reads the current default-network decision without fetching.
 // Applications can reject a retry during cooldown without claiming admission
@@ -27,6 +69,9 @@ func (r *Runtime) Unavailability() *networkdirectory.UnavailableError {
 		return unavailable(r.directoryError, networkdirectory.Unprovisioned)
 	}
 	if failure := r.directory.Unavailability(); failure != nil {
+		if r.community == nil {
+			return directoryBlock(failure)
+		}
 		return failure
 	}
 	plan, err := r.defaultPlan()

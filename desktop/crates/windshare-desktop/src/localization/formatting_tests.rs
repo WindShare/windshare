@@ -493,6 +493,24 @@ fn config_failure_localizes_relay_and_frontend_port_reasons() {
 }
 
 #[test]
+fn retry_deadline_rounds_up_before_comparing_local_dates() {
+    let now = DateTime::parse_from_rfc3339("2026-12-31T23:59:50+08:00").unwrap();
+    let start = u64::try_from(now.timestamp_millis()).unwrap();
+    for (delay_ms, expected) in [
+        (1, "23:59:51"),
+        (9_000, "23:59:59"),
+        (9_001, "2027-01-01 00:00:00"),
+        (30_000, "2027-01-01 00:00:20"),
+    ] {
+        assert_eq!(
+            local_retry_time(start + delay_ms, &now).as_deref(),
+            Some(expected)
+        );
+    }
+    assert_eq!(local_retry_time(u64::MAX, &now), None);
+}
+
+#[test]
 fn priority_time_formats_hours_minutes_and_seconds() {
     for (seconds, english, chinese) in [
         (0, "0s", "0 秒"),

@@ -54,7 +54,7 @@ func (a *App) runShare(ctx context.Context, args []string) int {
 	}()
 	flushObservations, observationsDone := startShareObservationLoop(current.Observations(), runtime)
 
-	ready, readyErr, authRequired := awaitShareStartup(current)
+	ready, readyErr, authRequired := awaitShareStartup(current, runtime.human)
 	// Drain pre-publication observations before printing Link: so startup relay
 	// lines do not interleave after the published link and ready banner.
 	flushObservations()
@@ -202,24 +202,37 @@ func drainQueuedObservations(observations <-chan engine.Observation, runtime *co
 	}
 }
 
-// awaitShareStartup resolves initial publication for the CLI. Unlike the
-// desktop host, a foreground terminal command cannot complete account setup
-// concurrently, so waiting when every candidate relay requires user action
-// would block the prompt indefinitely.
-func awaitShareStartup(current *engine.ShareTask) (engine.ShareReady, error, bool) {
+// The foreground command must yield the terminal for account setup only
+// when the share can no longer publish without user intervention.
+func awaitShareStartup(current *engine.ShareTask, renderer *humanoutput.Renderer) (engine.ShareReady, error, bool) {
+	var announced time.Time
+	var loginOffered bool
 	for {
 		changed := current.Changes()
 		snapshot := current.Snapshot()
 		switch snapshot.Startup {
+		case engine.SharePreparing, engine.ShareAuthorizationOptional:
+			if at := snapshot.StartupRetryAt; !at.IsZero() && snapshot.State == engine.TaskRunning {
+				if !at.Equal(announced) {
+					renderer.RenderStartupRetry(at)
+					announced = at
+				}
+				// A pending proof alone should never interrupt a successful
+				// anonymous startup with account instructions.
+				if snapshot.Startup == engine.ShareAuthorizationOptional && !loginOffered {
+					renderer.RenderOptionalLogin()
+					loginOffered = true
+				}
+			}
 		case engine.ShareReadyReached:
 			return snapshot.Ready, nil, false
 		case engine.ShareStartupFailed:
 			return engine.ShareReady{}, snapshot.StartupError, false
-		case engine.ShareAwaitingAuthorization:
-			if current.CancelBeforeReady() {
+		case engine.ShareAuthorizationRequired:
+			if snapshot.State == engine.TaskRunning && current.CancelBeforeReady() {
 				return engine.ShareReady{}, nil, true
 			}
-			// Publication or failure won the race against cancellation; return it.
+			// Preserve a concurrent publication, failure or explicit stop.
 			ready, err := current.Ready(context.Background())
 			return ready, err, false
 		}

@@ -1,4 +1,4 @@
-use super::Language;
+use super::{Language, Text};
 use std::fmt::Write as _;
 use windshare_host::{Failure, ReceiveCleanupScope, ReceiveTransfer};
 
@@ -322,6 +322,10 @@ impl Language {
             (Self::SimplifiedChinese, "relay_unavailable") => {
                 Some("无法连接到中转服务器，请检查网络后重试。")
             }
+            (_, "proxy_auth") => Some(self.text(Text::ProxyAuth)),
+            (_, "proxy_certificate") => Some(self.text(Text::ProxyCertificate)),
+            (_, "proxy_config") => Some(self.text(Text::ProxyConfig)),
+            (_, "proxy_unavailable") => Some(self.text(Text::ProxyUnavailable)),
             (Self::English, "network_unavailable") => {
                 Some("Network is unavailable. Check your internet connection.")
             }

@@ -86,6 +86,42 @@ func (s Snapshot) LocalAddresses() []netip.Addr {
 	return out
 }
 
+var (
+	benchmarkIPv4 = netip.MustParsePrefix("198.18.0.0/15")
+	benchmarkIPv6 = netip.MustParsePrefix("2001:2::/48")
+)
+
+// BenchmarkAddress covers the non-global RFC 2544 and RFC 5180 ranges.
+// Private, shared and ULA space cannot distinguish a proxy from a LAN.
+func BenchmarkAddress(ip netip.Addr) bool {
+	return ip.Zone() == "" && (benchmarkIPv4.Contains(ip.Unmap()) || benchmarkIPv6.Contains(ip))
+}
+
+// BenchmarkTunnel is a local routing hint, never evidence of a public peer.
+// Physical lab networks can use these ranges without a proxy.
+func (a Address) BenchmarkTunnel() bool {
+	return a.Class == ClassVPN && BenchmarkAddress(a.IP)
+}
+
+// AllowsSyntheticDNSAddress checks for conflicts with local addresses and lab
+// networks. A gateway mapping cannot be confirmed from a host snapshot.
+func (s Snapshot) AllowsSyntheticDNSAddress(ip netip.Addr) bool {
+	if !BenchmarkAddress(ip) || len(s.state.Addresses) == 0 {
+		return false
+	}
+	ip = ip.Unmap()
+	for _, a := range s.state.Addresses {
+		if a.IP == ip {
+			return false
+		}
+		if !a.BenchmarkTunnel() && (a.OnLinkPrefix.Contains(ip) || (a.IP.Is4() == ip.Is4() && BenchmarkAddress(a.IP))) {
+			// A non-VPN interface on the same benchmark family identifies a lab network.
+			return false
+		}
+	}
+	return true
+}
+
 // IsGlobalIPv6 excludes unique-local addresses, which can serve private
 // networks without any default route.
 func IsGlobalIPv6(ip netip.Addr) bool {

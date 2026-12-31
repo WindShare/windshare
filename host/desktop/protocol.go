@@ -307,28 +307,29 @@ type ShareIdle struct {
 	CanExtend bool  `json:"can_extend"`
 }
 
-type Share struct {
-	Idle          *ShareIdle                 `json:"idle,omitempty"`
-	OperationID   string                     `json:"operation_id"`
-	TaskID        string                     `json:"task_id,omitempty"`
-	CreatedAt     int64                      `json:"created_at_ms"`
-	State         ShareState                 `json:"state"`
-	URL           string                     `json:"url,omitempty"`
-	BackupURL     string                     `json:"backup_url,omitempty"`
-	Selection     *Selection                 `json:"selection,omitempty"`
-	Relay         *RelayAvailability         `json:"relay,omitempty"`
-	Omissions     *SourceOmissions           `json:"omissions,omitempty"`
-	Result        *Completion                `json:"result,omitempty"`
-	Error         *Failure                   `json:"error,omitempty"`
-	Blocking      *CreationBlock             `json:"blocking,omitempty"`
-	Authorization *engine.ShareAuthorization `json:"authorization,omitempty"`
+// RelayAlternatives keeps an account action available while other relays can
+// still publish. A local backoff or pending proof has no server deadline.
+type RelayAlternatives struct {
+	RetryAtMS int64 `json:"retry_at_ms,omitempty"`
 }
 
-type RelayAvailability struct {
-	Available uint32 `json:"available"`
-	Total     uint32 `json:"total"`
-	EverReady bool   `json:"ever_ready"`
-	Terminal  uint32 `json:"terminal"`
+type Share struct {
+	RelayAlternatives *RelayAlternatives         `json:"relay_alternatives,omitempty"`
+	StartupRetryAtMS  int64                      `json:"startup_retry_at_ms,omitempty"`
+	Idle              *ShareIdle                 `json:"idle,omitempty"`
+	OperationID       string                     `json:"operation_id"`
+	TaskID            string                     `json:"task_id,omitempty"`
+	CreatedAt         int64                      `json:"created_at_ms"`
+	State             ShareState                 `json:"state"`
+	URL               string                     `json:"url,omitempty"`
+	BackupURL         string                     `json:"backup_url,omitempty"`
+	Selection         *Selection                 `json:"selection,omitempty"`
+	Relay             *engine.RelayAvailability  `json:"relay,omitempty"`
+	Omissions         *SourceOmissions           `json:"omissions,omitempty"`
+	Result            *Completion                `json:"result,omitempty"`
+	Error             *Failure                   `json:"error,omitempty"`
+	Blocking          *CreationBlock             `json:"blocking,omitempty"`
+	Authorization     *engine.ShareAuthorization `json:"authorization,omitempty"`
 }
 
 type Selection struct {
@@ -488,25 +489,38 @@ func configFailure(code string, err error) *ConfigFailure {
 func engineFailure(code string, err error) *Failure {
 	result := failure(code, err)
 	if described, ok := engine.DescribeFailure(err); ok && described.Valid() {
-		result.EngineCode = string(described.Code)
-		if described.Code == engine.FailureDestinationBinding && described.DestinationBinding.Valid() {
-			result.DestinationBinding = described.DestinationBinding.String()
-		}
-		if described.RetryAfter > 0 {
-			result.RetryAfterMs = described.RetryAfter.Milliseconds()
-		}
-		result.SourcePath = described.SourcePath
-		if described.Code == engine.FailureSourceInvalidName && described.SourceInvalidName.Valid() {
-			result.SourceInvalidName = &SourceInvalidName{
-				Reason:    described.SourceInvalidName.Reason.String(),
-				CodePoint: described.SourceInvalidName.CodePoint(),
-			}
-		}
-		if described.SelectionCollision != nil {
-			collision := *described.SelectionCollision
-			result.SelectionCollision = &collision
-		}
+		result.applyEngineFailure(described)
 	}
 	return result
+}
+
+func snapshotFailure(code string, described *engine.Failure) *Failure {
+	if described == nil {
+		return nil
+	}
+	result := &Failure{Code: code, Message: string(described.Code)}
+	result.applyEngineFailure(*described)
+	return result
+}
+
+func (result *Failure) applyEngineFailure(described engine.Failure) {
+	result.EngineCode = string(described.Code)
+	if described.Code == engine.FailureDestinationBinding && described.DestinationBinding.Valid() {
+		result.DestinationBinding = described.DestinationBinding.String()
+	}
+	if described.RetryAfter > 0 {
+		result.RetryAfterMs = described.RetryAfter.Milliseconds()
+	}
+	result.SourcePath = described.SourcePath
+	if described.Code == engine.FailureSourceInvalidName && described.SourceInvalidName.Valid() {
+		result.SourceInvalidName = &SourceInvalidName{
+			Reason:    described.SourceInvalidName.Reason.String(),
+			CodePoint: described.SourceInvalidName.CodePoint(),
+		}
+	}
+	if described.SelectionCollision != nil {
+		collision := *described.SelectionCollision
+		result.SelectionCollision = &collision
+	}
 }
 func (m Message) bytes() ([]byte, error) { return json.Marshal(m) }

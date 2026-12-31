@@ -80,11 +80,27 @@ pub enum ShareAuthorization {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct RelayAlternatives {
+    pub retry_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct RelayAvailability {
     pub available: u32,
     pub total: u32,
     pub ever_ready: bool,
     pub terminal: u32,
+    pub proxy_problem: Option<ProxyProblem>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub enum ProxyProblem {
+    #[serde(rename = "proxy_unavailable")]
+    Connection,
+    #[serde(rename = "proxy_auth")]
+    Authentication,
+    #[serde(rename = "proxy_certificate")]
+    Certificate,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -97,6 +113,7 @@ pub struct ShareIdle {
 pub enum RelayStatus {
     Available,
     Recovering,
+    WaitingForProxy(ProxyProblem),
     Unavailable,
 }
 
@@ -104,6 +121,8 @@ impl RelayAvailability {
     pub const fn status(&self) -> RelayStatus {
         if self.available > 0 {
             RelayStatus::Available
+        } else if let Some(problem) = self.proxy_problem {
+            RelayStatus::WaitingForProxy(problem)
         } else if self.total > 0 && self.terminal == self.total {
             RelayStatus::Unavailable
         } else {
@@ -117,6 +136,7 @@ impl RelayAvailability {
 pub enum ShareState {
     AwaitingAuthorization {
         authorization: ShareAuthorization,
+        relay_alternatives: Option<RelayAlternatives>,
     },
     AwaitingConfiguration {
         blocking: CreationBlock,
@@ -129,6 +149,8 @@ pub enum ShareState {
     Admitting,
     Preparing {
         task_id: String,
+        startup_retry_at_ms: Option<u64>,
+        relay: Option<RelayAvailability>,
         error: Option<Failure>,
     },
     Sharing {
@@ -170,6 +192,10 @@ pub enum BlockingReason {
     TrustStateUnwritable,
     DirectoryUnavailable,
     NoRelayCandidates,
+    ProxyAuth,
+    ProxyCertificate,
+    ProxyConfig,
+    ProxyUnavailable,
     SelectedRelaysUnavailable,
 }
 
@@ -177,6 +203,7 @@ pub enum BlockingReason {
 #[serde(rename_all = "snake_case")]
 pub enum RecoveryAction {
     Retry,
+    CheckProxySettings,
     Configure,
     RepairSettings,
     RepairTrustState,
@@ -428,6 +455,7 @@ pub enum SetupConnectionProblem {
     Unreachable,
     Proxy,
     ProxyAuth,
+    ProxyCertificate,
     ProxyConfig,
     #[serde(other)]
     Unknown,

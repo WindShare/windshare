@@ -336,11 +336,18 @@ func (recovery *ReceiverRecovery) recordFailure(endpoint string, err error) {
 	recovery.recordDialFailure(endpoint, err, 0)
 }
 
+func (recovery *ReceiverRecovery) endpointRetryable(endpoint string, err error) bool {
+	recovery.mu.Lock()
+	generation := recovery.routeLocked(endpoint).generation
+	recovery.mu.Unlock()
+	return receiverEndpointRetryable(err, generation)
+}
+
 func (recovery *ReceiverRecovery) recordDialFailure(endpoint string, err error, waveID uint64) {
 	if err == nil || session.PeerStopped(err) {
 		return
 	}
-	retryable := receiverEndpointRetryable(err)
+	retryable := recovery.endpointRetryable(endpoint, err)
 	var backoff endpointBackoff
 	var delay time.Duration
 	if retryable {
@@ -408,7 +415,7 @@ type receiverRetryPace struct {
 func (recovery *ReceiverRecovery) scheduleEndpointRetry(endpoint string, pace receiverRetryPace, runtime *receiversession.Runtime) time.Duration {
 	recovery.mu.Lock()
 	route := recovery.routeLocked(endpoint)
-	ordinal, backoff := route.attempts, route.backoff
+	ordinal, backoff, generation := route.attempts, route.backoff, route.generation
 	inherited := backoff.cause != nil && !route.failed
 	recovery.mu.Unlock()
 
@@ -418,13 +425,24 @@ func (recovery *ReceiverRecovery) scheduleEndpointRetry(endpoint string, pace re
 		// failure to report or local retry interval to apply.
 		return max(0, remaining)
 	}
-	if _, busy := errors.AsType[*framechannel.BandwidthWaitError](backoff.cause); busy {
+	observedCause := backoff.cause
+	if proxyRecovery(backoff.cause, generation).waitingForRepair() {
+		// A user who repaired the proxy can immediately retry. Keep this
+		// local wait out of the relay cooldown inherited by new attempts.
+		pace.phase = ReceiverRecoveryWaiting
+		pace.delay = max(remaining, recovery.jitteredDelay(receiverSlowRetryDelay))
+		// A per-route wait may ask the user for a repair only when the
+		// same diagnosis also explains the whole session's wait.
+		if recovery.ReconnectCause() == nil {
+			observedCause = nil
+		}
+	} else if _, busy := errors.AsType[*framechannel.BandwidthWaitError](backoff.cause); busy {
 		pace.phase = ReceiverRecoveryWaiting
 		pace.delay = max(0, remaining)
 	} else {
 		pace.delay = max(pace.delay, remaining)
 	}
-	recovery.observe(endpoint, ordinal, pace.phase, pace.delay, runtime, backoff.cause)
+	recovery.observe(endpoint, ordinal, pace.phase, pace.delay, runtime, observedCause)
 	return pace.delay
 }
 

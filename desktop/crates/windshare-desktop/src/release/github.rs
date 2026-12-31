@@ -2,6 +2,8 @@ use super::version::ReleaseVersion;
 use serde::Deserialize;
 use std::time::Duration;
 
+mod proxy;
+
 pub const RELEASES_URL: &str = "https://github.com/WindShare/windshare/releases";
 const LATEST_API: &str = "https://api.github.com/repos/WindShare/windshare/releases/latest";
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -11,6 +13,7 @@ const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 pub enum Failure {
     Http(u16),
     Timeout,
+    ProxyConfiguration,
     Network,
     InvalidRelease,
 }
@@ -27,6 +30,7 @@ impl From<ureq::Error> for Failure {
 
 pub fn latest() -> Result<ReleaseVersion, Failure> {
     let agent = ureq::Agent::config_builder()
+        .proxy(proxy::select(|name| std::env::var_os(name))?)
         .user_agent("WindShare-Desktop")
         .timeout_global(Some(TIMEOUT))
         .max_redirects(0)

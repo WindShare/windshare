@@ -173,18 +173,7 @@ func (s *activeShare) run(ctx, resourceContext context.Context, request Request)
 		if !ok {
 			return nil, ErrConfiguration
 		}
-		if route := candidate.Community; route != nil {
-			if err := route.Check(ctx); err != nil {
-				return nil, err
-			}
-			// Publication freezes verified community routes by retiring unverified
-			// ones; avoid flipping Ready or preparing a lifecycle after retirement.
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			route.Ready.Store(true)
-		}
-		return prepareRelay(s.prepared, candidate, d, o)
+		return prepareRelay(ctx, s.prepared, candidate, d, o)
 	})
 	if err != nil {
 		return task.FailureNetwork, err

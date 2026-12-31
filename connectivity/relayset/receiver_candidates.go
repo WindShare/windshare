@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/session"
 )
@@ -128,6 +129,12 @@ func (receiver *Receiver) expandCandidates(current receiverCandidates) {
 				receiver.traceDiscoveryResumed(previous, current)
 				continue
 			}
+		}
+		// A failed directory lookup cannot strand independent, resolved routes
+		// behind a passive subscription to unchanged proxy settings.
+		if proxyroute.OnlyFailure(current.pending.Cause).RequiresAction() {
+			last = current.pending.Cause
+			return
 		}
 		// A standalone race can observe a change while a dial is pending,
 		// but a passive subscription must not keep a failed race open.

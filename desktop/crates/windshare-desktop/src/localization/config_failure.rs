@@ -17,11 +17,15 @@ impl Language {
     fn proxy_guidance(self, failure: &Failure) -> Option<&'static str> {
         let problem = failure.connection_problem.or(match failure.code.as_str() {
             "setup_proxy_auth" => Some(SetupConnectionProblem::ProxyAuth),
+            "setup_proxy_certificate" => Some(SetupConnectionProblem::ProxyCertificate),
             "setup_proxy_config" => Some(SetupConnectionProblem::ProxyConfig),
             "setup_proxy" => Some(SetupConnectionProblem::Proxy),
             _ => None,
         })?;
         let guidance = match (self, problem) {
+            (_, SetupConnectionProblem::ProxyCertificate) => {
+                self.text(super::Text::ProxyCertificate)
+            }
             (Self::English, SetupConnectionProblem::ProxyAuth) => "Check your proxy credentials.",
             (Self::English, SetupConnectionProblem::ProxyConfig) => {
                 "Check the proxy protocol, address and port."

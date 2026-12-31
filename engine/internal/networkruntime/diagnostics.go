@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/connectivity/relayplan"
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/diagnostics"
@@ -126,7 +127,7 @@ func deadlineField(fields diagnostics.Fields, key string, deadline time.Time) {
 }
 
 func (r *Runtime) Observer(selection Selection, sink diagnostics.Sink) func(string, relayset.Attempt) {
-	lookup := selection.networkLookup()
+	lookup := selection.registrationLookup()
 	origin := frontendOrigin(selection.Frontend)
 	var mu sync.Mutex
 	generations := make(map[string]uint64)
@@ -136,7 +137,6 @@ func (r *Runtime) Observer(selection Selection, sink diagnostics.Sink) func(stri
 		var change relayplan.CooldownReason
 		now := r.now()
 		if candidate, tracked := lookup(url); tracked {
-			identity := candidate.Identity
 			mu.Lock()
 			if attempt.State == relayset.AttemptStarted {
 				generations[url] = r.generation()
@@ -144,13 +144,15 @@ func (r *Runtime) Observer(selection Selection, sink diagnostics.Sink) func(stri
 			started = generations[url]
 			mu.Unlock()
 			switch attempt.State {
+			case relayset.AttemptStage:
+				// Cancellation can suppress the final attempt result after the
+				// upgrade response. The server's deadline still binds other shares.
+				if attempt.Stage == relayv2.DialStageWebSocket && failureReason(attempt.Failure) == relayplan.CooldownServerBackoff {
+					r.health.deadlines.Extend(candidate.Identity, now, now.Add(relayv2.RetryAfter(attempt.Failure)))
+				}
 			case relayset.AttemptSucceeded, relayset.AttemptParked, relayset.AttemptFailed:
 				currentGen := r.generation()
-				r.recordCommunityDialForbidden(candidate, origin, started, currentGen, attempt)
-				if candidate.Source != relayplan.Community && r.shouldRefreshDirectoryOnRefusal(identity, attempt) {
-					r.directory.TriggerRefresh()
-				}
-				entry, change = r.health.RecordAttempt(identity, started, currentGen, now, attempt)
+				entry, change = r.recordRegistration(candidate, origin, started, currentGen, now, attempt)
 			}
 		}
 		if !sink.Enabled() {
@@ -178,6 +180,25 @@ func (r *Runtime) Observer(selection Selection, sink diagnostics.Sink) func(stri
 		}
 		sink.Emit(diagnostics.New("relay_registration_attempt", fields).Correlate(diagnostics.Fields{"share_instance_id": diagnostics.Identity(attempt.ShareInstance[:])}))
 	}
+}
+
+func (r *Runtime) recordRegistration(candidate relayplan.Candidate, origin string, started, generation uint64, now time.Time, attempt relayset.Attempt) (healthEntry, relayplan.CooldownReason) {
+	// User choices neither affect automatic ranking nor trigger directory refreshes.
+	if candidate.Source == relayplan.Configured {
+		if attempt.State == relayset.AttemptFailed && failureReason(attempt.Failure) == relayplan.CooldownServerBackoff {
+			r.health.deadlines.Extend(candidate.Identity, now, attempt.ServerRetryAt)
+		}
+		return healthEntry{}, relayplan.CooldownNone
+	}
+	entry, change := r.health.RecordAttempt(candidate.Identity, started, generation, now, attempt)
+	if candidate.Source != relayplan.Community {
+		if r.shouldRefreshDirectoryOnRefusal(candidate.Identity, attempt) {
+			r.directory.TriggerRefresh()
+		}
+		return entry, change
+	}
+	r.recordCommunityDialForbidden(candidate, origin, started, generation, attempt)
+	return entry, change
 }
 
 func (r *Runtime) recordCommunityDialForbidden(candidate relayplan.Candidate, origin string, started, generation uint64, attempt relayset.Attempt) {
@@ -244,7 +265,14 @@ func attemptFields(url string, attempt relayset.Attempt, now time.Time) diagnost
 			issue.AddDiagnosticFields(fields)
 		}
 	}
-	if attempt.Failure != nil {
+	if proxy, ok := errors.AsType[*proxyroute.Failure](attempt.Failure); ok {
+		proxy.AddDiagnosticFields(fields)
+		fields["failure"] = diagnostics.Text(proxy.Error())
+	} else if attempt.Failure != nil && attempt.State == relayset.AttemptStage && proxyroute.IsCertificateError(attempt.Failure) {
+		// The TLS callback runs before net/http identifies the failing hop.
+		// Certificate errors can quote private proxy names and issuer data.
+		fields["failure"] = diagnostics.Text("TLS certificate verification failed")
+	} else if attempt.Failure != nil {
 		fields["failure"] = diagnostics.Text(attempt.Failure.Error())
 	}
 	if upgrade, ok := errors.AsType[*relayv2.WebSocketDialError](attempt.Failure); ok && upgrade.StatusCode != 0 {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"sync/atomic"
+	"time"
 
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/serviceauthority"
@@ -16,10 +17,23 @@ type AuthorizationSource interface {
 	EligibleForShare() bool
 }
 
+// ReserveSource is nonblocking even when a network change needs a fresh proof.
+type ReserveSource func() SourceReservation
+
+// A held source stays reserved until the connection retires. Quota changes
+// can be unbounded, unlike a shared proof or a timed verification retry.
+type SourceReservation struct {
+	Release    func()
+	Changed    <-chan struct{}
+	CheckDone  <-chan struct{}
+	Failure    error
+	RetryAfter time.Duration
+}
+
 type CommunityRoute struct {
 	Client *http.Client
 	Origin string
-	Check  func(context.Context) error
+	Check  func(context.Context) (ReserveSource, error)
 	Ready  atomic.Bool
 }
 
@@ -44,7 +58,7 @@ func Registrations(profiles []Candidate) []Registration {
 func RegistrationURLs(candidates []Registration) ([]string, error) {
 	native := make([]relayset.Candidate, len(candidates))
 	for i, candidate := range candidates {
-		// A community route has a public-only dialer and anonymous admission.
+		// A community route owns its dial policy and uses anonymous admission.
 		// Keep that invariant at the final boundary shared by all sender factories.
 		if route := candidate.Community; route != nil && (candidate.Authorization != nil || route.Client == nil || route.Check == nil || route.Origin == "") {
 			return nil, relayset.ErrCandidate

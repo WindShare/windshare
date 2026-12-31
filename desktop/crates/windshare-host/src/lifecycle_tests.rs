@@ -1,7 +1,7 @@
 use crate::{
     AccountAction, AccountRequest, AccountView, Failure, Model, Operation, OperationState,
-    PendingReceiveStart, PendingReceiveTarget, ReceiveTransfer, RelayAvailability, RelayStatus,
-    Setup, SetupRequest, SetupRequestKind, Share,
+    PendingReceiveStart, PendingReceiveTarget, ProxyProblem, ReceiveTransfer, RelayAvailability,
+    RelayStatus, Setup, SetupRequest, SetupRequestKind, Share,
 };
 
 #[test]
@@ -187,10 +187,16 @@ fn terminal_relay_admission_is_distinct_from_active_recovery() {
         total: 2,
         terminal: 0,
         ever_ready: true,
+        proxy_problem: None,
     };
     assert_eq!(availability.status(), RelayStatus::Available);
     availability.available = 0;
     assert_eq!(availability.status(), RelayStatus::Recovering);
+    for problem in [ProxyProblem::Authentication, ProxyProblem::Certificate] {
+        availability.proxy_problem = Some(problem);
+        assert_eq!(availability.status(), RelayStatus::WaitingForProxy(problem));
+    }
+    availability.proxy_problem = None;
     availability.terminal = 2;
     assert_eq!(availability.status(), RelayStatus::Unavailable);
 }

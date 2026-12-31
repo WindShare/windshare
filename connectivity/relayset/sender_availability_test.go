@@ -11,7 +11,7 @@ type waitingRegistration struct {
 	ready    chan struct{}
 	observed chan struct{}
 	mu       sync.Mutex
-	observer func(RegistrationState)
+	observer func(RegistrationUpdate)
 }
 
 func (e *waitingRegistration) WaitReady(ctx context.Context) error {
@@ -22,17 +22,17 @@ func (e *waitingRegistration) WaitReady(ctx context.Context) error {
 		return ctx.Err()
 	}
 }
-func (e *waitingRegistration) ObserveRegistration(observer func(RegistrationState)) {
+func (e *waitingRegistration) ObserveRegistration(observer func(RegistrationUpdate)) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.observer = observer
-	observer(RegistrationPending)
+	observer(RegistrationUpdate{State: RegistrationPending})
 	close(e.observed)
 }
 func (e *waitingRegistration) publish(state RegistrationState) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.observer(state)
+	e.observer(RegistrationUpdate{State: state})
 }
 
 func TestSenderStartupWaitsForConfirmationAndAggregatesCurrentAvailability(t *testing.T) {
@@ -64,11 +64,11 @@ func TestSenderStartupWaitsForConfirmationAndAggregatesCurrentAvailability(t *te
 		waitValue(t, endpoint.observed)
 	}
 	first.publish(RegistrationNeedsUserAuthorization)
-	if got := waitValue(t, changes); got.AuthorizationRequired {
+	if got := waitValue(t, changes); got.Authorization != NoAuthorizationAction {
 		t.Fatalf("another candidate can still publish: %+v", got)
 	}
 	second.publish(RegistrationNeedsUserAuthorization)
-	if got := waitValue(t, changes); !got.AuthorizationRequired {
+	if got := waitValue(t, changes); got.Authorization != AuthorizationRequired {
 		t.Fatalf("share should require authorization: %+v", got)
 	}
 	first.publish(RegistrationAvailable)
@@ -76,7 +76,7 @@ func TestSenderStartupWaitsForConfirmationAndAggregatesCurrentAvailability(t *te
 	if err := waitValue(t, ready); err != nil {
 		t.Fatal(err)
 	}
-	if got := waitValue(t, changes); got.Availability.Available != 1 || !got.Availability.EverReady || got.AuthorizationRequired {
+	if got := waitValue(t, changes); got.Availability.Available != 1 || !got.Availability.EverReady || got.Authorization != NoAuthorizationAction {
 		t.Fatalf("first ready=%+v", got)
 	}
 	second.publish(RegistrationAvailable)

@@ -1,6 +1,6 @@
 use crate::{
     localization::format_bytes,
-    model::{Share, ShareAge, ShareContents, ShareError, ShareState},
+    model::{Share, ShareAge, ShareContents, ShareError, ShareState, StartupWait},
     sharing::SharePublication,
 };
 use std::time::{Duration, SystemTime};
@@ -67,7 +67,10 @@ pub fn update_share(
                     cancelled: stopping_cancelled(&share.state),
                 }
             } else {
-                ShareState::Preparing { error: None }
+                ShareState::Preparing {
+                    error: None,
+                    wait: None,
+                }
             };
         }
         OperationState::Rejected(_) => {
@@ -116,8 +119,14 @@ pub fn update_share(
                 return;
             }
             match &task.state {
-                HostState::AwaitingAuthorization { authorization } => {
-                    share.state = ShareState::AwaitingAuthorization(authorization.clone());
+                HostState::AwaitingAuthorization {
+                    authorization,
+                    relay_alternatives,
+                } => {
+                    share.state = ShareState::AwaitingAuthorization {
+                        authorization: authorization.clone(),
+                        relay_alternatives: relay_alternatives.clone(),
+                    };
                 }
                 HostState::AwaitingConfiguration { blocking, .. } => {
                     share.state = ShareState::AwaitingConfiguration {
@@ -131,8 +140,18 @@ pub fn update_share(
                         error,
                     };
                 }
-                HostState::Admitting | HostState::Preparing { .. } => {
-                    share.state = ShareState::Preparing { error };
+                HostState::Admitting => {
+                    share.state = ShareState::Preparing { error, wait: None };
+                }
+                HostState::Preparing {
+                    startup_retry_at_ms,
+                    relay,
+                    ..
+                } => {
+                    let wait = startup_retry_at_ms
+                        .map(StartupWait::RetryAt)
+                        .or_else(|| relay.as_ref()?.proxy_problem.map(StartupWait::Proxy));
+                    share.state = ShareState::Preparing { error, wait };
                 }
                 HostState::Sharing {
                     url,

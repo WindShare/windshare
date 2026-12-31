@@ -21,6 +21,7 @@ import (
 
 	"github.com/windshare/windshare/connectivity/publicdial"
 	"github.com/windshare/windshare/connectivity/relayplan"
+	"github.com/windshare/windshare/connectivity/relayretry"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/internal/statefile"
@@ -43,33 +44,36 @@ type Scope struct {
 	Generation uint64
 }
 
-// hostObservation tracks origin-independent liveness proved by a signed live
-// descriptor and dial policy (IP binding and verified STUN endpoints).
+// A live descriptor binds the identity even when a delegated route supplies
+// no public address. Only direct observations can contribute STUN endpoints.
 type hostObservation struct {
-	generation uint64
-	until      time.Time
-	ip         netip.Addr
-	stun       []string
-}
-
-// relayObservation tracks anonymous WebSocket relay admission for one frontend
-// Origin in a network generation.
-type relayObservation struct {
-	scope Scope
-	until time.Time
+	generation    uint64
+	until         time.Time
+	publicIP      netip.Addr
+	stun          []string
+	delegatedSite string
 }
 
 type peer struct {
 	raw                     json.RawMessage
 	d                       serviceauthority.GossipDescriptor
 	host                    hostObservation
-	relay                   relayObservation
+	origins                 map[string]time.Time // Origin proof expiries within host.generation
 	relaySuppressedUntil    time.Time
 	relaySuppressedIssuedAt uint64
 	failures                map[Scope]probeBackoff
 }
+
+type Client interface {
+	RelayOrigin(string) (*url.URL, error)
+	Permits(netip.Addr) bool
+	HTTPClient() *http.Client
+	DoObserved(*http.Request) (*http.Response, publicdial.Peer, error)
+}
+
 type Pool struct {
-	policy         publicdial.Policy
+	deadlines      *relayretry.Deadlines
+	client         Client
 	http           *http.Client
 	path           string
 	now            func() time.Time
@@ -81,6 +85,7 @@ type Pool struct {
 	mu             sync.Mutex
 	closed         bool
 	peers          map[string]peer
+	registrations  registrationBudget
 	cycle          *refreshCycle
 	relayVerified  chan struct{}
 	cursor         int
@@ -88,17 +93,23 @@ type Pool struct {
 	// stalled background probes cannot head-of-line block share fallback, while
 	// keeping warmProbes sized to fanout so coalesced foreground callers never
 	// queue behind background probes.
-	warmProbes   chan struct{}
-	verifyProbes chan struct{}
-	inflight     map[probeKey]*probe
-	seedChecks   map[string]*probe
+	warmProbes       chan struct{}
+	verifyProbes     chan struct{}
+	inflight         map[probeKey]*verification
+	seedChecks       map[string]*seedPull
+	discoveryChanged chan struct{}
 }
 
-func New(path string, policy publicdial.Policy, now func() time.Time, sink diagnostics.Sink) *Pool {
+func New(path string, client Client, now func() time.Time, sink diagnostics.Sink) *Pool {
+	return NewWithDeadlines(path, client, now, sink, &relayretry.Deadlines{})
+}
+
+func NewWithDeadlines(path string, client Client, now func() time.Time, sink diagnostics.Sink, deadlines *relayretry.Deadlines) *Pool {
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &Pool{
-		policy:         policy,
-		http:           policy.Client(),
+		deadlines:      deadlines,
+		client:         client,
+		http:           client.HTTPClient(),
 		now:            now,
 		sink:           sink,
 		seedPullBudget: defaultSeedPullBudget,
@@ -107,8 +118,8 @@ func New(path string, policy publicdial.Policy, now func() time.Time, sink diagn
 		peers:          make(map[string]peer),
 		warmProbes:     make(chan struct{}, fanout),
 		verifyProbes:   make(chan struct{}, fanout),
-		inflight:       make(map[probeKey]*probe),
-		seedChecks:     make(map[string]*probe),
+		inflight:       make(map[probeKey]*verification),
+		seedChecks:     make(map[string]*seedPull),
 	}
 	if path != "" {
 		p.path = filepath.Join(statefile.StateDirectory(path), "community-peers.json")
@@ -154,7 +165,7 @@ func readBounded(r io.Reader, n int) ([]byte, error) {
 func (p *Pool) accept(raw json.RawMessage, source string) bool {
 	d, err := serviceauthority.InspectGossip(raw, p.now())
 	if err == nil {
-		_, err = p.policy.RelayOrigin(d.RelayBaseURL())
+		_, err = p.client.RelayOrigin(d.RelayBaseURL())
 	}
 	if err != nil {
 		p.trace("community_descriptor_rejected", source, err.Error())
@@ -176,12 +187,7 @@ func (p *Pool) accept(raw json.RawMessage, source string) bool {
 		return old.d.NodeKey == d.NodeKey
 	}
 	if !ok && len(p.peers) >= maximumPeers {
-		var oldest string
-		for k, entry := range p.peers {
-			if !entry.host.until.After(p.now()) && (oldest == "" || entry.d.ExpiresAt < p.peers[oldest].d.ExpiresAt) {
-				oldest = k
-			}
-		}
+		oldest := evictionCandidate(p.peers, p.now())
 		if oldest == "" {
 			return false
 		}
@@ -190,7 +196,7 @@ func (p *Pool) accept(raw json.RawMessage, source string) bool {
 	}
 	if old.d.NodeKey != d.NodeKey || old.d.PublicRelay != d.PublicRelay || old.d.Services != d.Services {
 		old.host = hostObservation{}
-		old.relay = relayObservation{}
+		old.origins = nil
 		old.relaySuppressedUntil = time.Time{}
 		old.relaySuppressedIssuedAt = 0
 		old.failures = nil
@@ -201,7 +207,7 @@ func (p *Pool) accept(raw json.RawMessage, source string) bool {
 		raw:                     bytes.Clone(raw),
 		d:                       d,
 		host:                    old.host,
-		relay:                   old.relay,
+		origins:                 old.origins,
 		relaySuppressedUntil:    old.relaySuppressedUntil,
 		relaySuppressedIssuedAt: old.relaySuppressedIssuedAt,
 		failures:                old.failures,
@@ -229,16 +235,18 @@ func (p *Pool) rejectNonCommunity(d serviceauthority.GossipDescriptor, source st
 }
 
 func (p *Pool) records() []peer {
+	now := p.now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	out := make([]peer, 0, len(p.peers))
 	for k, v := range p.peers {
-		if int64(v.d.ExpiresAt) <= p.now().Unix() {
+		if int64(v.d.ExpiresAt) <= now.Unix() {
 			delete(p.peers, k)
-		} else {
-			v.failures = maps.Clone(v.failures)
-			out = append(out, v)
+			continue
 		}
+		v.origins = maps.Clone(v.origins)
+		v.failures = maps.Clone(v.failures)
+		out = append(out, v)
 	}
 	slices.SortFunc(out, func(a, b peer) int { return strings.Compare(a.d.RelayEndpoint, b.d.RelayEndpoint) })
 	return out
@@ -260,10 +268,10 @@ func (p *Pool) Candidates(scope Scope) []relayplan.Candidate {
 		}
 		var cooldownUntil time.Time
 		failure, recentFailure := entry.failureState(scope, now)
+		if recentFailure && failure.blocksVerification(now) {
+			continue
+		}
 		if recentFailure && failure.until.After(now) {
-			if failure.kind == probeFailureRejected {
-				continue
-			}
 			cooldownUntil = failure.until
 		}
 		u, _ := url.Parse(d.RelayEndpoint)
@@ -272,7 +280,8 @@ func (p *Pool) Candidates(scope Scope) []relayplan.Candidate {
 			Source:        relayplan.Community,
 			URL:           d.RelayBaseURL(),
 			Identity:      d.RelayEndpoint,
-			Verified:      entry.relay.scope == scope && entry.relay.until.After(now),
+			Verified:      entry.verified(scope, now),
+			FailureDomain: entry.failureDomain(scope, now),
 			IPLiteral:     err == nil,
 			CooldownUntil: cooldownUntil,
 			ProbeFailed:   recentFailure,
@@ -282,7 +291,7 @@ func (p *Pool) Candidates(scope Scope) []relayplan.Candidate {
 }
 
 func (p *Pool) sample(ctx context.Context, target string) error {
-	origin, err := p.policy.RelayOrigin(target)
+	origin, err := p.client.RelayOrigin(target)
 	if err != nil {
 		return err
 	}

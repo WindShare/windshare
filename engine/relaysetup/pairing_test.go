@@ -169,7 +169,7 @@ func TestInitialDialFailureReleasesSetupForManualImport(t *testing.T) {
 				},
 				Dial: func(context.Context, string, string) (net.Conn, error) { return nil, offline },
 			}
-			service := New(Dependencies{Store: store, Network: Network{public: public.Client(), client: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+			service := New(Dependencies{Store: store, Network: Network{public: public.PublicClient(), client: fakeHTTP(func(r *http.Request) (*http.Response, error) {
 				if r.URL.Host != "relay.example" {
 					return nil, errors.New("offline")
 				}

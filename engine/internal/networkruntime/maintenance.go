@@ -118,6 +118,10 @@ func (r *Runtime) scheduleMaintenance(changes <-chan networkstate.Snapshot) {
 			if r.directory != nil {
 				r.directory.NetworkChanged()
 			}
+			if r.community != nil {
+				// Cached sockets may refer to mappings owned by the previous TUN.
+				r.community.Transport().CloseIdleConnections()
+			}
 		}
 	}
 }

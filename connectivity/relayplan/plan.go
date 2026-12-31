@@ -59,8 +59,10 @@ type Candidate struct {
 	CapacityMbps uint32
 	Canary       bool
 	Source       Source
-	Verified     bool
-	IPLiteral    bool
+	// Community failure domains come from local route observations, never gossip hints.
+	FailureDomain string
+	Verified      bool
+	IPLiteral     bool
 	// ProbeFailed marks a community candidate whose scoped live probe failed
 	// recently, keeping it behind unmeasured peers even after short backoff expires.
 	ProbeFailed   bool
@@ -166,6 +168,16 @@ type Observation struct {
 	ServerRetryAt     time.Time
 }
 
+func (o Observation) hasRecentHistory(now time.Time) bool {
+	return !o.At.IsZero() && now.Sub(o.At) <= ObservationAge
+}
+
+// ExpiredAt keeps a server deadline binding across shares without extending
+// the lifetime of a handshake sample used for ranking.
+func (o Observation) ExpiredAt(now time.Time) bool {
+	return !o.hasRecentHistory(now) && !o.ServerRetryAt.After(now)
+}
+
 // ActiveAt projects historical deadlines into the current scheduling decision.
 func (o Observation) ActiveAt(now time.Time) Observation {
 	if !o.CooldownUntil.After(now) {
@@ -238,6 +250,7 @@ func Build(input Input) (Plan, error) {
 		return Plan{}, ErrConfiguration
 	}
 	seen := map[string]bool{}
+	order := newSelectionOrder(input)
 	for _, raw := range input.Configured {
 		endpoint, err := networkendpoint.NormalizeRelay(raw)
 		if err != nil {
@@ -247,13 +260,13 @@ func Build(input Input) (Plan, error) {
 			return Plan{}, ErrConfiguration
 		}
 		seen[endpoint.IdentityURL] = true
-		plan.Configured = append(plan.Configured, Candidate{URL: raw, Identity: endpoint.IdentityURL, Source: Configured})
+		plan.Configured = append(plan.Configured, Candidate{URL: raw, Identity: endpoint.IdentityURL, Source: Configured,
+			ServerRetryAt: order.facts[endpoint.IdentityURL].ServerRetryAt})
 	}
 	available := min(MaximumNetworkCandidates, MaximumEndpoints-len(plan.Configured))
 	if input.Policy.ConfiguredOnly || available == 0 {
 		return finish(plan), nil
 	}
-	order := newSelectionOrder(input)
 	var ready, cooled []Candidate
 	for _, node := range input.Directory.Nodes {
 		endpoint, err := networkendpoint.NormalizeRelay(node.Relay)

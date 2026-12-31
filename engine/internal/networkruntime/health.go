@@ -8,7 +8,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/connectivity/relayplan"
+	"github.com/windshare/windshare/connectivity/relayretry"
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/nodedirectory"
 	"github.com/windshare/windshare/transport/relayv2"
@@ -20,6 +22,7 @@ const (
 )
 
 type nodeHealth struct {
+	deadlines  relayretry.Deadlines
 	mu         sync.Mutex
 	generation uint64
 	entries    map[string]healthEntry
@@ -42,17 +45,7 @@ func (h *nodeHealth) advanceLocked(generation uint64) bool {
 }
 
 func (r *Runtime) ServerRetryAt(identity string) time.Time {
-	generation := r.generation()
-	r.health.mu.Lock()
-	var until time.Time
-	if r.health.generation == generation {
-		until = r.health.entries[identity].ServerRetryAt
-	}
-	r.health.mu.Unlock()
-	if !until.IsZero() && until.After(r.now()) {
-		return until
-	}
-	return time.Time{}
+	return r.health.deadlines.Until(identity, r.now())
 }
 
 func (h *nodeHealth) Snapshot(generation uint64, now time.Time) []relayplan.Observation {
@@ -61,13 +54,22 @@ func (h *nodeHealth) Snapshot(generation uint64, now time.Time) []relayplan.Obse
 	if !h.advanceLocked(generation) {
 		return nil
 	}
+	deadlines := h.deadlines.Snapshot(now)
 	var facts []relayplan.Observation
 	for identity, entry := range h.entries {
-		if now.Sub(entry.At) > relayplan.ObservationAge {
+		if entry.ExpiredAt(now) {
 			delete(h.entries, identity)
 		} else {
+			entry.ServerRetryAt = deadlines[identity]
+			delete(deadlines, identity)
 			facts = append(facts, entry.ActiveAt(now))
 		}
+	}
+	// A probe or a configured registration has no network ranking sample.
+	// Leave At unset so its deadline cannot manufacture a failed handshake.
+	for identity, until := range deadlines {
+		facts = append(facts, relayplan.Observation{Identity: identity,
+			NetworkGeneration: strconv.FormatUint(generation, 10), ServerRetryAt: until})
 	}
 	return facts
 }
@@ -77,29 +79,33 @@ func (h *nodeHealth) Snapshot(generation uint64, now time.Time) []relayplan.Obse
 func (h *nodeHealth) RecordAttempt(identity string, started, generation uint64, now time.Time, attempt relayset.Attempt) (healthEntry, relayplan.CooldownReason) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if !h.advanceLocked(generation) || started != generation {
-		return healthEntry{}, relayplan.CooldownNone
-	}
+	current := h.advanceLocked(generation) && started == generation
 	entry := h.entries[identity]
-	if entry.At.After(now) {
-		entry.Observation = entry.ActiveAt(entry.At)
-		// A late sample may extend the deadline still binding the newer sample.
-		if attempt.State == relayset.AttemptFailed && failureReason(attempt.Failure) == relayplan.CooldownServerBackoff && entry.extendServerRetry(attempt.ServerRetryAt, entry.At) {
-			h.entries[identity] = entry
-			return entry, relayplan.CooldownServerBackoff
-		}
-		return entry, relayplan.CooldownNone
+	observed := now
+	if entry.At.After(observed) {
+		observed = entry.At
 	}
-	entry.Observation = entry.ActiveAt(now)
+	entry.Observation = entry.ActiveAt(observed)
 	change := relayplan.CooldownNone
+	reason := relayplan.CooldownNone
+	if attempt.State == relayset.AttemptFailed {
+		reason = failureReason(attempt.Failure)
+		if reason == relayplan.CooldownServerBackoff && h.deadlines.Extend(identity, observed, attempt.ServerRetryAt) {
+			change = reason
+		}
+	}
+	until := h.deadlines.Until(identity, observed)
+	if !current || entry.At.After(now) {
+		entry.ServerRetryAt = until
+		return entry, change
+	}
 	switch attempt.State {
 	case relayset.AttemptSucceeded, relayset.AttemptParked:
 		// A concurrent success clears soft avoidance but cannot revoke an
 		// explicit HTTP deadline received by another registration.
-		entry = healthEntry{ServerRetryAt: entry.ServerRetryAt, decayAnchor: entry.ServerRetryAt}
+		entry = healthEntry{decayAnchor: until}
 		entry.Admitted, entry.Duration = true, attempt.HandshakeDuration
 	case relayset.AttemptFailed:
-		reason := failureReason(attempt.Failure)
 		if reason == relayplan.CooldownNone {
 			return healthEntry{}, relayplan.CooldownNone
 		}
@@ -108,8 +114,8 @@ func (h *nodeHealth) RecordAttempt(identity string, started, generation uint64, 
 		if entry.CooldownUntil.After(previousCooldown) {
 			change = reason
 		}
-		if reason == relayplan.CooldownServerBackoff && entry.extendServerRetry(attempt.ServerRetryAt, now) {
-			change = reason
+		if until.After(entry.decayAnchor) {
+			entry.decayAnchor = until
 		}
 		if !counted && change == relayplan.CooldownNone {
 			return healthEntry{}, relayplan.CooldownNone
@@ -129,18 +135,8 @@ func (h *nodeHealth) RecordAttempt(identity string, started, generation uint64, 
 		delete(h.entries, oldest)
 	}
 	h.entries[identity] = entry
+	entry.ServerRetryAt = until
 	return entry, change
-}
-
-func (e *healthEntry) extendServerRetry(until, now time.Time) bool {
-	if !until.After(now) || !until.After(e.ServerRetryAt) {
-		return false
-	}
-	e.ServerRetryAt = until
-	if until.After(e.decayAnchor) {
-		e.decayAnchor = until
-	}
-	return true
 }
 
 func (e *healthEntry) countFailure(now time.Time, reason relayplan.CooldownReason) bool {
@@ -178,6 +174,10 @@ func cooldownDelay(reason relayplan.CooldownReason, failures int) time.Duration 
 }
 
 func failureReason(err error) relayplan.CooldownReason {
+	// An unsuccessful proxy handshake carries no evidence about the relay.
+	if proxyroute.OnlyFailure(err) != nil {
+		return relayplan.CooldownNone
+	}
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, relayset.ErrStopped) || errors.Is(err, relayv2.ErrProtocol) {
 		return relayplan.CooldownNone
 	}

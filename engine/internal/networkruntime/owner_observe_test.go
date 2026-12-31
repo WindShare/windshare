@@ -144,7 +144,7 @@ func TestOwnedRelayObservationRunsConcurrentlyWithoutBlockingCommunityRefresh(t 
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: peerServer.Client().Transport.(*http.Transport).TLSClientConfig,
-	}, r.now, diagnostics.Sink{})
+	}.CommunityClient(), r.now, diagnostics.Sink{})
 	r.startCommunity()
 
 	// Both owned relays must be probed concurrently before either completes.
@@ -297,7 +297,7 @@ func TestPausedEligibilityWaitsForConcurrentOwnerObservationBeforeRefreshing(t *
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: peerServer.Client().Transport.(*http.Transport).TLSClientConfig,
-	}, r.now, stream.Sink())
+	}.CommunityClient(), r.now, stream.Sink())
 	r.startCommunity()
 
 	// Both owned relays are probed concurrently, while paused persisted

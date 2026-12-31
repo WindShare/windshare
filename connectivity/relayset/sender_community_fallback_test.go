@@ -4,13 +4,188 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/windshare/windshare/connectivity/relayplan"
+	"github.com/windshare/windshare/transport/relayv2"
 )
+
+func TestCommunityIPFallbackDuringRegistrationRetry(t *testing.T) {
+	const (
+		a  = "https://a.example"
+		b  = "https://b.example"
+		ip = "https://1.1.1.1"
+	)
+	for _, tc := range []struct {
+		name       string
+		sharedWait bool
+		bSucceeds  bool
+		wantRelay  string
+		wantReady  time.Duration
+	}{
+		{name: "retry in flight", wantRelay: ip, wantReady: 2 * time.Second},
+		{name: "other initial registration succeeds", bSucceeds: true, wantRelay: b, wantReady: 2 * time.Second},
+		{name: "first attempt after another share's deadline", sharedWait: true, wantRelay: a, wantReady: 3 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				input := relayplan.Input{Now: start}
+				for _, url := range []string{a, b, ip} {
+					input.Community = append(input.Community, relayplan.Candidate{URL: url, Source: relayplan.Community, Verified: true})
+				}
+				plan, err := relayplan.Build(input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				admissions := NewNetworkAdmissions(plan, nil, func(identity string) time.Time {
+					if tc.sharedWait && identity == plan.Network[0].Identity {
+						return start.Add(time.Second)
+					}
+					return time.Time{}
+				})
+				releaseRetry := make(chan struct{})
+				var attempts, ipDials atomic.Int32
+				set := startPlannedAdmissionSender(t, t.Context(), plan, admissions, func(ctx context.Context, url string) (SenderConnection, error) {
+					switch url {
+					case a:
+						if attempts.Add(1) == 1 && !tc.sharedWait {
+							return SenderConnection{}, &relayv2.RegistrationNotSentError{Cause: &relayv2.WebSocketDialError{
+								StatusCode: http.StatusTooManyRequests, RetryAfter: time.Second,
+							}}
+						}
+						if elapsed := time.Since(start); elapsed != time.Second {
+							t.Errorf("registration after %v, want 1s", elapsed)
+						}
+						if tc.sharedWait {
+							time.Sleep(2 * time.Second)
+							return blockingTestConnection(), nil
+						}
+						select {
+						case <-releaseRetry:
+						case <-ctx.Done():
+							return SenderConnection{}, &relayv2.RegistrationNotSentError{Cause: ctx.Err()}
+						}
+					case b:
+						time.Sleep(2 * time.Second)
+						if !tc.bSucceeds {
+							return SenderConnection{}, &relayv2.RegistrationNotSentError{Cause: relayv2.ErrProtocol}
+						}
+					case ip:
+						ipDials.Add(1)
+					}
+					return blockingTestConnection(), nil
+				}, nil)
+				if err := set.WaitReady(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				frozen := set.FreezeRegistrations(nil)
+				if set.ReadyRelayURL() != tc.wantRelay || time.Since(start) != tc.wantReady {
+					t.Fatalf("ready via %s after %v, want %s after %v", set.ReadyRelayURL(), time.Since(start), tc.wantRelay, tc.wantReady)
+				}
+				if tc.wantRelay != ip {
+					if ipDials.Load() != 0 || slices.Contains(frozen.Candidates, ip) {
+						t.Fatalf("unnecessary IP fallback: %+v", frozen)
+					}
+					return
+				}
+				if ipDials.Load() != 1 || !slices.Equal(frozen.Candidates, []string{ip, a}) {
+					t.Fatalf("expected one IP attempt alongside the retry: %+v", frozen)
+				}
+				close(releaseRetry)
+				synctest.Wait()
+				if got := set.Registrations().Admitted; !slices.Equal(got, frozen.Candidates) {
+					t.Fatalf("retry could not finish after publication: %v", got)
+				}
+			})
+		})
+	}
+}
+
+func TestCommunityFallbackReachesIPWithinOriginalProbeBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const ip = "https://8.8.8.8"
+		var in relayplan.Input
+		for _, url := range []string{"https://a.example", "https://b.example", "https://c.example", "https://d.example", ip} {
+			in.Community = append(in.Community, relayplan.Candidate{URL: url, Source: relayplan.Community})
+		}
+		plan, err := relayplan.Build(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		checks := make(chan string, len(in.Community))
+		set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
+			checks <- url
+			switch url {
+			case ip:
+				return newEndpoint(), nil
+			case in.Community[2].URL, in.Community[3].URL:
+				time.Sleep(4 * time.Second)
+			}
+			return nil, context.DeadlineExceeded
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanupSet(t, set)
+		if err := set.WaitReady(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if len(checks) != relayplan.TargetNetworkRegistrations+1 || !time.Now().Equal(start) || set.ReadyRelayURL() != ip {
+			t.Fatalf("checks=%d elapsed=%v winner=%s", len(checks), time.Since(start), set.ReadyRelayURL())
+		}
+	})
+}
+
+func TestCommunityReserveUsesOnlySpareFallbackSlots(t *testing.T) {
+	for _, winner := range []string{"https://8.8.8.8", "https://c.example"} {
+		t.Run(winner, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var in relayplan.Input
+				for _, url := range []string{"https://a.example", "https://b.example", "https://c.example", "https://d.example", "https://8.8.8.8"} {
+					in.Community = append(in.Community, relayplan.Candidate{URL: url, Source: relayplan.Community, Verified: true})
+				}
+				plan, err := relayplan.Build(in)
+				if err != nil {
+					t.Fatal(err)
+				}
+				a, b := pendingStartupRegistration(), pendingStartupRegistration()
+				set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
+					switch url {
+					case in.Community[0].URL:
+						return a, nil
+					case in.Community[1].URL:
+						return b, nil
+					case winner:
+						return newEndpoint(), nil
+					default:
+						return pendingStartupRegistration(), nil
+					}
+				}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cleanupSet(t, set)
+				<-a.observed
+				<-b.observed
+				a.publish(RegistrationDeferred)
+				b.publish(RegistrationRetrying)
+				synctest.Wait()
+				got := set.FreezeRegistrations(nil)
+				want := []string{in.Community[4].URL, in.Community[0].URL, in.Community[1].URL, in.Community[2].URL}
+				if set.ReadyRelayURL() != winner || !slices.Equal(got.Candidates, want) {
+					t.Fatalf("winner=%s frozen=%+v, want %s with %v", set.ReadyRelayURL(), got, winner, want)
+				}
+			})
+		})
+	}
+}
 
 func TestOfficialFallbackDuringSupplementalCommunityAttempt(t *testing.T) {
 	const probeTimeout = 4 * time.Second
@@ -185,23 +360,28 @@ func TestFullNetworkPreservesLoginAfterCommunityAttempt(t *testing.T) {
 				b.publish(RegistrationNeedsUserAuthorization)
 				synctest.Wait()
 				if outcome == "retrying" {
-					if set.Status().AuthorizationRequired || !slices.Contains(set.Registrations().Candidates, "peer") {
+					if set.Status().Authorization != NoAuthorizationAction || !slices.Contains(set.Registrations().Candidates, "peer") {
 						t.Fatalf("login requested before community attempt: %+v", set.Registrations())
 					}
 					community.publish(RegistrationRetrying)
 					synctest.Wait()
 				}
 				want := []string{"a"}
-				if outcome == "unverified" || outcome == "deferred" {
+				action := AuthorizationRequired
+				switch outcome {
+				case "unverified", "deferred":
 					want = append(want, "b")
+				case "retrying":
+					action = AuthorizationOptional
+					want = append(want, "peer")
 				}
-				if !set.Status().AuthorizationRequired || !slices.Equal(set.Registrations().Candidates, want) {
+				if set.Status().Authorization != action || !slices.Equal(set.Registrations().Candidates, want) {
 					t.Fatalf("status=%+v registrations=%+v", set.Status(), set.Registrations())
 				}
 				a.publish(RegistrationAvailable)
 				close(a.ready)
 				synctest.Wait()
-				if set.ReadyRelayURL() != "a" || set.Status().AuthorizationRequired {
+				if set.ReadyRelayURL() != "a" || set.Status().Authorization != NoAuthorizationAction {
 					t.Fatalf("original route did not resume after login: %+v", set.Status())
 				}
 			})

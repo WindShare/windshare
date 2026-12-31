@@ -51,7 +51,7 @@ impl Desktop {
         if share.has_link_stage() {
             self.active_share_detail(theme, share, cx)
         } else {
-            Self::settled_share_detail(theme, share, cx)
+            self.settled_share_detail(theme, share, cx)
         }
     }
 
@@ -122,18 +122,11 @@ impl Desktop {
             .children(omission_details(theme, share, locale))
     }
 
-    fn settled_share_detail(theme: Theme, share: &Share, cx: &Context<Self>) -> Div {
+    fn settled_share_detail(&self, theme: Theme, share: &Share, cx: &Context<Self>) -> Div {
         let locale = language(cx);
-        let (control_text, control_icon, control_action) = share.control();
-        let tile_tone = share.visual_tone();
-        let control_style = if matches!(control_action, Action::StopShare(_)) {
-            ButtonStyle::Quiet
-        } else {
-            ButtonStyle::Primary
-        };
-        column()
+        let detail = column()
             .gap(px(22.))
-            .child(share_summary(theme, share, tile_tone, locale))
+            .child(share_summary(theme, share, share.visual_tone(), locale))
             .child(
                 row()
                     .justify_between()
@@ -141,7 +134,24 @@ impl Desktop {
                     .gap(px(8.))
                     .child(theme.caption(locale.created(&share.age.description(locale))))
                     .child(share_status(theme, share, locale)),
-            )
+            );
+        if let ShareState::AwaitingNetwork { blocking, .. } = share.state {
+            let recovery = if let Some((setup, context)) = self.share_setup_blocker(share, cx) {
+                self.setup_return_for_context(theme, setup, context, cx)
+            } else {
+                self.share_recovery(theme, share, blocking, cx)
+            };
+            return detail
+                .child(recovery)
+                .children(omission_details(theme, share, locale));
+        }
+        let (control_text, control_icon, control_action) = share.control();
+        let control_style = if matches!(control_action, Action::StopShare(_)) {
+            ButtonStyle::Quiet
+        } else {
+            ButtonStyle::Primary
+        };
+        detail
             .children(status_notice(theme, share, locale))
             .child(
                 row()

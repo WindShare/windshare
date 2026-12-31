@@ -3,8 +3,6 @@ package account
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/core/serviceauthority"
 )
 
@@ -116,7 +115,7 @@ func (service *Service) callWithTimeout(ctx context.Context, route, bearer strin
 	if err != nil {
 		failed := &requestFailure{cause: err}
 		switch describeConnectionIssue(err) {
-		case ConnectionDNS, ConnectionProxy, ConnectionTLS, ConnectionRefused:
+		case ConnectionDNS, ConnectionProxy, ConnectionProxyAuth, ConnectionProxyCertificate, ConnectionProxyConfig, ConnectionTLS, ConnectionRefused:
 			return failed
 		default:
 			return Unconfirmed.failure(failed)
@@ -167,32 +166,37 @@ func decodeAuthorityFault(route string, status int, data []byte) error {
 type ConnectionIssue string
 
 const (
-	ConnectionProxy   ConnectionIssue = "proxy"
-	ConnectionDNS     ConnectionIssue = "dns"
-	ConnectionTLS     ConnectionIssue = "tls_certificate"
-	ConnectionTimeout ConnectionIssue = "timeout"
-	ConnectionRefused ConnectionIssue = "refused"
+	ConnectionProxy            ConnectionIssue = ConnectionIssue(proxyroute.Connection)
+	ConnectionProxyAuth        ConnectionIssue = ConnectionIssue(proxyroute.Authentication)
+	ConnectionProxyCertificate ConnectionIssue = ConnectionIssue(proxyroute.Certificate)
+	ConnectionProxyConfig      ConnectionIssue = ConnectionIssue(proxyroute.Configuration)
+	ConnectionDNS              ConnectionIssue = "dns"
+	ConnectionTLS              ConnectionIssue = "tls_certificate"
+	ConnectionTimeout          ConnectionIssue = "timeout"
+	ConnectionRefused          ConnectionIssue = "refused"
 )
+
+// Account snapshots retain only safe fields. Restore the transport decision
+// without retaining the original request or its credentials.
+func (issue ConnectionIssue) proxyFailure() *proxyroute.Failure {
+	switch issue {
+	case ConnectionProxyAuth, ConnectionProxyCertificate, ConnectionProxyConfig, ConnectionProxy:
+		return &proxyroute.Failure{Problem: proxyroute.Problem(issue)}
+	default:
+		return nil
+	}
+}
 
 // Proxy and DNS operations can themselves time out or be refused. Report the
 // most specific failing step without exposing hosts, URLs or proxy credentials.
 func describeConnectionIssue(err error) ConnectionIssue {
-	if op, ok := errors.AsType[*net.OpError](err); ok && op.Op == "proxyconnect" {
-		return ConnectionProxy
+	if proxy := proxyroute.ConnectFailure(err); proxy != nil {
+		return ConnectionIssue(proxy.Problem)
 	}
 	if _, ok := errors.AsType[*net.DNSError](err); ok {
 		return ConnectionDNS
 	}
-	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
-		return ConnectionTLS
-	}
-	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
-		return ConnectionTLS
-	}
-	if _, ok := errors.AsType[x509.CertificateInvalidError](err); ok {
-		return ConnectionTLS
-	}
-	if _, ok := errors.AsType[x509.HostnameError](err); ok {
+	if proxyroute.IsCertificateError(err) {
 		return ConnectionTLS
 	}
 	if timeout, ok := errors.AsType[net.Error](err); ok && timeout.Timeout() || errors.Is(err, context.DeadlineExceeded) {

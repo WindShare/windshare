@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/connectivity/relayplan"
+	"github.com/windshare/windshare/transport/relayv2"
 )
 
 func TestDiscoveryCannotDelayOfficialFallbackOrChangePublishedLink(t *testing.T) {
@@ -71,14 +72,248 @@ func TestDiscoverySettlesBeforeRequestingUserAuthorization(t *testing.T) {
 		<-route.observed
 		route.publish(RegistrationNeedsUserAuthorization)
 		synctest.Wait()
-		if status := set.Status(); status.AuthorizationRequired || status.Availability.Total != 1 {
+		if status := set.Status(); status.Authorization != NoAuthorizationAction || status.Availability.Total != 1 {
 			t.Fatalf("pending discovery exposed as an endpoint or blocked on account: %+v", status)
 		}
 		close(release)
 		synctest.Wait()
-		if !set.Status().AuthorizationRequired {
+		if set.Status().Authorization != AuthorizationRequired {
 			t.Fatal("exhausted discovery hid the required account action")
 		}
+	})
+}
+
+func delayedCommunityStandby(release <-chan struct{}) *SenderStartup {
+	return &SenderStartup{CommunityStandbys: func(ctx context.Context) []relayplan.Candidate {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-release:
+			return []relayplan.Candidate{{URL: "late", Source: relayplan.Community, Verified: true}}
+		}
+	}}
+}
+
+func TestCommunityReserveDuringOfficialWait(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state RegistrationState
+	}{
+		{"deferred", RegistrationDeferred},
+		{"retrying", RegistrationRetrying},
+		{"waiting for authorization", RegistrationWaitingAuthorization},
+		{"login required", RegistrationNeedsUserAuthorization},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				route := pendingStartupRegistration()
+				plan := relayplan.Plan{Network: []relayplan.Candidate{{URL: "official", Source: relayplan.Official}}}
+				release := make(chan struct{})
+				set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
+					if url == "official" {
+						return route, nil
+					}
+					return newEndpoint(), nil
+				}, delayedCommunityStandby(release))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cleanupSet(t, set)
+				<-route.observed
+				route.publish(tc.state)
+				synctest.Wait()
+				want := NoAuthorizationAction
+				if tc.state == RegistrationNeedsUserAuthorization {
+					want = AuthorizationOptional
+				}
+				if set.Status().Authorization != want {
+					t.Fatalf("unexpected authorization while awaiting a proof: %+v", set.Status())
+				}
+				close(release)
+				synctest.Wait()
+				if set.ReadyRelayURL() != "late" || set.Status().Authorization != NoAuthorizationAction {
+					t.Fatalf("winner=%q status=%+v", set.ReadyRelayURL(), set.Status())
+				}
+			})
+		})
+	}
+}
+
+func TestOfficialFailureDoesNotProbeDuringCommunityHandshake(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		plan := relayplan.Plan{Network: []relayplan.Candidate{{URL: "official", Source: relayplan.Official}}}
+		official, peer := pendingStartupRegistration(), pendingStartupRegistration()
+		startup := &SenderStartup{
+			DiscoverCommunity: func(context.Context) (relayplan.Candidate, bool) {
+				return relayplan.Candidate{URL: "peer", Source: relayplan.Community, Verified: true}, true
+			},
+			CommunityStandbys: func(context.Context) []relayplan.Candidate {
+				t.Error("unnecessary lookup during the first peer's handshake")
+				return nil
+			},
+		}
+		set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
+			if url == "official" {
+				return official, nil
+			}
+			return peer, nil
+		}, startup)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanupSet(t, set)
+		<-official.observed
+		<-peer.observed
+		official.publish(RegistrationRetrying)
+		synctest.Wait()
+		peer.publish(RegistrationAvailable)
+		close(peer.ready)
+		if err := set.WaitReady(t.Context()); err != nil || set.ReadyRelayURL() != "peer" {
+			t.Fatalf("winner=%q err=%v", set.ReadyRelayURL(), err)
+		}
+	})
+}
+
+func TestPublicationCancelsStandbyLookupWithoutWaiting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		plan := relayplan.Plan{Network: []relayplan.Candidate{{URL: "official", Source: relayplan.Official}}}
+		official := pendingStartupRegistration()
+		looking, canceled := make(chan struct{}), make(chan struct{})
+		startup := &SenderStartup{
+			DiscoverCommunity: func(context.Context) (relayplan.Candidate, bool) {
+				return relayplan.Candidate{URL: "peer", Source: relayplan.Community, Verified: true}, true
+			},
+			CommunityStandbys: func(ctx context.Context) []relayplan.Candidate {
+				close(looking)
+				<-ctx.Done()
+				close(canceled)
+				return []relayplan.Candidate{{URL: "late", Source: relayplan.Community, Verified: true}}
+			},
+		}
+		set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
+			switch url {
+			case "official":
+				return official, nil
+			case "peer":
+				return nil, errors.New("refused")
+			default:
+				t.Errorf("started late registration at %q", url)
+				return newEndpoint(), nil
+			}
+		}, startup)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanupSet(t, set)
+		<-official.observed
+		<-looking
+		official.publish(RegistrationAvailable)
+		close(official.ready)
+		if err := set.WaitReady(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		frozen := set.FreezeRegistrations(nil)
+		<-canceled
+		synctest.Wait()
+		if !slices.Equal(frozen.Candidates, []string{"official"}) || !slices.Equal(set.Registrations().Candidates, frozen.Candidates) {
+			t.Fatalf("frozen=%+v current=%+v", frozen, set.Registrations())
+		}
+	})
+}
+
+func TestLateStandbyDoesNotHideLoginOrReplaceAResumedRoute(t *testing.T) {
+	for _, resume := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			official, cached := pendingStartupRegistration(), pendingStartupRegistration()
+			plan := relayplan.Plan{Network: []relayplan.Candidate{
+				{URL: "official", Source: relayplan.Official},
+				{URL: "cached", Source: relayplan.Community, Verified: true},
+			}}
+			release := make(chan struct{})
+			set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
+				switch url {
+				case "official":
+					return official, nil
+				case "cached":
+					return rejectingRegistration{cached}, nil
+				default:
+					return newEndpoint(), nil
+				}
+			}, delayedCommunityStandby(release))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cleanupSet(t, set)
+			<-official.observed
+			<-cached.observed
+			if resume {
+				cached.publish(RegistrationDeferred)
+				synctest.Wait()
+				cached.publish(RegistrationPending)
+				close(release)
+				synctest.Wait()
+				if slices.Contains(set.Registrations().Candidates, "late") {
+					t.Fatal("late proof displaced a live handshake")
+				}
+				official.publish(RegistrationNeedsUserAuthorization)
+				cached.publish(RegistrationRetrying)
+			} else {
+				official.publish(RegistrationNeedsUserAuthorization)
+				cached.publish(RegistrationRetrying)
+				synctest.Wait()
+				if set.Status().Authorization != AuthorizationOptional {
+					t.Fatal("retrying a cached peer should offer login without requiring it")
+				}
+				close(cached.ready)
+				synctest.Wait()
+				if set.Status().Authorization != AuthorizationOptional {
+					t.Fatal("a pending proof should permit login without requiring it")
+				}
+				close(release)
+			}
+			synctest.Wait()
+			if set.ReadyRelayURL() != "late" || set.Status().Authorization != NoAuthorizationAction {
+				t.Fatalf("resume=%v winner=%s status=%+v", resume, set.ReadyRelayURL(), set.Status())
+			}
+		})
+	}
+}
+
+func TestLoginAlongsideIndependentStartupRetries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		plan := relayplan.Plan{Network: []relayplan.Candidate{
+			{URL: "official", Source: relayplan.Official},
+			{URL: "limited", Identity: "limited", Source: relayplan.Community},
+			{URL: "other", Identity: "other", Source: relayplan.Community},
+		}}
+		official, limited, other := pendingStartupRegistration(), pendingStartupRegistration(), pendingStartupRegistration()
+		routes := map[string]*waitingRegistration{"official": official, "limited": limited, "other": other}
+		set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
+			return routes[url], nil
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanupSet(t, set)
+		synctest.Wait()
+		check := func(action AuthorizationAction, at time.Time) {
+			t.Helper()
+			if got := set.Status(); got.Authorization != action || !got.StartupRetryAt.Equal(at) {
+				t.Fatalf("want action %v and deadline %v, got %+v", action, at, got)
+			}
+		}
+		official.publish(RegistrationNeedsUserAuthorization)
+		limited.observer(RegistrationUpdate{State: RegistrationRetrying, ScheduledRetryAt: time.Now().Add(time.Minute)})
+		check(NoAuthorizationAction, time.Time{})
+		other.publish(RegistrationRetrying)
+		check(AuthorizationOptional, time.Time{})
+		other.publish(RegistrationPending)
+		check(AuthorizationOptional, time.Time{})
+		soon := time.Now().Add(3 * time.Second)
+		other.observer(RegistrationUpdate{State: RegistrationRetrying, ScheduledRetryAt: soon})
+		check(AuthorizationOptional, soon)
+		official.publish(RegistrationAvailable)
+		check(NoAuthorizationAction, time.Time{})
 	})
 }
 
@@ -118,7 +353,7 @@ func TestFullOfficialWaveYieldsToVerifiedDiscoveryBeforeRequestingLogin(t *testi
 				}
 				defer cleanupSet(t, set)
 				set.ObserveStatus(func(status SenderStatus) {
-					if status.AuthorizationRequired || status.Availability.Total > relayplan.MaximumNetworkCandidates {
+					if status.Authorization != NoAuthorizationAction || status.Availability.Total > relayplan.MaximumNetworkCandidates {
 						t.Errorf("unexpected intermediate status: %+v", status)
 					}
 				})
@@ -151,59 +386,116 @@ func TestFullOfficialWaveYieldsToVerifiedDiscoveryBeforeRequestingLogin(t *testi
 	}
 }
 
+func fullDiscoveryPlan(network ...relayplan.Candidate) relayplan.Plan {
+	plan := relayplan.Plan{Network: network}
+	for i := range MaximumEndpoints - len(network) {
+		plan.Configured = append(plan.Configured, relayplan.Candidate{URL: string(rune('a' + i)), Source: relayplan.Configured})
+	}
+	return plan
+}
+
 func TestDiscoveryUsesLastSlotWithoutDisplacingConfiguredRoutes(t *testing.T) {
-	for _, deferred := range []bool{false, true} {
-		synctest.Test(t, func(t *testing.T) {
-			official := relayplan.Candidate{URL: "official", Source: relayplan.Official}
-			if deferred {
-				official.ServerRetryAt = time.Now().Add(time.Hour)
-			}
-			plan := relayplan.Plan{Network: []relayplan.Candidate{official}}
-			for i := range MaximumEndpoints - 1 {
-				plan.Configured = append(plan.Configured, relayplan.Candidate{URL: string(rune('a' + i)), Source: relayplan.Configured})
-			}
-			route := pendingStartupRegistration()
-			release := make(chan struct{})
-			set, err := NewPlannedSender(t.Context(), plan, func(ctx context.Context, url string) (SenderEndpoint, error) {
-				switch url {
-				case "community":
-					return newEndpoint(), nil
-				case "official":
-					return route, nil
-				default:
-					return pendingStartupRegistration(), nil
+	for _, order := range []string{"login", "discovery first", "deferral first", "community wait"} {
+		t.Run(order, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				initial := relayplan.Candidate{URL: "initial", Source: relayplan.Official}
+				var network []relayplan.Candidate
+				switch order {
+				case "community wait":
+					initial.Source, initial.Verified = relayplan.Community, true
+					initial.ServerRetryAt = time.Now().Add(time.Hour)
+				case "discovery first", "deferral first":
+					network = append(network, relayplan.Candidate{URL: "pending", Source: relayplan.Official})
+					initial.ServerRetryAt = time.Now().Add(time.Hour)
 				}
-			}, &SenderStartup{DiscoverCommunity: func(context.Context) (relayplan.Candidate, bool) {
-				<-release
-				return relayplan.Candidate{URL: "community", Source: relayplan.Community, Verified: true}, true
-			}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer cleanupSet(t, set)
-			if !deferred {
+				plan := fullDiscoveryPlan(append(network, initial)...)
+				route := pendingStartupRegistration()
+				release := make(chan struct{})
+				set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
+					switch url {
+					case "community":
+						return newEndpoint(), nil
+					case initial.URL:
+						return route, nil
+					default:
+						return pendingStartupRegistration(), nil
+					}
+				}, &SenderStartup{DiscoverCommunity: func(context.Context) (relayplan.Candidate, bool) {
+					<-release
+					return relayplan.Candidate{URL: "community", Source: relayplan.Community, Verified: true}, true
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cleanupSet(t, set)
 				<-route.observed
-			}
-			close(release)
-			synctest.Wait()
-			if !deferred {
-				if set.ReadyRelayURL() != "" {
-					t.Fatal("displaced a pending official handshake")
+				if order == "deferral first" || order == "community wait" {
+					route.publish(RegistrationDeferred)
 				}
-				route.publish(RegistrationNeedsUserAuthorization)
+				close(release)
 				synctest.Wait()
-				if !slices.Contains(set.Registrations().Candidates, "official") {
-					t.Fatal("displaced the only official route that could resume after login")
+				switch order {
+				case "login":
+					if set.ReadyRelayURL() != "" {
+						t.Fatal("displaced a pending official handshake")
+					}
+					route.publish(RegistrationNeedsUserAuthorization)
+					synctest.Wait()
+					if !slices.Contains(set.Registrations().Candidates, initial.URL) {
+						t.Fatal("displaced the only official route that could resume after login")
+					}
+					route.publish(RegistrationRetrying)
+				case "discovery first":
+					route.publish(RegistrationDeferred)
 				}
-				route.publish(RegistrationRetrying)
-			}
-			if err := set.WaitReady(t.Context()); err != nil {
-				t.Fatal(err)
-			}
-			got := set.FreezeRegistrations(nil)
-			if len(got.Candidates) != MaximumEndpoints || slices.Contains(got.Candidates, "official") || set.ReadyRelayURL() != "community" {
-				t.Fatalf("deferred=%v: %+v", deferred, got)
-			}
+				synctest.Wait()
+				got := set.FreezeRegistrations(nil)
+				if len(got.Candidates) != MaximumEndpoints || slices.Contains(got.Candidates, initial.URL) || set.ReadyRelayURL() != "community" {
+					t.Fatalf("ready=%q, registrations=%+v", set.ReadyRelayURL(), got)
+				}
+			})
 		})
 	}
+}
+
+func TestDiscoveryCannotDelayLastSlotRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const retryDelay = time.Second
+		start := time.Now()
+		official := relayplan.Candidate{URL: "https://official.example", Source: relayplan.Official, ServerRetryAt: start.Add(retryDelay)}
+		plan := fullDiscoveryPlan(official)
+		admissions := NewNetworkAdmissions(plan, nil, nil)
+		startup := &SenderStartup{Admissions: admissions, DiscoverCommunity: func(ctx context.Context) (relayplan.Candidate, bool) {
+			<-ctx.Done()
+			return relayplan.Candidate{URL: "late", Source: relayplan.Community, Verified: true}, true
+		}}
+		set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
+			if url != official.URL {
+				return pendingStartupRegistration(), nil
+			}
+			cfg := newSenderRelayTestConfig(t, nil, &senderRelayTestDialer{
+				dial: func(context.Context, relayv2.SenderConfig) (SenderConnection, error) {
+					if time.Since(start) != retryDelay {
+						t.Errorf("unexpected official retry at %v", time.Since(start))
+					}
+					return blockingTestConnection(), nil
+				},
+			}, nil)
+			cfg.Candidate.PublicURL, cfg.Attempts = url, admissions.Control(url)
+			return NewSenderLifecycle(cfg)
+		}, startup)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			set.StopRecovery()
+			set.workers.Wait()
+		}()
+		time.Sleep(retryDelay)
+		synctest.Wait()
+		got := set.FreezeRegistrations(nil)
+		if set.ReadyRelayURL() != official.URL || !slices.Equal(got.Admitted, []string{official.URL}) || slices.Contains(got.Candidates, "late") {
+			t.Fatalf("ready=%q, registrations=%+v", set.ReadyRelayURL(), got)
+		}
+	})
 }

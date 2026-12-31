@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/windshare/windshare/connectivity/relayretry"
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/transport/relayv2"
 )
@@ -16,6 +17,8 @@ import (
 const MaximumEndpoints = 8
 
 var ErrConfig = errors.New("invalid sender relay set configuration")
+
+var errSourceCapacity = errors.New("community relay source capacity unavailable")
 
 // RegistrationFailure retains endpoint identity across the aggregate readiness
 // result, so applications can recover the rejected authority without parsing text.
@@ -32,7 +35,7 @@ func (failure *RegistrationFailure) Unwrap() error { return failure.Cause }
 
 type SenderEndpoint interface {
 	WaitReady(context.Context) error
-	ObserveRegistration(func(RegistrationState))
+	ObserveRegistration(func(RegistrationUpdate))
 	Wake()
 	Accept(context.Context) (*relayv2.Channel, error)
 	StopRecovery()
@@ -48,12 +51,14 @@ type Sender struct {
 	pendingRegistrations  int
 	registrationErrors    []*RegistrationFailure
 	routes                map[string]routeRegistration
+	admissions            *NetworkAdmissions
 	startup               *startupFallback
 	cancelDiscovery       context.CancelFunc
 	cancelRoute           map[string]context.CancelFunc
 	stopping              bool
 	frozen                bool
 	observer              func(SenderStatus)
+	lastAuthorization     AuthorizationAction
 	everReady             bool
 	firstReady            string
 	ready                 chan struct{}
@@ -66,18 +71,16 @@ type Sender struct {
 }
 
 func NewSender(parent context.Context, urls []string, dial SenderFactory) (*Sender, error) {
-	return newSender(parent, urls, nil, dial)
+	return newSender(parent, urls, nil, dial, nil)
 }
 
-func newSender(parent context.Context, urls []string, fallback *startupFallback, dial SenderFactory) (*Sender, error) {
+func newSender(parent context.Context, urls []string, fallback *startupFallback, dial SenderFactory, admissions *NetworkAdmissions) (*Sender, error) {
 	if parent == nil || dial == nil || len(urls) == 0 || len(urls) > MaximumEndpoints {
 		return nil, ErrConfig
 	}
 	all := slices.Clone(urls)
 	if fallback != nil {
-		for _, wave := range fallback.standbyWaves {
-			all = append(all, wave...)
-		}
+		all = append(all, fallback.queue...)
 	}
 	seen := make(map[string]bool, len(all))
 	for _, url := range all {
@@ -87,21 +90,17 @@ func newSender(parent context.Context, urls []string, fallback *startupFallback,
 		seen[url] = true
 	}
 	ctx, cancel := context.WithCancel(parent)
-	set := &Sender{ctx: ctx, cancel: cancel, ready: make(chan struct{}), startup: fallback,
+	set := &Sender{ctx: ctx, cancel: cancel, ready: make(chan struct{}), startup: fallback, admissions: admissions,
 		incoming: make(chan *relayv2.Channel, MaximumEndpoints), cleanupDone: make(chan struct{}),
 		routes: make(map[string]routeRegistration), cancelRoute: make(map[string]context.CancelFunc)}
 	set.mu.Lock()
-	var deferred string
-	if fallback != nil && fallback.discover != nil {
-		deferred = fallback.reserveDiscoverySlot()
-	}
+	// Discovery owns no registration slot. A known deadline can expire
+	// before the first referral arrives, even when the link is full.
 	for _, url := range urls {
-		if url != deferred {
-			set.startLocked(url, dial)
-		}
+		set.startLocked(url, dial)
 	}
 	if fallback != nil && fallback.discover != nil {
-		set.startDiscoveryLocked(fallback, deferred)
+		set.startDiscoveryLocked(fallback)
 	}
 	set.mu.Unlock()
 	return set, nil
@@ -118,7 +117,7 @@ func (s *Sender) startLocked(url string, dial SenderFactory) {
 
 func (s *Sender) run(ctx context.Context, url string, dial SenderFactory) {
 	defer s.workers.Done()
-	endpoint, err := dial(ctx, url)
+	endpoint, err := s.prepareEndpoint(ctx, url, dial)
 	if !s.registerDialed(url, endpoint) {
 		if endpoint != nil {
 			endpoint.StopRecovery()
@@ -129,8 +128,10 @@ func (s *Sender) run(ctx context.Context, url string, dial SenderFactory) {
 		err = ErrConfig
 	}
 	if err == nil {
-		endpoint.ObserveRegistration(func(state RegistrationState) {
-			s.setRegistration(url, routeRegistration{state: state})
+		endpoint.ObserveRegistration(func(update RegistrationUpdate) {
+			s.setRegistration(url, routeRegistration{
+				state: update.State, scheduledRetryAt: update.ScheduledRetryAt, proxyProblem: update.ProxyProblem,
+			})
 		})
 		err = endpoint.WaitReady(ctx)
 	}
@@ -145,6 +146,24 @@ func (s *Sender) run(ctx context.Context, url string, dial SenderFactory) {
 		return
 	}
 	s.acceptEndpoint(ctx, url, endpoint)
+}
+
+// A cold Origin check precedes the registration lifecycle. Yield its slot
+// to startup alternatives without making the only remaining route terminal.
+func (s *Sender) prepareEndpoint(ctx context.Context, url string, dial SenderFactory) (SenderEndpoint, error) {
+	for {
+		endpoint, err := dial(ctx, url)
+		wait, deferred := errors.AsType[*relayretry.Deferred](err)
+		if !deferred || endpoint != nil || s.admissions == nil {
+			return endpoint, err
+		}
+		s.setRegistration(url, routeRegistration{state: RegistrationDeferred, scheduledRetryAt: wait.Until})
+		clock := s.admissions.clock
+		if err := clock.Wait(ctx, max(0, wait.Until.Sub(clock.Now())), nil); err != nil {
+			return nil, err
+		}
+		s.setRegistration(url, routeRegistration{state: RegistrationPending})
+	}
 }
 
 func (s *Sender) registerDialed(url string, endpoint SenderEndpoint) bool {
@@ -165,18 +184,49 @@ func (s *Sender) finishRegistration(url string, err error) (bool, func()) {
 	defer s.mu.Unlock()
 	_, selected := s.routes[url]
 	var notifyFallback func()
-	if selected && err == nil {
-		if s.firstReady == "" {
-			s.firstReady = url
-			if s.cancelDiscovery != nil {
-				s.cancelDiscovery()
-			}
-		}
-	} else if selected {
+	if selected && err != nil {
 		notifyFallback = s.recordRegistrationFailureLocked(url, err)
+	} else if selected && s.firstReady == "" {
+		s.firstReady = url
+		s.endStartupLocked()
 	}
 	s.finishPendingLocked()
 	return selected, notifyFallback
+}
+
+// An admission can arrive before WaitReady returns. Neither recovery nor
+// shutdown should reopen candidate selection or ask for account setup.
+func (s *Sender) startupOpenLocked() bool {
+	return !s.everReady && s.firstReady == "" && !s.frozen && !s.stopping && s.ctx.Err() == nil
+}
+
+// A quota notification may depend on an unrelated share ending. Keep
+// listening while another route or a community lookup can make progress,
+// but never strand the caller waiting for that unrelated share to close.
+func (s *Sender) settleStartupLocked() {
+	defer s.publishStatusLocked()
+	if !s.startupOpenLocked() || s.cancelDiscovery != nil {
+		return
+	}
+	for _, reg := range s.routes {
+		if !reg.terminal && reg.state != RegistrationWaitingSource {
+			return
+		}
+	}
+	for url, reg := range s.routes {
+		if !reg.terminal {
+			s.registrationErrors = append(s.registrationErrors, &RegistrationFailure{URL: url, Cause: errSourceCapacity})
+			s.retireRouteLocked(url)
+		}
+	}
+	s.endStartupLocked()
+}
+
+func (s *Sender) endStartupLocked() {
+	if s.cancelDiscovery != nil {
+		s.cancelDiscovery()
+	}
+	s.startup = nil
 }
 
 func (s *Sender) recordRegistrationFailureLocked(url string, err error) func() {
@@ -248,9 +298,7 @@ func (s *Sender) FreezeRegistrations(keep func(string) bool) SenderRegistrations
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.frozen = true
-	if s.cancelDiscovery != nil {
-		s.cancelDiscovery()
-	}
+	s.endStartupLocked()
 	var retired bool
 	if keep != nil {
 		for url, registration := range s.routes {
@@ -261,11 +309,8 @@ func (s *Sender) FreezeRegistrations(keep func(string) bool) SenderRegistrations
 			retired = true
 		}
 	}
-	if s.firstReady != "" {
-		s.startup = nil
-	}
 	if retired {
-		s.notifyObserverLocked()
+		s.publishStatusLocked()
 	}
 	return s.registrationsLocked()
 }

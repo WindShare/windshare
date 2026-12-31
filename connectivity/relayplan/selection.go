@@ -28,7 +28,7 @@ func newSelectionOrder(input Input) selectionOrder {
 		order.coldPrefix = order.seedPrefix + strconv.FormatUint(input.ShareSequence, 10) + "|"
 	}
 	for _, fact := range input.Observations {
-		if fact.NetworkGeneration != input.NetworkGeneration || fact.At.After(input.Now) || input.Now.Sub(fact.At) > ObservationAge {
+		if fact.NetworkGeneration != input.NetworkGeneration || fact.At.After(input.Now) || fact.ExpiredAt(input.Now) {
 			continue
 		}
 		if previous, ok := order.facts[fact.Identity]; !ok || fact.At.After(previous.At) {
@@ -42,7 +42,7 @@ func (o selectionOrder) applyHistory(candidate *Candidate) Observation {
 	candidate.history = unmeasured
 	candidate.ObservedDuration = 0
 	fact, measured := o.facts[candidate.Identity]
-	if measured {
+	if measured && fact.hasRecentHistory(o.now) {
 		candidate.history = recentlyFailed
 		if fact.Admitted {
 			candidate.history = recentlyAdmitted
@@ -90,14 +90,8 @@ func (o selectionOrder) less(a, b Candidate) bool {
 // A diversity reservation may break a tie within one retry priority. It must
 // never displace a dialable fallback in favor of a server that asked us to wait.
 func (o selectionOrder) retryPriority(a, b Candidate) int {
-	left, right := !a.ServerRetryAt.IsZero(), !b.ServerRetryAt.IsZero()
-	switch {
-	case left && !right:
-		return 1
-	case !left && right:
-		return -1
-	case left && !a.ServerRetryAt.Equal(b.ServerRetryAt):
-		return a.ServerRetryAt.Compare(b.ServerRetryAt)
+	if cmp := a.ServerRetryAt.Compare(b.ServerRetryAt); cmp != 0 {
+		return cmp
 	}
 	l := o.facts[a.Identity].CooldownReason == CooldownNodeRejected
 	r := o.facts[b.Identity].CooldownReason == CooldownNodeRejected
@@ -161,7 +155,6 @@ func (o selectionOrder) selectNetwork(plan *Plan, available int, ready, cooled [
 	if plan.Decision.CooldownFallback {
 		n := min(len(cooled), available-len(plan.Network))
 		plan.Network = append(plan.Network, cooled[:n]...)
-		// Remaining fallback nodes exceed the link limit. None were filtered for cooldown.
 		return
 	}
 	for _, candidate := range cooled {

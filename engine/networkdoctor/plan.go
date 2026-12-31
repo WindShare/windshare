@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/connectivity/icepolicy"
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/connectivity/relayplan"
 	"github.com/windshare/windshare/core/nodedirectory"
 	"github.com/windshare/windshare/engine/networkdirectory"
@@ -135,6 +136,9 @@ func directoryFailure(err error) Check {
 			if errors.Is(err, nodedirectory.ErrRollback) || errors.Is(err, nodedirectory.ErrSignature) ||
 				errors.Is(err, nodedirectory.ErrFormat) || errors.Is(err, nodedirectory.ErrAliasReassigned) {
 				check.Reason = DirectoryRejected
+			} else if proxy := proxyroute.SharedFailure(problem.MirrorFailures()); proxy != nil {
+				// Mirrors can agree on the problem without returning the same HTTP status.
+				check.Reason = Reason(proxy.Problem)
 			}
 		}
 	} else if errors.Is(err, nodedirectory.ErrExpired) {

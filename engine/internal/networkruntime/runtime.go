@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/connectivity/networkstate"
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/connectivity/relayplan"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/nodedirectory"
@@ -41,7 +42,7 @@ type Runtime struct {
 	directoryError    error
 	diagnostics       diagnostics.Sink
 	now               func() time.Time
-	httpTransport     http.RoundTripper // Test seam for owner/frontend probes; nil uses http.DefaultTransport.
+	httpTransport     http.RoundTripper
 	watcher           *networkstate.Watcher
 	ownWatcher        bool
 	health            nodeHealth
@@ -175,10 +176,15 @@ func (r *Runtime) Plan(ctx context.Context, intent relayprofile.Intent, frontend
 		input.ShareSequence = r.shareSequence.Add(1)
 	}
 	var facts relayplan.Input
+	var discovery *community.Discovery
 	build := func() (relayplan.Plan, error) {
-		// Bootstrap may cross a network change. Freeze community verification,
-		// relay health and subsequent registration checks to the same observation.
+		// Bootstrap may cross a network change. Rank candidates against one
+		// observation, but let registration use the egress at dial time.
 		scope.Generation = r.generation()
+		// Check for overlapping work before taking the cache snapshot.
+		if allowed {
+			discovery = r.community.BeginDiscovery(scope)
+		}
 		facts = r.planInput(input, scope, allowed, settings.BootstrapNodes)
 		return relayplan.Build(facts)
 	}
@@ -209,7 +215,7 @@ func (r *Runtime) Plan(ctx context.Context, intent relayprofile.Intent, frontend
 		r.directory.TriggerRefresh()
 	}
 	result := Selection{Plan: plan, Relays: relayprofile.Registrations(configured)}
-	result.Discovery = r.startupDiscovery(facts, scope, plan)
+	result.Discovery = r.startupDiscovery(facts, plan, discovery)
 	result.Decision = networkconfig.Decision{DirectoryGeneration: plan.Decision.DirectoryGeneration, DirectorySerial: plan.Decision.DirectorySerial,
 		NetworkGeneration: plan.Decision.NetworkGeneration, ConfiguredOnly: only, CooldownFallback: plan.Decision.CooldownFallback}
 	result.Frontend, result.AlternateFrontend, result.Decision.FrontendReason = front.primary, front.alternate, front.reason
@@ -218,13 +224,13 @@ func (r *Runtime) Plan(ctx context.Context, intent relayprofile.Intent, frontend
 	for _, candidate := range plan.Configured {
 		result.Decision.Candidates = append(result.Decision.Candidates, decisionCandidate(candidate))
 	}
-	result.authorization = r.shareAuthorization(ctx, result)
+	result.authorization = r.shareAuthorization(ctx, plan)
 	for _, candidate := range plan.Network {
-		result.Relays = append(result.Relays, r.registration(candidate, result, scope))
+		result.Relays = append(result.Relays, r.registration(candidate, result, scope.Origin))
 		result.Decision.Candidates = append(result.Decision.Candidates, decisionCandidate(candidate))
 	}
 	for _, candidate := range plan.Standby {
-		result.Standby = append(result.Standby, r.registration(candidate, result, scope))
+		result.Standby = append(result.Standby, r.registration(candidate, result, scope.Origin))
 	}
 	for _, filter := range plan.Decision.Filters {
 		result.Decision.Filters = append(result.Decision.Filters, networkconfig.Filter{Endpoint: filter.Endpoint, Reason: filter.Reason})
@@ -232,17 +238,17 @@ func (r *Runtime) Plan(ctx context.Context, intent relayprofile.Intent, frontend
 	return result, nil
 }
 
-func (r *Runtime) shareAuthorization(ctx context.Context, selection Selection) *account.ShareAuthorization {
-	plan := selection.Plan
+func (r *Runtime) shareAuthorization(ctx context.Context, plan relayplan.Plan) *account.ShareAuthorization {
 	switch {
 	case len(plan.DirectoryCandidates()) == 0:
 		return nil
 	case r.accounts == nil:
 		return account.NewAnonymousShareAuthorization()
-	case len(plan.Configured) > 0 || selection.Discovery != nil || slices.ContainsFunc(plan.NetworkCandidates(), func(c relayplan.Candidate) bool {
+	case len(plan.Configured) > 0 || len(plan.DiscoverySeeds) > 0 || slices.ContainsFunc(plan.NetworkCandidates(), func(c relayplan.Candidate) bool {
 		return c.Source == relayplan.Community
 	}):
-		// Local account selection must not block independent routes.
+		// Only independent startup work needs to race local account selection.
+		// A passive reserve alone does not change the official startup path.
 		return r.accounts.PrepareShareAuthorization(ctx)
 	default:
 		return r.accounts.NewShareAuthorization(ctx)
@@ -310,8 +316,12 @@ func (r *Runtime) generation() uint64 {
 // while allowing package tests to substitute a transport without widening
 // networkconfig.Config or disabling private LAN access for owned relays.
 func (r *Runtime) noRedirectHTTPClient() http.Client {
+	transport := r.httpTransport
+	if transport == nil {
+		transport = proxyroute.DefaultTransport()
+	}
 	return http.Client{
-		Transport:     r.httpTransport,
+		Transport:     transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 }

@@ -30,7 +30,7 @@ mod supershare;
 pub use config_failure::{
     ConfigAccessOp, ConfigFailure, ConfigFailureKind, ConfigFailureReason, ConfigPathOrigin,
 };
-pub use model::ShareAuthorization;
+pub use model::{RelayAlternatives, ShareAuthorization};
 pub use setup::{
     ApprovalLimit, DeviceApproval, InstallationOffer, PendingRelay, PreferenceEdit, RelayMode,
     RelayOperation, RelayPreferences, RelayRecovery, SavedRelay, ServiceLogin, Setup, SetupContext,
@@ -67,15 +67,16 @@ pub fn check_host() -> anyhow::Result<()> {
 pub use model::{
     BlockingReason, BrowseLoading, CollisionMembers, Completion, ConflictPages, Connection,
     CreationBlock, DiscardIntent, DiscardPrompt, Failure, Model, Operation, OperationState,
-    Outcome, PendingReceiveStart, PendingReceiveTarget, ReceiveBreadcrumb, ReceiveBrowseInput,
-    ReceiveCheckpointProgress, ReceiveCleanupScope, ReceiveConnectivity, ReceiveContentPath,
-    ReceiveContinuation, ReceiveDownloadInput, ReceiveEntry, ReceiveEntryKind, ReceiveItemFailure,
-    ReceiveOpenInput, ReceivePageError, ReceiveRecoveryIntent, ReceiveReviewTarget,
-    ReceiveSelection, ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
-    ReceiveTransferState, RecoveryAction, RelayAvailability, RelayStatus, SelectedRoot, Selection,
-    SelectionCollision, SenderTrace, SenderTraceChange, SetupConnectionProblem, Share, ShareIdle,
-    ShareState, SiblingConflictKind, Snapshot, SourceInvalidName, SourceOmission,
-    SourceOmissionCause, SourceOmissionReason, SourceOmissions, StopReason, UnfinishedWork,
+    Outcome, PendingReceiveStart, PendingReceiveTarget, ProxyProblem, ReceiveBreadcrumb,
+    ReceiveBrowseInput, ReceiveCheckpointProgress, ReceiveCleanupScope, ReceiveConnectivity,
+    ReceiveContentPath, ReceiveContinuation, ReceiveDownloadInput, ReceiveEntry, ReceiveEntryKind,
+    ReceiveItemFailure, ReceiveOpenInput, ReceivePageError, ReceiveRecoveryIntent,
+    ReceiveReviewTarget, ReceiveSelection, ReceiveSession, ReceiveSessionState, ReceiveTransfer,
+    ReceiveTransferKind, ReceiveTransferState, RecoveryAction, RelayAvailability, RelayStatus,
+    SelectedRoot, Selection, SelectionCollision, SenderTrace, SenderTraceChange,
+    SetupConnectionProblem, Share, ShareIdle, ShareState, SiblingConflictKind, Snapshot,
+    SourceInvalidName, SourceOmission, SourceOmissionCause, SourceOmissionReason, SourceOmissions,
+    StopReason, UnfinishedWork,
 };
 pub use preview::{
     PreviewCancelToken, ReceivePreviewData, ReceivePreviewError, ReceivePreviewImageFormat,

@@ -22,7 +22,6 @@ import (
 	"github.com/windshare/windshare/engine/internal/receive"
 	"github.com/windshare/windshare/engine/internal/share"
 	"github.com/windshare/windshare/engine/internal/task"
-	"github.com/windshare/windshare/engine/networkdirectory"
 	"github.com/windshare/windshare/engine/output"
 	"github.com/windshare/windshare/engine/relayprofile"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
@@ -40,6 +39,10 @@ const (
 	FailureDeadline                      FailureCode = "deadline"
 	FailureInvalidInput                  FailureCode = "invalid_input"
 	FailureNetworkUnavailable            FailureCode = "network_unavailable"
+	FailureProxyAuth                     FailureCode = FailureCode(networkruntime.ProxyAuth)
+	FailureProxyCertificate              FailureCode = FailureCode(networkruntime.ProxyCertificate)
+	FailureProxyConfig                   FailureCode = FailureCode(networkruntime.ProxyConfig)
+	FailureProxyUnavailable              FailureCode = FailureCode(networkruntime.ProxyUnavailable)
 	FailureCapabilityInvalid             FailureCode = "capability_invalid"
 	FailureSelectionMissing              FailureCode = "selection_missing"
 	FailureSelectionCollision            FailureCode = "selection_collision"
@@ -339,8 +342,8 @@ func classifyTransportError(cause error) (Failure, bool) {
 	if f, ok := classifyRelayAndAuthorizationErrors(cause); ok {
 		return f, true
 	}
-	if blocked, ok := errors.AsType[*networkdirectory.UnavailableError](cause); ok && blocked != nil {
-		return Failure{Code: FailureNetworkUnavailable}, true
+	if f, ok := classifyNetworkBlock(cause); ok {
+		return f, true
 	}
 	if _, ok := errors.AsType[*relayv2.WebSocketDialError](cause); ok {
 		return Failure{Code: FailureRelayUnavailable}, true

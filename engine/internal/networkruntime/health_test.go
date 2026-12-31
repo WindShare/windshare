@@ -64,6 +64,40 @@ func TestNodeHealthCountsFixedWindowsAndHonorsExplicitExtensions(t *testing.T) {
 	}
 }
 
+func TestServerDeadlineOutlivesRegistrationHistory(t *testing.T) {
+	r := fixtureRuntime(t)
+	now := r.now()
+	r.now = func() time.Time { return now }
+	first, err := r.Plan(t.Context(), relayprofile.Plan(nil), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.ReleaseAuthorization()
+	node := first.Plan.Network[0]
+	until := now.Add(time.Hour)
+	observe := r.Observer(first, diagnostics.Sink{})
+	observe(node.URL, relayset.Attempt{State: relayset.AttemptStarted})
+	observe(node.URL, relayset.Attempt{State: relayset.AttemptFailed, ServerRetryAt: until,
+		Failure: &relayv2.WebSocketDialError{StatusCode: http.StatusTooManyRequests, RetryAfter: time.Hour}})
+
+	now = now.Add(relayplan.ObservationAge + time.Second)
+	next, err := r.Plan(t.Context(), relayprofile.Plan(nil), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.ReleaseAuthorization()
+	if got := r.ServerRetryAt(node.Identity); !got.Equal(until) {
+		t.Fatalf("registration deadline after history expiry = %v, want %v", got, until)
+	}
+	if c := next.Plan.Network[0]; c.Identity != node.Identity || !c.ServerRetryAt.Equal(until) || c.HistoryState() != "unmeasured" {
+		t.Fatalf("new share should retain only the server deadline: %+v", c)
+	}
+	now = until
+	if len(r.health.Snapshot(r.generation(), now)) != 0 || !r.ServerRetryAt(node.Identity).IsZero() {
+		t.Fatal("expired server deadline retained a stale observation")
+	}
+}
+
 func TestHealthBackoffLaddersAndSuccessfulPark(t *testing.T) {
 	now := time.Now()
 	hint, _ := networkendpoint.WebSocketBaseHint("https://relay.example/v2/ws")
@@ -127,7 +161,7 @@ type monitorSource struct{ state networkstate.State }
 
 func (s *monitorSource) Snapshot(context.Context) (networkstate.State, error) { return s.state, nil }
 
-func TestObserverProjectsOnlyDirectoryAttemptsAcrossNetworkChanges(t *testing.T) {
+func TestConfiguredSharesOnlyDeadlinesWithNetworkCandidates(t *testing.T) {
 	r := fixtureRuntime(t)
 	source := &monitorSource{}
 	now := r.now()
@@ -159,7 +193,8 @@ func TestObserverProjectsOnlyDirectoryAttemptsAcrossNetworkChanges(t *testing.T)
 	observe(node.URL, fail)
 	observe(configured.URL, fail)
 	facts := r.health.Snapshot(r.generation(), now)
-	if len(facts) != 1 || facts[0].Identity != node.Identity {
+	if len(facts) != 2 || facts[0].Identity != node.Identity || facts[1].Identity != configured.Identity ||
+		!facts[1].At.IsZero() || !facts[1].ServerRetryAt.Equal(fail.ServerRetryAt) {
 		t.Fatal("bootstrap or configured scope", facts)
 	}
 	<-stream.Records()
@@ -172,7 +207,8 @@ func TestObserverProjectsOnlyDirectoryAttemptsAcrossNetworkChanges(t *testing.T)
 		t.Fatal(own)
 	}
 	cooled, err := r.Plan(t.Context(), intent, "")
-	if err != nil || !cooled.DiagnosticRecord().Payload().Get("cooldown_fallback").Bool() || !cooled.Decision.Candidates[1].ServerRetryAt.Equal(fail.ServerRetryAt) {
+	if err != nil || !cooled.DiagnosticRecord().Payload().Get("cooldown_fallback").Bool() ||
+		!cooled.Decision.Candidates[0].ServerRetryAt.Equal(fail.ServerRetryAt) || !cooled.Decision.Candidates[1].ServerRetryAt.Equal(fail.ServerRetryAt) {
 		t.Fatal(cooled, err)
 	}
 	source.state.ResumeSequence++
@@ -184,13 +220,13 @@ func TestObserverProjectsOnlyDirectoryAttemptsAcrossNetworkChanges(t *testing.T)
 		t.Fatal("test failed to change networks")
 	}
 	observe(node.URL, relayset.Attempt{State: relayset.AttemptSucceeded})
-	if len(r.health.Snapshot(2, now)) != 0 {
+	if facts := r.health.Snapshot(2, now); len(facts) != 2 || !facts[0].At.IsZero() || !facts[1].At.IsZero() {
 		t.Fatal("late old success survived true network change")
 	}
 	observe(node.URL, start)
 	observe(node.URL, relayset.Attempt{State: relayset.AttemptSucceeded, HandshakeDuration: time.Millisecond})
 	r.health.Snapshot(1, now)
-	if newFacts := r.health.Snapshot(2, now); len(newFacts) != 1 || newFacts[0].Duration != time.Millisecond {
+	if newFacts := r.health.Snapshot(2, now); len(newFacts) != 2 || newFacts[0].Duration != time.Millisecond || !newFacts[0].ServerRetryAt.Equal(fail.ServerRetryAt) {
 		t.Fatal(newFacts)
 	}
 }

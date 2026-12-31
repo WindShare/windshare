@@ -3,7 +3,6 @@ package relaysetup
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +19,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/connectivity/publicdial"
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/serviceauthority"
@@ -94,8 +94,8 @@ const (
 )
 
 func ConnectionProblemOf(err error) ConnectionProblem {
-	if proxy, ok := errors.AsType[*proxyFailure](err); ok {
-		return proxy.problem
+	if proxy, ok := errors.AsType[*proxyroute.Failure](err); ok {
+		return ConnectionProblem(proxy.Problem)
 	}
 	if transport, ok := errors.AsType[*transportError](err); ok {
 		return transport.problem()
@@ -107,7 +107,7 @@ func (failure *transportError) problem() ConnectionProblem {
 	switch {
 	case isTimeoutError(failure.cause):
 		return problemTimeout
-	case isTLSCertificateError(failure.cause):
+	case proxyroute.IsCertificateError(failure.cause):
 		return problemCertificate
 	case isTLSHandshakeError(failure.cause):
 		return problemHandshake
@@ -283,8 +283,11 @@ func logFailure(logger *slog.Logger, message string, err error, attrs ...any) {
 }
 
 func failureDiagnosticAttr(err error) (slog.Attr, bool) {
-	if proxy, ok := errors.AsType[*proxyFailure](err); ok {
-		return proxy.diagnostic(), true
+	if proxy, ok := errors.AsType[*proxyroute.Failure](err); ok {
+		if proxy.Status != 0 {
+			return slog.Int("proxy_status", proxy.Status), true
+		}
+		return slog.String("proxy_problem", string(proxy.Problem)), true
 	}
 	if transport, ok := errors.AsType[*transportError](err); ok && transport.cause != nil {
 		// A proxied transport can include credentials in its underlying error
@@ -314,23 +317,6 @@ func isTimeoutError(err error) bool {
 	}
 	netErr, ok := errors.AsType[net.Error](err)
 	return ok && netErr.Timeout()
-}
-
-func isTLSCertificateError(err error) bool {
-	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
-		return true
-	}
-	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
-		return true
-	}
-	if _, ok := errors.AsType[x509.HostnameError](err); ok {
-		return true
-	}
-	if _, ok := errors.AsType[x509.CertificateInvalidError](err); ok {
-		return true
-	}
-	_, ok := errors.AsType[x509.SystemRootsError](err)
-	return ok
 }
 
 func isTLSHandshakeError(err error) bool {
@@ -409,7 +395,7 @@ func (r routedRequest) exchange(out any) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if proxy := proxyConnectFailure(err); proxy != nil {
+		if proxy := proxyroute.ConnectFailure(err); proxy != nil {
 			return proxy
 		}
 		if errors.Is(err, publicdial.ErrAddress) {
@@ -418,9 +404,6 @@ func (r routedRequest) exchange(out any) error {
 		return &transportError{route: r.route, method: method, cause: err}
 	}
 	defer response.Body.Close()
-	if response.StatusCode == http.StatusProxyAuthRequired && requestProxy(ctx).forwardsHTTP(r.req.URL) {
-		return proxyRejection(response.StatusCode)
-	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, maximumResponseBytes+1))
 	if err != nil {
 		if ctx.Err() != nil {

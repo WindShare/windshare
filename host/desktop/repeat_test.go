@@ -3,15 +3,19 @@ package desktop
 import (
 	"context"
 	"errors"
+	"net/http"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/account"
 	"github.com/windshare/windshare/engine/relayconfig"
+	"github.com/windshare/windshare/engine/relayprofile"
 	"github.com/windshare/windshare/engine/relaysetup"
 )
 
@@ -66,31 +70,70 @@ func TestRepeatAuthorizationRetainsSelectionWithoutResurrectingFailedTask(t *tes
 }
 
 func TestExplicitRelayOutageRetainsFilesAndRetriesTheOriginalSelection(t *testing.T) {
-	a, task, _ := fixture(t)
-	task.finish()
-	task.state.Startup = engine.ShareStartupFailed
-	task.state.Result.Outcome = engine.OutcomeFailed
-	task.state.Result.FailureClass = engine.FailureNetwork
-	task.state.Result.Err = errors.New("relay offline")
-	create := createRequest()
-	create.Relays = []string{"https://chosen.example"}
-	a.execute(create)
-	waiting := awaitShare(t, a, create.OperationID, func(s Share) bool { return s.State == AwaitingNetwork })
-	if waiting.Blocking == nil || waiting.Blocking.Reason != "selected_relays_unavailable" || waiting.TaskID != "" {
-		t.Fatal(waiting)
+	one := []string{"https://chosen.example"}
+	both := []string{one[0], "https://backup.example"}
+	offline := errors.New("relay offline")
+	auth := proxyroute.Rejection(http.StatusProxyAuthRequired)
+	config := &proxyroute.Failure{Problem: proxyroute.Configuration}
+	for _, tc := range []struct {
+		name   string
+		relays []string
+		cause  error
+		reason CreationBlockingReason
+	}{
+		{"relay offline", one, offline, "selected_relays_unavailable"},
+		{"proxy authentication", one, auth, "proxy_auth"},
+		{"proxy certificate", one, &proxyroute.Failure{Problem: proxyroute.Certificate}, "proxy_certificate"},
+		{"proxy offline", one, &proxyroute.Failure{Problem: proxyroute.Connection}, "proxy_unavailable"},
+		{"shared authentication failure", both, errors.Join(auth, auth), "proxy_auth"},
+		{"different proxy problems", both, errors.Join(auth, config), "selected_relays_unavailable"},
+		{"independent outage", both, errors.Join(auth, offline), "selected_relays_unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, task, _ := fixture(t)
+			failRegistration(task, tc.cause)
+			create := createRequest()
+			create.Relays = tc.relays
+			checkRelayRetry(t, a, create, relayprofile.Explicit, tc.relays, CreationBlock{Reason: tc.reason, Recovery: RetryCreation})
+		})
 	}
+}
+
+func checkRelayRetry(t *testing.T, a *Application, create Request, mode relayprofile.IntentMode, relays []string, want CreationBlock) {
+	t.Helper()
+	path, err := filepath.Abs(create.Paths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply := a.execute(create); reply.Error != nil {
+		t.Fatal(reply.Error)
+	}
+	a.work.Wait()
+	snapshot := a.snapshot()
+	waiting := snapshot.Shares[0]
+	if waiting.State != AwaitingNetwork || waiting.Blocking == nil || *waiting.Blocking != want || waiting.TaskID != "" || snapshot.active() {
+		t.Fatalf("expected %+v, got state=%s block=%+v task=%q", want, waiting.State, waiting.Blocking, waiting.TaskID)
+	}
+	if want.Recovery == CheckProxySettings && (waiting.Error == nil || waiting.Error.EngineCode != string(engine.FailureProxyConfig)) {
+		t.Fatalf("proxy diagnosis lost: %+v", waiting.Error)
+	}
+	var retry relayprofile.Intent
 	a.deps.start = func(_ context.Context, req engine.ShareRequest) (shareTask, error) {
-		if candidates := req.RelayIntent.Candidates(); len(candidates) != 1 || candidates[0].PublicURL != create.Relays[0] {
-			t.Error("retry changed the selected relay")
-		}
+		retry = req.RelayIntent
 		return nil, errors.New("retry observed")
 	}
-	a.execute(Request{Command: "resume", OperationID: create.OperationID})
+	if reply := a.execute(Request{Command: "resume", OperationID: create.OperationID}); reply.Error != nil {
+		t.Fatal(reply.Error)
+	}
 	a.work.Wait()
+	retried, err := relayprofile.PublicURLs(retry.Candidates())
+	if err != nil || retry.Mode() != mode || !slices.Equal(retried, relays) {
+		t.Fatalf("retry mode=%v relays=%v, want %v %v, err=%v", retry.Mode(), retried, mode, relays, err)
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if len(a.operations[create.OperationID].paths) != 1 {
-		t.Fatal("retry lost the chosen files")
+	if got := a.operations[create.OperationID].paths; len(a.operations) != 1 || !slices.Equal(got, []string{path}) {
+		t.Fatalf("retained files=%v, want %q", got, path)
 	}
 }
 

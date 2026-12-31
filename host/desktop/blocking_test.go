@@ -283,7 +283,7 @@ func TestRetainFailedSelectionIgnoresCleanupOnlyNetworkFailure(t *testing.T) {
 		createdAt: time.Now(),
 		paths:     []string{"file.txt"},
 		phase: running{
-			selectedRelays: true,
+			relayMode: relayprofile.Explicit,
 			task: &fakeShare{
 				id: "engine:cleanup-only",
 				state: engine.ShareSnapshot{

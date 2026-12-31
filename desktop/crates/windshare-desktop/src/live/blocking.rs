@@ -1,7 +1,7 @@
 use crate::{
     account::AccountEntry,
     desktop::Desktop,
-    localization::{Language, Text, language},
+    localization::{Text, language},
     model::{Action, ConfigurationRecovery, Share, ShareSource},
 };
 use gpui::{App, Div, prelude::*, px};
@@ -13,9 +13,6 @@ use windshare_host::{
 use windshare_ui::{ButtonStyle, Icon, Theme, column, row};
 
 const BLOCKED_CARD_WIDTH: f32 = 560.;
-const SECONDS_PER_MINUTE: u64 = 60;
-const SECONDS_PER_HOUR: u64 = 60 * SECONDS_PER_MINUTE;
-const SECONDS_PER_DAY: u64 = 24 * SECONDS_PER_HOUR;
 
 pub fn retry_deadline(blocking: CreationBlock) -> Option<SystemTime> {
     blocking
@@ -68,6 +65,7 @@ impl Desktop {
         theme: Theme,
         share: &Share,
         authorization: &windshare_host::ShareAuthorization,
+        alternatives: Option<&windshare_host::RelayAlternatives>,
         cx: &Context<Self>,
     ) -> Div {
         if let Some(progress) = self.setup_blocked_share(theme, share, cx) {
@@ -119,15 +117,23 @@ impl Desktop {
                 .max_w(px(BLOCKED_CARD_WIDTH))
                 .p(px(28.))
                 .gap(px(20.))
-                .child(theme.heading(locale.text(Text::AuthorizationRequired), 24.))
+                .child(theme.heading(locale.text(share.status().0), 24.))
                 .child(theme.label(share.display_name(), 16.))
                 .when(official, |card| {
                     card.child(theme.caption(locale.text(if paused {
                         Text::EmailRegistrationUnavailable
+                    } else if alternatives.is_some() {
+                        Text::TryingOtherRelays
                     } else {
                         Text::OfficialAuthorizationRequired
                     })))
                 })
+                .when_some(
+                    alternatives
+                        .and_then(|a| a.retry_at_ms)
+                        .and_then(|at| locale.relay_retry(at)),
+                    |card, message| card.child(theme.caption(message)),
+                )
                 .child(actions.child(Self::button(
                     "cancel-authorization",
                     locale.text(Text::Cancel),
@@ -209,6 +215,25 @@ impl Desktop {
         if let Some(progress) = self.setup_blocked_share(theme, share, cx) {
             return progress;
         }
+        let card = theme
+            .card()
+            .w_full()
+            .max_w(px(BLOCKED_CARD_WIDTH))
+            .p(px(28.))
+            .gap(px(20.))
+            .child(theme.heading(language(cx).text(share.status().0), 24.))
+            .child(theme.label(share.display_name(), 16.))
+            .child(self.share_recovery(theme, share, blocking, cx));
+        column().w_full().items_center().py(px(24.)).child(card)
+    }
+
+    pub(crate) fn share_recovery(
+        &self,
+        theme: Theme,
+        share: &Share,
+        blocking: CreationBlock,
+        cx: &Context<Self>,
+    ) -> Div {
         let locale = language(cx);
         let message = match blocking.reason {
             BlockingReason::SettingsUnavailable => Text::SettingsNeedRepair,
@@ -221,93 +246,89 @@ impl Desktop {
             BlockingReason::TrustStateUnwritable => Text::TrustStateUnwritable,
             BlockingReason::SelectedRelaysUnavailable => Text::SelectedRelaysUnavailable,
             BlockingReason::NoRelayCandidates => Text::NoRelayCandidates,
+            BlockingReason::ProxyAuth => Text::ProxyAuth,
+            BlockingReason::ProxyCertificate => Text::ProxyCertificate,
+            BlockingReason::ProxyConfig => Text::ProxyConfig,
+            BlockingReason::ProxyUnavailable => Text::ProxyUnavailable,
             BlockingReason::DirectoryUnavailable => Text::DirectoryUnavailable,
         };
         let config_recovery = share.configuration_recovery();
         let show_reason_caption =
             config_recovery.is_none_or(ConfigurationRecovery::uses_reason_caption);
         let allow_configure = config_recovery.is_none_or(ConfigurationRecovery::can_configure);
+        let check_proxy = blocking.recovery == RecoveryAction::CheckProxySettings;
         let continuation = match config_recovery {
-            Some(recovery) => recovery
-                .can_retry_saved_settings()
-                .then_some((Text::RetryConnection, Action::UseSavedSettings(share.id))),
-            None if blocking.recovery == RecoveryAction::Retry => {
-                Some((Text::RetryConnection, Action::ResumeShare(share.id)))
+            Some(recovery) => recovery.can_retry_saved_settings().then_some((
+                Text::RetryConnection,
+                Icon::Refresh,
+                Action::UseSavedSettings(share.id),
+            )),
+            None if check_proxy || blocking.recovery == RecoveryAction::Retry => {
+                Some(share.control())
             }
             None => None,
         };
         let cooling_down = retry_deadline(blocking).is_some_and(|at| at > SystemTime::now());
-        let mut card = theme
-            .card()
-            .w_full()
-            .max_w(px(BLOCKED_CARD_WIDTH))
-            .p(px(28.))
-            .gap(px(20.))
-            .child(theme.heading(locale.text(share.status().0), 24.))
-            .child(theme.label(share.display_name(), 16.));
+        let mut content = column().gap(px(20.));
         if show_reason_caption {
-            card = card.child(theme.caption(locale.text(message)));
+            content = content.child(theme.caption(locale.text(message)));
         }
-        if cooling_down && let Some(at) = blocking.retry_at_ms {
-            card = card.child(theme.caption(retry_time(locale, at)));
+        if cooling_down
+            && let Some(message) = blocking
+                .retry_at_ms
+                .and_then(|at| locale.retry_available_after(at))
+        {
+            content = content.child(theme.caption(message));
         }
         if blocking.recovery == RecoveryAction::RepairSettings
             && let Some(error) = share.error_message(locale)
         {
-            card = card.child(theme.caption(error));
+            content = content.child(theme.caption(error));
         }
-        let mut actions = row().gap(px(10.)).flex_wrap();
-        if let Some((label, action)) = continuation {
-            actions = actions.child(
-                Self::button(
-                    "retry-share",
-                    locale.text(label),
-                    Icon::Refresh,
-                    ButtonStyle::Primary,
-                    action,
-                    cx,
-                )
-                .disabled(cooling_down || self.runtime.selection_disabled(cx)),
-            );
-        }
-        if allow_configure {
+        let retry = continuation.map(|(label, icon, action)| {
+            Self::button(
+                "retry-share",
+                locale.text(label),
+                icon,
+                ButtonStyle::Primary,
+                action,
+                cx,
+            )
+            .disabled(cooling_down || self.runtime.selection_disabled(cx))
+        });
+        let configure = allow_configure.then(|| {
             let (configure_label, configure_icon) =
                 if blocking.reason == BlockingReason::FrontendRequired {
                     (Text::SetReceiverSite, Icon::Link)
                 } else {
                     (Text::ChooseRelays, Icon::Settings)
                 };
-            actions = actions.child(Self::button(
+            Self::button(
                 "configure-relay",
                 locale.text(configure_label),
                 configure_icon,
                 ButtonStyle::Secondary,
                 Action::ConfigureShare(share.id),
                 cx,
-            ));
-        }
-        card = card.child(actions.child(Self::button(
+            )
+        });
+        let actions = row().gap(px(10.)).flex_wrap();
+        // The process snapshots proxy addresses, but a protocol mismatch can
+        // also be fixed on the proxy itself without restarting WindShare.
+        let actions = if check_proxy {
+            actions
+                .children(configure)
+                .children(retry.map(|button| button.style(ButtonStyle::Secondary)))
+        } else {
+            actions.children(retry).children(configure)
+        };
+        content.child(actions.child(Self::button(
             "cancel-blocked-share",
             locale.text(Text::Cancel),
             Icon::Close,
             ButtonStyle::Quiet,
             Action::StopShare(share.id),
             cx,
-        )));
-        column().w_full().items_center().py(px(24.)).child(card)
-    }
-}
-
-fn retry_time(locale: Language, milliseconds: u64) -> String {
-    let seconds = milliseconds.div_ceil(1000) % SECONDS_PER_DAY;
-    let clock = format!(
-        "{:02}:{:02}:{:02} UTC",
-        seconds / SECONDS_PER_HOUR,
-        seconds / SECONDS_PER_MINUTE % SECONDS_PER_MINUTE,
-        seconds % SECONDS_PER_MINUTE
-    );
-    match locale {
-        Language::English => format!("Retry available after {clock}"),
-        Language::SimplifiedChinese => format!("可在 {clock} 后重试"),
+        )))
     }
 }

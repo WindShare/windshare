@@ -38,7 +38,10 @@ var errInitialHandshakeSuperseded = errors.New("initial relay handshake supersed
 // SettlementNotice (relayv2.ErrSessionRetired).
 var errRelayLaneClosed = fmt.Errorf("relay lane closed: %w", relayv2.ErrClosed)
 
-func receiverEndpointRetryable(err error) bool {
+func receiverEndpointRetryable(err error, generation uint64) bool {
+	if proxyRecovery(err, generation) == stopProxyRoute {
+		return false
+	}
 	if session.PeerStopped(err) {
 		return false
 	}
@@ -285,7 +288,7 @@ func (receiver *Receiver) run(url string) {
 			failures = 0
 			continue
 		}
-		if !receiverEndpointRetryable(err) {
+		if !recovery.endpointRetryable(url, err) {
 			last = err
 			recovery.observe(url, attempt, ReceiverRecoveryTerminal, 0, receiver.current(), err)
 			return

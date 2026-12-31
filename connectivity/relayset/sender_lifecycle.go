@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/core/diagnostics"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
@@ -57,6 +58,7 @@ type SenderLifecycleConfig struct {
 	ObserveAttempt               func(Attempt)
 	Diagnostics                  diagnostics.Sink
 	Attempts                     AttemptControl
+	ReserveSource                func() SourceReservation
 	// Shared by all shares of an engine. Standalone lifecycles may omit it.
 	Controls *SenderControls
 	// Jitter is applied only in the slow phase, keeping short outages responsive.
@@ -117,10 +119,23 @@ type Attempt struct {
 
 type RegistrationState uint8
 
+type RegistrationUpdate struct {
+	State RegistrationState
+	// Describes the wait without changing fallback or authorization policy.
+	ProxyProblem proxyroute.Problem
+	// Only rate-limited routes announce a retry. The scheduled attempt
+	// includes local backoff and can move earlier on a network change.
+	ScheduledRetryAt time.Time
+}
+
 const (
 	RegistrationPending RegistrationState = iota
 	RegistrationNeedsUserAuthorization
 	RegistrationWaitingAuthorization
+	// A shared deadline or an outstanding check can delay even the first dial.
+	RegistrationDeferred
+	// Unlike a bounded check, local quota may never become available.
+	RegistrationWaitingSource
 	RegistrationRetrying
 	RegistrationAvailable
 )
@@ -148,8 +163,8 @@ type SenderLifecycle struct {
 	terminalErr         error
 	generation          uint64
 	wake                chan struct{}
-	registration        RegistrationState
-	observeRegistration func(RegistrationState)
+	registration        RegistrationUpdate
+	observeRegistration func(RegistrationUpdate)
 	mayHaveRegistered   bool
 	startupAnonymous    bool
 }
@@ -205,7 +220,7 @@ func NewSenderLifecycle(config SenderLifecycleConfig) (*SenderLifecycle, error) 
 	lifecycle.connection = lifecycle.trackObservationConnection(connection)
 	if connection.valid() {
 		lifecycle.generation = 1
-		lifecycle.registration = RegistrationAvailable
+		lifecycle.registration.State = RegistrationAvailable
 	}
 	return lifecycle, nil
 }
@@ -259,7 +274,7 @@ func (lifecycle *SenderLifecycle) WaitReady(ctx context.Context) error {
 
 // ObserveRegistration provides the current route state even when diagnostic
 // observations are disabled or dropped. The callback must not reenter SenderLifecycle.
-func (lifecycle *SenderLifecycle) ObserveRegistration(observer func(RegistrationState)) {
+func (lifecycle *SenderLifecycle) ObserveRegistration(observer func(RegistrationUpdate)) {
 	lifecycle.mu.Lock()
 	defer lifecycle.mu.Unlock()
 	lifecycle.observeRegistration = observer
@@ -269,23 +284,31 @@ func (lifecycle *SenderLifecycle) ObserveRegistration(observer func(Registration
 }
 
 func (lifecycle *SenderLifecycle) setRegistrationLocked(state RegistrationState) {
+	lifecycle.updateRegistrationLocked(RegistrationUpdate{State: state})
+}
+
+func (lifecycle *SenderLifecycle) updateRegistrationLocked(update RegistrationUpdate) {
 	// Once stopped, recovery must never move registration out of Pending again.
-	if (lifecycle.stopping && state != RegistrationPending) || lifecycle.registration == state {
+	if (lifecycle.stopping && update.State != RegistrationPending) || lifecycle.registration == update {
 		return
 	}
-	lifecycle.registration = state
+	lifecycle.registration = update
 	if lifecycle.observeRegistration != nil {
-		lifecycle.observeRegistration(state)
+		lifecycle.observeRegistration(update)
 	}
 }
 
-func (lifecycle *SenderLifecycle) showAuthorizationWait(state RegistrationState) {
+func (lifecycle *SenderLifecycle) reportRegistration(state RegistrationState) {
+	lifecycle.reportUpdate(RegistrationUpdate{State: state})
+}
+
+func (lifecycle *SenderLifecycle) reportUpdate(update RegistrationUpdate) {
 	lifecycle.mu.Lock()
 	defer lifecycle.mu.Unlock()
 	if lifecycle.stopping {
 		return
 	}
-	lifecycle.setRegistrationLocked(state)
+	lifecycle.updateRegistrationLocked(update)
 }
 
 // Wake coalesces network/resume notifications into the single recovery owner.
@@ -437,6 +460,9 @@ func (lifecycle *SenderLifecycle) retireConnection(connection SenderConnection) 
 	// Its Done follows the terminal observation, so never cut diagnostics early.
 	if terminal, ok := connection.endpoint.(interface{ Done() <-chan struct{} }); ok {
 		<-terminal.Done()
+	}
+	if connection.releaseSource != nil {
+		connection.releaseSource()
 	}
 	completion := connection.CompleteObservations()
 	if connection.finishObservations != nil {

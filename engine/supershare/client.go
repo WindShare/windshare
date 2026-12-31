@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/core/urlhost"
 )
 
@@ -117,6 +118,9 @@ func NewClient(origin string, transport http.RoundTripper) (*Client, error) {
 	}
 	if base == "" {
 		return &Client{}, nil
+	}
+	if transport == nil {
+		transport = proxyroute.DefaultTransport()
 	}
 	// A redirect can forward the bearer code and its replay key to a different service.
 	return &Client{endpoint: base + "/v1/supershare/redeem", http: &http.Client{

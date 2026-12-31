@@ -5,6 +5,7 @@ import (
 	"io"
 
 	"github.com/windshare/windshare/connectivity/networkstate"
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/connectivity/relayplan"
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/liveshare"
@@ -30,14 +31,38 @@ type startupRegistrations struct {
 }
 
 func (r startupRegistrations) lookup(url string) (relayprofile.Registration, bool) {
-	if relay := r.discovery.Resolved(); relay != nil && relay.Candidate.URL == url {
+	if relay := r.discovery.Resolved(url); relay != nil {
 		return relay.Registration, true
 	}
 	candidate, ok := r.planned[url]
 	return candidate, ok
 }
 
-func prepareRelay(prepared Prepared, candidate relayprofile.Registration, d Dependencies, o *observations) (Relay, error) {
+func nativeReserveSource(reserve relayprofile.ReserveSource) func() relayset.SourceReservation {
+	if reserve == nil {
+		return nil
+	}
+	// Convert at dial time so a published route can follow egress changes
+	// without exposing the native sender's result type through relayprofile.
+	return func() relayset.SourceReservation {
+		return relayset.SourceReservation(reserve())
+	}
+}
+
+func prepareRelay(ctx context.Context, prepared Prepared, candidate relayprofile.Registration, d Dependencies, o *observations) (Relay, error) {
+	var reserve relayprofile.ReserveSource
+	if route := candidate.Community; route != nil {
+		var err error
+		reserve, err = route.Check(ctx)
+		if err != nil {
+			return nil, err
+		}
+		// Publication can retire a cold route while its probe is running.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		route.Ready.Store(true)
+	}
 	material := prepared.Registration()
 	shareID, shareInstance, pkHash, err := relayRegistrationIdentity(material)
 	if err != nil {
@@ -70,14 +95,15 @@ func prepareRelay(prepared Prepared, candidate relayprofile.Registration, d Depe
 		ObserveConnection:            o.attachRelay,
 		Diagnostics:                  d.Control.Diagnostics,
 		Attempts:                     attempts,
+		ReserveSource:                nativeReserveSource(reserve),
 		Controls:                     d.RelayControls,
 		Clock:                        d.Clock,
 		ObserveAttempt: func(attempt relayset.Attempt) {
-			if attempt.State != relayset.AttemptParked && attempt.State != relayset.AttemptStage {
-				o.emit(Observation{RelayAttempt: &RelayAttempt{Endpoint: endpoint, Attempt: attempt}})
-			}
 			if d.ObserveAttempt != nil {
 				d.ObserveAttempt(candidate.PublicURL, attempt)
+			}
+			if attempt.State != relayset.AttemptParked && attempt.State != relayset.AttemptStage {
+				o.emit(Observation{RelayAttempt: &RelayAttempt{Endpoint: endpoint, Attempt: attempt}})
 			}
 		},
 	}
@@ -86,6 +112,8 @@ func prepareRelay(prepared Prepared, candidate relayprofile.Registration, d Depe
 	}
 	if route := candidate.Community; route != nil {
 		config.HTTPClient, config.Origin = route.Client, route.Origin
+	} else {
+		config.HTTPClient = proxyroute.RelayClient()
 	}
 	relay, err := d.Relay(config)
 	if relay != nil {

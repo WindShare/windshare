@@ -16,6 +16,7 @@ import (
 	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/engine/internal/networkruntime"
 	"github.com/windshare/windshare/engine/internal/receive"
 	"github.com/windshare/windshare/engine/internal/share"
 	"github.com/windshare/windshare/engine/internal/task"
@@ -118,23 +119,39 @@ const (
 	RelayWaitBandwidth  RelayWaitReason = "bandwidth"
 )
 
-// RelayAvailability reports current relay admission counts for a live share.
+// RelayAvailability covers both initial publication and live relay admission.
 type RelayAvailability struct {
-	Available uint32 `json:"available"`
-	Total     uint32 `json:"total"`
-	EverReady bool   `json:"ever_ready"`
-	Terminal  uint32 `json:"terminal"`
+	Available    uint32      `json:"available"`
+	Total        uint32      `json:"total"`
+	EverReady    bool        `json:"ever_ready"`
+	Terminal     uint32      `json:"terminal"`
+	ProxyProblem FailureCode `json:"proxy_problem,omitempty"`
+}
+
+func relayAvailability(value relayset.SenderAvailability) RelayAvailability {
+	availability := RelayAvailability{
+		Available: value.Available, Total: value.Total, EverReady: value.EverReady,
+		Terminal: value.Terminal,
+	}
+	if value.ProxyProblem != "" {
+		availability.ProxyProblem = FailureCode(networkruntime.ProxyReason(value.ProxyProblem))
+	}
+	return availability
 }
 
 func (RelayAvailability) EngineEvent() {}
 
 func (a RelayAvailability) DiagnosticRecord() diagnostics.Record {
-	return diagnostics.New("relay_availability", diagnostics.Fields{
+	fields := diagnostics.Fields{
 		"available":  diagnostics.Number(float64(a.Available)),
 		"total":      diagnostics.Number(float64(a.Total)),
 		"ever_ready": diagnostics.Bool(a.EverReady),
 		"terminal":   diagnostics.Number(float64(a.Terminal)),
-	})
+	}
+	if a.ProxyProblem != "" {
+		fields["proxy_problem"] = diagnostics.Text(string(a.ProxyProblem))
+	}
+	return diagnostics.New("relay_availability", fields)
 }
 
 type RelayConnected struct {
@@ -375,10 +392,7 @@ func translateWorkflowEvent(workflow string, envelope task.Observation, publish 
 	case share.Observation:
 		switch {
 		case value.RelayAvailability != nil:
-			v := value.RelayAvailability
-			return emit(RelayAvailability{
-				Available: v.Available, Total: v.Total, EverReady: v.EverReady, Terminal: v.Terminal,
-			})
+			return emit(relayAvailability(*value.RelayAvailability))
 		case value.RelayAttempt != nil:
 			if translated, ok := translateSenderAttempt(*value.RelayAttempt); ok {
 				return emit(translated)
@@ -512,6 +526,35 @@ func translateReceiveWarning(code receive.FailureCode, cause error) Failure {
 	return Failure{Code: FailureUnexpected}
 }
 
+// Only surface problems that can be repaired while the session keeps waiting.
+func proxyRepairFailure(cause error) *Failure {
+	if f, ok := DescribeFailure(cause); ok && (f.Code == FailureProxyAuth || f.Code == FailureProxyCertificate) {
+		return &f
+	}
+	return nil
+}
+
+func registrationAuthorizationFailure(attempt relayset.Attempt) *Failure {
+	if !attempt.Terminal {
+		if attempt.Authorization == relayset.AuthorizationTemporaryFailure {
+			if f, ok := classifyNetworkBlock(attempt.Failure); ok {
+				return &f
+			}
+		}
+		return nil
+	}
+	// An initial anonymous exclusion only matters if no compatible route
+	// publishes. The aggregate startup result owns that error.
+	if attempt.Authorization == relayset.AuthorizationAnonymousDisallowed && attempt.Generation == 0 {
+		return nil
+	}
+	f, _ := DescribeFailure(attempt.Failure)
+	if !f.Valid() {
+		f = Failure{Code: FailureUnexpected}
+	}
+	return &f
+}
+
 func translateSenderAttempt(value share.RelayAttempt) (task.Event, bool) {
 	origin, err := relayOriginFromEndpoint(value.Endpoint)
 	if err != nil {
@@ -522,18 +565,6 @@ func translateSenderAttempt(value share.RelayAttempt) (task.Event, bool) {
 		if attempt.Authorization.Name() == "" {
 			return nil, false
 		}
-		var failure *Failure
-		// A startup anonymous-share exclusion (generation == 0) is a route
-		// compatibility disposition rather than a per-route failure; leave Failure
-		// unset on the event while aggregate startup errors still classify
-		// FailureRelayAnonymousDisallowed if no other route succeeds.
-		if attempt.Terminal && (attempt.Authorization != relayset.AuthorizationAnonymousDisallowed || attempt.Generation > 0) {
-			f, _ := DescribeFailure(attempt.Failure)
-			if !f.Valid() {
-				f = Failure{Code: FailureUnexpected}
-			}
-			failure = &f
-		}
 		return RelayAuthorization{
 			Origin:        origin,
 			Attempt:       attempt.Number,
@@ -542,7 +573,7 @@ func translateSenderAttempt(value share.RelayAttempt) (task.Event, bool) {
 			Terminal:      attempt.Terminal,
 			AfterDial:     attempt.AfterDial,
 			Duration:      attempt.Duration,
-			Failure:       failure,
+			Failure:       registrationAuthorizationFailure(attempt),
 			ShareInstance: attempt.ShareInstance,
 		}, true
 	}
@@ -560,7 +591,7 @@ func translateSenderAttempt(value share.RelayAttempt) (task.Event, bool) {
 		return nil, false
 	}
 	var failure *Failure
-	if state == RelayRecoveryFailed {
+	if state == RelayRecoveryFailed || state == RelayRecoveryWaiting && attempt.Failure != nil {
 		f, _ := DescribeFailure(attempt.Failure)
 		// A previously usable route remains eligible for recovery; treat a
 		// non-terminal 404 as transient unavailability rather than a route config error.
@@ -603,6 +634,7 @@ func translateReceiverRecovery(value relayset.ReceiverRecoveryObservation) (Rela
 		state = RelayRecoverySucceeded
 	case relayset.ReceiverRecoveryWaiting:
 		state = RelayRecoveryWaiting
+		failure = proxyRepairFailure(value.Err)
 	case relayset.ReceiverRecoverySuperseded:
 		state = RelayRecoverySuperseded
 	case relayset.ReceiverRecoveryRetrying, relayset.ReceiverRecoveryTerminal:

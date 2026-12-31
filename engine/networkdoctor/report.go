@@ -1,6 +1,10 @@
 package networkdoctor
 
-import "slices"
+import (
+	"slices"
+
+	"github.com/windshare/windshare/connectivity/proxyroute"
+)
 
 // RelayScope bounds the evidence even when discovery produces no targets.
 // Diagnostics never bootstrap community peers or start standby waves.
@@ -71,6 +75,11 @@ const (
 	TLSFailed              Reason = "tls_failed"
 	PermissionDenied       Reason = "permission_denied"
 	Unreachable            Reason = "unreachable"
+	ProxyAuth              Reason = Reason(proxyroute.Authentication)
+	ProxyCertificate       Reason = Reason(proxyroute.Certificate)
+	ProxyConfig            Reason = Reason(proxyroute.Configuration)
+	ProxyConnection        Reason = Reason(proxyroute.Connection)
+	ProxyDNSFailed         Reason = "proxy_dns_failed"
 	WebSocketFailed        Reason = "websocket_failed"
 	WebSocketRejected      Reason = "websocket_rejected"
 	WebSocketRouteMissing  Reason = "websocket_route_missing"
@@ -92,10 +101,12 @@ type Check struct {
 	Target string `json:"target,omitempty"`
 	Source Source `json:"source,omitempty"`
 	// One-based position in the saved profiles, including disabled entries.
-	ProfileNumber int    `json:"profile_number,omitempty"`
-	HTTPStatus    int    `json:"http_status,omitempty"`
-	Local         string `json:"local,omitempty"`
-	DurationMS    int64  `json:"duration_ms,omitempty"`
+	ProfileNumber int `json:"profile_number,omitempty"`
+	// A CONNECT rejection occurs before the relay can return an HTTP status.
+	ProxyStatus int    `json:"proxy_status,omitempty"`
+	HTTPStatus  int    `json:"http_status,omitempty"`
+	Local       string `json:"local,omitempty"`
+	DurationMS  int64  `json:"duration_ms,omitempty"`
 }
 
 func inspectionError(kind Kind, reason Reason) Check {

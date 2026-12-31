@@ -53,7 +53,10 @@ fn empty_share() -> Share {
         tone: Tone::Mint,
         symbol: Icon::File,
         omissions: None,
-        state: ShareState::Preparing { error: None },
+        state: ShareState::Preparing {
+            error: None,
+            wait: None,
+        },
     }
 }
 

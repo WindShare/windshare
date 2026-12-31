@@ -7,6 +7,7 @@ import (
 	"io"
 	"sync"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/connectivity/v2peer/peerset"
 	"github.com/windshare/windshare/connectivity/v2signal"
@@ -128,7 +129,7 @@ func (a *runner) prepareReceiverRecovery(
 				ProtocolObservations:              observation.protocolObservations(),
 				LaneSettlementObservationCapacity: observation.laneSettlementObservationCapacity(),
 			},
-			DialOptions: relayv2.DialOptions{LifecycleObservationCapacity: observation.relayObservationCapacity()},
+			DialOptions: relayv2.DialOptions{HTTPClient: proxyroute.RelayClient(), LifecycleObservationCapacity: observation.relayObservationCapacity()},
 			Connected: func(connection relayset.ReceiverConnection) {
 				if source, ok := connection.(relayObservationSource); ok {
 					observation.registerRelayConnection(source)

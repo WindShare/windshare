@@ -31,10 +31,14 @@ pub(super) fn share_status(theme: Theme, share: &Share, locale: Language) -> Div
                 .bg(foreground)
                 .into_any_element()
         }
-        ShareState::Preparing { .. } => icon(Icon::Clock, SYMBOL_SIZE)
+        ShareState::Preparing { .. }
+        | ShareState::AwaitingAuthorization {
+            relay_alternatives: Some(_),
+            ..
+        } => icon(Icon::Clock, SYMBOL_SIZE)
             .text_color(foreground)
             .into_any_element(),
-        ShareState::AwaitingAuthorization(_)
+        ShareState::AwaitingAuthorization { .. }
         | ShareState::AwaitingConfiguration { .. }
         | ShareState::AwaitingNetwork { .. }
         | ShareState::Failed { .. } => icon(Icon::Alert, SYMBOL_SIZE)

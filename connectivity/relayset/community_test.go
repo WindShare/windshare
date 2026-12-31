@@ -19,7 +19,7 @@ func TestCommunityAdmissionReservesBothOfficialSlots(t *testing.T) {
 	var events []Admission
 	a.Observe(func(event Admission) { events = append(events, event) })
 	for _, url := range []string{"community", "global", "cn"} {
-		permit, err := a.Control(url).Begin(t.Context())
+		permit, err := a.Control(url).Begin(t.Context(), nil)
 		if err != nil || !permit.Admit() {
 			t.Fatal(url, err)
 		}
@@ -56,7 +56,7 @@ func TestCommunityPermitReleaseDoesNotThawCooledOfficialBackup(t *testing.T) {
 					},
 				}
 				a := NewNetworkAdmissions(plan, nil, nil)
-				primary, err := a.Control("cn").Begin(t.Context())
+				primary, err := a.Control("cn").Begin(t.Context(), nil)
 				if err != nil || !primary.Admit() {
 					t.Fatalf("primary admission failed: %v", err)
 				}
@@ -64,12 +64,12 @@ func TestCommunityPermitReleaseDoesNotThawCooledOfficialBackup(t *testing.T) {
 
 				backup := make(chan AttemptPermit, 1)
 				go func() {
-					p, _ := a.Control("global").Begin(t.Context())
+					p, _ := a.Control("global").Begin(t.Context(), nil)
 					backup <- p
 				}()
 				synctest.Wait()
 
-				community, err := a.Control("community").Begin(t.Context())
+				community, err := a.Control("community").Begin(t.Context(), nil)
 				if err != nil {
 					t.Fatalf("community begin failed: %v", err)
 				}
@@ -118,7 +118,7 @@ func TestNetworkAdmissionsBoundsCommunityByRemainingEndpointBudget(t *testing.T)
 					ctx, cancel := context.WithCancel(t.Context())
 					done := make(chan error, 1)
 					go func() {
-						_, err := a.Control(url).Begin(ctx)
+						_, err := a.Control(url).Begin(ctx, nil)
 						done <- err
 					}()
 					synctest.Wait()
@@ -177,11 +177,11 @@ func TestNetworkAdmissionsBoundsCommunityByRemainingEndpointBudget(t *testing.T)
 					var events []Admission
 					a.Observe(func(event Admission) { events = append(events, event) })
 
-					first, err := a.Control(tc.first).Begin(t.Context())
+					first, err := a.Control(tc.first).Begin(t.Context(), nil)
 					if err != nil {
 						t.Fatal(err)
 					}
-					second, err := a.Control(tc.second).Begin(t.Context())
+					second, err := a.Control(tc.second).Begin(t.Context(), nil)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -196,7 +196,7 @@ func TestNetworkAdmissionsBoundsCommunityByRemainingEndpointBudget(t *testing.T)
 
 					waiting := make(chan AttemptPermit, 1)
 					go func() {
-						p, _ := a.Control(tc.second).Begin(t.Context())
+						p, _ := a.Control(tc.second).Begin(t.Context(), nil)
 						waiting <- p
 					}()
 					synctest.Wait()
@@ -232,15 +232,15 @@ func TestNetworkAdmissionsBoundsCommunityByRemainingEndpointBudget(t *testing.T)
 				},
 			}
 			a := NewNetworkAdmissions(plan, nil, nil)
-			comm, err := a.Control("community").Begin(t.Context())
+			comm, err := a.Control("community").Begin(t.Context(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			cn, err := a.Control("cn").Begin(t.Context())
+			cn, err := a.Control("cn").Begin(t.Context(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			global, err := a.Control("global").Begin(t.Context())
+			global, err := a.Control("global").Begin(t.Context(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -255,7 +255,7 @@ func TestNetworkAdmissionsBoundsCommunityByRemainingEndpointBudget(t *testing.T)
 			global.Release()
 
 			a.Control("community").Unavailable()
-			recovered, err := a.Control("global").Begin(t.Context())
+			recovered, err := a.Control("global").Begin(t.Context(), nil)
 			if err != nil || !recovered.Admit() {
 				t.Fatalf("backup failed to claim freed slot: %v", err)
 			}
@@ -277,7 +277,7 @@ func TestNetworkAdmissionsBoundsCommunityByRemainingEndpointBudget(t *testing.T)
 		}
 		a := NewNetworkAdmissions(plan, nil, nil)
 		for _, url := range []string{"community", "global", "cn"} {
-			permit, err := a.Control(url).Begin(t.Context())
+			permit, err := a.Control(url).Begin(t.Context(), nil)
 			if err != nil || !permit.Admit() {
 				t.Fatalf("%s failed to admit with 3 remaining slots: %v", url, err)
 			}
@@ -312,7 +312,7 @@ func TestCommunityPublishesDuringOfficialAccountWait(t *testing.T) {
 	if err := set.WaitReady(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if set.ReadyRelayURL() != "community" || set.Status().AuthorizationRequired || !slices.Equal(set.Registrations().Candidates, []string{"cn", "community", "global"}) {
+	if set.ReadyRelayURL() != "community" || set.Status().Authorization != NoAuthorizationAction || !slices.Equal(set.Registrations().Candidates, []string{"cn", "community", "global"}) {
 		t.Fatal(set.Status(), set.Registrations())
 	}
 }
@@ -334,15 +334,11 @@ func TestCommunityAuthBypassRotatesAcrossFailedStandbys(t *testing.T) {
 		"global": {endpoint: newEndpoint(), ready: make(chan struct{}), observed: make(chan struct{})},
 		"comm1":  {endpoint: newEndpoint(), ready: make(chan struct{}), observed: make(chan struct{})},
 	}
-	comm1Canceled := make(chan struct{})
 	comm2Dialed := make(chan struct{})
 	fallbacks := make(chan Fallback, 4)
 	set, err := NewPlannedSender(t.Context(), plan, func(ctx context.Context, url string) (SenderEndpoint, error) {
 		switch url {
-		case "cn", "global":
-			return pending[url], nil
-		case "comm1":
-			context.AfterFunc(ctx, func() { close(comm1Canceled) })
+		case "cn", "global", "comm1":
 			return pending[url], nil
 		case "comm2":
 			close(comm2Dialed)
@@ -363,13 +359,12 @@ func TestCommunityAuthBypassRotatesAcrossFailedStandbys(t *testing.T) {
 	}
 	waitValue(t, pending["comm1"].observed)
 	pending["comm1"].publish(RegistrationRetrying)
-	waitValue(t, comm1Canceled)
 	waitValue(t, comm2Dialed)
 	if err := set.WaitReady(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if set.ReadyRelayURL() != "comm-ip" || set.Status().AuthorizationRequired ||
-		!slices.Equal(set.Registrations().Candidates, []string{"cn", "comm-ip", "global"}) ||
+	if set.ReadyRelayURL() != "comm-ip" || set.Status().Authorization != NoAuthorizationAction ||
+		!slices.Equal(set.Registrations().Candidates, []string{"cn", "comm-ip", "comm1", "global"}) ||
 		!slices.Equal(set.Registrations().Rejected, []string{"comm2"}) {
 		t.Fatal(set.Status(), set.Registrations())
 	}
@@ -432,10 +427,10 @@ func TestNeedsUserAuthorizationPreservesOfficialRoutesAndRotatesCommunityStandby
 	}
 	defer cleanupSet(t, set)
 	var mu sync.Mutex
-	sawAuthRequired := false
+	sawPrompt := false
 	set.ObserveStatus(func(status SenderStatus) {
 		mu.Lock()
-		sawAuthRequired = sawAuthRequired || status.AuthorizationRequired
+		sawPrompt = sawPrompt || status.Authorization != NoAuthorizationAction
 		mu.Unlock()
 	})
 	for _, url := range []string{"cn1", "global1"} {
@@ -448,10 +443,10 @@ func TestNeedsUserAuthorizationPreservesOfficialRoutesAndRotatesCommunityStandby
 		t.Fatal(err)
 	}
 	mu.Lock()
-	premature := sawAuthRequired
+	premature := sawPrompt
 	mu.Unlock()
 	if premature {
-		t.Fatal("AuthorizationRequired turned true while another community standby was available")
+		t.Fatal("prompted for authorization while another community standby was available")
 	}
 	if set.ReadyRelayURL() != "comm2" || !slices.Equal(set.Registrations().Candidates, []string{"cn1", "comm2", "global1"}) {
 		t.Fatal(set.ReadyRelayURL(), set.Registrations())
@@ -477,8 +472,10 @@ func TestNeedsUserAuthorizationReportsRequiredOnlyAfterCommunityStandbysExhauste
 	comm2Dialed := make(chan struct{})
 	set, err := NewPlannedSender(t.Context(), plan, func(_ context.Context, url string) (SenderEndpoint, error) {
 		switch url {
-		case "cn1", "global1", "comm1":
+		case "cn1", "global1":
 			return pending[url], nil
+		case "comm1":
+			return rejectingRegistration{pending[url]}, nil
 		case "comm2":
 			close(comm2Dialed)
 			return nil, errors.New("community rejected")
@@ -492,7 +489,7 @@ func TestNeedsUserAuthorizationReportsRequiredOnlyAfterCommunityStandbysExhauste
 	defer cleanupSet(t, set)
 	authRequired := make(chan struct{}, 1)
 	set.ObserveStatus(func(status SenderStatus) {
-		if status.AuthorizationRequired {
+		if status.Authorization == AuthorizationRequired {
 			select {
 			case authRequired <- struct{}{}:
 			default:
@@ -504,15 +501,16 @@ func TestNeedsUserAuthorizationReportsRequiredOnlyAfterCommunityStandbysExhauste
 		pending[url].publish(RegistrationNeedsUserAuthorization)
 	}
 	waitValue(t, pending["comm1"].observed)
-	if set.Status().AuthorizationRequired {
-		t.Fatal("AuthorizationRequired turned true while comm1 was pending")
+	if set.Status().Authorization != NoAuthorizationAction {
+		t.Fatal("prompted for authorization while comm1 was pending")
 	}
-	// A retrying first probe must be retired when replaced so it cannot suppress
-	// AuthorizationRequired once the final community standby fails terminally.
+	// The blocked official pair only becomes mandatory after both
+	// independent community routes fail terminally.
 	pending["comm1"].publish(RegistrationRetrying)
 	waitValue(t, comm2Dialed)
+	close(pending["comm1"].ready)
 	waitValue(t, authRequired)
-	if !set.Status().AuthorizationRequired || !slices.Equal(set.Registrations().Candidates, []string{"cn1", "global1"}) {
+	if set.Status().Authorization != AuthorizationRequired || !slices.Equal(set.Registrations().Candidates, []string{"cn1", "global1"}) {
 		t.Fatal(set.Status(), set.Registrations())
 	}
 }
@@ -824,7 +822,7 @@ type trackingRetiredEndpoint struct {
 	waitCalls    int
 }
 
-func (e *trackingRetiredEndpoint) ObserveRegistration(observer func(RegistrationState)) {
+func (e *trackingRetiredEndpoint) ObserveRegistration(observer func(RegistrationUpdate)) {
 	e.mu.Lock()
 	e.observeCalls++
 	e.mu.Unlock()

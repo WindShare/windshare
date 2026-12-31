@@ -561,9 +561,10 @@ impl Desktop {
             } if blocking.recovery == windshare_host::RecoveryAction::RepairSettings => {
                 Some(config)
             }
-            crate::model::ShareState::AwaitingAuthorization(
-                windshare_host::ShareAuthorization::Official,
-            ) => self
+            crate::model::ShareState::AwaitingAuthorization {
+                authorization: windshare_host::ShareAuthorization::Official,
+                ..
+            } => self
                 .account_view(cx)
                 .filter(|view| view.status.state == windshare_host::AccountState::StorageError)
                 .and_then(|view| view.config_failure.as_deref()),

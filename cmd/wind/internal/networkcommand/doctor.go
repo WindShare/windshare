@@ -1,6 +1,7 @@
 package networkcommand
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/netip"
@@ -172,8 +173,8 @@ func formatCheck(check checkView) (string, string) {
 	info := success
 	if check.Status != networkdoctor.Passed {
 		reason := readable(check.Reason)
-		if check.HTTPStatus != 0 {
-			reason = fmt.Sprintf("HTTP %d, %s", check.HTTPStatus, reason)
+		if status := cmp.Or(check.ProxyStatus, check.HTTPStatus); status != 0 {
+			reason = fmt.Sprintf("HTTP %d, %s", status, reason)
 		}
 		info = string(check.Status) + " (" + reason + ")"
 	} else if check.Kind == networkdoctor.STUN || check.Kind == networkdoctor.Relay {
@@ -243,6 +244,16 @@ func readable(reason networkdoctor.Reason) string {
 		return "directory update rejected"
 	case networkdoctor.DirectoryUnavailable:
 		return "no usable signed directory"
+	case networkdoctor.ProxyAuth:
+		return "proxy authentication required, check your credentials and authentication method"
+	case networkdoctor.ProxyCertificate:
+		return "could not verify the HTTPS proxy certificate, check the certificate and system clock"
+	case networkdoctor.ProxyConfig:
+		return "invalid proxy settings, check HTTP_PROXY, HTTPS_PROXY or ALL_PROXY"
+	case networkdoctor.ProxyDNSFailed:
+		return "could not resolve the proxy hostname, check the proxy address and DNS settings"
+	case networkdoctor.ProxyConnection:
+		return "could not connect through the proxy, check your network and proxy settings"
 	case networkdoctor.WebSocketRouteMissing:
 		return "check the advertised relay base URL"
 	case networkdoctor.WebSocketRejected:

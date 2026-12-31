@@ -10,14 +10,8 @@ import (
 	"github.com/windshare/windshare/connectivity/socketauthority"
 )
 
-var (
-	// RFC 2544 benchmarking space is non-global; on VPN/TUN interfaces it is
-	// overwhelmingly used by local proxy Fake-IP adapters that never accept
-	// inbound ICE checks.
-	benchmarkAddressPrefix = netip.MustParsePrefix("198.18.0.0/15")
-	// RFC 6598 shared address space (CGNAT / mesh VPN overlays like Tailscale).
-	sharedAddressPrefix = netip.MustParsePrefix("100.64.0.0/10")
-)
+// RFC 6598 shared address space (CGNAT / mesh VPN overlays like Tailscale).
+var sharedAddressPrefix = netip.MustParsePrefix("100.64.0.0/10")
 
 const (
 	interfaceClassPhysical = 0
@@ -146,20 +140,13 @@ func filterEligibleAddresses(addresses []networkstate.Address) []networkstate.Ad
 		if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() ||
 			ip.IsLoopback() ||
 			(ip.Is6() && ip.IsLinkLocalUnicast()) ||
-			isFakeIPTunnelAddress(a.Class, ip) {
+			a.BenchmarkTunnel() {
 			continue
 		}
 		a.IP = ip
 		filtered = append(filtered, a)
 	}
 	return filtered
-}
-
-// isFakeIPTunnelAddress scopes the RFC 2544 Fake-IP heuristic to VPN/TUN
-// interfaces (Windows Wintun, Linux tun, macOS utun) so physical or bridged
-// networks reusing 198.18.0.0/15 for isolated LANs or labs remain reachable.
-func isFakeIPTunnelAddress(class string, ip netip.Addr) bool {
-	return class == networkstate.ClassVPN && benchmarkAddressPrefix.Contains(ip.Unmap())
 }
 
 func indexDefaultRoutes(routes []networkstate.Route, groups map[addressBucketKey][]netip.Addr) routePreferenceIndex {
@@ -371,7 +358,7 @@ func addressScopeRank(ip netip.Addr) int {
 	if ip.IsLinkLocalUnicast() {
 		return addressScopeLinkLocal
 	}
-	if ip.IsPrivate() || sharedAddressPrefix.Contains(ip) || benchmarkAddressPrefix.Contains(ip) {
+	if ip.IsPrivate() || sharedAddressPrefix.Contains(ip) || networkstate.BenchmarkAddress(ip) {
 		return addressScopePrivate
 	}
 	return addressScopeGlobal

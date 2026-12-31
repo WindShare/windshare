@@ -51,7 +51,7 @@ func TestRelayMaintenanceFollowsDemandAndSettings(t *testing.T) {
 				pulls.Add(1)
 				return nil, errors.New("offline")
 			},
-		}, time.Now, diagnostics.Sink{})
+		}.CommunityClient(), time.Now, diagnostics.Sink{})
 		r.httpTransport = roundTripFunc(func(*http.Request) (*http.Response, error) {
 			owners.Add(1)
 			return nil, errors.New("offline")

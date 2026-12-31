@@ -235,7 +235,7 @@ type trackingAttemptControl struct {
 	releasedFailed atomic.Int32
 }
 
-func (c *trackingAttemptControl) Begin(context.Context) (AttemptPermit, error) {
+func (c *trackingAttemptControl) Begin(context.Context, func(time.Time)) (AttemptPermit, error) {
 	return &trackingAttemptPermit{control: c}, nil
 }
 
@@ -321,9 +321,9 @@ func TestFreshAnonymousAccessDeniedReauthorizesWhenReservationRollsBack(t *testi
 	}
 	defer lifecycle.StopRecovery()
 	var regStates []RegistrationState
-	lifecycle.ObserveRegistration(func(state RegistrationState) {
+	lifecycle.ObserveRegistration(func(update RegistrationUpdate) {
 		mu.Lock()
-		regStates = append(regStates, state)
+		regStates = append(regStates, update.State)
 		mu.Unlock()
 	})
 	if err := lifecycle.WaitReady(ctx); err != nil {

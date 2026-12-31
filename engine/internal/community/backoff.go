@@ -4,6 +4,8 @@ import (
 	"errors"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
+	"github.com/windshare/windshare/connectivity/relayretry"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
 )
@@ -12,7 +14,7 @@ const (
 	probeFailureDecay        = 3 * time.Minute
 	maxProbeBackoff          = 5 * time.Minute
 	minRelaySuppressDuration = 15 * time.Second
-	maxFailureScopesPerPeer  = 8
+	maxScopesPerPeer         = 8
 )
 
 var (
@@ -35,6 +37,7 @@ type probeFailureKind uint8
 const (
 	probeFailureNone probeFailureKind = iota
 	probeFailureTransient
+	probeFailureThrottled
 	probeFailureRejected
 	probeFailureRelayUnavailable
 	probeFailureEvict
@@ -42,6 +45,8 @@ const (
 
 func (k probeFailureKind) diagnosticName() string {
 	switch k {
+	case probeFailureThrottled:
+		return "server_backoff"
 	case probeFailureTransient:
 		return "transient"
 	case probeFailureRejected:
@@ -78,6 +83,10 @@ type probeBackoff struct {
 	failures    int
 	until       time.Time
 	decayAnchor time.Time
+}
+
+func (b probeBackoff) blocksVerification(now time.Time) bool {
+	return b.kind == probeFailureRejected && b.until.After(now)
 }
 
 func (p peer) relaySuppressed(now time.Time) bool {
@@ -151,7 +160,7 @@ func (p *peer) recordFailure(scope Scope, kind probeFailureKind, now time.Time) 
 		}
 	}
 	b, existed := p.failures[scope]
-	if !existed && len(p.failures) >= maxFailureScopesPerPeer {
+	if !existed && len(p.failures) >= maxScopesPerPeer {
 		var oldest Scope
 		var oldestAnchor time.Time
 		first := true
@@ -189,6 +198,9 @@ func classifyProbeError(err error) *probeError {
 	if pe, ok := errors.AsType[*probeError](err); ok {
 		return pe
 	}
+	if wait, ok := errors.AsType[*relayretry.Deferred](err); ok {
+		return &probeError{kind: probeFailureThrottled, reason: "relay_retry_after", until: wait.Until, cause: wait}
+	}
 	return &probeError{kind: probeFailureTransient, reason: "probe_failed", cause: err}
 }
 
@@ -210,6 +222,12 @@ func liveRelayReason(live serviceauthority.Descriptor) string {
 
 func (p *Pool) recordProbeFailureLocked(identity string, scope Scope, probed serviceauthority.GossipDescriptor, err error, now time.Time) {
 	pe := classifyProbeError(err)
+	// A proxy refusal cannot invalidate an unexpired signed observation or
+	// impose a peer cooldown. The failed check still rejects this attempt.
+	if proxyroute.OnlyFailure(pe) != nil {
+		p.traceProbeFailure(identity, scope, pe, probeFailureNone, 0)
+		return
+	}
 	latest, ok := p.peers[identity]
 	if !ok || latest.d.NodeKey != probed.NodeKey {
 		return
@@ -218,6 +236,10 @@ func (p *Pool) recordProbeFailureLocked(identity string, scope Scope, probed ser
 		return
 	}
 	switch pe.kind {
+	case probeFailureThrottled:
+		// A mandatory wait is not a failed proof. In particular, neither a
+		// cached Origin nor this peer's local failure ladder should change.
+		p.traceProbeFailure(identity, scope, pe, pe.kind, max(0, pe.until.Sub(now)))
 	case probeFailureEvict:
 		if pe.issuedAt >= latest.d.IssuedAt {
 			delete(p.peers, identity)
@@ -225,19 +247,17 @@ func (p *Pool) recordProbeFailureLocked(identity string, scope Scope, probed ser
 			return
 		}
 		// Keep a fresher gossip entry, but avoid re-probing it immediately in this scope.
-		if latest.relay.scope == scope {
-			latest.relay = relayObservation{}
-		}
 		if latest.host.generation == scope.Generation {
+			latest.origins = nil
 			latest.host = hostObservation{}
 		}
 		backoff := latest.recordFailure(scope, probeFailureRejected, now)
 		p.peers[identity] = latest
-		p.traceProbeFailure(identity, pe.reason, probeFailureRejected, backoff)
+		p.traceProbeFailure(identity, scope, pe, probeFailureRejected, backoff)
 	case probeFailureRelayUnavailable:
 		// Live signed unavailability applies to relay service across every frontend
 		// origin without discarding independently verified STUN host observations.
-		latest.relay = relayObservation{}
+		latest.origins = nil
 		var backoff time.Duration
 		kind := probeFailureRelayUnavailable
 		if pe.issuedAt >= latest.d.IssuedAt {
@@ -247,17 +267,17 @@ func (p *Pool) recordProbeFailureLocked(identity string, scope Scope, probed ser
 			backoff = latest.recordFailure(scope, probeFailureRejected, now)
 		}
 		p.peers[identity] = latest
-		p.traceProbeFailure(identity, pe.reason, kind, backoff)
+		p.traceProbeFailure(identity, scope, pe, kind, backoff)
 	default:
-		if latest.relay.scope == scope {
-			latest.relay = relayObservation{}
-		}
-		if !pe.hostVerified && latest.host.generation == scope.Generation && (latest.relay.scope == (Scope{}) || latest.relay.scope == scope) {
-			latest.host = hostObservation{}
+		if latest.host.generation == scope.Generation {
+			delete(latest.origins, scope.Origin)
+			if !pe.hostVerified && !latest.hasVerifiedOrigin(now) {
+				latest.host = hostObservation{}
+			}
 		}
 		backoff := latest.recordFailure(scope, pe.kind, now)
 		p.peers[identity] = latest
-		p.traceProbeFailure(identity, pe.reason, pe.kind, backoff)
+		p.traceProbeFailure(identity, scope, pe, pe.kind, backoff)
 	}
 }
 
@@ -282,14 +302,34 @@ func (p *Pool) RecordOriginForbidden(scope Scope, identity string) {
 	}, p.now())
 }
 
-func (p *Pool) traceProbeFailure(identity, reason string, kind probeFailureKind, backoff time.Duration) {
+func (p *Pool) traceProbeFailure(identity string, scope Scope, pe *probeError, kind probeFailureKind, backoff time.Duration) {
 	if !p.sink.Enabled() {
 		return
 	}
-	p.sink.Emit(diagnostics.New("community_probe_failed", diagnostics.Fields{
-		"source":     diagnostics.Text(identity),
-		"reason":     diagnostics.Text(reason),
-		"kind":       diagnostics.Text(kind.diagnosticName()),
-		"backoff_ms": diagnostics.Millis(backoff),
-	}).At(p.now()))
+	fields := diagnostics.Fields{
+		"source":             diagnostics.Text(identity),
+		"network_generation": diagnostics.Uint(scope.Generation),
+		"reason":             diagnostics.Text(pe.reason),
+		"kind":               diagnostics.Text(kind.diagnosticName()),
+		"backoff_ms":         diagnostics.Millis(backoff),
+	}
+	if proxy, ok := errors.AsType[*proxyroute.Failure](pe); ok {
+		fields["kind"] = diagnostics.Text("proxy")
+		proxy.AddDiagnosticFields(fields)
+	}
+	p.sink.Emit(diagnostics.New("community_probe_failed", fields).At(p.now()))
+}
+
+func (p *Pool) tracePullFailure(source string, err error) {
+	if !p.sink.Enabled() {
+		return
+	}
+	fields := diagnostics.Fields{"source": diagnostics.Text(source)}
+	if proxy, ok := errors.AsType[*proxyroute.Failure](err); ok {
+		proxy.AddDiagnosticFields(fields)
+		fields["reason"] = diagnostics.Text("proxy_failed")
+	} else {
+		fields["reason"] = diagnostics.Text(err.Error())
+	}
+	p.sink.Emit(diagnostics.New("community_pull_failed", fields).At(p.now()))
 }

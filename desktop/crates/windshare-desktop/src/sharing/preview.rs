@@ -32,7 +32,10 @@ impl Desktop {
                 tone: bundle.tone(),
                 symbol: bundle.icon(),
                 omissions: None,
-                state: ShareState::Preparing { error: None },
+                state: ShareState::Preparing {
+                    error: None,
+                    wait: None,
+                },
             },
         );
         self.link_disclosure = LinkDisclosure::Summary;

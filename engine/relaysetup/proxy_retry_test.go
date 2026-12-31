@@ -12,6 +12,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/windshare/windshare/connectivity/proxyroute"
 )
 
 func TestDefaultNetworkIndependentOfGlobalTransport(t *testing.T) {
@@ -184,7 +186,7 @@ func TestInstallationOutageResumesOnExplicitRetry(t *testing.T) {
 			case 0:
 				return nil, errors.New("connection lost")
 			case 1:
-				return nil, proxyRejection(http.StatusServiceUnavailable)
+				return nil, proxyroute.Rejection(http.StatusServiceUnavailable)
 			default:
 				return response(http.StatusServiceUnavailable, struct{}{})
 			}

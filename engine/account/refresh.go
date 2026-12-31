@@ -41,6 +41,28 @@ func (service *Service) refreshDemand() refreshDemand {
 	return service.refreshDemandLocked()
 }
 
+// A configured or anonymous relay can keep the share open long after its
+// blocked account routes retired. Only a live account session still needs
+// automatic recovery. New shares and interactive requests wake the worker.
+func (service *Service) shouldPoll() bool {
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	if service.state == Unavailable {
+		switch service.issue.ConnectionIssue {
+		case ConnectionProxyConfig:
+			return false
+		case ConnectionProxyAuth, ConnectionProxyCertificate:
+			for share := range service.officialShares {
+				if share.attribution == attributionAccount && (share.credential == nil || share.credential.record.sameDevice(service.record)) {
+					return true
+				}
+			}
+			return service.accountViews != 0
+		}
+	}
+	return service.refreshDemandLocked().active()
+}
+
 func (service *Service) refreshDemandChangedLocked() {
 	demand := service.refreshDemandLocked()
 	if service.config.Diagnostics.Enabled() {
@@ -99,7 +121,7 @@ func (service *Service) run() {
 		service.pollLocked(service.ctx, &schedule, renewal)
 		<-service.operation
 		// Keep deadlines across idle periods so reopening respects backoff.
-		if service.refreshDemand().active() {
+		if service.shouldPoll() {
 			delay := PollInterval
 			if !schedule.next.IsZero() {
 				delay = min(PollInterval, max(MinimumRetry, schedule.next.Sub(service.config.Now())))

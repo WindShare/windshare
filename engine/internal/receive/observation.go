@@ -189,6 +189,14 @@ func (o getObservation) warningCode(code FailureCode)      { o.emit(Warning{Code
 func (o getObservation) relayConnected(v v2.RelayEndpoint) { o.emit(RelayConnected{Endpoint: v}) }
 func (o getObservation) receiverRecovery(v relayset.ReceiverRecoveryObservation) {
 	o.emit(RecoveryObserved{Value: v})
+	// During replacement there is no live protocol session. Refresh the
+	// queryable wait reason independently of the bounded observation queue.
+	if o.observationState != nil && v.ProtocolSessionID == ([16]byte{}) && v.ConnectionGeneration > 0 {
+		switch v.Phase {
+		case relayset.ReceiverRecoveryWaiting, relayset.ReceiverRecoveryRetrying, relayset.ReceiverRecoveryTerminal:
+			o.control.NotifyStateChanged()
+		}
+	}
 }
 func (o getObservation) protocolObservations() observationstream.Producer[sessionobs.ProtocolObservation] {
 	return o.protocol

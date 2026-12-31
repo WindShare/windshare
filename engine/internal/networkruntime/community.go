@@ -6,11 +6,13 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/connectivity/publicdial"
 	"github.com/windshare/windshare/connectivity/relayplan"
 	"github.com/windshare/windshare/core/diagnostics"
@@ -38,7 +40,8 @@ func (r *Runtime) startCommunity() {
 		return
 	}
 	if r.community == nil {
-		r.community = community.New(r.config.CommunitySettingsPath, publicdial.Policy{}, r.now, r.diagnostics)
+		routes := publicdial.Routes{Proxy: proxyroute.Selector(os.Getenv), Snapshot: r.watcher.Snapshot}
+		r.community = community.NewWithDeadlines(r.config.CommunitySettingsPath, routes.CommunityClient(), r.now, r.diagnostics, &r.health.deadlines)
 	}
 	// Seed the runtime's observed eligibility baseline before background loops
 	// start so cold startup stays silent while subsequent in-process writes
@@ -388,14 +391,14 @@ func (r *Runtime) bootstrap(ctx context.Context, scope community.Scope, settings
 	if plan, err := build(); err != nil || bootstrapReady(plan, allow) {
 		return plan, err
 	}
-	var communityDone <-chan struct{}
+	var communityDone <-chan community.RefreshResult
+	var discovery community.RefreshResult
 	var directoryDone <-chan error
 	if allow {
-		done := make(chan struct{})
+		done := make(chan community.RefreshResult, 1)
 		communityDone = done
 		go func() {
-			defer close(done)
-			r.community.Refresh(ctx, scope, r.seeds(settings))
+			done <- r.community.Refresh(ctx, scope, r.seeds(settings))
 		}()
 	}
 	if r.directory != nil {
@@ -403,7 +406,7 @@ func (r *Runtime) bootstrap(ctx context.Context, scope community.Scope, settings
 		directoryDone = done
 		go func() { done <- r.directory.Refresh(ctx) }()
 	}
-	var last error
+	last := r.directoryError
 	for communityDone != nil || directoryDone != nil {
 		select {
 		case <-ctx.Done():
@@ -412,7 +415,7 @@ func (r *Runtime) bootstrap(ctx context.Context, scope community.Scope, settings
 			changed = r.directory.Changed()
 		case <-verified:
 			verified = r.community.RelayVerified()
-		case <-communityDone:
+		case discovery = <-communityDone:
 			communityDone, verified = nil, nil
 		case last = <-directoryDone:
 			directoryDone = nil
@@ -421,8 +424,17 @@ func (r *Runtime) bootstrap(ctx context.Context, scope community.Scope, settings
 			return plan, err
 		}
 	}
+	if failure := discovery.ProxyFailure; failure != nil && scope.Generation == r.generation() && ctx.Err() == nil {
+		if blocked := proxyBlock(failure, last); blocked != nil {
+			return relayplan.Plan{}, blocked
+		}
+	}
 	if last != nil {
-		return relayplan.Plan{}, unavailable(last, networkdirectory.SnapshotUnavailable)
+		blocked := unavailable(last, networkdirectory.SnapshotUnavailable)
+		if !allow && scope.Generation == r.generation() && ctx.Err() == nil {
+			blocked = directoryBlock(blocked)
+		}
+		return relayplan.Plan{}, blocked
 	}
 	return build()
 }
@@ -460,20 +472,22 @@ func (r *Runtime) scope(frontend string) community.Scope {
 	return community.Scope{Origin: frontendOrigin(frontend), Generation: r.generation()}
 }
 
-func (r *Runtime) registration(c relayplan.Candidate, s Selection, scope community.Scope) relayprofile.Registration {
+func (r *Runtime) registration(c relayplan.Candidate, s Selection, origin string) relayprofile.Registration {
 	reg := relayprofile.Registration{PublicURL: c.URL}
 	switch c.Source {
 	case relayplan.Community:
-		return r.communityRegistration(c, scope)
+		return r.communityRegistration(c, origin)
 	case relayplan.Official:
 		reg.Authorization = s.authorization.Source(c.URL)
 	}
 	return reg
 }
 
-func (r *Runtime) communityRegistration(c relayplan.Candidate, scope community.Scope) relayprofile.Registration {
-	route := &relayprofile.CommunityRoute{Client: r.community.Transport(), Origin: scope.Origin,
-		Check: func(ctx context.Context) error { return r.community.Verify(ctx, scope, c.Identity) }}
+func (r *Runtime) communityRegistration(c relayplan.Candidate, origin string) relayprofile.Registration {
+	route := &relayprofile.CommunityRoute{Client: r.community.Transport(), Origin: origin,
+		Check: func(ctx context.Context) (relayprofile.ReserveSource, error) {
+			return r.community.Registration(ctx, origin, c.Identity, r.generation)
+		}}
 	route.Ready.Store(c.Verified)
 	return relayprofile.Registration{PublicURL: c.URL, Community: route}
 }

@@ -216,9 +216,10 @@ fn non_configuration_states_have_no_configuration_recovery() {
         (Text::RetryConnection, Icon::Refresh, Action::ResumeShare(7))
     ));
 
-    let auth = share_with(ShareState::AwaitingAuthorization(
-        ShareAuthorization::Official,
-    ));
+    let auth = share_with(ShareState::AwaitingAuthorization {
+        authorization: ShareAuthorization::Official,
+        relay_alternatives: None,
+    });
     assert_eq!(auth.configuration_recovery(), None);
     assert!(matches!(
         auth.control(),
@@ -257,7 +258,10 @@ fn stopping_shares_present_as_ended_and_immediately_repeatable() {
         (Text::ShareAgain, Icon::Refresh, Action::ShareAgain(7))
     ));
 
-    let preparing = share_with(ShareState::Preparing { error: None });
+    let preparing = share_with(ShareState::Preparing {
+        error: None,
+        wait: None,
+    });
     assert!(!preparing.finished());
     assert!(preparing.has_link_stage());
 }

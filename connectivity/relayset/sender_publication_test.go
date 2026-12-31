@@ -182,9 +182,9 @@ func TestCurrentAvailabilityClearsDuringRecoveryAndReturnsOnAcknowledgement(t *t
 	}}, newSenderRelayTestClock())
 	var mu sync.Mutex
 	var states []bool
-	lifecycle.ObserveRegistration(func(state RegistrationState) {
+	lifecycle.ObserveRegistration(func(update RegistrationUpdate) {
 		mu.Lock()
-		states = append(states, state == RegistrationAvailable)
+		states = append(states, update.State == RegistrationAvailable)
 		mu.Unlock()
 	})
 	done := make(chan error, 1)

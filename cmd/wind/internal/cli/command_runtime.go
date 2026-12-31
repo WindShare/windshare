@@ -332,7 +332,7 @@ func (runtime *commandRuntime) failToStart(cause error) int {
 	failure := classifyFailure(cause)
 	exit := ExitFailure
 	switch failure.Code {
-	case engine.FailureNetworkUnavailable:
+	case engine.FailureNetworkUnavailable, engine.FailureProxyAuth, engine.FailureProxyCertificate, engine.FailureProxyConfig, engine.FailureProxyUnavailable:
 		exit = ExitNetwork
 	case engine.FailureInvalidInput, engine.FailureCapabilityInvalid:
 		exit = ExitUsage

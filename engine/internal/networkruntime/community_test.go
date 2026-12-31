@@ -92,7 +92,7 @@ func writeCachedCommunityPool(t *testing.T, r *Runtime, peers ...cachedCommunity
 	if err := statefile.Write(t.Context(), filepath.Join(statefile.StateDirectory(p), "community-peers.json"), raw); err != nil {
 		t.Fatal(err)
 	}
-	r.community = community.New(p, publicdial.Policy{}, r.now, diagnostics.Sink{})
+	r.community = community.New(p, publicdial.Policy{}.CommunityClient(), r.now, diagnostics.Sink{})
 	r.config.CommunitySettingsPath = p
 	return p
 }
@@ -387,7 +387,7 @@ func TestBootstrapDirectoryWinDoesNotPoisonCommunityRefreshOrVerify(t *testing.T
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: server.Client().Transport.(*http.Transport).TLSClientConfig,
-	}, r.now, diagnostics.Sink{})
+	}.CommunityClient(), r.now, diagnostics.Sink{})
 
 	type planResult struct {
 		sel Selection
@@ -573,7 +573,7 @@ func TestSeedsOrderUsableDirectoryAheadOfEmbeddedAndRetainExpiredFallback(t *tes
 			}
 			return (&net.Dialer{}).DialContext(ctx, network, addr)
 		},
-	}, now, diagnostics.Sink{})
+	}.CommunityClient(), now, diagnostics.Sink{})
 
 	scope := r.scope(front)
 	r.community.Refresh(t.Context(), scope, r.seeds(relayconfig.Config{}))
@@ -713,7 +713,7 @@ func TestCommunityVerifyFailureBackoffUnblocksSubsequentFallbackPlans(t *testing
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig,
-	}, r.now, diagnostics.Sink{})
+	}.CommunityClient(), r.now, diagnostics.Sink{})
 	r.config.CommunitySettingsPath = p
 
 	urlFor := func(host string) string { return "https://" + host + ":" + port }
@@ -724,7 +724,7 @@ func TestCommunityVerifyFailureBackoffUnblocksSubsequentFallbackPlans(t *testing
 		t.Fatalf("plan 1 = (%+v, %v)", sel1.Relays, err)
 	}
 	for _, reg := range sel1.Relays {
-		if err := reg.Community.Check(t.Context()); err == nil {
+		if _, err := reg.Community.Check(t.Context()); err == nil {
 			t.Fatalf("expected Check failure for %s", reg.PublicURL)
 		}
 	}
@@ -734,10 +734,10 @@ func TestCommunityVerifyFailureBackoffUnblocksSubsequentFallbackPlans(t *testing
 	if err != nil || len(sel2.Relays) != 2 || sel2.Relays[0].PublicURL != urlFor("c-broken-503.example.com") || sel2.Relays[1].PublicURL != urlFor("d-healthy-1.example.com") {
 		t.Fatalf("plan 2 = (%+v, %v)", sel2.Relays, err)
 	}
-	if err := sel2.Relays[0].Community.Check(t.Context()); err == nil {
+	if _, err := sel2.Relays[0].Community.Check(t.Context()); err == nil {
 		t.Fatal("expected 503 Check failure")
 	}
-	if err := sel2.Relays[1].Community.Check(t.Context()); err != nil {
+	if _, err := sel2.Relays[1].Community.Check(t.Context()); err != nil {
 		t.Fatalf("expected healthy-1 Check success, got %v", err)
 	}
 
@@ -757,7 +757,7 @@ func TestCommunityVerifyFailureBackoffUnblocksSubsequentFallbackPlans(t *testing
 	if err != nil || len(selAlt.Relays) == 0 || selAlt.Relays[0].PublicURL != urlFor("a-sybil-403.example.com") {
 		t.Fatalf("alt-frontend plan = (%+v, %v)", selAlt.Relays, err)
 	}
-	if err := selAlt.Relays[0].Community.Check(t.Context()); err != nil {
+	if _, err := selAlt.Relays[0].Community.Check(t.Context()); err != nil {
 		t.Fatalf("a-sybil-403 should succeed on allowed alt frontend: %v", err)
 	}
 
@@ -777,14 +777,14 @@ func TestCommunityVerifyFailureBackoffUnblocksSubsequentFallbackPlans(t *testing
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig,
-	}, r.now, diagnostics.Sink{})
+	}.CommunityClient(), r.now, diagnostics.Sink{})
 	r.config.CommunitySettingsPath = soloPath
 
 	solo1, err := r.Plan(t.Context(), relayprofile.Plan(nil), "")
 	if err != nil || len(solo1.Relays) != 1 {
 		t.Fatalf("solo plan 1 = (%+v, %v)", solo1.Relays, err)
 	}
-	if err := solo1.Relays[0].Community.Check(t.Context()); err == nil {
+	if _, err := solo1.Relays[0].Community.Check(t.Context()); err == nil {
 		t.Fatal("expected initial solo 503 failure")
 	}
 	broken503Recover.Store(true)
@@ -792,7 +792,7 @@ func TestCommunityVerifyFailureBackoffUnblocksSubsequentFallbackPlans(t *testing
 	if err != nil || !solo2.Decision.CooldownFallback || len(solo2.Relays) != 1 {
 		t.Fatalf("solo retry must fall back instead of returning NoRelayCandidates: (%+v, %v)", solo2, err)
 	}
-	if err := solo2.Relays[0].Community.Check(t.Context()); err != nil {
+	if _, err := solo2.Relays[0].Community.Check(t.Context()); err != nil {
 		t.Fatalf("solo retry failed after recovery: %v", err)
 	}
 }
@@ -874,7 +874,7 @@ func TestBootstrapCommunityWinDoesNotWaitOnSlowDirectoryAndAllFailReturnsUnavail
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: peerServer.Client().Transport.(*http.Transport).TLSClientConfig,
-	}, r.now, diagnostics.Sink{})
+	}.CommunityClient(), r.now, diagnostics.Sink{})
 
 	// Community discovery wins empty-cache bootstrap without waiting on the blocked directory mirror.
 	sel, err := r.Plan(t.Context(), relayprofile.Plan(nil), "")
@@ -899,7 +899,7 @@ func TestBootstrapCommunityWinDoesNotWaitOnSlowDirectoryAndAllFailReturnsUnavail
 	if err != nil {
 		t.Fatal(err)
 	}
-	rFail.community = community.New("", publicdial.Policy{}, rFail.now, diagnostics.Sink{})
+	rFail.community = community.New("", publicdial.Policy{}.CommunityClient(), rFail.now, diagnostics.Sink{})
 
 	_, err = rFail.Plan(t.Context(), relayprofile.Plan(nil), "")
 	var unavail *networkdirectory.UnavailableError

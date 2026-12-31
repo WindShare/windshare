@@ -178,10 +178,19 @@ func projectTask(view *Share, current running) {
 
 func projectTaskSnapshot(view *Share, current running, state engine.ShareSnapshot) {
 	view.TaskID, view.State = string(current.task.ID()), Preparing
+	var retryAtMS int64
+	if !state.StartupRetryAt.IsZero() && state.State == engine.TaskRunning {
+		retryAtMS = state.StartupRetryAt.UnixMilli()
+	}
 	switch state.Startup {
-	case engine.ShareAwaitingAuthorization:
+	case engine.SharePreparing:
+		view.StartupRetryAtMS = retryAtMS
+	case engine.ShareAuthorizationOptional, engine.ShareAuthorizationRequired:
 		view.State = AwaitingAuthorization
 		view.Authorization = state.Authorization
+		if state.Startup == engine.ShareAuthorizationOptional && state.State == engine.TaskRunning {
+			view.RelayAlternatives = &RelayAlternatives{RetryAtMS: retryAtMS}
+		}
 	case engine.ShareReadyReached:
 		projectShareReady(view, current, state.Ready)
 	case engine.ShareStartupFailed:
@@ -194,17 +203,15 @@ func projectTaskSnapshot(view *Share, current running, state engine.ShareSnapsho
 		view.URL = ""
 		view.BackupURL = ""
 		view.Authorization = nil
+		view.RelayAlternatives = nil
 	}
 	if state.Result == nil && view.State == Sharing && state.Idle.Timeout > 0 {
 		view.Idle = &ShareIdle{Hours: uint8(state.Idle.Timeout / time.Hour), CanExtend: state.Idle.CanExtend}
 	}
-	if state.Result == nil && view.State == Sharing && state.RelayAvailability != nil {
-		view.Relay = &RelayAvailability{
-			Available: state.RelayAvailability.Available,
-			Total:     state.RelayAvailability.Total,
-			EverReady: state.RelayAvailability.EverReady,
-			Terminal:  state.RelayAvailability.Terminal,
-		}
+	if state.Result == nil && state.RelayAvailability != nil &&
+		(view.State == Sharing || view.State == Preparing && state.State == engine.TaskRunning && state.RelayAvailability.ProxyProblem != "") {
+		availability := *state.RelayAvailability
+		view.Relay = &availability
 	}
 	view.Omissions = omissions.Project(state.SourceOmissions)
 	if state.Result != nil {

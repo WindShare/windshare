@@ -1,15 +1,33 @@
 package networkruntime
 
 import (
+	"crypto/tls"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/connectivity/relayplan"
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/engine/networkconfig"
 )
+
+func TestProxyCertificateDiagnosticsKeepOnlyConfirmedHop(t *testing.T) {
+	const endpoint = "https://relay.example"
+	const privateIssuer = "private-issuer"
+	verification := &tls.CertificateVerificationError{Err: errors.New(privateIssuer)}
+	stage := attemptFields(endpoint, relayset.Attempt{State: relayset.AttemptStage, Failure: verification}, time.Time{})
+	if failure := stage["failure"].Text(); failure == "" || strings.Contains(failure, privateIssuer) || stage["connection_problem"].Text() != "" {
+		t.Fatal("TLS stage exposed certificate details or guessed the failing hop")
+	}
+	rejection := &proxyroute.Failure{Problem: proxyroute.Certificate}
+	result := attemptFields(endpoint, relayset.Attempt{State: relayset.AttemptFailed, Failure: rejection}, time.Time{})
+	if result["connection_problem"].Text() != string(proxyroute.Certificate) {
+		t.Fatal("registration lost the proxy certificate diagnosis")
+	}
+}
 
 func TestRelayDiagnosticsKeepMountAndOmitRoutingQuery(t *testing.T) {
 	const (

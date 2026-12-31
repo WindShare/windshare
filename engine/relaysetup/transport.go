@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/connectivity/publicdial"
 	"github.com/windshare/windshare/core/diagnostics"
 )
@@ -67,17 +68,15 @@ func NewNetwork(base *http.Transport) Network {
 		)
 		dialer := &net.Dialer{Timeout: requestTimeout}
 		transport = &http.Transport{
-			Proxy: environmentProxy(os.Getenv), DialContext: dialer.DialContext,
+			Proxy: proxyroute.Selector(os.Getenv), DialContext: dialer.DialContext,
 			ForceAttemptHTTP2: true, IdleConnTimeout: idleTimeout, TLSHandshakeTimeout: handshakeTimeout,
 		}
 	} else {
 		transport = base.Clone()
 	}
 	network := Network{proxy: transport.Proxy}
-	transport.Proxy = selectedProxy
-	observeProxyConnect(transport)
 	network.client = &http.Client{
-		Timeout: requestTimeout, Transport: transport,
+		Timeout: requestTimeout, Transport: proxyroute.NewTransport(transport, requestTimeout),
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	return network
@@ -91,7 +90,7 @@ func (deps *Dependencies) initNetwork() {
 		deps.Network = NewNetwork(nil)
 	}
 	if deps.Network.public == nil {
-		client := (publicdial.Policy{Lookup: deps.LookupIP}).Client()
+		client := (publicdial.Policy{Lookup: deps.LookupIP}).PublicClient()
 		client.Timeout = requestTimeout
 		deps.Network.public = client
 	}
@@ -103,8 +102,7 @@ func (network Network) routeRequest(req *http.Request, direct addressConstraint)
 		return routedRequest{route: routeProxy}, err
 	}
 	if proxy != nil {
-		ctx := context.WithValue(req.Context(), proxyKey{}, &proxyAttempt{address: proxy})
-		return routedRequest{req: req.WithContext(ctx), client: network.client, route: routeProxy}, nil
+		return routedRequest{req: proxyroute.Bind(req, proxy), client: network.client, route: routeProxy}, nil
 	}
 	if direct == publicOnDirectDial {
 		return routedRequest{req: req, client: network.public, route: routePublicDial}, nil
@@ -129,7 +127,7 @@ func (network Network) fetchDiscovery(ctx context.Context, endpoint *url.URL, ra
 		return userNetwork, err
 	}
 	if request.route == routeProxy {
-		return userNetwork, request.traceConnection(raw)
+		return userNetwork, request.exchange(raw)
 	}
 	var public atomic.Bool
 	trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
@@ -174,14 +172,10 @@ func (run *Service) post(ctx context.Context, authority claimAuthority, action s
 		return err
 	}
 	request, err := run.dependencies.Network.routeRequest(req, d.directConstraint(authority.RelayConstraint))
-	switch {
-	case err != nil:
+	if err != nil {
 		return err
-	case request.route == routeProxy:
-		err = request.traceConnection(out)
-	default:
-		err = request.exchange(out)
 	}
+	err = request.exchange(out)
 	run.dependencies.recordConsoleRoute(authority.OperationID, enrollmentEndpoint+action, d.delegated(), request.route, err)
 	return err
 }
@@ -200,42 +194,10 @@ func (deps Dependencies) recordConsoleRoute(operationID, endpoint string, delega
 		"route":        diagnostics.Text(string(route)),
 		"success":      diagnostics.Bool(err == nil),
 	}
-	if problem := ConnectionProblemOf(err); problem != "" {
+	if proxy, ok := errors.AsType[*proxyroute.Failure](err); ok {
+		proxy.AddDiagnosticFields(fields)
+	} else if problem := ConnectionProblemOf(err); problem != "" {
 		fields["connection_problem"] = diagnostics.Text(string(problem))
 	}
-	if proxy, ok := errors.AsType[*proxyFailure](err); ok && proxy.status != 0 {
-		fields["proxy_status"] = diagnostics.Int(int64(proxy.status))
-	}
 	deps.Diagnostics.Emit(diagnostics.New("relay_console_route", fields))
-}
-
-func (request routedRequest) traceConnection(out any) error {
-	var started, connected atomic.Bool
-	trace := &httptrace.ClientTrace{
-		GetConn: func(string) { started.Store(true) },
-		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
-	}
-	err := request.withTrace(trace).exchange(out)
-	if err == nil || connected.Load() {
-		return err
-	}
-	if errors.Is(err, ErrPublicAddress) {
-		return err
-	}
-	if !started.Load() {
-		return err
-	}
-	if _, ok := errors.AsType[*proxyFailure](err); ok {
-		return err
-	}
-	failure, ok := errors.AsType[*transportError](err)
-	if !ok || failure.readingBody {
-		return err
-	}
-	// A pooled connection can win a race with an outstanding CONNECT.
-	// Only attribute its failure before a connection has been acquired.
-	if proxy := requestProxy(request.req.Context()); proxy != nil && proxy.awaitingConnect.Load() {
-		err = &proxyFailure{problem: problemProxy, cause: failure.cause}
-	}
-	return err
 }

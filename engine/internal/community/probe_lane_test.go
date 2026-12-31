@@ -77,7 +77,7 @@ func TestForegroundVerifyIsolatedFromSaturatedBackgroundWarmAndCoalesces(t *test
 	fgC := newFakeCommunityNode(t, "c-fg.example", 83, front, now, true)
 	fgD := newFakeCommunityNode(t, "d-fg.example", 84, front, now, true)
 
-	pool := New("", insecureLocalPolicy(fgC.server), func() time.Time { return now }, diagnostics.Sink{})
+	pool := New("", insecureLocalPolicy(fgC.server).CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 	defer pool.Close()
 	for _, raw := range []json.RawMessage{warmA.gossip, warmB.gossip, fgC.gossip, fgD.gossip} {
 		if !pool.accept(raw, "cache") {
@@ -127,7 +127,7 @@ func TestForegroundVerifyIsolatedFromSaturatedBackgroundWarmAndCoalesces(t *test
 	coalA := newBlockingCommunityPeer(t, "a-coal.example", 85, now, coalEntered, releaseCoal, true)
 	coalB := newBlockingCommunityPeer(t, "b-coal.example", 86, now, coalEntered, releaseCoal, true)
 
-	coalPool := New("", insecureLocalPolicy(coalA.server), func() time.Time { return now }, diagnostics.Sink{})
+	coalPool := New("", insecureLocalPolicy(coalA.server).CommunityClient(), func() time.Time { return now }, diagnostics.Sink{})
 	defer coalPool.Close()
 	for _, raw := range []json.RawMessage{coalA.gossip, coalB.gossip} {
 		if !coalPool.accept(raw, "cache") {

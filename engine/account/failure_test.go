@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/proxyroute"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/internal/statefile"
@@ -144,6 +145,9 @@ func TestAccountConnectionIssue(t *testing.T) {
 		{context.DeadlineExceeded, ConnectionTimeout},
 		{&net.DNSError{IsTimeout: true}, ConnectionDNS},
 		{&net.OpError{Op: "proxyconnect", Err: syscall.ECONNREFUSED}, ConnectionProxy},
+		{&net.OpError{Op: "proxyconnect", Err: x509.HostnameError{}}, ConnectionProxyCertificate},
+		{proxyroute.Rejection(http.StatusProxyAuthRequired), ConnectionProxyAuth},
+		{&proxyroute.Failure{Problem: proxyroute.Configuration}, ConnectionProxyConfig},
 		{&net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}, ConnectionRefused},
 		{&tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}, ConnectionTLS},
 		{x509.HostnameError{}, ConnectionTLS},

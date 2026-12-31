@@ -21,6 +21,40 @@ import (
 	"github.com/windshare/windshare/transport/relayv2"
 )
 
+func TestNativeSourceReservationFollowsEachAttempt(t *testing.T) {
+	if nativeReserveSource(nil) != nil {
+		t.Fatal("a route without source limits acquired a reservation callback")
+	}
+	changed := make(chan struct{})
+	next := relayprofile.SourceReservation{Changed: changed}
+	reserve := nativeReserveSource(func() relayprofile.SourceReservation { return next })
+	if wait := reserve(); wait.Changed != changed || wait.Release != nil {
+		t.Fatal("waiting for capacity lost the original wake signal")
+	}
+	close(changed)
+	checkDone := make(chan struct{})
+	next = relayprofile.SourceReservation{CheckDone: checkDone}
+	if check := reserve(); check.CheckDone != checkDone || check.Changed != nil {
+		t.Fatal("a pending source check became an unbounded quota wait")
+	}
+	close(checkDone)
+	failure := errors.New("verification failed")
+	next = relayprofile.SourceReservation{Failure: failure, RetryAfter: time.Minute}
+	if retry := reserve(); retry.Failure != failure || retry.RetryAfter != time.Minute {
+		t.Fatal("recovery lost the verification failure or its backoff")
+	}
+	released := false
+	next = relayprofile.SourceReservation{Release: func() { released = true }}
+	slot := reserve()
+	if slot.Release == nil || released {
+		t.Fatal("the sender did not receive ownership of the source slot")
+	}
+	slot.Release()
+	if !released {
+		t.Fatal("retiring the connection did not release its source slot")
+	}
+}
+
 func TestEveryRelayReceivesOnlyItsOwnRegistrationCredential(t *testing.T) {
 	candidates := []relayprofile.Registration{
 		{PublicURL: "https://one.example", Authorization: relayset.StaticKey("private-one")},
@@ -107,7 +141,7 @@ type deferredRelayEndpoint struct {
 	ready    chan struct{}
 	observed chan struct{}
 	mu       sync.Mutex
-	observer func(relayset.RegistrationState)
+	observer func(relayset.RegistrationUpdate)
 }
 
 func (e *deferredRelayEndpoint) WaitReady(ctx context.Context) error {
@@ -119,11 +153,11 @@ func (e *deferredRelayEndpoint) WaitReady(ctx context.Context) error {
 	}
 }
 
-func (e *deferredRelayEndpoint) ObserveRegistration(observe func(relayset.RegistrationState)) {
+func (e *deferredRelayEndpoint) ObserveRegistration(observe func(relayset.RegistrationUpdate)) {
 	e.mu.Lock()
 	e.observer = observe
 	e.mu.Unlock()
-	observe(relayset.RegistrationPending)
+	observe(relayset.RegistrationUpdate{State: relayset.RegistrationPending})
 	close(e.observed)
 }
 
@@ -132,7 +166,7 @@ func (e *deferredRelayEndpoint) admit() {
 	observer := e.observer
 	e.mu.Unlock()
 	if observer != nil {
-		observer(relayset.RegistrationAvailable)
+		observer(relayset.RegistrationUpdate{State: relayset.RegistrationAvailable})
 	}
 	close(e.ready)
 }
@@ -142,29 +176,40 @@ func (*deferredRelayEndpoint) CompleteObservations() relayv2.LifecycleObservatio
 }
 
 func TestColdDiscoveryUsesActualPublishedRouteForIdlePolicy(t *testing.T) {
-	const own, peer = "https://own.example", "https://peer.example"
-	for _, winner := range []string{own, peer} {
+	const own, peer, standby = "https://own.example", "https://peer.example", "https://standby.example"
+	for _, winner := range []string{own, peer, standby} {
 		t.Run(winner, func(t *testing.T) {
 			started := make(chan struct{})
-			route := &relayprofile.CommunityRoute{Client: &http.Client{}, Origin: "https://front.example", Check: func(context.Context) error { return nil }}
+			route := &relayprofile.CommunityRoute{Client: &http.Client{}, Origin: "https://front.example", Check: func(context.Context) (relayprofile.ReserveSource, error) { return nil, nil }}
 			route.Ready.Store(true)
 			discovery := &community.Startup{Lookup: func(ctx context.Context) (relayplan.Candidate, relayprofile.Registration) {
 				close(started)
 				if winner == own {
 					<-ctx.Done()
 				}
-				return relayplan.Candidate{URL: peer, Source: relayplan.Community, Verified: true}, relayprofile.Registration{PublicURL: peer, Community: route}
+				return relayplan.Candidate{URL: peer, Identity: peer, Source: relayplan.Community, Verified: true}, relayprofile.Registration{PublicURL: peer, Community: route}
 			}}
+			discovery.Standbys = func(ctx context.Context) []relayplan.Candidate {
+				if winner != standby || discovery.Resolved(peer) == nil {
+					t.Error("consulted standbys without a failed first registration")
+				}
+				return discovery.Bind(ctx, []community.Relay{{
+					Candidate:    relayplan.Candidate{URL: standby, Identity: standby, Source: relayplan.Community, Verified: true},
+					Registration: relayprofile.Registration{PublicURL: standby, Community: route},
+				}})
+			}
 			d := nativeDependencies(t)
 			d.PollNetwork = func(ctx context.Context, _ func()) { <-ctx.Done() }
 			plan := relayplan.Plan{Configured: []relayplan.Candidate{{URL: own, Source: relayplan.Configured}}}
-			d.Relays = PlannedRelays(plan, &relayset.SenderStartup{DiscoverCommunity: discovery.Resolve})
+			d.Relays = PlannedRelays(plan, &relayset.SenderStartup{
+				DiscoverCommunity: discovery.Resolve, CommunityStandbys: discovery.Standbys,
+			})
 			d.Relay = func(cfg relayset.SenderLifecycleConfig) (Relay, error) {
 				<-started
 				if cfg.Candidate.PublicURL != winner {
 					return nil, errors.New("unavailable")
 				}
-				if winner == peer && (cfg.HTTPClient != route.Client || cfg.Origin != route.Origin || cfg.Candidate.Authorization != nil) {
+				if winner != own && (cfg.HTTPClient != route.Client || cfg.Origin != route.Origin || cfg.Candidate.Authorization != nil) {
 					t.Error("community registration lost its dial policy")
 				}
 				return &readyEndpoint{testRelays: &testRelays{step: func(string) {}, stopped: make(chan struct{})}}, nil
@@ -182,7 +227,7 @@ func TestColdDiscoveryUsesActualPublishedRouteForIdlePolicy(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := desktopConfiguredTimeout
-			if winner == peer {
+			if winner != own {
 				want = publicTimeout
 			}
 			if got := d.Controller.IdleStatus(); got.Timeout != want || !slices.Contains(ready.Registrations.Admitted, winner) {
@@ -214,18 +259,18 @@ func TestSharePublicationRetiresUnverifiedCommunityRouteBeforeRegistration(t *te
 	coldRoute := &relayprofile.CommunityRoute{
 		Client: &http.Client{},
 		Origin: "https://front.example",
-		Check: func(ctx context.Context) error {
+		Check: func(ctx context.Context) (relayprofile.ReserveSource, error) {
 			close(coldEntered)
 			<-ctx.Done()
 			close(coldCheckDone)
 			// Return nil even after ctx cancellation to exercise the post-Check ctx guard.
-			return nil
+			return nil, nil
 		},
 	}
 	warmRoute := &relayprofile.CommunityRoute{
 		Client: &http.Client{},
 		Origin: "https://front.example",
-		Check:  func(context.Context) error { return nil },
+		Check:  func(context.Context) (relayprofile.ReserveSource, error) { return nil, nil },
 	}
 	warmRoute.Ready.Store(true)
 

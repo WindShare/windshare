@@ -40,7 +40,6 @@ func (p *Plan) addCommunity(peers []Candidate, limit int, seen map[string]bool, 
 		}
 		return
 	}
-	p.filterCooledCommunity(cooled)
 	order.rankCommunity(named)
 	order.rankCommunity(literal)
 	// A server-requested backoff cannot report an initial handshake failure
@@ -60,6 +59,7 @@ func (p *Plan) addCommunity(peers []Candidate, limit int, seen map[string]bool, 
 	}
 	p.appendCommunityWaves(limit, named, literal)
 	p.Standby = append(p.Standby, deferred...)
+	p.reserveVerifiedRetries(cooled, limit, order)
 }
 
 func (p *Plan) addDiscoverySeeds(seeds []string, seen map[string]bool) {
@@ -78,6 +78,17 @@ func (p Plan) UncooledCommunityCandidates() []Candidate {
 	return slices.DeleteFunc(p.NetworkCandidates(), func(c Candidate) bool {
 		return c.Source != Community || c.cooling()
 	})
+}
+
+// Cached standbys already occupy part of the share's community reserve.
+func (p Plan) CommunityStandbySlots() int {
+	slots := min(TargetNetworkRegistrations, MaximumEndpoints-len(p.Configured))
+	for _, c := range p.Standby {
+		if c.Source == Community && !c.cooling() {
+			slots--
+		}
+	}
+	return max(0, slots)
 }
 
 func (c Candidate) cooling() bool {
@@ -127,17 +138,19 @@ func normalizeCommunityCandidate(c Candidate, identity string, order selectionOr
 }
 
 func (p *Plan) addCooledCommunityFallback(cooled []Candidate, limit int, order selectionOrder) {
-	// Only fall back to cooled community peers when no configured, official,
-	// or uncooled community route exists—avoiding a NoRelayCandidates lockout
-	// on a transient hiccup when retrying the sole cached community peer.
-	if len(cooled) == 0 || len(p.Configured) > 0 || len(p.Network) > 0 || len(p.Standby) > 0 {
-		p.filterCooledCommunity(cooled)
+	// A local cooldown can yield in fallback. A server deadline cannot, so
+	// sleeping directory routes alone are no reason to exclude a peer.
+	dialable := func(c Candidate) bool { return c.ServerRetryAt.IsZero() }
+	if len(cooled) == 0 || slices.ContainsFunc(p.Configured, dialable) || slices.ContainsFunc(p.Network, dialable) {
+		p.reserveVerifiedRetries(cooled, limit, order)
 		return
 	}
-	p.Decision.CooldownFallback = true
 	var softNamed, softLiteral, deferred []Candidate
 	for _, c := range cooled {
 		switch {
+		case len(p.Configured)+len(p.Network) > 0 && !c.Verified:
+			// Supplementing another source's retry must not consume a cold probe.
+			p.Decision.Filters = append(p.Decision.Filters, Filter{c.URL, "community_cooldown"})
 		case !c.ServerRetryAt.IsZero():
 			deferred = append(deferred, c)
 		case c.IPLiteral:
@@ -146,32 +159,70 @@ func (p *Plan) addCooledCommunityFallback(cooled []Candidate, limit int, order s
 			softNamed = append(softNamed, c)
 		}
 	}
+	if len(softNamed)+len(softLiteral)+len(deferred) == 0 {
+		return
+	}
+	p.Decision.CooldownFallback = true
 	order.rankCooledCommunity(softNamed)
 	order.rankCooledCommunity(softLiteral)
 	order.rankCooledCommunity(deferred)
+	if len(p.Network) > 0 {
+		// Rank once at planning time. Each selected route owns its retry
+		// clock from here on, even if another share extends the deadline.
+		peers := slices.Concat(softNamed, softLiteral, deferred)
+		p.Network = append(p.Network, peers[:min(len(peers), TargetNetworkRegistrations)]...)
+		slices.SortStableFunc(p.Network, func(a, b Candidate) int {
+			return a.ServerRetryAt.Compare(b.ServerRetryAt)
+		})
+		p.Network = p.Network[:min(limit, len(p.Network))]
+		return
+	}
 	// Keep server-requested backoffs behind immediately dialable soft-cooled
 	// waves so a sleeping Retry-After cannot stall an active fallback wave.
 	p.appendCommunityWaves(limit, softNamed, softLiteral, deferred)
 }
 
-func (p *Plan) filterCooledCommunity(cooled []Candidate) {
+// A verified peer can still be useful if the ready routes fail. Never
+// spend extra cold probes or expand a full reserve to wait for a deadline.
+func (p *Plan) reserveVerifiedRetries(cooled []Candidate, limit int, order selectionOrder) {
+	order.rankCooledCommunity(cooled)
+	slots := min(limit-len(p.Standby), TargetNetworkRegistrations)
 	for _, c := range cooled {
-		p.Decision.Filters = append(p.Decision.Filters, Filter{c.URL, "community_cooldown"})
+		if c.Verified && !c.ServerRetryAt.IsZero() && slots > 0 {
+			slots--
+			p.Standby = append(p.Standby, c)
+		} else {
+			p.Decision.Filters = append(p.Decision.Filters, Filter{c.URL, "community_cooldown"})
+		}
 	}
 }
 
 func (p *Plan) appendCommunityWaves(limit int, waves ...[]Candidate) {
+	width := min(TargetNetworkRegistrations, limit)
+	var reserve []Candidate
 	for _, group := range waves {
 		if len(group) == 0 {
 			continue
 		}
-		group = slices.Clone(group[:min(len(group), TargetNetworkRegistrations, limit)])
-		if len(p.Network) == 0 {
-			p.Network = group
-		} else {
-			p.Standby = append(p.Standby, group...)
+		n := min(len(group), width)
+		if len(p.Network) > 0 {
+			p.Standby = append(p.Standby, group[:n]...)
+			continue
+		}
+		p.Network = slices.Clone(group[:n])
+		// Each address class keeps its original probe budget. Only the
+		// verified prefix of the initial class can supply extra routes.
+		if group[0].cooling() {
+			continue
+		}
+		reserve = group[n:min(n+width, len(group))]
+		if cold := slices.IndexFunc(reserve, func(c Candidate) bool { return !c.Verified }); cold >= 0 {
+			reserve = reserve[:cold]
 		}
 	}
+	// Verification cannot predict registration latency. The original IP
+	// fallback must have first claim on slots even when reserves are warm.
+	p.Standby = append(p.Standby, reserve...)
 }
 
 func (order selectionOrder) communityLess(a, b Candidate) bool {
@@ -201,6 +252,33 @@ func (order selectionOrder) rankCommunity(group []Candidate) {
 	sort.SliceStable(group, func(i, j int) bool {
 		return order.communityLess(group[i], group[j])
 	})
+	// Prefer independent routes among otherwise equivalent choices. A
+	// different site must not outrank a better handshake or a verified peer.
+	seen := make(map[string]bool)
+	for i := 0; i < len(group) && i < MaximumNetworkCandidates; i++ {
+		c := group[i]
+		if !c.Verified {
+			break
+		}
+		if c.FailureDomain == "" {
+			continue
+		}
+		if seen[c.FailureDomain] {
+			for j := i + 1; j < len(group); j++ {
+				other := group[j]
+				if other.Verified != c.Verified || other.history != c.history ||
+					other.ObservedDuration/DurationBucket != c.ObservedDuration/DurationBucket {
+					break
+				}
+				if other.FailureDomain != "" && !seen[other.FailureDomain] {
+					copy(group[i+1:j+1], group[i:j])
+					group[i] = other
+					break
+				}
+			}
+		}
+		seen[group[i].FailureDomain] = true
+	}
 }
 
 func (order selectionOrder) rankCooledCommunity(group []Candidate) {

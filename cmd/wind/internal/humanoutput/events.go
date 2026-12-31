@@ -109,6 +109,9 @@ func formatRelayAuthorization(event engine.RelayAuthorization, symbols Symbols) 
 	case serviceauthority.AdmissionExpired:
 		return statusLine(symbols.Relay, "Refreshing account access; this share will continue automatically.", terminalcanvas.StyleDefault), true
 	case serviceauthority.AdmissionTemporaryFailure:
+		if event.Failure != nil {
+			return statusLine(symbols.Warning, failureMessage(*event.Failure), terminalcanvas.StyleWarning), true
+		}
 		return statusLine(symbols.Warning, "Account service unavailable; retrying automatically.", terminalcanvas.StyleWarning), true
 	case serviceauthority.AdmissionDenied:
 		return statusLine(symbols.Warning, "Official-service access denied. Check your account.", terminalcanvas.StyleWarning), true
@@ -170,6 +173,17 @@ func relayAvailabilityLine(event engine.RelayAvailability, symbols Symbols) (str
 	message := "Waiting for a relay before publishing the link; press Ctrl-C to stop."
 	if event.EverReady {
 		message = "New receivers are waiting for relay recovery. Healthy direct transfers can continue; the same link will recover automatically."
+	}
+	switch event.ProxyProblem {
+	case engine.FailureProxyUnavailable:
+		message = "Could not connect through the proxy. Check your proxy service or network. WindShare will retry automatically."
+		if event.EverReady {
+			message += " Existing direct transfers can continue."
+		}
+	case engine.FailureProxyAuth:
+		message = "New receivers are waiting for proxy authentication. Check your proxy credentials. WindShare will retry automatically."
+	case engine.FailureProxyCertificate:
+		message = ProxyCertificateInvalid + " WindShare will retry automatically."
 	}
 	if event.Terminal == event.Total {
 		message = "New receivers cannot join: all relays need attention. Healthy direct transfers can continue."

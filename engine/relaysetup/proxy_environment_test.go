@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/windshare/windshare/connectivity/proxyroute"
 )
 
 func TestEnvironmentProxyRouting(t *testing.T) {
@@ -40,18 +42,18 @@ func TestEnvironmentProxyRouting(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := map[string]string{"HTTPS_PROXY": tc.address, "NO_PROXY": tc.noProxy}
-			network := Network{proxy: environmentProxy(func(key string) string { return env[key] })}
+			network := Network{proxy: proxyroute.Selector(func(key string) string { return env[key] })}
 			r, err := network.routeRequest(httptest.NewRequest(http.MethodGet, tc.target, nil), tc.direct)
 			if err != nil || r.route != tc.route {
 				t.Fatal(r.route, err)
 			}
-			proxy, err := selectedProxy(r.req)
+			proxy := proxyroute.Selected(r.req)
 			var got string
 			if proxy != nil {
 				got = proxy.String()
 			}
-			if err != nil || got != tc.wantProxy {
-				t.Fatalf("selected %q, want %q (error %v)", got, tc.wantProxy, err)
+			if got != tc.wantProxy {
+				t.Fatalf("selected %q, want %q", got, tc.wantProxy)
 			}
 		})
 	}
@@ -65,7 +67,7 @@ func TestMalformedProxyOnlyBlocksMatchingRequests(t *testing.T) {
 	} {
 		t.Run(raw, func(t *testing.T) {
 			env := map[string]string{"https_proxy": raw, "no_proxy": "console.example.org:8443"}
-			network := Network{proxy: environmentProxy(func(key string) string { return env[key] })}
+			network := Network{proxy: proxyroute.Selector(func(key string) string { return env[key] })}
 			req := httptest.NewRequest(http.MethodPost, "https://console.example.org", nil)
 			if _, err := network.routeRequest(req, publicOnDirectDial); ConnectionProblemOf(err) != problemProxyConfig {
 				t.Fatalf("wanted proxy configuration error, got %v", err)
@@ -83,13 +85,13 @@ func TestEnvironmentProxyPrecedence(t *testing.T) {
 		"HTTP_PROXY": "http://", "HTTPS_PROXY": "https://proxy.example:8443", "https_proxy": "http://",
 		"ALL_PROXY": "socks5://localhost:1080", "NO_PROXY": "other.example", "no_proxy": "*", "REQUEST_METHOD": "GET",
 	}
-	network := Network{proxy: environmentProxy(func(key string) string { return env[key] })}
+	network := Network{proxy: proxyroute.Selector(func(key string) string { return env[key] })}
 	proxy, err := network.proxyFor(httptest.NewRequest(http.MethodGet, "https://relay.example", nil))
 	if err != nil || proxy == nil || proxy.String() != env["HTTPS_PROXY"] {
 		t.Fatal(proxy, err)
 	}
 	env["HTTP_PROXY"] = "localhost:3128"
-	network = Network{proxy: environmentProxy(func(key string) string { return env[key] })}
+	network = Network{proxy: proxyroute.Selector(func(key string) string { return env[key] })}
 	if _, err := network.proxyFor(httptest.NewRequest(http.MethodGet, "http://relay.example", nil)); ConnectionProblemOf(err) != problemProxyConfig {
 		t.Fatal("CGI accepted HTTP_PROXY", err)
 	}

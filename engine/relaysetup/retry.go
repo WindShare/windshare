@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"time"
+
+	"github.com/windshare/windshare/connectivity/proxyroute"
 )
 
 const (
@@ -172,23 +174,23 @@ func (run *Service) endPolling(plan pollPlan, failure error, attrs ...any) error
 // and enrollment creation do not poll, so polling relies on phase deadlines
 // rather than treating IsNotFound as permanent.
 func retryableConnectionFailure(cause error) bool {
-	return !isTLSCertificateError(cause) && !isTLSHandshakeError(cause) &&
+	return !proxyroute.IsCertificateError(cause) && !isTLSHandshakeError(cause) &&
 		!errors.Is(cause, http.ErrSchemeMismatch)
 }
 
-func retryableProxyFailure(failure *proxyFailure) bool {
-	if failure.problem != problemProxy {
+func retryableProxyFailure(failure *proxyroute.Failure) bool {
+	if failure.Problem != proxyroute.Connection {
 		return false
 	}
-	switch failure.status {
+	switch failure.Status {
 	case 0:
-		return retryableConnectionFailure(failure.cause)
+		return retryableConnectionFailure(failure.Unwrap())
 	case http.StatusRequestTimeout, http.StatusTooManyRequests:
 		return true
 	case http.StatusNotImplemented, http.StatusHTTPVersionNotSupported, http.StatusNetworkAuthenticationRequired:
 		return false
 	default:
-		return failure.status >= http.StatusInternalServerError
+		return failure.Status >= http.StatusInternalServerError
 	}
 }
 
@@ -196,7 +198,7 @@ func retryableProxyFailure(failure *proxyFailure) bool {
 // and retry, mapping transport outages and 5xx responses onto the same progress
 // stage while preserving distinct error types for callers and logs.
 func transientFailure(phase pollPhase, err error) (stage string, delay time.Duration, ok bool) {
-	if proxy, ok := errors.AsType[*proxyFailure](err); ok {
+	if proxy, ok := errors.AsType[*proxyroute.Failure](err); ok {
 		if !retryableProxyFailure(proxy) {
 			return "", 0, false
 		}

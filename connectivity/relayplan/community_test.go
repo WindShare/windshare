@@ -62,7 +62,8 @@ func TestCommunityDiscoveryFollowsEligibilityAcrossStartupWaves(t *testing.T) {
 	// An unverified IP relay can still run in a later wave.
 	standby := Candidate{Source: Community, URL: "https://1.1.1.1"}
 	in.Community = append(in.Community, standby)
-	if p := selected(t, in); len(p.DiscoverySeeds) != 0 || len(p.Standby) != 1 || p.Standby[0].URL != standby.URL {
+	if p := selected(t, in); len(p.DiscoverySeeds) != 0 || len(p.Standby) != 2 || p.Standby[0].URL != standby.URL ||
+		p.Standby[1].URL != cached.URL || !p.Standby[1].ServerRetryAt.Equal(backoff.ServerRetryAt) {
 		t.Fatalf("standby relay should supersede discovery: %+v", p)
 	}
 
@@ -85,6 +86,68 @@ func TestColdReferralSampleKeepsDirectSeedWithinVerificationBudget(t *testing.T)
 	in.Community[0].Verified = true
 	if plan := selected(t, in); !plan.Network[0].Verified {
 		t.Fatalf("direct seed outranked an already verified peer: %+v", plan)
+	}
+}
+
+func TestCommunityDiversityPreservesRankingAndBoundsStandby(t *testing.T) {
+	in := Input{Now: time.Now(), NetworkGeneration: "1"}
+	for _, name := range []string{"a", "b", "c", "d", "e", "f"} {
+		in.Community = append(in.Community, Candidate{URL: "https://" + name + ".example.org", Source: Community, Verified: true, FailureDomain: "example.org"})
+	}
+	other := Candidate{URL: "https://z.example.net", Source: Community, Verified: true, FailureDomain: "example.net"}
+	in.Community = append(in.Community, other)
+	got := selected(t, in)
+	if len(got.Network) != TargetNetworkRegistrations || got.Network[1].URL != other.URL || len(got.Standby) != TargetNetworkRegistrations {
+		t.Fatalf("diversity or standby budget lost: %+v", got)
+	}
+	for i, c := range in.Community {
+		fact := communityObservation(t, in, c.URL)
+		fact.Admitted = true
+		fact.Duration = time.Duration(i+1) * DurationBucket
+		in.Observations = append(in.Observations, fact)
+	}
+	if got := selected(t, in); got.Network[1].URL != in.Community[1].URL {
+		t.Fatalf("diversity displaced faster peers: %+v", got)
+	}
+}
+
+func TestCommunityReservePreservesOriginalIPFallback(t *testing.T) {
+	a := Candidate{URL: "https://a.example.org", Source: Community, Verified: true}
+	b := Candidate{URL: "https://b.example.org", Source: Community, Verified: true}
+	warmName := Candidate{URL: "https://c.example.org", Source: Community, Verified: true}
+	coldName := Candidate{URL: "https://cold.example.org", Source: Community}
+	warmIP := Candidate{URL: "https://1.1.1.1", Source: Community, Verified: true}
+	coldIP := Candidate{URL: "https://8.8.8.8", Source: Community}
+	plan := selected(t, Input{Community: []Candidate{coldName, warmIP, b, coldIP, warmName, a}})
+	if !slices.Equal(plan.Decision.Candidates, []string{a.URL, b.URL}) {
+		t.Fatalf("initial registrations changed: %v", plan.Decision.Candidates)
+	}
+	var standby []string
+	for _, c := range plan.Standby {
+		standby = append(standby, c.URL)
+	}
+	if !slices.Equal(standby, []string{warmIP.URL, coldIP.URL, warmName.URL}) {
+		t.Fatalf("standby order: %v", standby)
+	}
+}
+
+func TestCommunityReserveDoesNotExtendColdProbes(t *testing.T) {
+	for _, host := range []string{"n%d.example.org", "8.8.8.%d"} {
+		var in Input
+		for i := 1; i <= MaximumNetworkCandidates; i++ {
+			in.Community = append(in.Community, Candidate{URL: fmt.Sprintf("https://"+host, i), Source: Community})
+		}
+		p := selected(t, in)
+		if len(p.Network) != TargetNetworkRegistrations || len(p.Standby) != 0 || p.CommunityStandbySlots() != TargetNetworkRegistrations {
+			t.Fatalf("cold %s consumed the reserve: %+v", host, p)
+		}
+		for i := range in.Community {
+			in.Community[i].Verified = true
+		}
+		p = selected(t, in)
+		if len(p.Standby) != TargetNetworkRegistrations || p.CommunityStandbySlots() != 0 {
+			t.Fatalf("verified %s did not fill the reserve: %+v", host, p)
+		}
 	}
 }
 
@@ -323,7 +386,7 @@ func TestCommunityProbeCooldownDemotionAndSingleNodeFallback(t *testing.T) {
 		t.Fatalf("sole cooled community fallback = %+v", plan)
 	}
 
-	// When an official or configured route exists, cooled community peers stay filtered.
+	// Configured routes keep their own registration lifetimes.
 	plan = selected(t, Input{Now: now, NetworkGeneration: "1", Configured: []string{"https://own.example"}, Community: []Candidate{sybil1}})
 	if plan.Decision.CooldownFallback || len(plan.Network) != 0 || len(plan.Decision.Filters) != 1 || plan.Decision.Filters[0].Reason != "community_cooldown" {
 		t.Fatalf("configured plan unexpectedly fell back to cooled community peer: %+v", plan)
@@ -422,7 +485,7 @@ func TestCommunityObservationCooldownFallbackPrioritizesDialableAndServerDeadlin
 		t.Fatalf("equal server deadline DNS tie-break = %+v", plan)
 	}
 
-	// Presence of any official relay still keeps cooled community peers filtered.
+	// A dialable official relay still keeps cooled community peers filtered.
 	in = Input{
 		Now:               now,
 		NetworkGeneration: "1",
@@ -434,5 +497,92 @@ func TestCommunityObservationCooldownFallbackPrioritizesDialableAndServerDeadlin
 	if plan.Decision.CooldownFallback || len(plan.Network) != 1 || plan.Network[0].Source != Official ||
 		len(plan.Decision.Filters) != 1 || plan.Decision.Filters[0].Reason != "community_cooldown" {
 		t.Fatalf("official plan unexpectedly included cooled community peer = %+v", plan)
+	}
+}
+
+func TestThrottledConfiguredRouteAllowsVerifiedCommunityFallback(t *testing.T) {
+	own := "https://own.example"
+	warm := Candidate{URL: "https://peer.example", Source: Community, Verified: true}
+	cold := Candidate{URL: "https://cold.example", Source: Community}
+	in := Input{Now: time.Now(), Configured: []string{own}, Community: []Candidate{cold, warm}}
+	for _, address := range []string{own, warm.URL, cold.URL} {
+		fact := communityObservation(t, in, address)
+		fact.ServerRetryAt = in.Now.Add(time.Minute)
+		in.Observations = append(in.Observations, fact)
+	}
+	in.Observations[0].ServerRetryAt = in.Now.Add(time.Hour)
+	if plan := selected(t, in); !slices.Equal(plan.Decision.Candidates, []string{own, warm.URL}) || len(plan.Standby) != 0 {
+		t.Fatalf("automatic mode lost a verified peer or expanded cold probes: %+v", plan)
+	}
+	in.Policy.ConfiguredOnly = true
+	if plan := selected(t, in); !slices.Equal(plan.Decision.Candidates, []string{own}) || len(plan.NetworkCandidates()) != 0 {
+		t.Fatalf("explicit selection changed: %+v", plan)
+	}
+}
+
+func TestOnlyVerifiedCommunityRetriesUseRemainingStandbySlots(t *testing.T) {
+	in := Input{Now: time.Now(), NetworkGeneration: "wifi"}
+	for i := range 8 {
+		node := planNode(i, "global")
+		in.Directory.Nodes = append(in.Directory.Nodes, node)
+		if i >= TargetNetworkRegistrations+1 {
+			fact := observed(t, in, node)
+			fact.ServerRetryAt = in.Now.Add(time.Duration(i) * time.Minute)
+			in.Observations = append(in.Observations, fact)
+		}
+	}
+	for i := range 5 {
+		c := Candidate{URL: fmt.Sprintf("https://peer%d.example", i), Source: Community, Verified: i != 0}
+		in.Community = append(in.Community, c)
+		fact := communityObservation(t, in, c.URL)
+		fact.ServerRetryAt = in.Now.Add(time.Duration(i+1) * time.Second)
+		in.Observations = append(in.Observations, fact)
+	}
+	for range 2 {
+		p := selected(t, in)
+		if len(p.Network) != TargetNetworkRegistrations || len(p.Standby) != 1+TargetNetworkRegistrations ||
+			!p.Standby[0].ServerRetryAt.IsZero() || p.Standby[1].URL != "https://peer1.example" ||
+			p.Standby[2].URL != "https://peer2.example" {
+			t.Fatalf("unexpected bounded retry reserve: %+v", p.Standby)
+		}
+		slices.Reverse(in.Directory.Nodes)
+		slices.Reverse(in.Community)
+	}
+}
+
+func TestMixedRetryWavePreservesIndependentDeadlinesAndBudgets(t *testing.T) {
+	in := Input{Now: time.Now(), NetworkGeneration: "wifi"}
+	for i, delay := range []time.Duration{time.Minute, 10 * time.Second, time.Hour, 30 * time.Second} {
+		node := planNode(i, "global")
+		in.Directory.Nodes = append(in.Directory.Nodes, node)
+		fact := observed(t, in, node)
+		fact.ServerRetryAt = in.Now.Add(delay)
+		in.Observations = append(in.Observations, fact)
+	}
+	for i, delay := range []time.Duration{time.Second, 30 * time.Second, 20 * time.Second, 25 * time.Second} {
+		c := Candidate{URL: fmt.Sprintf("https://peer%d.example", i), Source: Community, Verified: i != 0}
+		in.Community = append(in.Community, c)
+		fact := communityObservation(t, in, c.URL)
+		fact.ServerRetryAt = in.Now.Add(delay)
+		in.Observations = append(in.Observations, fact)
+	}
+	plan := selected(t, in)
+	// The cold peer cannot consume a new probe. Two verified peers can use
+	// the community wave, leaving room for the two earliest directory routes.
+	nodes := in.Directory.Nodes
+	want := []string{nodes[1].Relay, in.Community[2].URL, in.Community[3].URL, nodes[3].Relay}
+	if !plan.Decision.CooldownFallback || !slices.Equal(plan.Decision.Candidates, want) || len(plan.Standby) != 0 {
+		t.Fatalf("mixed retries = %+v, want %v", plan, want)
+	}
+	if len(plan.UncooledCommunityCandidates()) != 0 || !slices.Contains(plan.Decision.Filters, Filter{in.Community[0].URL, "community_cooldown"}) {
+		t.Fatalf("sleeping peers leaked into discovery or cold probe budget: %+v", plan)
+	}
+	// Even in fallback a locally cooled official can dial before any server deadline.
+	in.Observations[0].ServerRetryAt = time.Time{}
+	in.Observations[0].CooldownUntil = in.Now.Add(time.Minute)
+	plan = selected(t, in)
+	if plan.Network[0].URL != nodes[0].Relay || len(plan.DirectoryCandidates()) != len(plan.Network) ||
+		len(plan.Standby) != TargetNetworkRegistrations || plan.Standby[0].URL != in.Community[2].URL || plan.Standby[1].URL != in.Community[3].URL {
+		t.Fatalf("dialable official displaced by a server retry: %+v", plan)
 	}
 }

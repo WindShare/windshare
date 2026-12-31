@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/windshare/windshare/core/serviceauthority"
 )
@@ -98,13 +99,93 @@ type dialAdmission struct {
 	permit         AttemptPermit
 	authorization  Authorization
 	releaseControl func()
+	releaseSource  func()
+}
+
+// A shared check has a bounded lifetime. Capacity (Changed) may never
+// return, so it cannot be the only reason to keep an unpublished share open.
+type SourceReservation struct {
+	Release    func()
+	Changed    <-chan struct{}
+	CheckDone  <-chan struct{}
+	Failure    error
+	RetryAfter time.Duration
 }
 
 func (lifecycle *SenderLifecycle) acquireRegistrationAttempt(ctx context.Context, resume bool, attempt uint32) (dialAdmission, error) {
+	for {
+		admission, err := lifecycle.acquireDial(ctx, resume, attempt)
+		if err != nil || lifecycle.config.ReserveSource == nil {
+			return admission, err
+		}
+		source := lifecycle.config.ReserveSource()
+		if source.Release != nil {
+			admission.releaseSource = source.Release
+			return admission, nil
+		}
+		// Local contention must let a standby run without reporting a failed
+		// handshake or holding a permit, ticket or resume slot while asleep.
+		admission.authorization.Reservation.Finish(serviceauthority.RegistrationNotSent)
+		if admission.releaseControl != nil {
+			admission.releaseControl()
+		}
+		if admission.permit != nil {
+			admission.permit.Release()
+		}
+		if err := lifecycle.waitForSource(ctx, source); err != nil {
+			return dialAdmission{}, err
+		}
+		if lifecycle.generation == 0 {
+			lifecycle.reportRegistration(RegistrationPending)
+		}
+	}
+}
+
+func (lifecycle *SenderLifecycle) waitForSource(ctx context.Context, source SourceReservation) error {
+	proxy := proxyRecovery(source.Failure, lifecycle.generation)
+	if proxy == stopProxyRoute {
+		lifecycle.setTerminalError(source.Failure)
+		return source.Failure
+	}
+	if lifecycle.generation != 0 {
+		if err := lifecycle.markRetrying(proxy.problem(), time.Time{}); err != nil {
+			return err
+		}
+	}
+	if source.Failure != nil {
+		delay := max(lifecycle.retryDelay(senderRelayRetryInitial, proxy.waitingForRepair()), source.RetryAfter)
+		if lifecycle.generation == 0 {
+			lifecycle.reportUpdate(RegistrationUpdate{State: RegistrationDeferred, ProxyProblem: proxy.problem()})
+		}
+		return lifecycle.config.Clock.Wait(ctx, delay, lifecycle.wake)
+	}
+	changed, state := source.Changed, RegistrationWaitingSource
+	if source.CheckDone != nil {
+		changed, state = source.CheckDone, RegistrationDeferred
+	}
+	if changed == nil {
+		return ErrConfig
+	}
+	if lifecycle.generation == 0 {
+		lifecycle.reportRegistration(state)
+	}
+	// Another egress may have capacity even if no connection on the previous
+	// one has closed. Reacquire the dial permit to recheck shared deadlines.
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-changed:
+	case <-lifecycle.wake:
+	}
+	return nil
+}
+
+func (lifecycle *SenderLifecycle) acquireDial(ctx context.Context, resume bool, attempt uint32) (dialAdmission, error) {
 	if resume {
 		return lifecycle.acquireResume(ctx)
 	}
 	var announced AuthorizationState
+	var lastProxy proxyDisposition
 	for {
 		permit, err := lifecycle.beginAttempt(ctx)
 		if err != nil {
@@ -114,7 +195,7 @@ func (lifecycle *SenderLifecycle) acquireRegistrationAttempt(ctx context.Context
 		authorization := lifecycle.config.Candidate.reserveAuthorization(lifecycle.generation > 0)
 		if authorization.State == AuthorizationReady && validBearer(authorization.Bearer) {
 			if announced != 0 {
-				lifecycle.showAuthorizationWait(RegistrationPending)
+				lifecycle.reportRegistration(RegistrationPending)
 			}
 			return dialAdmission{permit: permit, authorization: authorization}, nil
 		}
@@ -125,9 +206,17 @@ func (lifecycle *SenderLifecycle) acquireRegistrationAttempt(ctx context.Context
 			authorization.Reservation.Finish(serviceauthority.RegistrationNotSent)
 			return dialAdmission{}, ErrCandidate
 		}
-		if announced != authorization.State {
-			lifecycle.observeAuthorizationWait(attempt, authorization)
-			announced = authorization.State
+		proxy := normalRecovery
+		if authorization.State == AuthorizationTemporaryFailure {
+			proxy = proxyRecovery(authorization.Cause, lifecycle.generation)
+		}
+		if announced != authorization.State || proxy != lastProxy {
+			lifecycle.observeAuthorizationWait(attempt, authorization, proxy)
+			announced, lastProxy = authorization.State, proxy
+		}
+		if proxy == stopProxyRoute {
+			lifecycle.setTerminalError(authorization.Cause)
+			return dialAdmission{}, authorization.Cause
 		}
 		// Allow another route to dial while account or attribution state changes.
 		if err := lifecycle.waitAuthorization(ctx, authorization); err != nil {
@@ -136,23 +225,26 @@ func (lifecycle *SenderLifecycle) acquireRegistrationAttempt(ctx context.Context
 	}
 }
 
-func (lifecycle *SenderLifecycle) observeAuthorizationWait(attempt uint32, authorization Authorization) {
-	if authorization.State != AuthorizationAnonymousDisallowed {
+func (lifecycle *SenderLifecycle) observeAuthorizationWait(attempt uint32, authorization Authorization, proxy proxyDisposition) {
+	if authorization.State != AuthorizationAnonymousDisallowed && proxy != stopProxyRoute {
 		state := RegistrationWaitingAuthorization
 		if authorization.State == AuthorizationUserActionRequired {
 			state = RegistrationNeedsUserAuthorization
 		}
-		lifecycle.showAuthorizationWait(state)
+		lifecycle.reportUpdate(RegistrationUpdate{State: state, ProxyProblem: proxy.problem()})
 	}
-	terminal := authorization.State == AuthorizationDenied || authorization.State == AuthorizationAnonymousDisallowed
+	var cause error = &AuthorizationError{State: authorization.State, Cause: authorization.Cause}
+	if proxy != normalRecovery {
+		cause = authorization.Cause
+	}
 	lifecycle.observeRecoveryAttempt(Attempt{
 		ShareInstance: lifecycle.config.Fresh.ShareInstance,
 		Number:        attempt,
 		State:         AttemptAuthorization,
 		Generation:    lifecycle.generation,
 		Authorization: authorization.State,
-		Failure:       &AuthorizationError{State: authorization.State, Cause: authorization.Cause},
-		Terminal:      terminal,
+		Failure:       cause,
+		Terminal:      proxy == stopProxyRoute || authorization.State == AuthorizationDenied || authorization.State == AuthorizationAnonymousDisallowed,
 	})
 }
 

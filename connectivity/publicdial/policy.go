@@ -1,4 +1,4 @@
-// Package publicdial pins untrusted discovery traffic to locally permitted public addresses.
+// Package publicdial validates discovery origins and pins direct connections to checked addresses.
 package publicdial
 
 import (
@@ -6,9 +6,9 @@ import (
 	"crypto/tls"
 	"errors"
 	"net"
-	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,6 +16,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/windshare/windshare/connectivity/networkstate"
 	"github.com/windshare/windshare/connectivity/reachability"
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/urlhost"
@@ -178,7 +179,7 @@ func validSubpath(escapedPath string) bool {
 	return true
 }
 
-func (p Policy) dial(ctx context.Context, network, address string) (net.Conn, error) {
+func (p Routes) dial(ctx context.Context, network, address string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, err
@@ -205,7 +206,7 @@ func (p Policy) dial(ctx context.Context, network, address string) (net.Conn, er
 	return dialStaggered(ctx, network, port, candidates, dial, delay)
 }
 
-func (p Policy) dialCandidates(ctx context.Context, host string) ([]netip.Addr, error) {
+func (p Routes) dialCandidates(ctx context.Context, host string) ([]netip.Addr, error) {
 	if ip, err := netip.ParseAddr(host); err == nil {
 		if !p.Permits(ip) {
 			return nil, ErrAddress
@@ -220,7 +221,20 @@ func (p Policy) dialCandidates(ctx context.Context, host string) ([]netip.Addr, 
 	if err != nil {
 		return nil, err
 	}
-	return selectDialCandidates(ips, p.Permits), nil
+	public := selectDialCandidates(ips, p.Permits)
+	if len(public) != 0 || p.Snapshot == nil || !slices.ContainsFunc(ips, networkstate.BenchmarkAddress) {
+		return public, nil
+	}
+	// Only a DNS result may represent a local TUN or router Fake-IP mapping.
+	// Never retry a failed public connection through a less restrictive route.
+	snapshot, err := p.Snapshot(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, ErrAddress
+	}
+	return selectDialCandidates(ips, snapshot.AllowsSyntheticDNSAddress), nil
 }
 
 // selectDialCandidates filters permitted addresses, bounds per-family fanout,
@@ -359,39 +373,4 @@ func dialStaggered(
 		return nil, ErrAddress
 	}
 	return nil, lastErr
-}
-
-type httpsTransport struct {
-	base *http.Transport
-}
-
-func (t httpsTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req == nil || req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https") {
-		return nil, ErrAddress
-	}
-	return t.base.RoundTrip(req)
-}
-
-func (t httpsTransport) CloseIdleConnections() {
-	t.base.CloseIdleConnections()
-}
-
-func (p Policy) Client() *http.Client {
-	transport := &http.Transport{
-		// Proxy stays nil so environment proxy variables cannot bypass public-IP pinning.
-		DialContext:            p.dial,
-		MaxIdleConns:           maxIdleConns,
-		IdleConnTimeout:        defaultIdleConnTimeout,
-		TLSHandshakeTimeout:    defaultTLSHandshakeTimeout,
-		MaxResponseHeaderBytes: maxResponseHeaderBytes,
-	}
-	if p.TLSClientConfig != nil {
-		transport.TLSClientConfig = p.TLSClientConfig.Clone()
-	}
-	return &http.Client{
-		Transport: httpsTransport{base: transport},
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
 }

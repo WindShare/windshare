@@ -1,6 +1,58 @@
 use super::*;
 
 #[test]
+fn preparing_share_can_retry_through_a_proxy_without_a_server_deadline() {
+    let state: ShareState = serde_json::from_value(serde_json::json!({
+        "state": "preparing", "task_id": "task",
+        "relay": {"available": 0, "total": 2, "terminal": 0,
+                  "ever_ready": false, "proxy_problem": "proxy_unavailable"}
+    }))
+    .unwrap();
+    let ShareState::Preparing {
+        relay: Some(relay),
+        startup_retry_at_ms: None,
+        ..
+    } = state
+    else {
+        panic!("missing proxy wait");
+    };
+    assert_eq!(
+        relay.status(),
+        RelayStatus::WaitingForProxy(ProxyProblem::Connection)
+    );
+}
+
+#[test]
+fn startup_deadlines_preserve_alternatives_without_a_server_wait() {
+    let at_ms = 1_798_732_799_123_u64;
+    let preparing: ShareState = serde_json::from_value(serde_json::json!({
+        "state": "preparing", "task_id": "task", "startup_retry_at_ms": at_ms
+    }))
+    .unwrap();
+    assert!(
+        matches!(preparing, ShareState::Preparing { startup_retry_at_ms: Some(at), .. } if at == at_ms)
+    );
+
+    for (alternatives, retry_at_ms) in [
+        (serde_json::json!({}), None),
+        (serde_json::json!({"retry_at_ms": at_ms}), Some(at_ms)),
+    ] {
+        let waiting: ShareState = serde_json::from_value(serde_json::json!({
+            "state": "awaiting_authorization", "authorization": {"kind": "official"},
+            "relay_alternatives": alternatives
+        }))
+        .unwrap();
+        assert_eq!(
+            waiting,
+            ShareState::AwaitingAuthorization {
+                authorization: ShareAuthorization::Official,
+                relay_alternatives: Some(RelayAlternatives { retry_at_ms }),
+            }
+        );
+    }
+}
+
+#[test]
 fn share_wire_contract_enforces_state_specific_payloads() {
     let source = serde_json::json!({
         "operation_id": "selection", "state": "awaiting_network",
@@ -62,6 +114,7 @@ fn share_wire_contract_enforces_state_specific_payloads() {
                 total: 2,
                 ever_ready: true,
                 terminal: 0,
+                proxy_problem: None,
             }),
         }
     );
@@ -219,11 +272,13 @@ fn waits_for_official_authorization_covers_live_and_repeated_waits() {
         "official",
         ShareState::AwaitingAuthorization {
             authorization: ShareAuthorization::Official,
+            relay_alternatives: None,
         },
     );
     let self_hosted = accepted(
         "self-hosted",
         ShareState::AwaitingAuthorization {
+            relay_alternatives: None,
             authorization: ShareAuthorization::SelfHosted {
                 relay_url: "https://relay.example".into(),
             },

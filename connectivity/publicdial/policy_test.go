@@ -28,9 +28,9 @@ func TestDialPinsEachLookupBeforeConnecting(t *testing.T) {
 			return nil, errors.New("test dial")
 		},
 	}
-	_, _ = p.dial(t.Context(), "tcp", "relay.example:443")
+	_, _ = (Routes{Policy: p}).dial(t.Context(), "tcp", "relay.example:443")
 	answer = netip.MustParseAddr("127.0.0.1")
-	_, err := p.dial(t.Context(), "tcp", "relay.example:443")
+	_, err := (Routes{Policy: p}).dial(t.Context(), "tcp", "relay.example:443")
 	if !errors.Is(err, ErrAddress) || len(dialed) != 1 || dialed[0] != "1.1.1.1:443" {
 		t.Fatal(dialed, err)
 	}
@@ -207,7 +207,7 @@ func TestDialStaggeredFallbackRecoversFromBlackholedIPv6(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	conn, err := p.dial(ctx, "tcp", "dual.example:443")
+	conn, err := (Routes{Policy: p}).dial(ctx, "tcp", "dual.example:443")
 	if err != nil {
 		t.Fatalf("expected IPv4 fallback to succeed, got %v", err)
 	}
@@ -246,7 +246,7 @@ func TestDialStaggeredAdvancesImmediatelyOnFastFailureAndClosesLoser(t *testing.
 		},
 	}
 	start := time.Now()
-	conn, err := fast.dial(t.Context(), "tcp", "fast.example:443")
+	conn, err := (Routes{Policy: fast}).dial(t.Context(), "tcp", "fast.example:443")
 	if err != nil {
 		t.Fatalf("fast fallback failed: %v", err)
 	}
@@ -277,7 +277,7 @@ func TestDialStaggeredAdvancesImmediatelyOnFastFailureAndClosesLoser(t *testing.
 			return c1, nil
 		},
 	}
-	winner, err := race.dial(t.Context(), "tcp", "race.example:443")
+	winner, err := (Routes{Policy: race}).dial(t.Context(), "tcp", "race.example:443")
 	if err != nil {
 		t.Fatalf("race dial failed: %v", err)
 	}
@@ -315,7 +315,7 @@ func TestClientEnforcesHTTPSOnlyAndSupportsTLSConfigAndIdleClose(t *testing.T) {
 			return nil, errors.New("unexpected dial")
 		},
 	}
-	client := p.Client()
+	client := p.PublicClient()
 	if _, err := client.Get("http://1.1.1.1/discovery/v1/peers"); !errors.Is(err, ErrAddress) {
 		t.Fatalf("expected ErrAddress for http://, got %v", err)
 	}
@@ -336,7 +336,7 @@ func TestClientEnforcesHTTPSOnlyAndSupportsTLSConfigAndIdleClose(t *testing.T) {
 		Permit:          func(a netip.Addr) bool { return a == local },
 		Lookup:          func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{local}, nil },
 		TLSClientConfig: server.Client().Transport.(*http.Transport).TLSClientConfig,
-	}.Client()
+	}.PublicClient()
 	resp, err := tlsClient.Get("https://example.com:" + port + "/health")
 	if err != nil {
 		t.Fatalf("HTTPS request failed: %v", err)

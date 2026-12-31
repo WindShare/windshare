@@ -2,7 +2,9 @@ package engine
 
 import (
 	"context"
+	"time"
 
+	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/engine/internal/share"
 )
 
@@ -10,7 +12,10 @@ type ShareStartupState uint8
 
 const (
 	SharePreparing ShareStartupState = iota
-	ShareAwaitingAuthorization
+	// Optional authorization can unblock an official relay while this share
+	// still has an independent path to publication.
+	ShareAuthorizationOptional
+	ShareAuthorizationRequired
 	ShareReadyReached
 	ShareStartupFailed
 )
@@ -27,6 +32,7 @@ type ShareSnapshot struct {
 	Startup           ShareStartupState
 	Ready             ShareReady
 	StartupError      error
+	StartupRetryAt    time.Time
 	Authorization     *ShareAuthorization
 	RelayAvailability *RelayAvailability
 	SourceOmissions   *ShareSourceOmissions
@@ -69,30 +75,33 @@ func (current *ShareTask) controllerSnapshot() ShareSnapshot {
 	var snapshot ShareSnapshot
 	status, hasStatus := current.controller.RelayStatus()
 	_, err, settled := current.controller.Startup()
-	if settled {
+	switch {
+	case settled && err != nil:
 		snapshot.Startup = ShareStartupFailed
 		snapshot.StartupError = err
-		if err == nil {
-			ready, projectionErr := current.Ready(context.Background())
+	case settled:
+		ready, projectionErr := current.Ready(context.Background())
+		if projectionErr != nil {
+			snapshot.Startup = ShareStartupFailed
 			snapshot.StartupError = projectionErr
-			if projectionErr == nil {
-				snapshot.Startup = ShareReadyReached
-				snapshot.Ready = ready
-				snapshot.Idle = current.controller.IdleStatus()
-			}
+		} else {
+			snapshot.Startup = ShareReadyReached
+			snapshot.Ready = ready
+			snapshot.Idle = current.controller.IdleStatus()
 		}
-	} else if status.AuthorizationRequired {
-		snapshot.Startup = ShareAwaitingAuthorization
-		snapshot.Authorization = &ShareAuthorization{Kind: ShareOfficialAuthorization}
+	default:
+		snapshot.StartupRetryAt = status.StartupRetryAt
+		if status.Authorization != relayset.NoAuthorizationAction {
+			snapshot.Startup = ShareAuthorizationOptional
+			if status.Authorization == relayset.AuthorizationRequired {
+				snapshot.Startup = ShareAuthorizationRequired
+			}
+			snapshot.Authorization = &ShareAuthorization{Kind: ShareOfficialAuthorization}
+		}
 	}
 	if hasStatus && status.Availability.Total > 0 {
-		value := status.Availability
-		snapshot.RelayAvailability = &RelayAvailability{
-			Available: value.Available,
-			Total:     value.Total,
-			EverReady: value.EverReady,
-			Terminal:  value.Terminal,
-		}
+		value := relayAvailability(status.Availability)
+		snapshot.RelayAvailability = &value
 	}
 	if omissions, hasOmissions := current.controller.SourceOmissions(); hasOmissions {
 		snapshot.SourceOmissions = &omissions

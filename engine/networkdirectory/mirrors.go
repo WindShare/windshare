@@ -3,6 +3,7 @@ package networkdirectory
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/windshare/windshare/core/nodedirectory"
@@ -26,6 +27,15 @@ func (directory *Directory) orderedTier(mirrors []string) ([]string, error) {
 type mirrorRead struct {
 	address, tier string
 	noCache       bool
+}
+
+// MirrorFailures preserves each attempt separately from the directory's own
+// expiry sentinel so callers can distinguish shared and mixed outages.
+type MirrorFailures []error
+
+func (f MirrorFailures) Error() string { return errors.Join(f.Unwrap()...).Error() }
+func (f MirrorFailures) Unwrap() []error {
+	return append(slices.Clip(f), nodedirectory.ErrExpired)
 }
 
 // Each pass spends the same budget on live mirrors, recovery and static releases.
@@ -67,7 +77,7 @@ func (directory *Directory) tryMirrors(ctx context.Context, cycle *refreshCycle)
 		}
 	}
 	if pass.committed == nil {
-		return errors.Join(append(pass.failures, nodedirectory.ErrExpired)...)
+		return MirrorFailures(pass.failures)
 	}
 	directory.mu.Lock()
 	defer directory.mu.Unlock()

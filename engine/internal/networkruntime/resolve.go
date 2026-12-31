@@ -16,14 +16,14 @@ import (
 	"github.com/windshare/windshare/engine/relayprofile"
 )
 
-func (s Selection) networkLookup() func(string) (relayplan.Candidate, bool) {
-	candidates := s.Plan.NetworkCandidates()
+func (s Selection) registrationLookup() func(string) (relayplan.Candidate, bool) {
+	candidates := slices.Concat(s.Plan.Configured, s.Plan.Network, s.Plan.Standby)
 	known := make(map[string]relayplan.Candidate, len(candidates))
 	for _, c := range candidates {
 		known[c.URL] = c
 	}
 	return func(url string) (relayplan.Candidate, bool) {
-		if relay := s.Discovery.Resolved(); relay != nil && relay.Candidate.URL == url {
+		if relay := s.Discovery.Resolved(url); relay != nil {
 			return relay.Candidate, true
 		}
 		c, ok := known[url]
@@ -36,10 +36,7 @@ func (s Selection) networkLookup() func(string) (relayplan.Candidate, bool) {
 func (selection Selection) PublishRelayHints(capability *link.Link, selected []string) []networkconfig.Candidate {
 	capability.Relays, capability.NodeAliases = nil, nil
 	var published []networkconfig.Candidate
-	network := selection.Plan.NetworkCandidates()
-	if relay := selection.Discovery.Resolved(); relay != nil {
-		network = append(network, relay.Candidate)
-	}
+	network := selection.Discovery.AppendCandidates(selection.Plan.NetworkCandidates())
 	for _, group := range [][]relayplan.Candidate{selection.Plan.Configured, network} {
 		for _, candidate := range group {
 			if !slices.Contains(selected, candidate.URL) {
@@ -191,7 +188,7 @@ func (d *aliasDiscovery) snapshot() ([]string, *relayset.PendingDiscovery) {
 		pending.Schedule = relayset.ScheduleDiscovery(lookup.RetryAfter)
 	}
 	if lookup.Failure != nil {
-		pending.Cause = lookup.Failure
+		pending.Cause = directoryBlock(lookup.Failure)
 	}
 	return resolved, pending
 }

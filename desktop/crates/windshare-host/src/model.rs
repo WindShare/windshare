@@ -10,11 +10,11 @@ pub use receive::{
     ReceiveTransferKind, ReceiveTransferState,
 };
 pub use share::{
-    BlockingReason, CollisionMembers, Completion, CreationBlock, Failure, Outcome, RecoveryAction,
-    RelayAvailability, RelayStatus, SelectedRoot, Selection, SelectionCollision,
-    SetupConnectionProblem, Share, ShareAuthorization, ShareIdle, ShareState, SiblingConflictKind,
-    SourceInvalidName, SourceOmission, SourceOmissionCause, SourceOmissionReason, SourceOmissions,
-    StopReason,
+    BlockingReason, CollisionMembers, Completion, CreationBlock, Failure, Outcome, ProxyProblem,
+    RecoveryAction, RelayAlternatives, RelayAvailability, RelayStatus, SelectedRoot, Selection,
+    SelectionCollision, SetupConnectionProblem, Share, ShareAuthorization, ShareIdle, ShareState,
+    SiblingConflictKind, SourceInvalidName, SourceOmission, SourceOmissionCause,
+    SourceOmissionReason, SourceOmissions, StopReason,
 };
 
 use crate::Setup;
@@ -366,7 +366,8 @@ impl Model {
                 matches!(
                     share.state,
                     ShareState::AwaitingAuthorization {
-                        authorization: ShareAuthorization::Official
+                        authorization: ShareAuthorization::Official,
+                        ..
                     }
                 )
             })
