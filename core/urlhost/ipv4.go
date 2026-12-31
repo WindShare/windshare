@@ -8,41 +8,33 @@ import (
 
 const ipv4Parts = 4
 
-// ParseIPv4 applies the WHATWG URL IPv4 parser to a host that EndsInNumber.
-// Browsers and Rust's url crate rewrite every accepted spelling (127.1,
-// 0x7f.0.0.1, 2130706433, 192.0.2.1.) to its dotted-quad form and refuse the
-// rest of these hosts, such as relay.123 or 192.0.2.256.
-//
-// Callers must first check EndsInNumber(hostname) and call ParseIPv4 only if it
-// returns true; other hosts are domain names. If the hostname is not a valid
-// IPv4 spelling, including when EndsInNumber is false, ParseIPv4 returns
-// ErrInvalidHost and the zero netip.Addr.
-func ParseIPv4(hostname string) (netip.Addr, error) {
-	parts := strings.Split(hostname, ".")
-	if len(parts) > 1 && parts[len(parts)-1] == "" {
-		parts = parts[:len(parts)-1]
-	}
-	if len(parts) > ipv4Parts {
-		return netip.Addr{}, ErrInvalidHost
-	}
-	numbers := make([]uint64, len(parts))
-	for index, part := range parts {
+// WHATWG permits a single trailing dot and at most four parts. Cutting one
+// part at a time bounds work on inputs with arbitrarily many separators.
+func parseIPv4(hostname string) (netip.Addr, error) {
+	var address [ipv4Parts]byte
+	remaining := strings.TrimSuffix(hostname, ".")
+	for index := range address {
+		part, rest, more := strings.Cut(remaining, ".")
 		number, ok := parseIPv4Number(part)
-		if !ok || index < len(parts)-1 && number > 0xff {
+		if !ok || more && number > 0xff {
 			return netip.Addr{}, ErrInvalidHost
 		}
-		numbers[index] = number
+		if more {
+			address[index] = byte(number)
+			remaining = rest
+			continue
+		}
+		// The final number fills every remaining byte, e.g. 127.1 is 127.0.0.1.
+		for i := len(address) - 1; i >= index; i-- {
+			address[i] = byte(number)
+			number >>= 8
+		}
+		if number != 0 {
+			return netip.Addr{}, ErrInvalidHost
+		}
+		return netip.AddrFrom4(address), nil
 	}
-	// The final number fills every byte the preceding parts left unspecified.
-	last := numbers[len(numbers)-1]
-	if last >= 1<<(8*(ipv4Parts+1-len(numbers))) {
-		return netip.Addr{}, ErrInvalidHost
-	}
-	address := uint32(last)
-	for index, number := range numbers[:len(numbers)-1] {
-		address |= uint32(number) << (8 * (ipv4Parts - 1 - index))
-	}
-	return netip.AddrFrom4([4]byte{byte(address >> 24), byte(address >> 16), byte(address >> 8), byte(address)}), nil
+	return netip.Addr{}, ErrInvalidHost
 }
 
 func parseIPv4Number(part string) (uint64, bool) {

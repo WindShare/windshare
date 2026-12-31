@@ -355,6 +355,29 @@ func TestImplicitRelayResolvesIPv4ShorthandLikeBrowser(t *testing.T) {
 	}
 }
 
+func TestOpaqueHostKeepsNumericSpellingWithExplicitRelay(t *testing.T) {
+	for _, host := range []string{"127.1", "relay.123"} {
+		bare := "custom://" + host + "/" + testShareID + "?r=relay.example"
+		full := bare + "#" + testKey
+		got, err := link.Parse(full)
+		if err != nil || !slices.Equal(got.Relays, []string{"https://relay.example"}) {
+			t.Errorf("Parse(%s) relays=%v error=%v", host, got.Relays, err)
+		}
+		if split, _, err := link.Split(full); err != nil || split != bare {
+			t.Errorf("Split(%s) = %q, %v; want %q", host, split, err, bare)
+		}
+	}
+}
+
+func TestIPv4OriginHintPreservesOtherRelays(t *testing.T) {
+	full := "http://127.1:8443/" + testShareID + "?r=-&r=relay.example#" + testKey
+	got, err := link.Parse(full)
+	want := []string{"http://127.0.0.1:8443", "https://relay.example"}
+	if err != nil || !slices.Equal(got.Relays, want) {
+		t.Fatalf("Parse relays=%v error=%v, want %v", got.Relays, err, want)
+	}
+}
+
 func TestParseRejectsNumericHostsBrowsersRefuse(t *testing.T) {
 	for _, host := range []string{
 		"relay.123", "relay.0x1", "1.2.3.256", "1.2.3.4.5", "0x100000000", "4294967296",

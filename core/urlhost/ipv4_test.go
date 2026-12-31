@@ -1,12 +1,10 @@
-package urlhost_test
+package urlhost
 
 import (
 	"errors"
 	"net/netip"
 	"strings"
 	"testing"
-
-	"github.com/windshare/windshare/core/urlhost"
 )
 
 // Expected dotted-quad addresses and rejections for numeric-ending hosts follow
@@ -56,15 +54,15 @@ func TestParseIPv4(t *testing.T) {
 			name = name[:8] + "...(long)"
 		}
 		t.Run(name, func(t *testing.T) {
-			got, err := urlhost.ParseIPv4(test.input)
+			got, err := parseIPv4(test.input)
 			if test.want == "" {
-				if !errors.Is(err, urlhost.ErrInvalidHost) || got != (netip.Addr{}) {
-					t.Fatalf("ParseIPv4(%q) = (%v, %v), want (invalid address, ErrInvalidHost)", test.input, got, err)
+				if !errors.Is(err, ErrInvalidHost) || got != (netip.Addr{}) {
+					t.Fatalf("parseIPv4(%q) = (%v, %v), want (invalid address, ErrInvalidHost)", test.input, got, err)
 				}
 				return
 			}
 			if err != nil || got != netip.MustParseAddr(test.want) {
-				t.Fatalf("ParseIPv4(%q) = (%v, %v), want %s", test.input, got, err, test.want)
+				t.Fatalf("parseIPv4(%q) = (%v, %v), want %s", test.input, got, err, test.want)
 			}
 		})
 	}
