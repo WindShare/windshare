@@ -101,8 +101,8 @@ func (service *Service) callWithTimeout(ctx context.Context, route, bearer strin
 	}
 	requestContext, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	var submission submissionTrace
-	request, err := http.NewRequestWithContext(submission.observe(requestContext), http.MethodPost,
+	traceContext, submission := traceSubmission(requestContext, service.config.Client)
+	request, err := http.NewRequestWithContext(traceContext, http.MethodPost,
 		strings.TrimRight(service.config.URL, "/")+route, bytes.NewReader(data))
 	if err != nil {
 		return err
@@ -138,30 +138,50 @@ func (service *Service) callWithTimeout(ctx context.Context, route, bearer strin
 	return nil
 }
 
-// Keep evidence for the entire Do call. A retry or redirect may fail to
-// connect after an earlier round trip already delivered the change.
-type submissionTrace struct {
-	acquisitionStarted, everConnected atomic.Bool
+// Only this client guarantees that a second connection belongs to the same
+// round trip. A redirect could follow an already delivered account change.
+type authorityClient struct{ http.Client }
+
+func newAuthorityClient(transport http.RoundTripper) *authorityClient {
+	return &authorityClient{http.Client{
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}
 }
 
-func (s *submissionTrace) observe(ctx context.Context) context.Context {
+type submissionTrace struct {
+	acquisitionStarted, connected atomic.Bool
+}
+
+func traceSubmission(ctx context.Context, client HTTPClient) (context.Context, *submissionTrace) {
+	// An injected Do may trace only its last hop. Even a dial failure on
+	// that hop cannot rule out a previous submission.
+	if _, ok := client.(*authorityClient); !ok {
+		return ctx, nil
+	}
+	// net/http only retries our non-idempotent POST when safe to replay.
+	// A stale pooled connection can fail with zero bytes written even
+	// after WroteRequest has reported success into the write buffer.
+	s := &submissionTrace{}
 	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		GetConn: func(string) { s.acquisitionStarted.Store(true) },
-		GotConn: func(httptrace.GotConnInfo) { s.everConnected.Store(true) },
-	})
+		GetConn: func(string) {
+			s.acquisitionStarted.Store(true)
+			s.connected.Store(false)
+		},
+		GotConn: func(httptrace.GotConnInfo) { s.connected.Store(true) },
+	}), s
 }
 
 func (s *submissionTrace) failure(ctx context.Context, err error) error {
+	beforeSend := s != nil && !s.connected.Load()
 	if requestCanceled(ctx, err) {
-		// An injected client may not implement tracing. Silence alone
-		// cannot establish that the authority never received the request.
-		if s.acquisitionStarted.Load() && !s.everConnected.Load() {
+		if beforeSend && s.acquisitionStarted.Load() {
 			return context.Canceled
 		}
 		return Unconfirmed.failure(context.Canceled)
 	}
 	failed := &requestFailure{cause: err}
-	if !s.everConnected.Load() {
+	if beforeSend {
 		switch describeConnectionIssue(err) {
 		case ConnectionDNS, ConnectionProxy, ConnectionProxyAuth, ConnectionProxyCertificate, ConnectionProxyConfig, ConnectionTLS, ConnectionRefused:
 			return failed

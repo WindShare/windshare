@@ -49,10 +49,10 @@ func TestAccountFailureReceipts(t *testing.T) {
 	var response *http.Response
 	var requestErr error
 	requests := 0
-	config.Client = clientFunc(func(*http.Request) (*http.Response, error) {
+	config.Client = newAuthorityClient(roundTripFunc(func(*http.Request) (*http.Response, error) {
 		requests++
 		return response, requestErr
-	})
+	}))
 	service := testService(t, config)
 	before, _ := service.Snapshot()
 	ctx := t.Context()

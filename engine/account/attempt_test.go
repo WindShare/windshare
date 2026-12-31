@@ -14,7 +14,7 @@ func TestCommandAttemptDistinguishesSubmissionFromRefusal(t *testing.T) {
 	config, issued := accountFixture(t)
 	config.Store = &MemoryStore{record: cachedRecord(issued)}
 	calls := 0
-	config.Client = clientFunc(func(*http.Request) (*http.Response, error) {
+	config.Client = newAuthorityClient(roundTripFunc(func(*http.Request) (*http.Response, error) {
 		calls++
 		switch calls {
 		case 1:
@@ -24,7 +24,7 @@ func TestCommandAttemptDistinguishesSubmissionFromRefusal(t *testing.T) {
 		default:
 			return nil, context.DeadlineExceeded
 		}
-	})
+	}))
 	s := testService(t, config)
 	status, _ := s.Snapshot()
 	check := func(err error, op Operation, outcome RemoteOutcome, code FailureCode, requests int) {

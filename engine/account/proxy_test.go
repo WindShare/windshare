@@ -54,15 +54,13 @@ func TestNicknameCancellationPreservesSubmissionOutcome(t *testing.T) {
 				cancel(tc.cause)
 				<-release
 			}))
-			client := server.Client()
-			config.Client = client
+			transport := server.Client().Transport
 			if tc.method == http.MethodConnect {
-				client.Transport = proxyroute.NewTransport(client.Transport.(*http.Transport).Clone(), time.Second)
-				defer client.CloseIdleConnections()
-				config.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
-					return client.Do(proxyroute.Bind(req, &url.URL{Scheme: "http", Host: "proxy.example:8080"}))
-				})
+				proxy := proxyroute.NewTransport(transport.(*http.Transport).Clone(), time.Second)
+				defer proxy.CloseIdleConnections()
+				transport = throughProxy(proxy, "http")
 			}
+			config.Client = newAuthorityClient(transport)
 			service := testService(t, config)
 			before, _ := service.Snapshot()
 			err = service.SetNickname(ctx, before.Account, "New")
@@ -126,6 +124,12 @@ func TestRedirectCancellationCannotUndoFirstSubmission(t *testing.T) {
 	}
 }
 
+func throughProxy(transport *proxyroute.Transport, scheme string) http.RoundTripper {
+	return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return transport.RoundTrip(proxyroute.Bind(req, &url.URL{Scheme: scheme, Host: "proxy.example:8080"}))
+	})
+}
+
 func TestAccountCancellationDuringDial(t *testing.T) {
 	for _, route := range []string{"direct", "socks5"} {
 		t.Run(route, func(t *testing.T) {
@@ -139,13 +143,10 @@ func TestAccountCancellationDuringDial(t *testing.T) {
 				},
 			}, time.Second)
 			defer transport.CloseIdleConnections()
-			client := &http.Client{Transport: transport}
-			config.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
-				if route == "socks5" {
-					req = proxyroute.Bind(req, &url.URL{Scheme: route, Host: "proxy.example:1080"})
-				}
-				return client.Do(req)
-			})
+			config.Client = newAuthorityClient(transport)
+			if route == "socks5" {
+				config.Client = newAuthorityClient(throughProxy(transport, route))
+			}
 			err := testService(t, config).call(ctx, registrationPath, "", nil, nil)
 			if issue := DescribeFailure(err); issue.Code != FailureCanceled || remoteOutcome(err) != NotSubmitted {
 				t.Fatalf("dial cancellation: %+v outcome=%s", issue, remoteOutcome(err))
@@ -176,10 +177,7 @@ func TestProxyDialCancellationDoesNotCancelActiveAccountRequest(t *testing.T) {
 		},
 	}, time.Second)
 	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport}
-	config.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
-		return client.Do(proxyroute.Bind(req, &url.URL{Scheme: "http", Host: "proxy.example:8080"}))
-	})
+	config.Client = newAuthorityClient(throughProxy(transport, "http"))
 	err := testService(t, config).call(t.Context(), registrationPath, "", nil, nil)
 	if issue := DescribeFailure(err); issue.Code != FailureUnreachable || issue.ConnectionIssue != ConnectionProxy || remoteOutcome(err) != NotSubmitted {
 		t.Fatalf("proxy dial misreported: %+v outcome=%s", issue, remoteOutcome(err))

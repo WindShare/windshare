@@ -36,7 +36,7 @@ func TestProfileCheckOnlyFollowsAnUncertainEdit(t *testing.T) {
 				issued.Profile.Email = selected.PendingEmail.Address
 			}
 			calls := 0
-			config.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
+			config.Client = newAuthorityClient(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				calls++
 				if calls == 1 {
 					want := "/v1/accounts/profile/nickname"
@@ -66,7 +66,7 @@ func TestProfileCheckOnlyFollowsAnUncertainEdit(t *testing.T) {
 					return nil, errors.New("unavailable")
 				}
 				return accountReply(t, http.StatusOK, issued), nil
-			})
+			}))
 			service := testService(t, config)
 			before, _ := service.Snapshot()
 			var err error
