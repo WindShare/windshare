@@ -43,5 +43,6 @@ export const zhCN = {
   loadMore: '加载更多',
   loadingMore: '正在加载…',
   requestFailed: '请求失败，请重试。',
+  invalidContentType: '服务需要 JSON 请求。请检查反向代理是否只转发了一个值为 application/json 的 Content-Type 请求头。',
   unreachable: '无法连接到服务，请检查网络连接后重试。',
 } satisfies typeof en

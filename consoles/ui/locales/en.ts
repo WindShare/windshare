@@ -41,5 +41,6 @@ export const en = {
   loadMore: 'Load more',
   loadingMore: 'Loading more…',
   requestFailed: 'The request failed. Please try again.',
+  invalidContentType: 'The service expected JSON. Check that the proxy forwards a single Content-Type header with application/json.',
   unreachable: 'Could not reach the service. Check your connection and try again.',
 }

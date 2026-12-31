@@ -9,6 +9,39 @@ import (
 	"github.com/windshare/windshare/core/serviceauthority"
 )
 
+func TestRegistrationSkipsLookupOnlyForExplicitJSONRejection(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		kind    string
+		outcome RemoteOutcome
+		calls   int
+	}{
+		{"edge rejection", http.StatusUnsupportedMediaType, "json_required", Rejected, 1},
+		{"unrecognized refusal", http.StatusUnsupportedMediaType, "unknown", Unconfirmed, 2},
+		{"wrong status", http.StatusBadGateway, "json_required", Unconfirmed, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, issued := accountFixture(t)
+			cfg.Store = &MemoryStore{record: Record{SetupSecret: issued.Secret}}
+			calls := 0
+			cfg.Client = clientFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.URL.Path == ticketPath {
+					return nil, context.DeadlineExceeded
+				}
+				return accountReply(t, tc.status, fault{Kind: tc.kind}), nil
+			})
+			err := testService(t, cfg).Register(t.Context())
+			failure := DescribeFailure(err)
+			if calls != tc.calls || remoteOutcome(err) != tc.outcome ||
+				failure.Code != FailureServiceResponse || failure.HTTPStatus != tc.status {
+				t.Fatalf("requests=%d, outcome=%s, failure=%+v", calls, remoteOutcome(err), failure)
+			}
+		})
+	}
+}
+
 func TestExplicitRegistrationChecksUncertainIssuanceOnce(t *testing.T) {
 	for _, mode := range []string{"automatic", "work", "passive", "unresolved", "save failed"} {
 		t.Run(mode, func(t *testing.T) {
