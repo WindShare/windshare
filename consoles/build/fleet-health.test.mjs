@@ -35,7 +35,7 @@ test('only fresh relays contribute load, including draining and dual-role nodes'
   assert.equal(summary.fresh, 3)
   assert.equal(summary.relays, 4)
   assert.deepEqual(summary.load, { reportingRelays: 2, sessions: 4, residentShares: 8 })
-  assert.deepEqual(summary.counts, { heartbeatOverdue: 1, awaitingReport: 1, recentRefusals: 0, connectionPressure: 0, policySyncPending: 0 })
+  assert.deepEqual(summary.counts, { heartbeatOverdue: 1, highEgress: 0, awaitingReport: 1, recentRefusals: 0, connectionPressure: 0, policySyncPending: 0 })
 })
 
 test('disabling a node needs an applied policy report for confirmation without keeping it in health counts', () => {
@@ -105,6 +105,19 @@ test('bandwidth has its own coverage and only includes fresh relay samples', () 
   assert.equal(summary.load.reportingRelays, 4)
   assert.deepEqual(summary.intervals, { bps: 386_000_000, sampledRelays: 3, refusals: 0 })
   assert.deepEqual(summary.rows.map(row => row.egress?.utilization ?? null), [0.93, 0.24, 0.08, null, null, null, null])
+})
+
+test('high egress uses the current relay interval and a strict 80% threshold, independent of refusals', () => {
+  const atLimit = 160_000_000
+  const busy = { bps: atLimit + 1 }
+  const summary = summarizeNodes([
+    node({ bps: atLimit }), node(busy), node({ ...busy, state: 'draining' }),
+    node({ ...busy, state: 'disabled' }), node({ ...busy, stale: true }), node({ ...busy, roles: ['stun'] }),
+    node({ bps: 0, refusals: 1 }), node(),
+  ], [])
+  assert.equal(summary.counts.highEgress, 2)
+  assert.deepEqual(summary.rows.map(row => row.issues.includes('highEgress')),
+    [false, true, true, false, false, false, false, false])
 })
 
 test('an absent sample, idle, low traffic and rates above capacity remain distinct', () => {
@@ -177,7 +190,7 @@ test('simultaneous limits count once per relay and can coexist with pending poli
   const load = { applied_policy_version: 2, connections: { ...connections, senders: full, controls: full } }
   const summary = summarizeNodes([node({ load }), node({ load, stale: true }), node({ load, state: 'disabled' })], [])
   assert.deepEqual(summary.rows.map(row => row.limitedPools), [['senders', 'controls'], [], []])
-  assert.deepEqual(summary.counts, { heartbeatOverdue: 1, awaitingReport: 0, recentRefusals: 0, connectionPressure: 1, policySyncPending: 1 })
+  assert.deepEqual(summary.counts, { heartbeatOverdue: 1, highEgress: 0, awaitingReport: 0, recentRefusals: 0, connectionPressure: 1, policySyncPending: 1 })
   assert.deepEqual(nodeHealth(node({ roles: ['stun'], load })).issues, ['policySyncPending'])
 })
 

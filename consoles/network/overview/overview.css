@@ -1,0 +1,81 @@
+.overview {
+  --spacing: clamp(1rem, 1.7vw, 1.35rem);
+  --pad: clamp(1rem, 2.1vw, 1.55rem);
+  font-variant-numeric: tabular-nums;
+}
+.view.overview > * + * { margin-block-start: var(--spacing); }
+.overview h1 { font-size: clamp(1.6rem, 3vw, 2rem); }
+.overview .fleet-heading { flex: 1; justify-content: space-between; align-items: center; }
+.overview h2 { font-size: 1.08rem; }
+.overview-empty, .current-issues, .daily-accounts { display: flex; align-items: center; flex-wrap: wrap; }
+.overview-empty { padding: var(--pad); gap: 1rem; justify-content: space-between; }
+.overview-empty p { font-size: .86rem; margin-top: .25rem; }
+.current-metrics dl {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  padding-block: var(--pad); row-gap: 1.1rem;
+}
+.current-metrics dl > div {
+  display: grid; grid-template-rows: subgrid; grid-row: span 2; row-gap: 0;
+  padding-inline: var(--pad);
+}
+.current-metrics dl > div + div { border-inline-start: 1px solid var(--line); }
+.current-metrics dt { display: flex; align-items: center; gap: .65rem; font-size: .88rem; font-weight: 540; }
+.current-metrics dd {
+  margin-top: .55rem; font-size: clamp(1.65rem, 2.8vw, 2.1rem);
+  line-height: 1.15; font-weight: 580; letter-spacing: -.03em; overflow-wrap: anywhere;
+}
+.current-metrics .metric-total { font-size: .66em; font-weight: 490; }
+.current-metrics .egress-unit { letter-spacing: 0; }
+.current-metrics dl > :nth-child(2) .metric-icon { background: var(--lilac); color: var(--lilac-ink); }
+.current-metrics dl > :nth-child(3) .metric-icon { background: var(--sand); color: var(--sand-ink); }
+.metric-coverage { padding: 0 var(--pad) .9rem; font-size: .82rem; }
+.metric-coverage:empty { display: none; }
+.current-issues {
+  padding: .55rem var(--pad); gap: .2rem .65rem; color: var(--muted);
+  font-size: .84rem; border-top: 1px solid var(--line);
+}
+.current-issues a {
+  display: inline-flex; align-items: center; max-width: 100%; min-height: 2.3rem;
+  text-decoration: none; border-radius: 2rem;
+}
+.current-issues .badge { padding: .3rem .55rem .3rem .75rem; font-size: .82rem; overflow-wrap: anywhere; }
+.current-issues a:hover .badge { outline: 1px solid currentColor; }
+.overview-details { display: grid; grid-template-columns: minmax(0, 2fr) minmax(19rem, 1fr); gap: var(--spacing); align-items: start; }
+.overview-details > :only-child { grid-column: 1/-1; }
+.zone-coverage { padding: var(--pad); display: grid; gap: .9rem; }
+.zone-coverage .section-title > span { color: var(--muted); }
+.zone-coverage .sender-usage { color: var(--ink); font-weight: 580; }
+.zone-body { min-width: 0; display: grid; gap: .85rem; }
+.zone-body small { font-size: .78rem; }
+.zone-table :is(th, td) { padding: .65rem .45rem; }
+.daily-summary { padding-top: var(--pad); font-size: .86rem; }
+.daily-summary > :not(details) { margin-inline: var(--pad); }
+.daily-summary dl { display: grid; grid-template-columns: 1fr auto; gap: .55rem; margin-block: 1rem; }
+.daily-summary dd, .daily-accounts strong { text-align: end; font-weight: 610; }
+.daily-summary > small { display: block; margin-bottom: .85rem; }
+.daily-accounts { justify-content: space-between; padding-block: .8rem; border-top: 1px solid var(--line); }
+.daily-accounts a { color: var(--muted); text-decoration: none; }
+.daily-accounts a:hover { color: var(--accent); text-decoration: underline; }
+.daily-summary .usage-table :is(th, td) { padding-inline: .2rem; font-size: .78rem; }
+.daily-summary .usage-table th:first-child, .daily-summary .usage-table td:last-child { width: auto; }
+.overview .activity-directory { border-top: 0; padding-top: 0; font-size: .78rem; }
+
+@media (max-width: 68rem) {
+  .overview-details { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 54rem) {
+  .current-metrics dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .current-metrics dl > div:nth-child(odd) { border: 0; }
+}
+@media (max-width: 46rem) {
+  .zone-body .zone-table :is(th, td) { padding: .35rem .1rem; }
+  .current-issues > span { flex-basis: 100%; }
+  .current-issues a { min-height: 2.65rem; }
+}
+@media (max-width: 38rem) {
+  .overview .fleet-title { display: block; }
+  .overview .fleet-heading { display: flex; align-items: start; flex-direction: column; }
+  .current-metrics dt { font-size: .8rem; align-items: start; }
+  .current-metrics .metric-icon { display: none; }
+  .current-metrics dd { font-size: 1.5rem; margin-top: .25rem; }
+}

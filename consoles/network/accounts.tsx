@@ -12,7 +12,7 @@ import { accountFromFragment, decode, directlyBlocked, encode } from './identity
 import { networkCopy } from './locales'
 import { identityErrors } from './locales/identity'
 import type { AccountDetails, AccountPage, Blocks, Snapshot } from './model'
-import { useListNavigation } from './list-navigation'
+import { useListNavigation } from './navigation/list-navigation'
 import { DirectBlock, type AccessProps } from './blocks'
 
 const SECONDS_PER_MINUTE = 60

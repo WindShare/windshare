@@ -1,11 +1,23 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { dailyUsageAt } from '../network/accounting-day.ts'
 import { historySeries, liveSeries, summarize } from '../network/trends/series.ts'
 
 const minute = {
   first_second: 1, last_second: 60, requests: 1, server_errors: 0, rate_limited: 0, accounts_created: 0,
   relay: { reporting_relays: 2, active_sessions: 4, resident_shares: 8, intervals: null },
 }
+
+test('the overview uses the sampled UTC date even with missing or out-of-order daily usage', () => {
+  const day = 86400
+  const yesterday = { day: 1, bytes: '300', accounts: 2 }
+  const today = { day: 2, bytes: '0', accounts: 0 }
+  const days = [yesterday, today]
+  assert.deepEqual(dailyUsageAt(days, 2 * day - 1), { day: 1, usage: yesterday })
+  assert.deepEqual(dailyUsageAt(days, 2 * day), { day: 2, usage: today })
+  assert.equal(dailyUsageAt([yesterday], 2 * day).usage, undefined)
+  assert.equal(dailyUsageAt(null, 2 * day).usage, undefined)
+})
 
 test('startup, missing rates and idle relays have distinct observation semantics', () => {
   const first = summarize(liveSeries({ minutes: [null, minute] }, 2))

@@ -12,7 +12,7 @@ export function Incidents({ summary, range, show }: { summary: Summary; range: s
   const { values } = summary
   const active = incidents.filter(key => values[key])
   if (!active.length) return null
-  const labels = { errors: t.serverErrors, limited: t.limited + ' 429', refusals: t.admissionRefusals, pools: t.fullPools }
+  const labels = { errors: t.serverErrors, limited: t.limited + ' (429)', refusals: t.admissionRefusals, pools: t.fullPools }
   const totals = <>
     <Icon name="alert" size={16} />
     <span>{range}</span>
@@ -49,7 +49,7 @@ function Sparkline({ series, metric }: { series: Series; metric: Metric }) {
 type Card = { group: Group; metric: keyof Summary['values']; label: string }
 
 export function SummaryStrip({ series, summary, selected, choose, format }: {
-  series: Series; summary: Summary; selected: Group | null; choose: (group: Group) => void; format: TrendFormat
+  series: Series; summary: Summary; selected: Group; choose: (group: Group) => void; format: TrendFormat
 }) {
   const t = useCopy(networkCopy)
   const fleet = series.scope === 'fleet'
@@ -59,11 +59,11 @@ export function SummaryStrip({ series, summary, selected, choose, format }: {
     { group: 'load', metric: 'sessions', label: t.peakSessions },
   ]
   if (fleet) cards.push(
-    { group: 'growth', metric: 'created', label: t.accountsCreated },
     { group: 'service', metric: 'requests', label: t.requests },
+    { group: 'growth', metric: 'created', label: t.accountsCreated },
   )
   else cards.push({ group: 'service', metric: 'refusals', label: t.admissionRefusals })
-  const hints = { none: t.noRelaySamples, partial: t.partialCoverage, unknown: t.unknownCoverage, complete: null }
+  const hints = { none: selected === 'service' ? t.noRelaySamples : null, partial: t.partialCoverage, unknown: t.unknownCoverage, complete: null }
   const sparseApi = fleet && apiSamples < observed
   const coverageNote = [hints[coverage], sparseApi && 'API · ' + t.samples(apiSamples, observed)].filter(Boolean).join(' · ')
 
@@ -72,9 +72,8 @@ export function SummaryStrip({ series, summary, selected, choose, format }: {
       {cards.map(({ group, metric, label }) => {
         const title = group === 'service' && !fleet ? t.relayIncidents : t.trendGroups[group]
         const value = values[metric]
-        const state = fleet ? { 'aria-expanded': selected === group } : { 'aria-pressed': selected === group }
-        return <button key={group} type="button" data-group={group} {...state} onClick={() => choose(group)}>
-          <span className="trend-topic">{title}{fleet && <Icon name="down" size={15} />}</span>
+        return <button key={group} type="button" data-group={group} aria-pressed={selected === group} onClick={() => choose(group)}>
+          <span className="trend-topic">{title}</span>
           <span className="trend-preview"><span>{label} <strong title={value === undefined ? t.noSample : undefined}>
             {value === undefined ? '—' : format.value(metric, value)}
           </strong></span>

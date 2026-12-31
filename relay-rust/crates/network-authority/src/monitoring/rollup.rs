@@ -129,7 +129,7 @@ impl RelayMinute {
 
 #[derive(Default)]
 pub struct Minute {
-    api: Breakdown,
+    pub(super) api: Breakdown,
     pub(super) relays: BTreeMap<[u8; 32], RelayMinute>,
 }
 

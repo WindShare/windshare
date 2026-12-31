@@ -271,6 +271,35 @@ fn damaged_node_period_cannot_block_other_summaries_or_truncate_wide_totals() {
 }
 
 #[test]
+fn daily_registrations_match_open_and_committed_minutes_across_utc_midnight() {
+    let mut history = History::default();
+    let mut store = Memory::default();
+    history.record(MIDNIGHT - 1, Outcome::AccountCreated);
+    assert_eq!(
+        history.accounts_created_today(&store, MIDNIGHT).unwrap(),
+        None
+    );
+    history.record(MIDNIGHT, Outcome::Response(Service::Registration, 200));
+    assert_eq!(
+        history.accounts_created_today(&store, MIDNIGHT).unwrap(),
+        Some(0)
+    );
+    history.record(MIDNIGHT, Outcome::AccountCreated);
+    commit(&mut history, &mut store, MIDNIGHT);
+    let now = MIDNIGHT + MINUTE;
+    history.record(now, Outcome::AccountCreated);
+    assert_eq!(
+        history.accounts_created_today(&store, now).unwrap(),
+        Some(2)
+    );
+    commit(&mut history, &mut store, now);
+    assert_eq!(
+        history.accounts_created_today(&store, now).unwrap(),
+        Some(2)
+    );
+}
+
+#[test]
 fn api_only_batch_survives_rollback_and_expires_without_heartbeats() {
     let mut history = History::default();
     let mut store = Memory::default();

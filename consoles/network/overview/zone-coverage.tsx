@@ -1,8 +1,8 @@
 import { Icon } from '../../ui/Icon'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
-import type { AdmissionCounts, FleetSummary } from './health'
-import { FleetEgress, MissingMetric, SenderUsage } from './metrics'
+import type { AdmissionCounts, FleetSummary } from '../fleet/health'
+import { FleetEgress, MissingMetric, SenderUsage } from '../fleet/metrics'
 
 function AdmissionRatio({ counts }: { counts: AdmissionCounts }) {
   const { locale } = useLocale()
@@ -18,31 +18,30 @@ function SampleCoverage({ count, total }: { count?: number; total: number }) {
   return count && count < total ? <small>{t.sampleCoverage(count, total)}</small> : null
 }
 
-export function ZoneCoverage({ zones, complete }: { zones: FleetSummary['zones']; complete: boolean }) {
+export function ZoneCoverage({ summary, complete }: { summary: FleetSummary; complete: boolean }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
+  const { zones, senderSlots, relays } = summary
   const rows = zones.filter(zone => zone.relays > 0)
   const columns = [t.zone, t.activeAdmissions, t.canaryAdmissions, t.senderSlots, t.zoneSessions, t.zoneEgress, t.zoneRefusals]
-  return <details className="fleet-breakdown zone-coverage">
-    <summary>
-      <span className="breakdown-title"><strong>{t.primaryAdmissions}</strong></span>
-      {(complete ? zones : rows).map(({ zone, primary, relays }) => {
-        const gap = complete && relays > 0 && primary.confirmed === 0
-        const empty = relays ? t.canaryOnly : t.noRelays
-        return <span key={zone} className="zone-status" data-gap={gap}>
-          {gap && <><Icon name="alert" size={15} /><span className="sr-only">{t.noPrimaryConfirmed} · </span></>}
-          {t.zones[zone]} <strong>{complete && !primary.total ? empty : <AdmissionRatio counts={primary} />}</strong>
-        </span>
-      })}
-      <Icon name="down" size={16} />
-    </summary>
-    <div className="breakdown-body">
+  return <section className="panel fleet-breakdown zone-coverage">
+    <div className="section-title">
+      <h2>{t.zoneStatus}</h2>
+      <span title={t.senderScope}>{t.senderSlots} <SenderUsage slots={senderSlots} /></span>
+    </div>
+    {!complete && <small>{t.loadedOnly}</small>}
+    {senderSlots && senderSlots.reportingRelays < relays && <small>{t.senderCoverage(senderSlots.reportingRelays, relays)}</small>}
+    <div className="zone-body">
       <table className="breakdown-table zone-table" aria-label={t.primaryAdmissions}>
         <thead><tr>{columns.map(label => <th key={label} scope="col">{label}</th>)}</tr></thead>
-        <tbody>{rows.map(({ zone, primary, canary, relays, load, senderSlots, intervals }) =>
+        <tbody>{(complete ? zones : rows).map(({ zone, primary, canary, relays, load, senderSlots, intervals }) =>
           <tr key={zone}>
             <th scope="row">{t.zones[zone]}</th>
-            <td><AdmissionRatio counts={primary} /></td>
+            <td>{complete && !relays ? t.noRelays
+              : <span className="zone-status" data-gap={complete && !primary.confirmed}>
+                {complete && !primary.confirmed && <><Icon name="alert" size={15} /><span className="sr-only">{t.noPrimaryConfirmed}</span></>}
+                {complete && !primary.total ? t.canaryOnly : <AdmissionRatio counts={primary} />}
+              </span>}</td>
             <td><AdmissionRatio counts={canary} /></td>
             <td>
               <SenderUsage slots={senderSlots} />
@@ -64,5 +63,5 @@ export function ZoneCoverage({ zones, complete }: { zones: FleetSummary['zones']
       </table>
       <small>{t.admissionScope}</small>
     </div>
-  </details>
+  </section>
 }

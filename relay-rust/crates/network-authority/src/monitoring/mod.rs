@@ -135,6 +135,18 @@ impl History {
         self.pending.remove(&start);
     }
 
+    // The overview needs just today's fleet row. Open minutes contribute
+    // API counts without projecting relay load or resolving the roster.
+    pub fn accounts_created_today(&self, store: &impl Store, now: u64) -> Result<Option<u64>> {
+        let (prefix, width, _) = Range::Days.layout();
+        let start = now / width * width;
+        let mut api = read_totals(store, &record_key(prefix, start, None))?.api;
+        for (_, minute) in self.pending.range(start..start + width) {
+            api.add(&minute.api);
+        }
+        Ok(api.report().map(|report| report.accounts_created))
+    }
+
     pub fn report(
         &self,
         store: &impl Store,

@@ -38,8 +38,14 @@ function findLimitedPools(connections: ConnectionLoad, anonymous: boolean): Pool
   return limitedPools
 }
 
-export type NodeIssue = 'heartbeatOverdue' | 'connectionPressure' | 'recentRefusals' | 'awaitingReport' | 'policySyncPending'
+export const nodeIssues = [
+  'heartbeatOverdue', 'highEgress', 'connectionPressure', 'recentRefusals', 'awaitingReport', 'policySyncPending',
+] as const
+export type NodeIssue = typeof nodeIssues[number]
+
 export const BITS_PER_MEGABIT = 1_000_000
+// Match the authority's high-load duration threshold on unrounded interval rates.
+export const HIGH_UTILIZATION = 0.8
 export type RelayEgress = { bps: number; capacityMbps: number; utilization: number }
 type Health = {
   currentReport: LoadReport | null
@@ -88,6 +94,7 @@ export function nodeHealth(node: NodeDetails): Health {
   const senderPool = connections?.senders ?? null
   const limitedPools = connections ? findLimitedPools(connections, node.anonymous) : []
   const issues: NodeIssue[] = []
+  if (egress && egress.utilization > HIGH_UTILIZATION) issues.push('highEgress')
   if (limitedPools.length) issues.push('connectionPressure')
   // Either snapshot can see a refusal first. Only the independent admission
   // counter contributes to the fleet total.
@@ -168,7 +175,7 @@ export function summarizeNodes(nodes: NodeDetails[], directoryKeys: string[]) {
   const published = new Set(directoryKeys)
   const versions = new Set<string>()
   const counts: Record<NodeIssue, number> = {
-    heartbeatOverdue: 0, connectionPressure: 0, recentRefusals: 0, awaitingReport: 0, policySyncPending: 0,
+    heartbeatOverdue: 0, highEgress: 0, connectionPressure: 0, recentRefusals: 0, awaitingReport: 0, policySyncPending: 0,
   }
   const totals = relayTotals()
   const zones: Record<Zone, ZoneSummary> = { cn: zoneSummary('cn'), global: zoneSummary('global') }

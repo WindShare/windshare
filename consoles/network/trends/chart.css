@@ -17,7 +17,7 @@
   padding-block: .75rem;
   font-size: .82rem;
 }
-.trend-chart[data-rows="1"] { --row: 5rem; }
+.trend-chart[data-rows="1"] { --row: 7.6rem; }
 .trend-heading {
   grid-column: 1 / -1;
   display: flex;
@@ -70,6 +70,9 @@
 .trend-columns label[data-current="false"] rect { opacity: .78; }
 .trend-columns label:has(:focus-visible) { outline: 2px solid var(--focus); }
 .trend-columns svg { width: 100%; height: 68%; fill: var(--accent); }
+.trend-chart[data-rows="1"] .trend-columns svg { height: 88%; }
+.trend-chart[data-rows="1"] .trend-columns rect { rx: 4px; }
+.trend-columns rect { transition: opacity .12s var(--ease); }
 .trend-columns [data-metric="errors"] { fill: var(--danger); }
 .trend-columns :is([data-metric="limited"], [data-metric="refusals"], [data-metric="high"], [data-metric="pools"]) { fill: var(--sand-ink); }
 .trend-columns :is([data-metric="average"], [data-metric="shares"], [data-metric="created"], [data-metric="recorded"]) { fill: var(--lilac-ink); }
@@ -96,7 +99,7 @@
   .trend-ticks { grid-column: 1; }
   .trend-labels, .trend-values, .trend-columns { grid-area: 2 / 1; }
   .trend-labels, .trend-values { z-index: 1; align-items: start; pointer-events: none; }
-  .trend-columns svg { align-self: end; height: calc(100% - 1.85rem); margin-bottom: .35rem; }
+  .trend-chart[data-rows] .trend-columns svg { align-self: end; height: calc(100% - 1.85rem); margin-bottom: .35rem; }
   .trend-columns label[data-gap="true"]::after { inset-block: auto 0; }
   .trend-missing { background: transparent; border-block-end: 1px dashed var(--line); }
   .trend-missing:has(+ label) { border-inline-end: 0; }

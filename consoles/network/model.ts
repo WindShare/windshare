@@ -259,6 +259,7 @@ export interface DailyRelayUsage {
   accounts: number
 }
 export interface Overview extends FleetObservation {
+  accounts_created_today: number | null
   daily_relay_usage: DailyRelayUsage[] | null
   directory: Publication
   activity: Activity
