@@ -9,8 +9,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -99,8 +101,8 @@ func (service *Service) callWithTimeout(ctx context.Context, route, bearer strin
 	}
 	requestContext, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	requestContext = proxyroute.TrackSubmission(requestContext)
-	request, err := http.NewRequestWithContext(requestContext, http.MethodPost,
+	var submission submissionTrace
+	request, err := http.NewRequestWithContext(submission.observe(requestContext), http.MethodPost,
 		strings.TrimRight(service.config.URL, "/")+route, bytes.NewReader(data))
 	if err != nil {
 		return err
@@ -114,21 +116,7 @@ func (service *Service) callWithTimeout(ctx context.Context, route, bearer strin
 	}
 	response, err := service.config.Client.Do(request)
 	if err != nil {
-		if requestCanceled(requestContext, err) {
-			// The caller's cause can itself be a proxy failure, a response
-			// error or a stale account. None describes this authority call.
-			if proxyroute.CanceledBeforeSend(requestContext, err) {
-				return context.Canceled
-			}
-			return Unconfirmed.failure(context.Canceled)
-		}
-		failed := &requestFailure{cause: err}
-		switch describeConnectionIssue(err) {
-		case ConnectionDNS, ConnectionProxy, ConnectionProxyAuth, ConnectionProxyCertificate, ConnectionProxyConfig, ConnectionTLS, ConnectionRefused:
-			return failed
-		default:
-			return Unconfirmed.failure(failed)
-		}
+		return submission.failure(requestContext, err)
 	}
 	defer response.Body.Close()
 	data, err = io.ReadAll(io.LimitReader(response.Body, serviceauthority.MaximumResponseBytes+1))
@@ -150,6 +138,40 @@ func (service *Service) callWithTimeout(ctx context.Context, route, bearer strin
 	return nil
 }
 
+// Keep evidence for the entire Do call. A retry or redirect may fail to
+// connect after an earlier round trip already delivered the change.
+type submissionTrace struct {
+	acquisitionStarted, everConnected atomic.Bool
+}
+
+func (s *submissionTrace) observe(ctx context.Context) context.Context {
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GetConn: func(string) { s.acquisitionStarted.Store(true) },
+		GotConn: func(httptrace.GotConnInfo) { s.everConnected.Store(true) },
+	})
+}
+
+func (s *submissionTrace) failure(ctx context.Context, err error) error {
+	if requestCanceled(ctx, err) {
+		// An injected client may not implement tracing. Silence alone
+		// cannot establish that the authority never received the request.
+		if s.acquisitionStarted.Load() && !s.everConnected.Load() {
+			return context.Canceled
+		}
+		return Unconfirmed.failure(context.Canceled)
+	}
+	failed := &requestFailure{cause: err}
+	if !s.everConnected.Load() {
+		switch describeConnectionIssue(err) {
+		case ConnectionDNS, ConnectionProxy, ConnectionProxyAuth, ConnectionProxyCertificate, ConnectionProxyConfig, ConnectionTLS, ConnectionRefused:
+			return failed
+		}
+	}
+	return Unconfirmed.failure(failed)
+}
+
+// Callers can inspect context.Cause on their own context. Propagating it
+// here could import a different request's proxy failure or account change.
 func requestCanceled(ctx context.Context, err error) bool {
 	return errors.Is(ctx.Err(), context.Canceled) &&
 		(errors.Is(err, context.Canceled) || errors.Is(err, context.Cause(ctx)))

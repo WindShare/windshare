@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -87,9 +88,107 @@ func TestNicknameCancellationPreservesSubmissionOutcome(t *testing.T) {
 	}
 }
 
+func TestRedirectCancellationCannotUndoFirstSubmission(t *testing.T) {
+	config, issued := accountFixture(t)
+	config.Store = &MemoryStore{record: cachedRecord(issued)}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	release := make(chan struct{})
+	defer close(release)
+	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			http.Redirect(w, r, "https://second.example/profile", http.StatusTemporaryRedirect)
+		case http.MethodConnect:
+			cancel()
+			<-release
+		default:
+			t.Errorf("unexpected request: %s", r.Method)
+		}
+	}))
+	// An injected client can follow a redirect through a proxy even though
+	// the built-in client refuses redirects.
+	client := server.Client()
+	client.Transport = proxyroute.NewTransport(client.Transport.(*http.Transport).Clone(), time.Second)
+	defer client.CloseIdleConnections()
+	client.CheckRedirect = func(req *http.Request, _ []*http.Request) error {
+		*req = *proxyroute.Bind(req, &url.URL{Scheme: "http", Host: "proxy.example:8080"})
+		return nil
+	}
+	config.Client = client
+	service := testService(t, config)
+	before, _ := service.Snapshot()
+	err := service.SetNickname(ctx, before.Account, "New")
+	after, _ := service.Snapshot()
+	receipt := ResolveCommandFailure(err, after)
+	if receipt.Code != FailureCanceled || receipt.Attempt.Outcome != Unconfirmed || receipt.Recovery != CheckChange || !after.ProfileReview.Nickname {
+		t.Fatalf("code=%s outcome=%s recovery=%s review=%v", receipt.Code, receipt.Attempt.Outcome, receipt.Recovery, after.ProfileReview)
+	}
+}
+
+func TestAccountCancellationDuringDial(t *testing.T) {
+	for _, route := range []string{"direct", "socks5"} {
+		t.Run(route, func(t *testing.T) {
+			config, _ := accountFixture(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			transport := proxyroute.NewTransport(&http.Transport{
+				DialContext: func(context.Context, string, string) (net.Conn, error) {
+					cancel()
+					return nil, context.Canceled
+				},
+			}, time.Second)
+			defer transport.CloseIdleConnections()
+			client := &http.Client{Transport: transport}
+			config.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
+				if route == "socks5" {
+					req = proxyroute.Bind(req, &url.URL{Scheme: route, Host: "proxy.example:1080"})
+				}
+				return client.Do(req)
+			})
+			err := testService(t, config).call(ctx, registrationPath, "", nil, nil)
+			if issue := DescribeFailure(err); issue.Code != FailureCanceled || remoteOutcome(err) != NotSubmitted {
+				t.Fatalf("dial cancellation: %+v outcome=%s", issue, remoteOutcome(err))
+			}
+		})
+	}
+}
+
+func TestUntracedCancellationKeepsSubmissionUnconfirmed(t *testing.T) {
+	config, _ := accountFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	config.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
+		cancel()
+		return nil, req.Context().Err()
+	})
+	err := testService(t, config).call(ctx, registrationPath, "", nil, nil)
+	if issue := DescribeFailure(err); issue.Code != FailureCanceled || remoteOutcome(err) != Unconfirmed {
+		t.Fatalf("missing trace treated as evidence: %+v outcome=%s", issue, remoteOutcome(err))
+	}
+}
+
+func TestProxyDialCancellationDoesNotCancelActiveAccountRequest(t *testing.T) {
+	config, _ := accountFixture(t)
+	transport := proxyroute.NewTransport(&http.Transport{
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			return nil, context.Canceled
+		},
+	}, time.Second)
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport}
+	config.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
+		return client.Do(proxyroute.Bind(req, &url.URL{Scheme: "http", Host: "proxy.example:8080"}))
+	})
+	err := testService(t, config).call(t.Context(), registrationPath, "", nil, nil)
+	if issue := DescribeFailure(err); issue.Code != FailureUnreachable || issue.ConnectionIssue != ConnectionProxy || remoteOutcome(err) != NotSubmitted {
+		t.Fatalf("proxy dial misreported: %+v outcome=%s", issue, remoteOutcome(err))
+	}
+}
+
 func canceledProxyRequest(t *testing.T) error {
 	t.Helper()
-	ctx, cancel := context.WithCancel(proxyroute.TrackSubmission(t.Context()))
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	release := make(chan struct{})
 	defer close(release)
@@ -105,7 +204,7 @@ func canceledProxyRequest(t *testing.T) error {
 		t.Fatal(err)
 	}
 	_, err = client.Do(proxyroute.Bind(req, &url.URL{Scheme: "http", Host: "proxy.example:8080"}))
-	if !proxyroute.CanceledBeforeSend(ctx, err) {
+	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected canceled proxy request, got %v", err)
 	}
 	return err

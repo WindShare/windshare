@@ -65,7 +65,7 @@ func TestCONNECTCancellation(t *testing.T) {
 		{other, true},
 	} {
 		synctest.Test(t, func(t *testing.T) {
-			ctx, cancel := context.WithCancelCause(TrackSubmission(t.Context()))
+			ctx, cancel := context.WithCancelCause(t.Context())
 			defer cancel(nil)
 			release := make(chan struct{})
 			defer close(release)
@@ -96,9 +96,6 @@ func TestCONNECTCancellation(t *testing.T) {
 			_, err := tr.RoundTrip(Bind(req, &url.URL{Scheme: "http", Host: "proxy.example:8080"}))
 			if !errors.Is(err, context.Canceled) || !errors.Is(err, tc.cause) || strings.Contains(err.Error(), "private cause") {
 				t.Fatalf("lost or exposed cancellation cause: %v", err)
-			}
-			if CanceledBeforeSend(ctx, err) == tc.tunneled || CanceledBeforeSend(TrackSubmission(ctx), err) {
-				t.Fatalf("wrong submission evidence for tunneled=%t: %v", tc.tunneled, err)
 			}
 			if OnlyFailure(err) != nil || ConnectFailure(err) != nil || SharedFailure([]error{Rejection(http.StatusBadGateway), err}) != nil {
 				t.Fatalf("cancellation blamed the proxy: %v", err)

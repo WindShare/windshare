@@ -196,9 +196,8 @@ func failureCause(err error, storage StorageKind) (FailureCode, requestDetail) {
 }
 
 func requestFailureCause(err error) (FailureCode, requestDetail) {
-	if errors.Is(err, context.Canceled) {
-		return FailureCanceled, requestDetail{}
-	}
+	// Only the request boundary can tell whether the caller canceled.
+	// A dialer can independently return context.Canceled.
 	return FailureUnreachable, requestDetail{ConnectionIssue: describeConnectionIssue(err)}
 }
 

@@ -91,18 +91,12 @@ func (t *Transport) throughProxy(req *http.Request, addr *url.URL) (*http.Respon
 	if err == nil {
 		return resp, err
 	}
-	// The detached dial can finish after cancellation. Only GotConn permits
-	// the target request to be sent. Match the actual cause so a late cancel
-	// cannot hide an independent proxy rejection or timeout.
-	connected := state.connected.Load()
+	// The detached dial can outlive the caller. Match the actual cause so
+	// a late cancel cannot hide an independent proxy rejection or timeout.
 	if errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, context.Cause(ctx)) {
-		canceled := &requestCancellation{cause: err}
-		if !connected {
-			canceled.unsent, _ = ctx.Value(submissionKey{}).(*submissionID)
-		}
-		return nil, canceled
+		return nil, &requestCancellation{cause: err}
 	}
-	if !connected && state.awaiting.Load() {
+	if !state.connected.Load() && state.awaiting.Load() {
 		return nil, &Failure{Problem: Connection, cause: err}
 	}
 	return resp, err

@@ -12,27 +12,9 @@ import (
 	"github.com/windshare/windshare/core/diagnostics"
 )
 
-type submissionKey struct{}
-type submissionID byte
-
-// TrackSubmission scopes evidence of a canceled send to one HTTP exchange.
-// A caller may use a previous exchange's error as the next cancellation cause.
-func TrackSubmission(ctx context.Context) context.Context {
-	// Distinct pointers to zero-sized values can compare equal.
-	return context.WithValue(ctx, submissionKey{}, new(submissionID))
-}
-
-func CanceledBeforeSend(ctx context.Context, err error) bool {
-	canceled, ok := errors.AsType[*requestCancellation](err)
-	return ok && canceled.unsent != nil && canceled.unsent == ctx.Value(submissionKey{})
-}
-
 // A cancellation cause can describe another route or contain private details.
 // Preserve identity checks without exposing it to proxy diagnosis via Unwrap.
-type requestCancellation struct {
-	cause  error
-	unsent *submissionID
-}
+type requestCancellation struct{ cause error }
 
 func (e *requestCancellation) Error() string { return context.Canceled.Error() }
 
