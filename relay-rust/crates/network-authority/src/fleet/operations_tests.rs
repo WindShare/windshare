@@ -48,9 +48,10 @@ fn report_status(
         issuer: auth.signing.generation.issuer,
         created_at: auth.environment.now,
         body: ReportBody::Status {
+            peak_5s_egress_bps: None,
             resident_accounts: vec![],
             build: None,
-            load: Load {
+            load: Box::new(Load {
                 relay_budget: None,
                 applied_policy_version,
                 resident_shares,
@@ -59,7 +60,7 @@ fn report_status(
                 forwarded_bytes: 0,
                 admission_refusals: 0,
                 connections: None,
-            },
+            }),
         },
     };
     let signed = trust::sign(USAGE_DOMAIN, &serde_json::to_vec(&batch).unwrap(), node);

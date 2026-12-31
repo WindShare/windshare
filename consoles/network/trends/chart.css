@@ -81,6 +81,15 @@
 .trend-values [data-metric="errors"][data-positive="true"] { color: var(--error-ink); }
 .trend-values :is([data-metric="refusals"], [data-metric="pools"], [data-metric="limited"])[data-positive="true"] { color: var(--warning-ink); }
 
+@media (width > 46rem) {
+  /* Keep the same period under the pointer when a rate and its capacity
+     give way to a dash or the peak switches between sampling windows. */
+  .node-trends .trend-chart[data-group="bandwidth"] {
+    grid-template-columns: 8em minmax(0, 1fr) 25ch;
+    line-height: 1.35;
+  }
+}
+
 @media (max-width: 46rem) {
   .trend-chart { --row: 3.4rem; font-size: .79rem; grid-template-columns: minmax(0, 1fr); }
   .trend-sources { order: 1; flex-basis: 100%; }

@@ -20,6 +20,7 @@ export interface Period {
     elapsed_minutes: number
     peak_active_sessions: number
     peak_resident_shares: number
+    peak_5s?: { bps: number; capacity_mbps: number }
     full_pool_samples: number | null
     traffic: {
       egress_bytes: string

@@ -238,6 +238,10 @@ impl Metrics {
         self.0.wire_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
+    pub(super) fn wire_bytes(&self) -> u64 {
+        self.0.wire_bytes.load(Ordering::Relaxed)
+    }
+
     pub fn admission_refused(&self) {
         self.0.admission_refusals.fetch_add(1, Ordering::Relaxed);
     }
@@ -262,7 +266,7 @@ impl Metrics {
             connections,
             active_sessions: state.active_sessions,
             forwarded_bytes: self.0.forwarded_bytes.load(Ordering::Relaxed),
-            wire_bytes: self.0.wire_bytes.load(Ordering::Relaxed),
+            wire_bytes: self.wire_bytes(),
             forwarding_nanoseconds: self.0.forwarding_nanoseconds.load(Ordering::Relaxed),
             completed_sessions: state.completed_sessions,
             admission_refusals: self.0.admission_refusals.load(Ordering::Relaxed),

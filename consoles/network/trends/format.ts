@@ -64,7 +64,7 @@ export function trendFormat(locale: Locale, range: Series['range']) {
 
   const intervals = { live: t.localMinute, hours: t.hourly, days: t.daily }
   return {
-    labels, value, time, sources,
+    labels, peakLabels: t.peakWindows, value, time, sources,
     tick: (point: Point) => tick.format((point.end ?? point.start) * MILLIS_PER_SECOND),
     interval: intervals[range],
   }

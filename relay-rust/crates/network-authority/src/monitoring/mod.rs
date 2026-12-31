@@ -8,8 +8,8 @@ use crate::{
 };
 use anyhow::Result;
 pub use fleet::{FleetMinute, RelayWindow};
-pub use rollup::Outcome;
 use rollup::{Api, Minute, Totals, Traffic};
+pub use rollup::{NodePeak, Outcome};
 use serde::Serialize;
 use std::{cell::Cell, collections::BTreeMap};
 use windshare_relay_access::entitlement::DAY_SECONDS;
@@ -171,6 +171,8 @@ pub struct Relay {
     pub elapsed_minutes: u64,
     pub peak_active_sessions: u64,
     pub peak_resident_shares: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak_5s: Option<NodePeak>,
     pub full_pool_samples: Option<u64>,
     pub traffic: Option<Bandwidth>,
 }
@@ -196,6 +198,7 @@ impl Period {
                 elapsed_minutes,
                 peak_active_sessions: totals.peak_active_sessions,
                 peak_resident_shares: totals.peak_resident_shares,
+                peak_5s: totals.peak_5s,
                 full_pool_samples: totals.full_pool_samples,
                 traffic: totals.traffic.map(Bandwidth::from),
             }),

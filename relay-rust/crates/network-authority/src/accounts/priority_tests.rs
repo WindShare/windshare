@@ -434,9 +434,10 @@ fn legacy_v2_usage_domain_is_rejected_even_for_status_and_byte_only_batches() {
     let day = now / DAY_SECONDS;
     let bodies = [
         ReportBody::Status {
+            peak_5s_egress_bps: None,
             resident_accounts: vec![account],
             build: None,
-            load: Load {
+            load: Box::new(Load {
                 relay_budget: None,
                 applied_policy_version: 0,
                 resident_shares: 0,
@@ -445,7 +446,7 @@ fn legacy_v2_usage_domain_is_rejected_even_for_status_and_byte_only_batches() {
                 forwarded_bytes: 0,
                 admission_refusals: 0,
                 connections: None,
-            },
+            }),
         },
         ReportBody::Usage {
             seq: NonZeroU64::MIN,

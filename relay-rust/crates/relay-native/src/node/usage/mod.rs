@@ -1,6 +1,7 @@
 //! Completed socket writes and governor contention are independent usage measurements.
 mod backoff;
 mod block_sync;
+mod egress;
 mod lookup;
 mod outbox;
 mod reporting;

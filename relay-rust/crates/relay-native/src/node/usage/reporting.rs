@@ -1,6 +1,7 @@
 use super::{
     super::Runtime,
     backoff::{AuthorityError, Backoff, BackoffPolicy, parse_retry_after},
+    egress::Egress,
     lookup::{LookupAction, LookupSchedule},
     outbox::{BatchDelivery, FlushMode},
     status::Rotation,
@@ -270,6 +271,7 @@ pub struct Reporter {
     pub(super) signing_key: SigningKey,
     pub(super) authority: Authority,
     pub(super) build: Option<NodeBuild>,
+    pub(super) egress: Egress,
     // Checkpoint epochs durably persisted to the outbox and drained to the authority.
     pub(super) flushed_epoch: AtomicU64,
     pub(super) acked_epoch: AtomicU64,
@@ -295,6 +297,7 @@ impl Reporter {
             signing_key,
             authority,
             build,
+            egress: Egress::default(),
             flushed_epoch: AtomicU64::new(0),
             acked_epoch: AtomicU64::new(0),
             client,
@@ -304,6 +307,7 @@ impl Reporter {
     pub async fn run(&self) {
         let signals = SyncSignals::default();
         tokio::join!(
+            self.egress.run(&self.node.metrics),
             self.run_reports(&signals),
             self.sync_blocks(signals.blocks.subscribe(), BackoffPolicy::FAST_RETRY),
             // Keep the long-lived joined future small as the independent sync loops grow.

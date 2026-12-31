@@ -21,6 +21,38 @@ fn draining_relay() -> (Authority<Memory, Clock>, String, SigningKey) {
 }
 
 #[test]
+fn status_peaks_are_signed_once_and_do_not_change_the_counter_baseline() {
+    let (mut auth, _, node) = draining_relay();
+    for (id, peak, expected) in [(2, 800, Some(800)), (3, 900, None), (4, 0, Some(0))] {
+        auth.environment.now += REPORT_INTERVAL_SECONDS;
+        let batch = Batch {
+            id: [id; 16],
+            node: node.verifying_key().to_bytes(),
+            issuer: auth.signing.generation.issuer,
+            created_at: auth.environment.now,
+            body: ReportBody::Status {
+                resident_accounts: vec![],
+                build: None,
+                peak_5s_egress_bps: Some(peak),
+                load: Box::new(Load {
+                    wire_bytes: 500 + u64::from(id),
+                    admission_refusals: 9,
+                    ..status_load(2, 1)
+                }),
+            },
+        };
+        let signed = trust::sign(USAGE_DOMAIN, &serde_json::to_vec(&batch).unwrap(), &node);
+        let sample = auth.usage(&signed).unwrap().relay.unwrap();
+        assert_eq!(sample.peak_5s_egress_bps, expected);
+        assert_eq!(
+            sample.interval.unwrap().egress_bytes,
+            if id == 2 { 2 } else { 1 }
+        );
+        assert!(auth.usage(&signed).unwrap().relay.is_none());
+    }
+}
+
+#[test]
 fn only_live_relay_status_produces_a_sample_without_extra_storage() {
     let mut auth = fixture();
     let node = SigningKey::from_bytes(&[42; 32]);

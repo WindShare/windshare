@@ -52,7 +52,7 @@ export function SummaryStrip({ series, summary, selected, choose, format }: {
   const fleet = series.scope === 'fleet'
   const { values, coverage, apiSamples, observed } = summary
   const cards: Card[] = [
-    { group: 'bandwidth', metric: 'egress', label: t.peakEgress },
+    { group: 'bandwidth', metric: 'egress', label: summary.peakWindow ? t.peakWindows[summary.peakWindow] : t.peakEgress },
     { group: 'load', metric: 'sessions', label: t.peakSessions },
   ]
   if (fleet) cards.push(

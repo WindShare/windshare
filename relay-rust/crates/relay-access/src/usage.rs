@@ -9,6 +9,7 @@ pub use intervals::{
 use serde::{Deserialize, Serialize};
 
 pub const REPORT_INTERVAL_SECONDS: u64 = 60;
+pub const EGRESS_WINDOW_SECONDS: u64 = 5;
 // Accept previously queued batches while keeping new batches within the wire limit
 // even when all IDs, days and byte counts use their longest JSON representation.
 pub const MAX_REPORT_RECORDS: usize = 4096;
@@ -175,7 +176,16 @@ pub enum ReportBody {
         resident_accounts: Vec<AccountId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         build: Option<NodeBuild>,
-        load: Load,
+        // A completed window is an observation, not a cumulative counter or
+        // a baseline for the next heartbeat. Idle windows explicitly send 0.
+        #[serde(
+            default,
+            deserialize_with = "reported_count",
+            skip_serializing_if = "Option::is_none"
+        )]
+        peak_5s_egress_bps: Option<u64>,
+        // Keep telemetry out of the inline size of every queued usage batch.
+        load: Box<Load>,
     },
 }
 

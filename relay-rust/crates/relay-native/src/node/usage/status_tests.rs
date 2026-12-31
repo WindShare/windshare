@@ -16,6 +16,45 @@ fn share(id: u32) -> ShareId {
 }
 
 #[tokio::test]
+async fn signed_status_consumes_only_completed_egress_windows() {
+    use std::time::Duration;
+    let now = crate::node::now().unsigned_abs();
+    let state = Arc::new(Mutex::new(FakeAuthority::new(now, 1024, false)));
+    let (url, server) = spawn_fake_authority(Arc::clone(&state)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (reporter, _, _) = cycle_reporter(dir.path(), &state.lock().unwrap(), url, None);
+    let metrics = &reporter.node.metrics;
+    tokio::time::pause();
+    tokio::select! {
+        biased;
+        () = reporter.egress.run(metrics) => panic!("sampler terminated"),
+        () = async {
+            metrics.wire(100);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(reporter.egress.take(), (None, 0));
+            metrics.wire(25);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        } => {}
+    }
+    tokio::time::resume();
+    for expected in [Some(200), None] {
+        reporter.refresh().await.unwrap();
+        let batch = state.lock().unwrap().last_status.take().unwrap();
+        let ReportBody::Status {
+            peak_5s_egress_bps,
+            load,
+            ..
+        } = batch.body
+        else {
+            panic!("expected signed status");
+        };
+        assert_eq!(load.wire_bytes, 125);
+        assert_eq!(peak_5s_egress_bps, expected);
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn successful_heartbeats_cover_every_resident_without_skipping_a_failed_batch() {
     const ACCOUNTS: u32 = 2_500;
     let now = crate::node::now().unsigned_abs();

@@ -111,9 +111,10 @@ fn sign_load(
         issuer: auth.signing.generation.issuer,
         created_at,
         body: ReportBody::Status {
+            peak_5s_egress_bps: None,
             resident_accounts: vec![],
             build,
-            load,
+            load: Box::new(load),
         },
     };
     trust::sign(USAGE_DOMAIN, &serde_json::to_vec(&report).unwrap(), node)

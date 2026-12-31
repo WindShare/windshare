@@ -28,9 +28,9 @@ function describe(series: Series, group: Group, format: TrendFormat, missing: st
     const time = format.time(point)
     const description = [time, sources]
     const bars = rows.map(key => {
-      const label = format.labels[key]
+      const label = key === 'egress' && point.nodePeak ? format.peakLabels[point.nodePeak.window] : format.labels[key]
       const n = point.values[key]
-      const text = n === undefined ? missing : format.value(key, n, point.capacityMbps)
+      const text = n === undefined ? missing : format.value(key, n, point.nodePeak?.capacityMbps)
       description.push(label + ' ' + text)
       const height = n ? Math.max(MIN_BAR_PERCENT, 100 * Number(n) / (maxima.get(scale(key)) ?? 1)) : 0
       return { key, label, height, n, text }
@@ -105,7 +105,7 @@ export function TrendChart({ series, group, format, summary, title }: ChartProps
 
   return <>
     <Totals series={series} summary={summary} format={format} group={group} />
-    <div className="trend-chart" data-rows={point.bars.length}>
+    <div className="trend-chart" data-group={group} data-rows={point.bars.length}>
       <div className="trend-heading">
         <span>{format.interval}</span>
         {point.sources && <span className="trend-sources" data-gap={point.partial}>{point.sources}</span>}

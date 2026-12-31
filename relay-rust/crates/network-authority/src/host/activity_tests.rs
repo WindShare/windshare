@@ -153,6 +153,7 @@ fn relay(node: u8, at: u64, sessions: u64, shares: u64, deltas: Option<(u64, u64
         capacity_mbps: 100,
         active_sessions: sessions,
         resident_shares: shares,
+        peak_5s_egress_bps: None,
         pool_full: None,
         interval: deltas.map(|(egress_bytes, refusals)| LoadInterval {
             seconds: std::num::NonZeroU64::new(30).unwrap(),

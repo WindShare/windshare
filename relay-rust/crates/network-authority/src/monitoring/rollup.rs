@@ -38,8 +38,24 @@ pub(super) struct Totals {
     pub complete_minutes: u64,
     pub peak_active_sessions: u64,
     pub peak_resident_shares: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak_5s: Option<NodePeak>,
     pub full_pool_samples: Option<u64>,
     pub traffic: Option<Traffic>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodePeak {
+    pub bps: u64,
+    pub capacity_mbps: u32,
+}
+
+impl NodePeak {
+    fn record(self, peak: &mut Option<Self>) {
+        if peak.is_none_or(|previous| self.bps > previous.bps) {
+            *peak = Some(self);
+        }
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -93,6 +109,7 @@ pub(super) struct RelayMinute {
     window: RelayWindow,
     peak_active_sessions: u64,
     peak_resident_shares: u64,
+    peak_5s: Option<NodePeak>,
     full_pool_samples: Option<u64>,
     traffic: Option<Traffic>,
 }
@@ -104,6 +121,15 @@ impl RelayMinute {
         // Keep them for node reports only, never as inputs to a fleet peak.
         self.peak_active_sessions = self.peak_active_sessions.max(sample.active_sessions);
         self.peak_resident_shares = self.peak_resident_shares.max(sample.resident_shares);
+        // The relay can measure a burst even on an early heartbeat for
+        // which the authority cannot establish an interval delta.
+        if let Some(bps) = sample.peak_5s_egress_bps {
+            NodePeak {
+                bps,
+                capacity_mbps: sample.capacity_mbps,
+            }
+            .record(&mut self.peak_5s);
+        }
         if let Some(full) = sample.pool_full {
             *self.full_pool_samples.get_or_insert(0) += u64::from(full);
         }
@@ -170,6 +196,9 @@ impl Totals {
     }
 
     fn add_node(&mut self, other: &RelayMinute) {
+        if let Some(peak) = other.peak_5s {
+            peak.record(&mut self.peak_5s);
+        }
         self.add_gauges(
             other.peak_active_sessions,
             other.peak_resident_shares,

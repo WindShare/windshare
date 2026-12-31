@@ -1,7 +1,9 @@
 use super::{NodeHeartbeat, REPORT_STALE_SECONDS};
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
-use windshare_relay_access::usage::{ConnectionLoad, Load, REPORT_INTERVAL_SECONDS};
+use windshare_relay_access::usage::{
+    ConnectionLoad, EGRESS_WINDOW_SECONDS, Load, REPORT_INTERVAL_SECONDS,
+};
 
 // Early retries are poor samples with second-resolution clocks.
 const MIN_SAMPLE_SECONDS: u64 = REPORT_INTERVAL_SECONDS / 2;
@@ -18,6 +20,7 @@ pub struct RelaySample {
     pub capacity_mbps: u32,
     pub active_sessions: u64,
     pub resident_shares: u64,
+    pub peak_5s_egress_bps: Option<u64>,
     pub pool_full: Option<bool>,
     pub interval: Option<LoadInterval>,
 }
@@ -49,10 +52,19 @@ impl Observation {
         node: [u8; 32],
         capacity_mbps: Option<u32>,
         heartbeat: &NodeHeartbeat,
+        peak_5s_egress_bps: Option<u64>,
     ) -> Option<RelaySample> {
         let Self::Accepted { interval } = self else {
             return None;
         };
+        // A completed window can straddle two statuses, so only the process
+        // total bounds it. A bad gauge must not cost a usable heartbeat.
+        let peak_5s_egress_bps = peak_5s_egress_bps.filter(|&bps| {
+            bps <= average_bps(
+                heartbeat.load.wire_bytes,
+                NonZeroU64::new(EGRESS_WINDOW_SECONDS).unwrap(),
+            )
+        });
         Some(RelaySample {
             node,
             created_at: heartbeat.created_at,
@@ -60,6 +72,7 @@ impl Observation {
             capacity_mbps: capacity_mbps?,
             active_sessions: heartbeat.load.active_sessions,
             resident_shares: heartbeat.load.resident_shares,
+            peak_5s_egress_bps,
             pool_full: heartbeat.load.connections.as_deref().map(pool_full),
             interval,
         })

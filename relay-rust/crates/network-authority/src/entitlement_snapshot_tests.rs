@@ -14,9 +14,10 @@ fn signed_status_for(
         issuer: authority.signing.generation.issuer,
         created_at: authority.environment.now,
         body: ReportBody::Status {
+            peak_5s_egress_bps: None,
             resident_accounts,
             build: None,
-            load: Load {
+            load: Box::new(Load {
                 relay_budget: None,
                 applied_policy_version: 0,
                 resident_shares: 0,
@@ -25,7 +26,7 @@ fn signed_status_for(
                 forwarded_bytes: 0,
                 admission_refusals: 0,
                 connections: None,
-            },
+            }),
         },
     };
     trust::sign(USAGE_DOMAIN, &serde_json::to_vec(&batch).unwrap(), node)

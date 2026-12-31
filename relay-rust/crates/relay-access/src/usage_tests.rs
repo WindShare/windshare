@@ -10,8 +10,9 @@ fn sample_status(relay_budget: Option<MonthlyBudget>) -> Batch {
         created_at: crate::entitlement::DAY_SECONDS * 2,
         body: ReportBody::Status {
             resident_accounts: Vec::new(),
+            peak_5s_egress_bps: None,
             build: None,
-            load: Load {
+            load: Box::new(Load {
                 relay_budget,
                 applied_policy_version: 0,
                 resident_shares: 0,
@@ -20,7 +21,7 @@ fn sample_status(relay_budget: Option<MonthlyBudget>) -> Batch {
                 forwarded_bytes: 0,
                 admission_refusals: 0,
                 connections: None,
-            },
+            }),
         },
     }
 }
@@ -36,6 +37,19 @@ fn sample_usage(seq: u64, records: Vec<UsageRecord>) -> Batch {
             records,
         },
     }
+}
+
+#[test]
+fn status_distinguishes_a_missing_egress_peak_from_an_idle_window() {
+    let batch = sample_status(None);
+    let mut value = serde_json::to_value(&batch).unwrap();
+    assert!(value["body"].get("peak_5s_egress_bps").is_none());
+    value["body"]["peak_5s_egress_bps"] = 0.into();
+    let idle: Batch = serde_json::from_value(value.clone()).unwrap();
+    assert_ne!(idle, batch);
+    assert_eq!(serde_json::to_value(idle).unwrap(), value);
+    value["body"]["peak_5s_egress_bps"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<Batch>(value).is_err());
 }
 
 #[test]

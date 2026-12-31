@@ -1,5 +1,5 @@
 use super::*;
-use crate::monitoring::{History, Outcome, Range};
+use crate::monitoring::{History, NodePeak, Outcome, Range};
 
 const MIDNIGHT: u64 = 50 * DAY_SECONDS;
 
@@ -11,6 +11,7 @@ fn relay(node: u8, at: u64, sessions: u64, bytes: Option<u64>) -> RelaySample {
         capacity_mbps: 1,
         active_sessions: sessions,
         resident_shares: sessions + 1,
+        peak_5s_egress_bps: None,
         pool_full: None,
         interval: bytes.map(|egress_bytes| LoadInterval {
             egress_bytes,
@@ -55,6 +56,73 @@ fn crossing_midnight_uses_receipt_time_and_preserves_idle_and_missing_samples() 
         assert_eq!(missing.peak_active_sessions, 5);
         assert!(missing.traffic.is_none());
         assert!(rows.pop().unwrap().relay.is_none());
+    }
+}
+
+#[test]
+fn burst_keeps_its_own_capacity_without_inflating_duration_or_fleet_bandwidth() {
+    let mut auth = fixture();
+    let mut history = History::default();
+    for id in [1, 2] {
+        auth.seed_node([id; 32], Zone::Global, "relay");
+        let mut burst = relay(id, MIDNIGHT, 1, Some(125_000_000));
+        burst.peak_5s_egress_bps = Some(200_000_000);
+        burst.capacity_mbps = 200;
+        history.record(MIDNIGHT, Outcome::RelayStatus(burst));
+    }
+    commit(&mut history, &mut auth.store, MIDNIGHT);
+    let now = MIDNIGHT + 60;
+    let mut resized = relay(1, now, 1, Some(150_000_000));
+    resized.capacity_mbps = 400;
+    resized.peak_5s_egress_bps = Some(20_000_000);
+    history.record(now, Outcome::RelayStatus(resized));
+    commit(&mut history, &mut auth.store, now);
+    for range in [Range::Hours, Range::Days] {
+        let read = |node| {
+            History::default()
+                .report(&auth.store, now, range, node)
+                .unwrap()
+                .pop()
+                .unwrap()
+                .relay
+                .unwrap()
+        };
+        let node = read(Some(&[1; 32]));
+        assert_eq!(
+            node.peak_5s,
+            Some(NodePeak {
+                bps: 200_000_000,
+                capacity_mbps: 200
+            })
+        );
+        let traffic = node.traffic.unwrap();
+        assert_eq!(traffic.egress_bytes, "275000000");
+        assert_eq!(traffic.average_egress_bps, 18_333_334);
+        assert_eq!(traffic.peak_egress_bps, 20_000_000);
+        assert_eq!(traffic.peak_capacity_mbps, Some(400));
+        assert_eq!(traffic.high_load_seconds, 0);
+        let fleet = read(None);
+        assert!(fleet.peak_5s.is_none());
+        assert_eq!(fleet.traffic.unwrap().peak_egress_bps, 33_333_334);
+    }
+}
+
+#[test]
+fn early_heartbeats_keep_short_windows_separate_from_missing_deltas() {
+    let mut history = History::default();
+    for (id, bps) in [(1, Some(500)), (1, Some(100)), (2, Some(0)), (3, None)] {
+        let mut sample = relay(id, MIDNIGHT, 1, None);
+        sample.peak_5s_egress_bps = bps;
+        history.record(MIDNIGHT, Outcome::RelayStatus(sample));
+    }
+    for (id, expected) in [(1, Some(500)), (2, Some(0)), (3, None)] {
+        let mut rows = history
+            .report(&Memory::default(), MIDNIGHT, Range::Hours, Some(&[id; 32]))
+            .unwrap();
+        let node = rows.pop().unwrap().relay.unwrap();
+        assert_eq!(node.peak_5s.map(|peak| peak.bps), expected);
+        assert!(node.traffic.is_none());
+        assert_eq!(node.complete_minutes, 0);
     }
 }
 

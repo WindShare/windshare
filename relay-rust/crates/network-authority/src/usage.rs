@@ -145,6 +145,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             ReportBody::Status {
                 resident_accounts,
                 build,
+                peak_5s_egress_bps,
                 load,
             } => {
                 let acknowledged_seq = self.usage_cursor_seq(&batch.node)?;
@@ -161,11 +162,12 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 relay = self.record_heartbeat(
                     batch.node,
                     relay_capacity_mbps,
+                    peak_5s_egress_bps,
                     NodeHeartbeat {
                         created_at: batch.created_at,
                         reported_at: now,
                         build,
-                        load,
+                        load: *load,
                     },
                 )?;
                 status

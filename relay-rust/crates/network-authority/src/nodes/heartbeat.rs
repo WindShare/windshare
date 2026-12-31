@@ -166,6 +166,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         &mut self,
         node: [u8; 32],
         relay_capacity_mbps: Option<u32>,
+        peak_5s_egress_bps: Option<u64>,
         mut heartbeat: NodeHeartbeat,
     ) -> Result<Option<RelaySample>> {
         let load_key = key("node-load", &node);
@@ -214,6 +215,8 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 current = next.heartbeat.build.as_ref().map(ToString::to_string),
             );
         }
+        let sample =
+            observation.relay_sample(node, relay_capacity_mbps, &heartbeat, peak_5s_egress_bps);
         tracing::debug!(
             event = "node_load_recorded",
             ?node,
@@ -222,6 +225,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             previous_created_at = previous.map(|r| r.created_at),
             previous_reported_at = previous.map(|r| r.reported_at),
             wire_bytes = next.heartbeat.load.wire_bytes,
+            peak_5s_egress_bps = sample.and_then(|s| s.peak_5s_egress_bps),
             interval_seconds = next.interval.map(|s| s.seconds.get()),
             egress_bytes = interval.map(|s| s.egress_bytes),
             average_egress_bps = next.interval.map(|s| s.average_egress_bps),
@@ -229,6 +233,6 @@ impl<R: Store, E: Environment> Authority<R, E> {
             connection_refusals = ?next.interval.and_then(|s| s.connection_refusals),
             build = next.heartbeat.build.as_ref().map(ToString::to_string)
         );
-        Ok(observation.relay_sample(node, relay_capacity_mbps, &heartbeat))
+        Ok(sample)
     }
 }

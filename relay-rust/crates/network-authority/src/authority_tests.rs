@@ -411,9 +411,10 @@ fn status_batch(
         issuer: authority.signing.generation.issuer,
         created_at: authority.environment.now(),
         body: ReportBody::Status {
+            peak_5s_egress_bps: None,
             resident_accounts: vec![account],
             build: None,
-            load: Load {
+            load: Box::new(Load {
                 relay_budget: None,
                 applied_policy_version: 0,
                 resident_shares: 0,
@@ -422,7 +423,7 @@ fn status_batch(
                 forwarded_bytes: 0,
                 admission_refusals: 0,
                 connections: None,
-            },
+            }),
         },
     };
     trust::sign(USAGE_DOMAIN, &serde_json::to_vec(&batch).unwrap(), node)
@@ -914,9 +915,10 @@ fn usage_report_rejects_invalid_monthly_relay_budget() {
             issuer: authority.signing.generation.issuer,
             created_at: authority.environment.now(),
             body: ReportBody::Status {
+                peak_5s_egress_bps: None,
                 resident_accounts: vec![],
                 build: None,
-                load: Load {
+                load: Box::new(Load {
                     relay_budget: Some(budget),
                     applied_policy_version: 0,
                     resident_shares: 0,
@@ -925,7 +927,7 @@ fn usage_report_rejects_invalid_monthly_relay_budget() {
                     forwarded_bytes: 0,
                     admission_refusals: 0,
                     connections: None,
-                },
+                }),
             },
         };
         let signed = trust::sign(USAGE_DOMAIN, &serde_json::to_vec(&invalid).unwrap(), &node);

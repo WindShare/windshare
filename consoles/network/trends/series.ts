@@ -1,5 +1,5 @@
 import type { Activity, ActivityMinute } from '../model'
-import type { HistoryRange, HistoryReport } from './model'
+import type { HistoryRange, HistoryReport, Period } from './model'
 
 export const SECONDS_PER_MINUTE = 60
 const SECONDS_PER_DAY = 86_400
@@ -30,7 +30,7 @@ export type Point = {
   start: number
   end?: number
   coverage?: Coverage
-  capacityMbps?: number
+  nodePeak?: { window: 'fiveSeconds' | 'heartbeat'; bps: number; capacityMbps: number }
   values: Values
 }
 
@@ -71,6 +71,19 @@ export function liveSeries(activity: Activity, enabled: number | null): Series {
   }
 }
 
+function nodePeak(relay: Period['relay']): Point['nodePeak'] {
+  const burst = relay?.peak_5s
+  const interval = relay?.traffic
+  // A missed window or a mid-period upgrade can leave a higher observed
+  // heartbeat rate. Keep the winning rate, resolution and capacity together.
+  if (burst && (!interval || burst.bps >= interval.peak_egress_bps)) {
+    return { window: 'fiveSeconds', bps: burst.bps, capacityMbps: burst.capacity_mbps }
+  }
+  if (interval?.peak_capacity_mbps) {
+    return { window: 'heartbeat', bps: interval.peak_egress_bps, capacityMbps: interval.peak_capacity_mbps }
+  }
+}
+
 export function historySeries(report: HistoryReport, range: HistoryRange, scope: Series['scope']): Series {
   // Accounting days can arrive in reverse order and skip dates that aren't available.
   const usage = new Map(report.daily_relay_usage?.map(day => [day.day * SECONDS_PER_DAY, day]))
@@ -79,12 +92,13 @@ export function historySeries(report: HistoryReport, range: HistoryRange, scope:
     points: report.periods.map(({ start, relay, api }) => {
       const day = scope === 'fleet' && range === 'days' ? usage.get(start) : undefined
       const traffic = relay?.traffic
+      const peak = scope === 'node' ? nodePeak(relay) : undefined
       return {
-        start, capacityMbps: traffic?.peak_capacity_mbps ?? undefined,
+        start, nodePeak: peak,
         coverage: relay ? { kind: 'period', complete: relay.complete_minutes, elapsed: relay.elapsed_minutes } : undefined,
         values: {
           ...apiValues(scope === 'fleet' ? api : null),
-          egress: traffic?.peak_egress_bps, average: traffic?.average_egress_bps,
+          egress: peak?.bps ?? traffic?.peak_egress_bps, average: traffic?.average_egress_bps,
           volume: traffic ? BigInt(traffic.egress_bytes) : undefined,
           sessions: relay?.peak_active_sessions, shares: relay?.peak_resident_shares,
           high: traffic?.high_load_seconds, refusals: traffic?.admission_refusals, pools: relay?.full_pool_samples ?? undefined,
@@ -129,7 +143,8 @@ export function summarize({ points }: Series) {
   const values: Totals = {}
   for (const point of observed) accumulate(values, point.values)
   const apiSamples = observed.filter(point => point.values.requests !== undefined).length
-  return { values, coverage: relayCoverage(observed), observed: observed.length, apiSamples }
+  const peakWindow = observed.find(point => point.nodePeak && point.nodePeak.bps === values.egress)?.nodePeak?.window
+  return { values, peakWindow, coverage: relayCoverage(observed), observed: observed.length, apiSamples }
 }
 
 export type Summary = ReturnType<typeof summarize>

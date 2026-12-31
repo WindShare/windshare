@@ -68,6 +68,7 @@ impl Reporter {
         created_at: u64,
         rotation: &mut Rotation,
     ) -> Result<Batch> {
+        let (peak_5s_egress_bps, egress_windows) = self.egress.take();
         let load = self.node.snapshot();
         let status = self
             .node
@@ -78,6 +79,13 @@ impl Reporter {
             self.status_demand(issuer, created_at)
         });
         let id = super::super::identity::random()?;
+        tracing::debug!(
+            event = "status_egress_sampled",
+            node = ?self.signing_key.verifying_key().to_bytes(),
+            batch = ?id,
+            egress_windows,
+            peak_5s_egress_bps,
+        );
         if resident_accounts.len() < total {
             tracing::debug!(
                 event = "status_accounts_rotated",
@@ -96,7 +104,8 @@ impl Reporter {
             body: ReportBody::Status {
                 resident_accounts,
                 build: self.build.clone(),
-                load: Load {
+                peak_5s_egress_bps,
+                load: Box::new(Load {
                     applied_policy_version: status.applied_policy_version,
                     resident_shares: status.resident_shares,
                     relay_budget: self
@@ -111,7 +120,7 @@ impl Reporter {
                     forwarded_bytes: load.forwarded_bytes,
                     admission_refusals: load.admission_refusals,
                     connections: load.connections.map(|snapshot| Box::new(snapshot.into())),
-                },
+                }),
             },
         })
     }

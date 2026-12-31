@@ -35,7 +35,7 @@ function ScopeNote({ series, group, gaps }: { series: Series; group: Group; gaps
   const peakScope = fleet ? t.peakScope : t.nodeScope
   const notes = {
     bandwidth: live ? t.livePeakScope : peakScope,
-    load: [live && t.liveLoadScope, fleet && t.residentScope, fleet && !live && t.fleetLoad].filter(Boolean).join(' '),
+    load: fleet ? [live ? t.liveLoadScope : t.fleetLoad, t.residentScope].join(' ') : t.nodeHighLoad,
     growth: series.range === 'days' ? t.relayUsageScope : '',
     service: fleet && !live ? [t.historicalApi, t.serverErrorScope, t.refusalTrend].join(' ') : t.refusalTrend,
   }
