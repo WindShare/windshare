@@ -149,9 +149,13 @@ func newAuthorityClient(transport http.RoundTripper) *authorityClient {
 	}}
 }
 
-type submissionTrace struct {
-	acquisitionStarted, connected atomic.Bool
-}
+const (
+	connectionUnobserved uint32 = iota
+	acquiringConnection
+	connectionAcquired
+)
+
+type submissionTrace struct{ phase atomic.Uint32 }
 
 func traceSubmission(ctx context.Context, client HTTPClient) (context.Context, *submissionTrace) {
 	// An injected Do may trace only its last hop. Even a dial failure on
@@ -164,30 +168,30 @@ func traceSubmission(ctx context.Context, client HTTPClient) (context.Context, *
 	// after WroteRequest has reported success into the write buffer.
 	s := &submissionTrace{}
 	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		GetConn: func(string) {
-			s.acquisitionStarted.Store(true)
-			s.connected.Store(false)
-		},
-		GotConn: func(httptrace.GotConnInfo) { s.connected.Store(true) },
+		GetConn: func(string) { s.phase.Store(acquiringConnection) },
+		GotConn: func(httptrace.GotConnInfo) { s.phase.Store(connectionAcquired) },
 	}), s
 }
 
 func (s *submissionTrace) failure(ctx context.Context, err error) error {
-	beforeSend := s != nil && !s.connected.Load()
 	if requestCanceled(ctx, err) {
-		if beforeSend && s.acquisitionStarted.Load() {
-			return context.Canceled
-		}
-		return Unconfirmed.failure(context.Canceled)
+		err = context.Canceled
+	} else {
+		err = &requestFailure{cause: err}
 	}
-	failed := &requestFailure{cause: err}
-	if beforeSend {
-		switch describeConnectionIssue(err) {
-		case ConnectionDNS, ConnectionProxy, ConnectionProxyAuth, ConnectionProxyCertificate, ConnectionProxyConfig, ConnectionTLS, ConnectionRefused:
-			return failed
+	if s != nil {
+		switch s.phase.Load() {
+		case acquiringConnection:
+			return err
+		case connectionUnobserved:
+			// The built-in transport can reject proxy settings before
+			// net/http starts acquiring a connection. Silence alone proves nothing.
+			if proxy := proxyroute.OnlyFailure(err); proxy != nil && proxy.Problem == proxyroute.Configuration {
+				return err
+			}
 		}
 	}
-	return Unconfirmed.failure(failed)
+	return Unconfirmed.failure(err)
 }
 
 // Callers can inspect context.Cause on their own context. Propagating it

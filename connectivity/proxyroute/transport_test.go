@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"reflect"
 	"strings"
@@ -134,6 +135,33 @@ func requireProxyCancellation(t *testing.T, err, cause error, private string) {
 	}
 	if OnlyFailure(err) != nil || ConnectFailure(err) != nil || SharedFailure([]error{Rejection(http.StatusBadGateway), err}) != nil {
 		t.Fatalf("cancellation blamed the proxy: %v", err)
+	}
+}
+
+func TestLateCONNECTResponseDuringRetry(t *testing.T) {
+	// net/http can leave a losing dial alive for the pool. Deliver its
+	// response between the retry's CONNECT and the retry's timeout.
+	first, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	retry := t.Context()
+	var state connectState
+	trace := state.trace()
+	trace.GetConn("proxy")
+	state.beginHandshake(first)
+	trace.GotConn(httptrace.GotConnInfo{Reused: true})
+	if state.awaitingResponse() {
+		t.Fatal("a pooled connection inherited an outstanding CONNECT")
+	}
+	trace.GetConn("proxy")
+	if state.awaitingResponse() {
+		t.Fatal("the retry inherited an outstanding CONNECT")
+	}
+	state.beginHandshake(retry)
+	if err := state.finishHandshake(first, http.StatusOK); err != nil {
+		t.Fatal(err)
+	}
+	if !state.awaitingResponse() {
+		t.Fatal("a late CONNECT reply cleared the retry's handshake")
 	}
 }
 

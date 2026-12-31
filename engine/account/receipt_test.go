@@ -47,10 +47,13 @@ func TestAccountFailureReceipts(t *testing.T) {
 	store := &MemoryStore{record: record}
 	config.Store = fullAccountStore{store}
 	var response *http.Response
-	var requestErr error
+	var dialErr, requestErr error
 	requests := 0
-	config.Client = newAuthorityClient(roundTripFunc(func(*http.Request) (*http.Response, error) {
+	config.Client = newAuthorityClient(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		requests++
+		if dialErr != nil {
+			return failAccountDial(req, dialErr)
+		}
 		return response, requestErr
 	}))
 	service := testService(t, config)
@@ -97,8 +100,9 @@ func TestAccountFailureReceipts(t *testing.T) {
 	_, err = service.RefreshOnce(ctx)
 	check("http", service, err)
 	response = nil
-	requestErr = &net.DNSError{Name: "private.invalid"}
+	dialErr = &net.DNSError{Name: "private.invalid"}
 	check("dns", service, service.RevokeCredential(ctx, before.Account, issued.Credential))
+	dialErr = nil
 	requestErr = context.DeadlineExceeded
 	check("nickname_reply_lost", service, service.SetNickname(ctx, before.Account, "Alice"))
 	beforeDelivery := requests

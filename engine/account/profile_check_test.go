@@ -52,7 +52,7 @@ func TestProfileCheckOnlyFollowsAnUncertainEdit(t *testing.T) {
 					case "rejected":
 						return accountReply(t, http.StatusBadRequest, fault{Kind: "invalid_nickname"}), nil
 					case "dns":
-						return nil, &net.DNSError{}
+						return failAccountDial(req, &net.DNSError{})
 					}
 					return nil, context.DeadlineExceeded
 				}
