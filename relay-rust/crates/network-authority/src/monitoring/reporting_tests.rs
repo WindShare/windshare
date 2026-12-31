@@ -11,11 +11,14 @@ fn longest_timeout_can_span_two_shorter_period_edges() {
     let store = &mut authority.store;
     let first = MIDNIGHT - 12 * MINUTE;
     roster::initialize(store, first).unwrap();
-    let mut history = History::new(first);
+    let mut history = collector(first);
     // Each local maximum lasts three minutes. The two-minute edges
     // touch across midnight, but uncollected minutes must break the run.
     for offset in (0..6).chain(7..14).chain(15..21) {
         let at = first + offset * MINUTE;
+        if matches!(offset, 7 | 15) {
+            history = collector(at);
+        }
         history.record(at, Outcome::AccountCreated);
         commit(&mut history, store, at);
     }
@@ -55,7 +58,7 @@ fn damaged_lifetimes_do_not_block_metrics_or_backdate_a_repaired_roster() {
     store
         .put(&key("monitor/closed/old", &relay_node.key), "damaged")
         .unwrap();
-    let mut history = History::default();
+    let mut history = collector(MIDNIGHT);
     history.record(MIDNIGHT, Outcome::from(relay(1, MIDNIGHT, 1, Some(7))));
     commit(&mut history, store, MIDNIGHT);
     let next = MIDNIGHT + MINUTE;
@@ -67,7 +70,9 @@ fn damaged_lifetimes_do_not_block_metrics_or_backdate_a_repaired_roster() {
     history.invalidate_roster();
     history.record(next, Outcome::from(relay(1, next, 2, Some(0))));
     commit(&mut history, store, next);
-    let recovered = History::default().today(store, next + MINUTE).unwrap();
+    let recovered = collector(next + MINUTE)
+        .today(store, next + MINUTE)
+        .unwrap();
     let coverage = recovered.coverage.unwrap();
     assert_eq!(
         (
@@ -89,7 +94,7 @@ fn silent_unmeasurable_and_idle_relays_have_distinct_histories() {
     let store = &mut authority.store;
     roster::initialize(store, MIDNIGHT).unwrap();
     let now = MIDNIGHT + HOUR;
-    let mut history = History::default();
+    let mut history = collector(MIDNIGHT);
     let before = store.put_count;
     for minute in 0..60 {
         let at = MIDNIGHT + minute * MINUTE;
@@ -100,7 +105,7 @@ fn silent_unmeasurable_and_idle_relays_have_distinct_histories() {
     }
     // Only two reporting nodes and the fleet, in two ranges. No per-gap writes.
     assert_eq!(store.put_count - before, 60 * 3 * 2);
-    let history = History::default();
+    let history = collector(now);
     for range in [Range::Hours, Range::Days] {
         let nodes = history.compare(store, now, range, MIDNIGHT).unwrap();
         let node = |id| &nodes[&URL_SAFE_NO_PAD.encode([id; 32])];
@@ -156,7 +161,7 @@ fn unobserved_silence_preserves_lifetimes_without_accusing_relays() {
     store.delete(&key("node", &relay.key)).unwrap();
     roster::reconcile(store, start + 4 * MINUTE).unwrap();
     let now = MIDNIGHT + 2 * HOUR;
-    let history = History::default();
+    let history = collector(now);
     let earlier = history
         .compare(store, now, Range::Hours, MIDNIGHT - HOUR)
         .unwrap();
@@ -181,7 +186,7 @@ fn unobserved_silence_preserves_lifetimes_without_accusing_relays() {
     assert!(fleet.api.is_none() && fleet.relay.is_none());
     assert_eq!(json!(fleet.coverage)["timed_out_nodes"], 0);
     let later = MIDNIGHT + 31 * DAY_SECONDS;
-    let mut history = History::default();
+    let mut history = collector(later);
     history.record(later, Outcome::AccountCreated);
     commit(&mut history, store, later);
     assert_eq!(store.scan("monitor/closed/", None).unwrap().len(), 0);
@@ -194,7 +199,7 @@ fn delayed_flush_does_not_bridge_reactivation_or_count_exact_deadlines() {
     let b = authority.seed_node([2; 32], Zone::Global, "relay");
     let store = &mut authority.store;
     roster::initialize(store, MIDNIGHT).unwrap();
-    let mut history = History::default();
+    let mut history = collector(MIDNIGHT);
     for offset in [0, 2, 5] {
         let at = MIDNIGHT + offset * MINUTE;
         history.record(at, Outcome::from(relay(1, at, 0, Some(0))));
@@ -217,7 +222,7 @@ fn delayed_flush_does_not_bridge_reactivation_or_count_exact_deadlines() {
     for offset in [5, 0, 2] {
         commit(&mut history, store, MIDNIGHT + offset * MINUTE);
     }
-    let history = History::default();
+    let history = collector(now);
     let today = history.today(store, now).unwrap();
     assert_eq!(pending, json!(today));
     assert_eq!(

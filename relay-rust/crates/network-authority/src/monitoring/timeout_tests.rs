@@ -8,7 +8,7 @@ fn jitter_changes_coverage_but_never_creates_a_timeout() {
     let node = authority.seed_node([1; 32], Zone::Global, "relay");
     let store = &mut authority.store;
     roster::initialize(store, MIDNIGHT).unwrap();
-    let mut history = History::new(MIDNIGHT);
+    let mut history = collector(MIDNIGHT);
     for offset in [59, 120, 179, 240, 299] {
         let at = MIDNIGHT + offset;
         history.record(at, Outcome::from(relay(1, at, 0, Some(1))));
@@ -55,7 +55,7 @@ fn fleet_unions_overlapping_seconds_and_uses_both_edges_of_receipt_minutes() {
     let store = &mut authority.store;
     let first = MIDNIGHT - 3 * MINUTE;
     roster::initialize(store, first).unwrap();
-    let mut history = History::new(first);
+    let mut history = collector(first);
     for at in [first, first + MINUTE, first + 2 * MINUTE, MIDNIGHT] {
         history.record(at, Outcome::AccountCreated);
     }
@@ -78,7 +78,7 @@ fn fleet_unions_overlapping_seconds_and_uses_both_edges_of_receipt_minutes() {
     let through = now - MINUTE;
     history.persist(&mut store.clone(), through).unwrap();
     commit(&mut history, store, through);
-    let history = History::new(now);
+    let history = collector(now);
     assert_eq!(before, json!(history.today(store, now).unwrap()));
     assert_eq!(before["coverage"]["timeout_seconds"], 32);
     assert_eq!(before["coverage"]["timed_out_nodes"], 4);
@@ -100,7 +100,7 @@ fn a_dropped_batch_or_collector_restart_breaks_an_active_timeout() {
         let node = authority.seed_node([1; 32], Zone::Global, "relay");
         let store = &mut authority.store;
         roster::initialize(store, MIDNIGHT).unwrap();
-        let mut history = History::new(MIDNIGHT);
+        let mut history = collector(MIDNIGHT);
         for offset in 0..4 {
             let at = MIDNIGHT + offset * MINUTE;
             history.record(at, Outcome::AccountCreated);
@@ -108,7 +108,7 @@ fn a_dropped_batch_or_collector_restart_breaks_an_active_timeout() {
         }
         let boundary = MIDNIGHT + 4 * MINUTE;
         if restart {
-            history = History::new(boundary + 1);
+            history = collector(boundary + 1);
         } else {
             // The next six minutes evict this batch without a commit.
             history.record(boundary, Outcome::AccountCreated);
@@ -138,7 +138,7 @@ fn liveness_alone_ends_silence_without_inventing_load_or_replaying_counters() {
     let node = authority.seed_node([1; 32], Zone::Global, "relay");
     let store = &mut authority.store;
     roster::initialize(store, MIDNIGHT).unwrap();
-    let mut history = History::new(MIDNIGHT);
+    let mut history = collector(MIDNIGHT);
     for minute in 0..6 {
         let at = MIDNIGHT + MINUTE * minute;
         history.record(at, Outcome::Response(Service::Login, 200));

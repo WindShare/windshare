@@ -177,8 +177,12 @@ export const en = {
   highLoad: 'Above 80%',
   fullPools: 'Pool full · samples',
   activeAccounts: 'Active relay accounts',
-  historyCoverage: (heartbeats: number, samples: number, expected: number, scope: 'node' | 'fleet') =>
-    (scope === 'fleet' ? 'All relays · ' : '') + `Heartbeats ${number.format(heartbeats)}/${number.format(expected)} · Traffic ${number.format(samples)}/${number.format(expected)} min`,
+  historyCoverage: (heartbeats: number, samples: number, collected: number, scope: 'node' | 'fleet') => {
+    const minutes = (count: number) => `${number.format(count)}/${number.format(collected)} min`
+    return scope === 'fleet'
+      ? `Heartbeats from all relays ${minutes(heartbeats)} · Traffic from all relays ${minutes(samples)}`
+      : `Heartbeats ${minutes(heartbeats)} · Traffic ${minutes(samples)}`
+  },
   hourlyTimeout: 'Hourly heartbeat timeouts',
   dailyTimeout: 'Daily heartbeat timeouts',
   periodTimeout: 'Longest timeout in period',

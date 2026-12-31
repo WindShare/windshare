@@ -75,7 +75,7 @@ impl Minutes {
             .sum()
     }
 
-    fn gaps(&self, start: u64, end: u64) -> impl Iterator<Item = Interval> {
+    pub fn gaps(&self, start: u64, end: u64) -> impl Iterator<Item = Interval> {
         let mut cursor = start;
         self.during(start, end)
             .chain(std::iter::once((end, end)))
@@ -88,11 +88,14 @@ impl Minutes {
     pub fn since(&self, start: u64) -> Self {
         Self(self.during(start, u64::MAX).collect())
     }
+
+    pub fn limit_runs(&mut self, limit: usize) -> Option<u64> {
+        (self.0.len() > limit).then(|| self.0.remove(0).1)
+    }
 }
 
 // Fleet rows are the transaction's evidence for both API and node data.
-// No batch, a partial startup minute or a pre-ledger row proves neither
-// a healthy collector nor a relay failure.
+// Only full minutes inside a single collector lifetime can prove silence.
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Collection {
     pub collected: Minutes,

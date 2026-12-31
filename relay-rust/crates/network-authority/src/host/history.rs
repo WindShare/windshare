@@ -34,50 +34,93 @@ impl NetworkAuthority {
         };
         let state = Rc::clone(&self.state);
         let instance = Rc::clone(&self.instance);
-        // One timer per nonempty minute, independent of node traffic and the
+        // Keep all monitoring work outside the request transaction and the
         // directory mirror's durable alarm. Eviction can lose an open batch.
         self.state.wait_until(async move {
-            let deadline = (start + MINUTE) * MILLIS_PER_SECOND;
-            let delay = deadline.saturating_sub(worker::Date::now().as_millis());
-            if js_sys::futures::JsFuture::from(wait_ms(u32::try_from(delay).unwrap_or_default()))
-                .await
-                .is_err()
-            {
-                tracing::warn!(event = "monitor_timer_failed", start);
+            if !wait_until(start + MINUTE).await || !instance.flush(&state, start).await {
                 return;
             }
-            for attempt in 1..=MAX_ATTEMPTS {
-                let pending = Rc::clone(&instance);
-                let mut database = Database::new(&state);
-                let result = storage::transaction(&state, move || {
-                    pending.history.borrow().persist(&mut database, start)
-                });
-                match result {
-                    Ok(count) => {
-                        instance.history.borrow_mut().committed(start);
-                        tracing::debug!(event = "monitor_minutes_committed", start, attempt, count);
-                        return;
-                    }
-                    Err(error) => {
-                        tracing::warn!(event = "monitor_minute_failed", start, attempt, %error);
-                        if attempt < MAX_ATTEMPTS
-                            && js_sys::futures::JsFuture::from(wait_ms(RETRY_MS))
-                                .await
-                                .is_err()
-                        {
-                            break;
-                        }
-                    }
-                }
-            }
-            // The next nonempty minute will drain the backlog. Avoid keeping
-            // an idle object awake indefinitely during a storage outage.
-            tracing::warn!(event = "monitor_flush_deferred", start);
+            instance.observe_idle(&state);
         });
     }
 }
 
+async fn wait_until(end: u64) -> bool {
+    let deadline = end * MILLIS_PER_SECOND;
+    loop {
+        let delay = deadline.saturating_sub(worker::Date::now().as_millis());
+        if delay == 0 {
+            return true;
+        }
+        if js_sys::futures::JsFuture::from(wait_ms(u32::try_from(delay).unwrap_or(u32::MAX)))
+            .await
+            .is_err()
+        {
+            tracing::warn!(event = "monitor_timer_failed", end);
+            return false;
+        }
+    }
+}
+
 impl Instance {
+    // A single bounded follow-up prevents immediate hibernation after the
+    // last heartbeat. Healthy traffic moves the deadline without extra I/O.
+    fn observe_idle(self: &Rc<Self>, state: &Rc<worker::State>) {
+        let Some(end) = self.history.borrow().next_idle_checkpoint() else {
+            return;
+        };
+        if self.observing_idle.replace(true) {
+            return;
+        }
+        let instance = Rc::clone(self);
+        let owner = Rc::clone(state);
+        // Workers limits eviction protection per waitUntil promise, so each
+        // wait owns only the next checkpoint, never the entire observation.
+        state.wait_until(async move {
+            let ready = wait_until(end).await;
+            instance.observing_idle.set(false);
+            if !ready {
+                return;
+            }
+            if instance.history.borrow().next_idle_checkpoint() == Some(end) {
+                tracing::debug!(event = "monitor_idle_checkpoint", end);
+                if !instance.flush(&owner, end - MINUTE).await {
+                    return;
+                }
+            }
+            instance.observe_idle(&owner);
+        });
+    }
+
+    async fn flush(self: &Rc<Self>, state: &worker::State, start: u64) -> bool {
+        for attempt in 1..=MAX_ATTEMPTS {
+            let pending = Rc::clone(self);
+            let mut database = Database::new(state);
+            let result = storage::transaction(state, move || {
+                pending.history.borrow().persist(&mut database, start)
+            });
+            match result {
+                Ok(count) => {
+                    self.history.borrow_mut().committed(start);
+                    tracing::debug!(event = "monitor_minutes_committed", start, attempt, count);
+                    return true;
+                }
+                Err(error) => {
+                    tracing::warn!(event = "monitor_minute_failed", start, attempt, %error);
+                    if attempt < MAX_ATTEMPTS
+                        && js_sys::futures::JsFuture::from(wait_ms(RETRY_MS))
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        tracing::warn!(event = "monitor_flush_deferred", start);
+        false
+    }
+
     pub(super) fn history_report(&self, store: &Database, query: &Query) -> Result<Value> {
         let range = match query.range.as_deref() {
             Some("hours") => Range::Hours,

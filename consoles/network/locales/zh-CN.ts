@@ -178,8 +178,12 @@ export const zhCN = {
   highLoad: '负载超过 80%',
   fullPools: '连接池满载采样数',
   activeAccounts: '中转活跃账号',
-  historyCoverage: (heartbeats: number, samples: number, expected: number, scope: 'node' | 'fleet') =>
-    (scope === 'fleet' ? '全节点齐报 · ' : '') + `心跳 ${number.format(heartbeats)}/${number.format(expected)} · 流量采样 ${number.format(samples)}/${number.format(expected)} 分钟`,
+  historyCoverage: (heartbeats: number, samples: number, collected: number, scope: 'node' | 'fleet') => {
+    const minutes = (count: number) => `${number.format(count)}/${number.format(collected)} 分钟`
+    return scope === 'fleet'
+      ? `收齐心跳 ${minutes(heartbeats)} · 收齐流量样本 ${minutes(samples)}`
+      : `心跳 ${minutes(heartbeats)} · 流量采样 ${minutes(samples)}`
+  },
   hourlyTimeout: '单小时心跳超时',
   dailyTimeout: '单日心跳超时',
   periodTimeout: '时段内最长超时',

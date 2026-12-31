@@ -78,6 +78,7 @@ struct Instance {
     work_issuance: RefCell<WorkIssuance>,
     activity: RefCell<Activity>,
     history: RefCell<crate::monitoring::History>,
+    observing_idle: Cell<bool>,
 }
 
 impl Instance {
@@ -274,8 +275,9 @@ impl DurableObject for NetworkAuthority {
                 observations: fleet::Observations::default(),
                 work_issuance: RefCell::default(),
                 activity: RefCell::new(Activity::new(started / MILLIS_PER_SECOND)),
+                observing_idle: Cell::new(false),
                 history: RefCell::new(crate::monitoring::History::new(
-                    started.div_ceil(MILLIS_PER_SECOND),
+                    std::time::Duration::from_millis(started),
                 )),
             }),
             schema_ready: Cell::new(false),

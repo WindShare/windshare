@@ -182,9 +182,9 @@ impl ApiRollup {
         }
     }
 
-    pub fn report(self) -> Option<ApiReport> {
+    pub fn report(self, observed: bool) -> Option<ApiReport> {
         let unclassified = self.unclassified.filter(|counts| counts.requests > 0);
-        if self.services.is_empty() && unclassified.is_none() {
+        if !observed && self.services.is_empty() && unclassified.is_none() {
             return None;
         }
         let mut total = unclassified.unwrap_or_default();

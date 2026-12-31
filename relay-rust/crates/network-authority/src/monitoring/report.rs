@@ -192,7 +192,7 @@ impl History {
         // The open minute contributes values but cannot cover an earlier gap.
         // Delayed flushes for closed minutes still count on both sides.
         for (&at, minute) in self.pending.range(window.minutes()) {
-            let closed = (self.first_full_minute..window.closed_end())
+            let closed = (self.clock.since..window.closed_end())
                 .contains(&at)
                 .then_some(roster);
             minute.project(node, at, closed, &mut totals);
@@ -257,11 +257,14 @@ impl Period {
         api_coverage: Option<CollectionMinutes>,
         totals: Totals,
     ) -> Self {
+        let observed = api_coverage
+            .as_ref()
+            .is_some_and(|minutes| minutes.collected > 0);
         Self {
             start,
             coverage,
             api_coverage,
-            api: totals.api.report(),
+            api: totals.api.report(observed),
             relay: (totals.reporting_minutes > 0).then(|| Relay {
                 peak_active_sessions: totals.peak_active_sessions,
                 peak_resident_shares: totals.peak_resident_shares,

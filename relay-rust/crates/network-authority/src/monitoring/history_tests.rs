@@ -1,6 +1,10 @@
 use super::*;
 #[path = "collection_tests.rs"]
 mod collection;
+#[path = "idle_tests.rs"]
+mod idle;
+#[path = "performance_tests.rs"]
+mod performance;
 #[path = "reporting_tests.rs"]
 mod reporting;
 #[path = "timeout_tests.rs"]
@@ -8,6 +12,10 @@ mod timeouts;
 use crate::monitoring::{Activity, History, MINUTE, NodePeak, Outcome, Range, Service, roster};
 
 const MIDNIGHT: u64 = 50 * DAY_SECONDS;
+
+fn collector(started_at: u64) -> History {
+    History::new(std::time::Duration::from_secs(started_at))
+}
 
 fn relay(node: u8, at: u64, sessions: u64, bytes: Option<u64>) -> RelaySample {
     RelaySample {
@@ -39,7 +47,7 @@ fn only_closed_minutes_decide_coverage_even_when_the_open_minute_has_a_rate() {
     authority.seed_node([1; 32], Zone::Global, "relay");
     let store = &mut authority.store;
     roster::initialize(store, MIDNIGHT).unwrap();
-    let mut history = History::default();
+    let mut history = collector(MIDNIGHT);
     let read = |history: &History, store: &Memory, offset, node| {
         history
             .report(store, MIDNIGHT + offset, Range::Hours, node)
@@ -131,7 +139,7 @@ fn only_closed_minutes_decide_coverage_even_when_the_open_minute_has_a_rate() {
 
 #[test]
 fn comparison_reads_only_one_retained_bucket_and_merges_unflushed_nodes() {
-    let mut history = History::default();
+    let mut history = collector(MIDNIGHT - MINUTE);
     let mut authority = fixture();
     authority.seed_node([1; 32], Zone::Global, "relay");
     let mut store = authority.store;
@@ -194,7 +202,7 @@ fn crossing_midnight_uses_receipt_time_and_preserves_idle_and_missing_samples() 
     authority.seed_node([1; 32], Zone::Global, "relay");
     let store = &mut authority.store;
     roster::initialize(store, MIDNIGHT - MINUTE).unwrap();
-    let mut history = History::default();
+    let mut history = collector(MIDNIGHT - MINUTE);
     let before = relay(1, MIDNIGHT - 1, 5, None);
     let after = relay(1, MIDNIGHT + 1, 0, Some(0));
     for sample in [before, after] {
@@ -204,7 +212,7 @@ fn crossing_midnight_uses_receipt_time_and_preserves_idle_and_missing_samples() 
         commit(&mut history, store, start);
     }
     for range in [Range::Days, Range::Hours] {
-        let mut rows = History::default()
+        let mut rows = collector(MIDNIGHT + MINUTE)
             .report(store, MIDNIGHT + MINUTE, range, Some(&[1; 32]))
             .unwrap()
             .periods;
@@ -229,7 +237,7 @@ fn crossing_midnight_uses_receipt_time_and_preserves_idle_and_missing_samples() 
 #[test]
 fn burst_keeps_its_own_capacity_without_inflating_duration_or_fleet_bandwidth() {
     let mut auth = fixture();
-    let mut history = History::default();
+    let mut history = collector(MIDNIGHT);
     for id in [1, 2] {
         auth.seed_node([id; 32], Zone::Global, "relay");
         let mut burst = relay(id, MIDNIGHT, 1, Some(125_000_000));
@@ -246,7 +254,7 @@ fn burst_keeps_its_own_capacity_without_inflating_duration_or_fleet_bandwidth() 
     commit(&mut history, &mut auth.store, now);
     for range in [Range::Hours, Range::Days] {
         let read = |node| {
-            History::default()
+            collector(now)
                 .report(&auth.store, now, range, node)
                 .unwrap()
                 .periods
@@ -277,7 +285,7 @@ fn burst_keeps_its_own_capacity_without_inflating_duration_or_fleet_bandwidth() 
 
 #[test]
 fn early_heartbeats_keep_short_windows_separate_from_missing_deltas() {
-    let mut history = History::default();
+    let mut history = collector(MIDNIGHT);
     for (id, bps) in [(1, Some(500)), (1, Some(100)), (2, Some(0)), (3, None)] {
         let mut sample = relay(id, MIDNIGHT, 1, None);
         sample.peak_5s_egress_bps = bps;
@@ -298,7 +306,7 @@ fn early_heartbeats_keep_short_windows_separate_from_missing_deltas() {
 #[test]
 fn node_rates_weight_seconds_and_retain_capacity_at_peak() {
     let mut store = Memory::default();
-    let mut history = History::default();
+    let mut history = collector(MIDNIGHT);
     let mut first = relay(1, MIDNIGHT, 9, Some(6_000_000));
     first.pool_full = Some(false);
     let mut burst = relay(1, MIDNIGHT + 30, 3, Some(4_500_000));
@@ -330,7 +338,7 @@ fn node_rates_weight_seconds_and_retain_capacity_at_peak() {
 #[test]
 fn listener_deltas_keep_their_own_coverage_across_relays_and_flushes() {
     let mut store = Memory::default();
-    let mut history = History::default();
+    let mut history = collector(MIDNIGHT);
     let counts = ConnectionRefusals {
         senders: 8,
         receivers: 0,
@@ -361,7 +369,7 @@ fn listener_deltas_keep_their_own_coverage_across_relays_and_flushes() {
         history.record(at, Outcome::from(sample));
     }
     commit(&mut history, &mut store, MIDNIGHT);
-    let old = History::default()
+    let old = collector(now)
         .report(&store, now, Range::Hours, Some(&[2; 32]))
         .unwrap()
         .periods
@@ -412,7 +420,7 @@ fn fleet_peak_combines_contemporaneous_gauges_and_keeps_all_deltas() {
     }
     let store = &mut authority.store;
     roster::initialize(store, MIDNIGHT).unwrap();
-    let mut history = History::default();
+    let mut history = collector(MIDNIGHT);
     for (node, offset, sessions, bytes) in [
         (1, 0, 10, 900),
         (1, 30, 2, 300),
@@ -480,7 +488,7 @@ fn gauges_without_an_interval_replace_only_their_own_relays_snapshot() {
         authority.seed_node([id; 32], Zone::Global, "relay");
     }
     roster::initialize(&mut authority.store, MIDNIGHT).unwrap();
-    let mut history = History::default();
+    let mut history = collector(MIDNIGHT);
     for sample in [
         relay(1, MIDNIGHT, 15, Some(750)),
         relay(2, MIDNIGHT + 20, 2, None),
@@ -518,7 +526,7 @@ fn gauges_without_an_interval_replace_only_their_own_relays_snapshot() {
 #[test]
 fn damaged_node_period_cannot_block_other_summaries_or_truncate_wide_totals() {
     let mut store = Memory::default();
-    let mut history = History::default();
+    let mut history = collector(MIDNIGHT);
     for node in [1, 2] {
         history.record(
             MIDNIGHT,
@@ -549,7 +557,7 @@ fn damaged_node_period_cannot_block_other_summaries_or_truncate_wide_totals() {
 
 #[test]
 fn daily_registrations_match_open_and_committed_minutes_across_utc_midnight() {
-    let mut history = History::default();
+    let mut history = collector(MIDNIGHT - MINUTE);
     let mut store = Memory::default();
     history.record(MIDNIGHT - 1, Outcome::AccountCreated);
     assert!(history.today(&store, MIDNIGHT).unwrap().api.is_none());
@@ -580,7 +588,7 @@ fn overview_projects_only_the_current_fleet_day_including_unflushed_minutes() {
     authority.seed_node([1; 32], Zone::Global, "relay");
     let store = &mut authority.store;
     roster::initialize(store, MIDNIGHT).unwrap();
-    let mut history = History::default();
+    let mut history = collector(MIDNIGHT - MINUTE);
     let now = MIDNIGHT + 3 * MINUTE;
     for (at, bytes) in [
         (MIDNIGHT - 1, 90_000_000),
@@ -628,7 +636,7 @@ fn overview_projects_only_the_current_fleet_day_including_unflushed_minutes() {
 
 #[test]
 fn api_only_batch_survives_rollback_and_expires_without_heartbeats() {
-    let mut history = History::default();
+    let mut history = collector(MIDNIGHT);
     let mut store = Memory::default();
     let start = history.record(MIDNIGHT, Outcome::AccountCreated).unwrap();
     for outcome in [
@@ -643,7 +651,7 @@ fn api_only_batch_survives_rollback_and_expires_without_heartbeats() {
     history.persist(&mut store.clone(), start).unwrap();
     commit(&mut history, &mut store, start);
     assert_eq!(store.put_count, 2);
-    let mut rows = History::default()
+    let mut rows = collector(MIDNIGHT)
         .report(&store, MIDNIGHT, Range::Hours, None)
         .unwrap()
         .periods;
@@ -662,6 +670,7 @@ fn api_only_batch_survives_rollback_and_expires_without_heartbeats() {
         (5, 1, 1, 2)
     );
     let later = start + 30 * DAY_SECONDS;
+    let mut history = collector(later);
     history.record(later, Outcome::Response(Service::Devices, 200));
     commit(&mut history, &mut store, later);
     assert_eq!(store.records.len(), 2);
@@ -670,7 +679,7 @@ fn api_only_batch_survives_rollback_and_expires_without_heartbeats() {
 #[test]
 fn service_counts_match_the_live_window_across_committed_and_open_minutes() {
     let mut live = Activity::new(MIDNIGHT);
-    let mut history = History::default();
+    let mut history = collector(MIDNIGHT);
     let mut store = Memory::default();
     let now = MIDNIGHT + MINUTE;
     for (at, outcomes) in [
@@ -733,7 +742,7 @@ fn service_counts_match_the_live_window_across_committed_and_open_minutes() {
 #[test]
 fn unclassified_requests_survive_a_mid_period_upgrade_without_being_reassigned() {
     let mut store = Memory::default();
-    let mut history = History::default();
+    let mut history = collector(MIDNIGHT);
     let old = serde_json::json!({
         "api": { "requests": 17, "server_errors": 4, "rate_limited": 2, "accounts_created": 1 },
         "reporting_minutes": 0, "complete_minutes": 0, "peak_active_sessions": 0,
@@ -758,7 +767,7 @@ fn unclassified_requests_survive_a_mid_period_upgrade_without_being_reassigned()
     history.record(now, Outcome::HandlerError(Service::Login));
     commit(&mut history, &mut store, now);
     for range in [Range::Hours, Range::Days] {
-        let mut rows = History::default()
+        let mut rows = collector(now)
             .report(&store, now, range, None)
             .unwrap()
             .periods;

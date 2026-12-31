@@ -15,15 +15,12 @@ use crate::{Store, store::key};
 pub use activity::Activity;
 use anyhow::Result;
 pub use api::{Outcome, Service};
+use collection::Minutes;
 pub use fleet::{FleetMinute, RelayWindow};
 pub use rollup::NodePeak;
 use rollup::{Minute, Totals};
 use roster::Roster;
-use std::{
-    cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
-    rc::Rc,
-};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc, time::Duration};
 use windshare_relay_access::entitlement::DAY_SECONDS;
 
 pub const MINUTE: u64 = 60;
@@ -32,7 +29,7 @@ const FLEET: &str = "fleet";
 // Bound both heap use and the work in a synchronous catch-up transaction.
 const MAX_DEFERRED_MINUTES: usize = 5;
 const MAX_PENDING: usize = MAX_DEFERRED_MINUTES + 1;
-const MAX_LOSS_MARKERS: usize = 24 * 60;
+const MAX_LOSS_RUNS: usize = 24 * 60;
 
 #[derive(Clone, Copy)]
 pub enum Range {
@@ -54,12 +51,12 @@ impl Range {
     }
 }
 
-#[derive(Default)]
 pub struct History {
-    first_full_minute: u64,
+    sealed_until: u64,
     clock: timeouts::Clock,
     pending: BTreeMap<u64, Minute>,
-    lost: BTreeSet<u64>,
+    lost: Minutes,
+    last_relay_end: Option<u64>,
     roster: RefCell<Option<Rc<Roster>>>,
     pruned_hour: Option<u64>,
 }
@@ -92,10 +89,23 @@ fn decode_totals(id: &str, raw: &str) -> Totals {
 }
 
 impl History {
-    pub fn new(started_at: u64) -> Self {
+    pub fn new(started_at: Duration) -> Self {
+        let current = started_at.as_secs() / MINUTE * MINUTE;
+        let first_full = if started_at == Duration::from_secs(current) {
+            current
+        } else {
+            current + MINUTE
+        };
         Self {
-            first_full_minute: started_at.div_ceil(MINUTE) * MINUTE,
-            ..Self::default()
+            // The startup minute can carry observations even when we cannot
+            // vouch for the time before the constructor ran.
+            sealed_until: current,
+            clock: timeouts::Clock::new(first_full),
+            pending: BTreeMap::new(),
+            lost: Minutes::default(),
+            last_relay_end: None,
+            roster: RefCell::default(),
+            pruned_hour: None,
         }
     }
 
@@ -127,8 +137,8 @@ impl History {
             minute.record(outcome);
             return None;
         }
-        // A late receipt cannot reconstruct an evicted batch.
-        if self.lost.contains(&start) {
+        // Reopening a sealed minute would double count its timeout intervals.
+        if start < self.sealed_until || self.lost.during(start, start + MINUTE).next().is_some() {
             tracing::warn!(event = "monitor_late_receipt_discarded", start, now);
             return None;
         }
@@ -138,16 +148,17 @@ impl History {
         if self.pending.len() > MAX_PENDING
             && let Some((lost, _)) = self.pending.pop_first()
         {
-            self.lost.insert(lost);
+            self.lost.include(lost, lost + MINUTE);
             tracing::warn!(
                 event = "monitor_minute_dropped",
                 start = lost,
                 limit = MAX_PENDING
             );
             // A forgotten marker degrades to unknown, never a node incident.
-            if self.lost.len() > MAX_LOSS_MARKERS {
-                let expired = self.lost.pop_first();
-                tracing::warn!(event = "monitor_loss_marker_expired", start = ?expired);
+            if let Some(until) = self.lost.limit_runs(MAX_LOSS_RUNS) {
+                self.sealed_until = until;
+                self.clock = timeouts::Clock::new(until);
+                tracing::warn!(event = "monitor_loss_marker_expired", until);
             }
         }
         Some(start)

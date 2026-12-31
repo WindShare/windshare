@@ -76,7 +76,7 @@ The live 15-minute window resets on Durable Object restart. Each minute sums the
 
 Coverage counts closed UTC minutes when reporting was expected, including Canary and draining relays. Select the longest unverified gap or data loss to compare periods around it. Neither proves a node outage. Heartbeat timeouts count verified silence beyond 180 seconds and reset on collection gaps. Overlapping timeouts count once across the fleet.
 
-Failed writes retry with the next batch. The authority keeps five deferred minutes plus the open minute. Evicted batches are marked lost on recovery. Minutes without evidence, including restarts and older history, are unverified. Totals include available samples only.
+Full idle minutes within one collector lifetime count as zero API requests. After the last heartbeat minute, the authority checkpoints silence every five minutes for up to 30 minutes. Restarts leave unverified gaps. Failed writes retry with the next batch. The authority keeps five deferred minutes plus the open minute and marks evicted batches lost on recovery.
 
 A relay peak shows the highest observed 5-second or heartbeat average and the capacity at that time. Fleet peaks use concurrent minute totals of heartbeat averages. High load sums time above 80% of capacity across nodes using heartbeat averages. Egress includes anonymous WebSocket writes. Pool saturation, admission totals and connection refusal categories are sampled independently. Older samples may lack categories or service details.
 
