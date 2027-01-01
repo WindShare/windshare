@@ -44,10 +44,16 @@ func TestDeliveryKnownAnswer(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer keys.destroy()
+	assertDeliveryPrivate(t, keys)
 	assertCleared(t, ke)
 	if !bytes.Equal(keys.receipt, decode("9390f073154b659eddbf6efee68e6dba9bdccbd1fde18edec282fecb670a1511")) ||
 		!bytes.Equal(keys.recovery, decode("8706d7819733136ee98ac017f9a15fcc5e52dbe678258bd8acb4fdd7a1286959")) {
 		t.Fatal("unexpected continuation keys")
+	}
+	// Independently calculated with Node's crypto.createHmac over the same WSP4.
+	tag := deliveryMAC(keys.receipt, bytes.Join([][]byte{cB, sealed}, nil))
+	if !bytes.Equal(tag, decode("fb1ab8994b5471d76e58494a6e4d64d1038206e58c692cb73fd896b75f2b3ed3")) {
+		t.Fatal("unexpected WSP5 receipt")
 	}
 	got, err := decryptCapability(aead, cB, sealed)
 	if err != nil {
@@ -101,28 +107,21 @@ func TestCapabilityDelivery(t *testing.T) {
 		if !bytes.Equal(replay, first) {
 			t.Fatal("retransmission changed after disposal of the first write")
 		}
-		got, keys, err := openDelivery(pending, replay)
+		opened, err := openDelivery(pending, replay)
 		if err != nil {
 			t.Fatal(err)
 		}
-		assertDeliveryPrivate(t, keys)
-		sent := delivery.state.keys
-		if !bytes.Equal(keys.receipt, sent.receipt) || !bytes.Equal(keys.recovery, sent.recovery) {
-			t.Fatal("receipt or recovery keys differ")
+		assertDeliveryPrivate(t, opened)
+		key := opened.state.receiptKey
+		if !bytes.Equal(key, delivery.state.keys.receipt) {
+			t.Fatal("receipt keys differ")
 		}
 		rejectDelivery(t, pending, first, spake2.ErrConfirmation)
 		clear(replay)
-		receipt, recovery := keys.receipt, keys.recovery
+		got := acceptDelivery(t, opened)
+		assertCleared(t, key)
 		delivery.destroy()
-		alias := keys
-		var wg sync.WaitGroup
-		wg.Go(alias.destroy)
-		keys.destroy()
-		wg.Wait()
-		assertCleared(t, receipt, recovery)
-		if alias.receipt != nil || alias.recovery != nil {
-			t.Fatal("disposed MAC keys remained usable through a copy")
-		}
+		opened.destroy()
 		join := got.Clone()
 		clear(join.ReadSecret)
 		clear(join.PKHash)
@@ -190,9 +189,9 @@ func TestCapabilityDelivery(t *testing.T) {
 		if len(wire) != maxDeliveryBytes {
 			t.Fatal("incorrect maximum frame budget")
 		}
-		got, keys, err := openDelivery(pending, wire)
-		defer keys.destroy()
-		if err != nil || !reflect.DeepEqual(got, capability) {
+		opened, err := openDelivery(pending, wire)
+		defer opened.destroy()
+		if err != nil || !reflect.DeepEqual(acceptDelivery(t, opened), capability) {
 			t.Fatal("maximum capability did not survive delivery")
 		}
 	})
@@ -248,9 +247,9 @@ func deliver(t *testing.T, a, b spake2.Password, capability link.Link) (*spake2.
 
 func rejectDelivery(t *testing.T, pending *spake2.Pending, wire []byte, want error) {
 	t.Helper()
-	got, keys, err := openDelivery(pending, wire)
-	if !errors.Is(err, want) || !reflect.DeepEqual(got, link.Link{}) || keys != (continuationKeys{}) {
-		t.Fatalf("expected %v without capability or keys, got %v", want, err)
+	got, err := openDelivery(pending, wire)
+	if !errors.Is(err, want) || got != (openedDelivery{}) {
+		t.Fatalf("expected %v without an opened delivery, got %v", want, err)
 	}
 }
 

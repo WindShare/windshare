@@ -43,24 +43,16 @@ type deliveryCache struct {
 	keys    continuationKeys
 }
 
-// The attempt retains only the two independent MAC keys after WSP4. Opening
-// a capability does not acknowledge that the destination has accepted it.
-type continuationKeys struct{ *macKeys }
-
-type macKeys struct {
-	mu                sync.Mutex
+// Key lifetimes are serialized by their owner. In particular, confirming
+// delivery retires the recovery key and cached ciphertext atomically.
+type continuationKeys struct {
 	receipt, recovery []byte
 }
 
-func (k continuationKeys) destroy() {
-	if k.macKeys == nil {
-		return
-	}
-	k.mu.Lock()
-	defer k.mu.Unlock()
+func (k *continuationKeys) destroy() {
 	clear(k.receipt)
 	clear(k.recovery)
-	k.receipt, k.recovery = nil, nil
+	*k = continuationKeys{}
 }
 
 func (continuationKeys) Format(state fmt.State, _ rune) {
@@ -111,31 +103,39 @@ func (d sealedDelivery) destroy() {
 	}
 	d.state.mu.Lock()
 	defer d.state.mu.Unlock()
-	clear(d.state.payload)
-	d.state.payload = nil
-	d.state.keys.destroy()
+	d.state.retire()
 }
 
-func openDelivery(pending *spake2.Pending, payload []byte) (link.Link, continuationKeys, error) {
+func (c *deliveryCache) retire() {
+	clear(c.payload)
+	c.payload = nil
+	c.keys.destroy()
+}
+
+func openDelivery(pending *spake2.Pending, payload []byte) (openedDelivery, error) {
 	if len(payload) <= deliveryOverhead || len(payload) > maxDeliveryBytes {
 		pending.Destroy()
-		return link.Link{}, continuationKeys{}, errDelivery
+		return openedDelivery{}, errDelivery
 	}
 	cB := payload[:senderProofBytes]
 	shared, err := pending.Confirm(cB)
 	if err != nil {
-		return link.Link{}, continuationKeys{}, err
+		return openedDelivery{}, err
 	}
 	aead, keys, err := deliveryCipher(shared.TakeBytes(), cB)
 	if err != nil {
-		return link.Link{}, continuationKeys{}, err
+		return openedDelivery{}, err
 	}
 	capability, err := decryptCapability(aead, cB, payload[senderProofBytes:])
 	if err != nil {
 		keys.destroy()
-		return link.Link{}, continuationKeys{}, errDelivery
+		return openedDelivery{}, errDelivery
 	}
-	return capability, keys, nil
+	// Recovery authorizes retransmission only until we have a valid WSP4.
+	clear(keys.recovery)
+	return openedDelivery{&handoff{
+		capability: capability, receiptKey: keys.receipt, payload: bytes.Clone(payload),
+	}}, nil
 }
 
 func decryptCapability(aead cipher.AEAD, cB, ciphertext []byte) (link.Link, error) {
@@ -171,8 +171,8 @@ func deliveryCipher(ke, cB []byte) (cipher.AEAD, continuationKeys, error) {
 		return nil, continuationKeys{}, err
 	}
 	clear(material[:aesKeyBytes])
-	return aead, continuationKeys{&macKeys{
+	return aead, continuationKeys{
 		receipt:  material[aesKeyBytes:receiptEnd:receiptEnd],
 		recovery: material[receiptEnd:],
-	}}, nil
+	}, nil
 }
