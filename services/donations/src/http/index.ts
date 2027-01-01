@@ -1,10 +1,11 @@
-import { ADMIN_CSP } from './admin/assets'
+import { ADMIN_CSP } from '../admin/assets'
 import {
   normalizeHttpOrigin,
   type DonationWallRpc,
   type DonationsEnv,
   type SuperShareCodesRpc,
-} from './env'
+} from '../env'
+import { matchesMediaType } from './media-type'
 
 export const MAX_CRYPTO_INTENT_BODY_BYTES = 8 * 1024
 export const MAX_WEBHOOK_BODY_BYTES = 64 * 1024
@@ -67,10 +68,7 @@ export function adminJsonResponse(
 }
 
 export function hasMediaType(request: Request, expectedMime: string): boolean {
-  const raw = request.headers.get('Content-Type')
-  if (raw === null) return false
-  const mainType = raw.split(';', 1)[0]?.trim().toLowerCase()
-  return mainType === expectedMime.toLowerCase()
+  return matchesMediaType(request.headers.get('Content-Type'), expectedMime)
 }
 
 export async function readBoundedText(
