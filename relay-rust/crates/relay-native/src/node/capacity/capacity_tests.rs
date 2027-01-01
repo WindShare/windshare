@@ -78,3 +78,79 @@ fn linux_limits_include_ancestors_and_legacy_or_namespaced_container_roots() {
     );
     assert_eq!(read(&[]).memory_bytes, None);
 }
+
+#[test]
+fn linux_ignores_unparseable_and_zero_cgroup_memory_limits() {
+    let meminfo = ("/proc/meminfo", "MemTotal:    8388608 kB\nMemFree: 0 kB");
+    let limits = (
+        "/proc/self/limits",
+        "Max open files        8192    8192    files",
+    );
+
+    for bad in [
+        "-1",
+        "-1\n",
+        "",
+        "   \n",
+        "unlimited",
+        "not-a-number",
+        "0",
+        "0\n",
+    ] {
+        let unified = read(&[
+            meminfo,
+            limits,
+            ("/proc/self/cgroup", "0::/system.slice/relay.service"),
+            ("/sys/fs/cgroup/system.slice/relay.service/memory.max", bad),
+            ("/sys/fs/cgroup/memory.max", "max"),
+        ]);
+        assert_eq!(
+            unified.memory_bytes,
+            Some(8192 * MIB),
+            "unified bad limit {bad:?} must not clamp MemTotal"
+        );
+        assert_eq!(
+            CapacityDefaults::from_resources(unified).public_connections,
+            4096,
+            "unified bad limit {bad:?} must not collapse default capacity"
+        );
+
+        let legacy = read(&[
+            meminfo,
+            limits,
+            ("/proc/self/cgroup", "1:memory:/docker/a"),
+            ("/sys/fs/cgroup/memory/docker/a/memory.limit_in_bytes", bad),
+        ]);
+        assert_eq!(
+            legacy.memory_bytes,
+            Some(8192 * MIB),
+            "legacy bad limit {bad:?} must not clamp MemTotal"
+        );
+        assert_eq!(
+            CapacityDefaults::from_resources(legacy).public_connections,
+            4096,
+            "legacy bad limit {bad:?} must not collapse default capacity"
+        );
+    }
+
+    // A valid parent or sibling cgroup limit must still apply when another file is unparseable or zero.
+    let mixed = read(&[
+        meminfo,
+        limits,
+        (
+            "/proc/self/cgroup",
+            "0::/system.slice/relay.service\n1:memory:/docker/a",
+        ),
+        (
+            "/sys/fs/cgroup/system.slice/relay.service/memory.max",
+            "1073741824\n",
+        ),
+        ("/sys/fs/cgroup/memory/docker/a/memory.limit_in_bytes", "-1"),
+        ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "0"),
+    ]);
+    assert_eq!(mixed.memory_bytes, Some(1024 * MIB));
+    assert_eq!(
+        CapacityDefaults::from_resources(mixed).public_connections,
+        512
+    );
+}

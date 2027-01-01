@@ -25,10 +25,12 @@ pub(super) fn read(file: impl Fn(&Path) -> Option<String>) -> Resources {
         for group in relative.ancestors() {
             let path = Path::new(mount).join(group).join(name);
             if let Some(value) = file(&path) {
-                let limit = match value.trim() {
-                    "max" => continue,
-                    text => text.parse::<u64>().unwrap_or_default(),
+                let Ok(limit) = value.trim().parse::<u64>() else {
+                    continue;
                 };
+                if limit == 0 {
+                    continue;
+                }
                 memory_bytes = memory_bytes.map(|total| total.min(limit));
             }
         }
