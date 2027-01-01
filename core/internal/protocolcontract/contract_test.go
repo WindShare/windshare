@@ -240,6 +240,7 @@ func buildVectorFiles(t *testing.T) []vectorFile {
 	descriptor := buildDescriptorObject(t, f)
 	block := canonicalBlockRecord(t, f)
 	return []vectorFile{
+		{Version: 1, Kind: "pairing", Description: "Pickup code spelling, service identity and role-specific WebSocket addresses.", Cases: pairingCases(t)},
 		{Version: 3, Kind: "turn-control", Description: "Direction-bound TURN demand, service role, grant renewal and issuer recheck timing.", Cases: turnControlCases(t)},
 		{Version: 1, Kind: "v2-identity", Description: "Suite 0x02 link identity and domain-separated HKDF contract.", Cases: []any{identityCase(t, f)}},
 		{Version: 1, Kind: "v2-descriptor-object", Description: "Version-3 bootstrap descriptor with canonical CBOR, AES-GCM and a sender signature.", Cases: []any{descriptor.vector()}},

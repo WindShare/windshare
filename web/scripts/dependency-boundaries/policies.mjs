@@ -10,7 +10,7 @@ const OUTPUT_PUBLIC_SURFACE = Object.freeze({ root: 'output', publicSubtree: 'ou
 const NETWORK_CONTRACTS_SURFACE = Object.freeze({ root: 'network', publicSubtree: 'network/contracts' })
 
 const PURE_FOUNDATION_NON_NETWORK = Object.freeze([
-  'protocol', 'crypto', 'contracts', 'unicode', 'security',
+  'protocol', 'crypto', 'contracts', 'unicode', 'security', 'pairing',
 ])
 const PURE_CONTRACTS_AND_SECURITY = Object.freeze([
   ...PURE_FOUNDATION_NON_NETWORK, 'network/contracts',

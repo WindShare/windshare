@@ -1,0 +1,210 @@
+{
+  "version": 1,
+  "kind": "pairing",
+  "description": "Pickup code spelling, service identity and role-specific WebSocket addresses.",
+  "cases": [
+    {
+      "accepted": [
+        {
+          "digits": "042193605",
+          "display": "042 193 605",
+          "raw": "042193605",
+          "secret": "193605",
+          "slot": "042"
+        },
+        {
+          "digits": "042193605",
+          "display": "042 193 605",
+          "raw": "042 193 605",
+          "secret": "193605",
+          "slot": "042"
+        },
+        {
+          "digits": "042193605",
+          "display": "042 193 605",
+          "raw": "042-193-605",
+          "secret": "193605",
+          "slot": "042"
+        },
+        {
+          "digits": "042193605",
+          "display": "042 193 605",
+          "raw": " 042 193-605 ",
+          "secret": "193605",
+          "slot": "042"
+        },
+        {
+          "digits": "000000000",
+          "display": "000 000 000",
+          "raw": "000000000",
+          "secret": "000000",
+          "slot": "000"
+        },
+        {
+          "digits": "999999999",
+          "display": "999 999 999",
+          "raw": "999999999",
+          "secret": "999999",
+          "slot": "999"
+        },
+        {
+          "digits": "001000002",
+          "display": "001 000 002",
+          "raw": "001 000 002",
+          "secret": "000002",
+          "slot": "001"
+        }
+      ],
+      "name": "codes",
+      "rejected": [
+        "",
+        " - ",
+        "42193605",
+        "0042193605",
+        "04219360a",
+        "042_193_605",
+        "０４２１９３６０５",
+        "042\t193605",
+        "042193605\n",
+        "042 193605",
+        "042​193605",
+        "042–193–605",
+        "042193605\u0000",
+        "https://example.org/p#042193605"
+      ]
+    },
+    {
+      "accepted": [
+        {
+          "baseURL": "https://api.example.org/v1/pairing",
+          "joinURL": "wss://api.example.org/v1/pairing/join",
+          "raw": "HTTPS://API.Example.org:0443/v1/pairing/",
+          "senderURL": "wss://api.example.org/v1/pairing/sender"
+        },
+        {
+          "baseURL": "https://api.example.org/v1/pairing",
+          "joinURL": "wss://api.example.org/v1/pairing/join",
+          "raw": "wss://api.example.org/v1/pairing",
+          "senderURL": "wss://api.example.org/v1/pairing/sender"
+        },
+        {
+          "baseURL": "https://example.org",
+          "joinURL": "wss://example.org/join",
+          "raw": "https://example.org",
+          "senderURL": "wss://example.org/sender"
+        },
+        {
+          "baseURL": "https://example.org",
+          "joinURL": "wss://example.org/join",
+          "raw": "https://example.org/",
+          "senderURL": "wss://example.org/sender"
+        },
+        {
+          "baseURL": "https://example.org:8443/Team/v2/pairing",
+          "joinURL": "wss://example.org:8443/Team/v2/pairing/join",
+          "raw": "https://example.org:8443/Team/%76%32/pairing",
+          "senderURL": "wss://example.org:8443/Team/v2/pairing/sender"
+        },
+        {
+          "baseURL": "https://xn--fsqu00a.xn--0zwm56d/%E5%8F%96%E4%BB%B6%20%E7%A0%81",
+          "joinURL": "wss://xn--fsqu00a.xn--0zwm56d/%E5%8F%96%E4%BB%B6%20%E7%A0%81/join",
+          "raw": "https://例子.测试/取件%20码",
+          "senderURL": "wss://xn--fsqu00a.xn--0zwm56d/%E5%8F%96%E4%BB%B6%20%E7%A0%81/sender"
+        },
+        {
+          "baseURL": "https://example.org/%E5%8F%96%E4%BB%B6/~!()*'[]",
+          "joinURL": "wss://example.org/%E5%8F%96%E4%BB%B6/~!()*'[]/join",
+          "raw": "https://example.org/%e5%8f%96%e4%bb%b6/%7e!()*'[]",
+          "senderURL": "wss://example.org/%E5%8F%96%E4%BB%B6/~!()*'[]/sender"
+        },
+        {
+          "baseURL": "https://[2001:db8::1]/pair",
+          "joinURL": "wss://[2001:db8::1]/pair/join",
+          "raw": "https://[2001:0db8::1]:443/pair",
+          "senderURL": "wss://[2001:db8::1]/pair/sender"
+        },
+        {
+          "baseURL": "https://example.org/Team%3Bwest/%40pair",
+          "joinURL": "wss://example.org/Team%3Bwest/%40pair/join",
+          "raw": "https://example.org/Team%3bwest/%40pair",
+          "senderURL": "wss://example.org/Team%3Bwest/%40pair/sender"
+        },
+        {
+          "baseURL": "https://example.org/Team;west/@pair",
+          "joinURL": "wss://example.org/Team;west/@pair/join",
+          "raw": "https://example.org/Team;west/@pair",
+          "senderURL": "wss://example.org/Team;west/@pair/sender"
+        },
+        {
+          "baseURL": "https://example.org/%E5%8F%96%3B%E4%BB%B6/%5E%7C%7B%7D",
+          "joinURL": "wss://example.org/%E5%8F%96%3B%E4%BB%B6/%5E%7C%7B%7D/join",
+          "raw": "https://example.org/取%3b件/^|{}",
+          "senderURL": "wss://example.org/%E5%8F%96%3B%E4%BB%B6/%5E%7C%7B%7D/sender"
+        },
+        {
+          "baseURL": "http://localhost/dev",
+          "joinURL": "ws://localhost/dev/join",
+          "raw": "http://localhost:80/dev",
+          "senderURL": "ws://localhost/dev/sender"
+        },
+        {
+          "baseURL": "http://127.0.0.2:8080/pairing",
+          "joinURL": "ws://127.0.0.2:8080/pairing/join",
+          "raw": "ws://127.0.0.2:8080/pairing",
+          "senderURL": "ws://127.0.0.2:8080/pairing/sender"
+        },
+        {
+          "baseURL": "http://[::1]",
+          "joinURL": "ws://[::1]/join",
+          "raw": "ws://[::1]/",
+          "senderURL": "ws://[::1]/sender"
+        },
+        {
+          "baseURL": "http://127.0.0.1/v2/pairing",
+          "joinURL": "ws://127.0.0.1/v2/pairing/join",
+          "raw": "http://[::ffff:127.0.0.1]/v2/pairing",
+          "senderURL": "ws://127.0.0.1/v2/pairing/sender"
+        }
+      ],
+      "name": "endpoints",
+      "rejected": [
+        "",
+        "/v2/pairing",
+        "https:///pair",
+        "ftp://example.org",
+        "http://example.org",
+        "ws://127.example.org",
+        "ws://127.1",
+        "ws://[::2]",
+        "ws://localhost.example.org",
+        "https://user:pass@example.org",
+        "https://@example.org",
+        "https://example.org:",
+        "https://example.org:0",
+        "https://example.org:65536",
+        "https://%65xample.org",
+        "https://example.org/?",
+        "https://example.org/pair?route=west",
+        "https://example.org/#",
+        "https://example.org/pair#fragment",
+        " https://example.org",
+        "https://example.org/a b",
+        "https://example.org//",
+        "https://example.org/a//b",
+        "https://example.org/a/./b",
+        "https://example.org/a/%2e./b",
+        "https://example.org/a%2fb",
+        "https://example.org/取%2F件",
+        "https://example.org/a%5Cb",
+        "https://example.org/a\\b",
+        "https://example.org/%252e",
+        "https://example.org/%3f",
+        "https://example.org/%23",
+        "https://example.org/%00",
+        "https://example.org/%FF",
+        "https://example.org/%c2%85",
+        "https://example.org/%"
+      ]
+    }
+  ]
+}

@@ -128,7 +128,7 @@ test('pure contracts and security primitives reject runtime implementations and 
   ]), pureContracts), [])
 
   for (const root of [
-    'protocol/turn-control.ts', 'crypto/suite02-link.ts',
+    'protocol/turn-control.ts', 'crypto/suite02-link.ts', 'pairing/code.ts',
     'network/contracts/node-directory.ts', 'security/capability-redactor.ts',
   ]) {
     for (const dependency of ['diagnostics/runtime.ts', 'output/store/database.ts', 'preview/preview.ts']) {
@@ -157,7 +157,7 @@ test('reusable layers outside network permit network contracts while rejecting n
     'security/capability-redactor.ts', 'session/runtime.ts', 'output/model/offers.ts',
     'output/store/database.ts', 'transfer/job.ts', 'catalog/client.ts', 'content/broker.ts',
     'preview/preview.ts', 'connectivity/ice-policy/defaults.ts', 'receiver/browser-join.ts',
-    'transport/relay/receiver.ts',
+    'transport/relay/receiver.ts', 'pairing/code.ts',
   ]) {
     assert.deepEqual(findBoundaryViolations(new Map([
       [root, ['network/contracts/alias.ts']],

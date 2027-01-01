@@ -27,6 +27,7 @@ Web consumers run under `make web`; Rust consumers run under `make rust`.
 
 - `v2-*`: capability links, signed bootstrap descriptors, authenticated sessions,
   canonical content payloads and protocol semantics.
+- `pairing.json` covers pickup code syntax and the service base shared by both WebSocket roles.
 - `ed25519-acceptance.json`: independent public-key and signature acceptance decisions
   shared by Go, TypeScript and Rust.
 - `diagnostic-correlation-v1.json`: protocol/session/path/lane identities and their
