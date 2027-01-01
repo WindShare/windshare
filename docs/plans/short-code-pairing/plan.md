@@ -38,15 +38,13 @@ flowchart LR
     B --> J["正式 JOIN"] --> T["现有 P2P、中转和续传"]
 ```
 
-配对服务与文件中转均按不可信处理。配对服务可观察来源、槽位、时间和流量，只转发在线会话消息，不接收完整短码、秘密部分、可离线核对的摘要或明文授权，不提供公开查表或离线信箱。用户仍须信任输入取件码的设备和网页。
+配对服务与文件中转均按不可信处理。配对服务可观察来源、槽位、时间和流量，只转发在线会话的协议消息，不提供公开查表或离线信箱。用户仍须信任输入取件码的设备和网页。
 
 ### 协议与授权
 
-- **SPAKE2。** 接收端为 A，发送端为 B。采用 [RFC 9382 §6](https://www.rfc-editor.org/rfc/rfc9382.html#section-6) 的 edwards25519、SHA-256、HKDF、HMAC 及标准 $M, N$ 常量。双方的 $p_A, p_B$ 仅接受 32 字节规范编码的素数阶非单位元，拒绝小阶、混合阶和曲线外的点。Go 使用 `filippo.io/edwards25519`，Web 按需加载 [libsodium](https://doc.libsodium.org/advanced/point-arithmetic#point-validation) 校验公开点。计算共享点仍须按 [§3.3](https://www.rfc-editor.org/rfc/rfc9382.html#section-3.3) 乘余因子，并独立审查 [§7](https://www.rfc-editor.org/rfc/rfc9382.html#section-7) 的恒时要求。
-- **配对上下文。** 令 `D = windshare/pairing/v1`，A、B 身份依次为 `D/receiver`、`D/sender`。对 `D/用途 || 0x00 || 三位槽位 || 规范化服务基址` 取 SHA-256（文本用 ASCII），用途 `w` 和 `confirmation` 分别对应派生盐和密钥确认 AAD。模式、账号和租约不进入上下文，不能用上下文证明会话连续性。
-- **密码标量。** [RFC 9382 §3.2](https://www.rfc-editor.org/rfc/rfc9382.html#section-3.2) 的应用参数固定为 `seed = scrypt(六位 ASCII 秘密, wSalt, N=32768, r=8, p=1, dkLen=32)`。将 `SHA-512(seed)` 按小端整数对 edwards25519 素数子群阶取模得到 `w`，拒绝零值。仅写入 Transcript 时转为 32 字节大端。发送端每次开码只派生一次，禁止远端请求触发重复派生。浏览器仅在提交后启动可取消的 Worker。
-- **服务基址。** HTTPS 与 WSS 统一为 HTTPS 基址，保留挂载路径，去掉默认端口和末尾斜杠。仅本机回环允许 HTTP/WS。拒绝用户信息、查询参数、片段和有歧义的路径。双方用同一基址认证，连接时才分别追加 `/sender`、`/join` 并使用 WebSocket。
-- **交付完整授权。** 用户开码时才对已发布的 [ShareReady.Capability](../../../engine/share.go) 调用 [EncodePortable](../../../core/link/portable.go)。缺少显式路由或超过 16 KiB 时在申请槽位前返回，原链接照常可用。载荷含读取密钥，须由配对会话认证加密，禁止记录或持久化。配对层不接触签名私钥，正式握手继续验证描述符和发送端身份。
+- **SPAKE2。** Go 使用 `filippo.io/edwards25519`，Web 在提交后按需启动独立 Worker 加载 `libsodium`（WASM），统一完成密码派生与曲线运算。采用 [RFC 9382 §6](https://www.rfc-editor.org/rfc/rfc9382.html#section-6) 的 edwards25519、SHA-256、HKDF、HMAC 及标准 $M, N$ 常量，按 [§7](https://www.rfc-editor.org/rfc/rfc9382.html#section-7) 校验对端点并满足恒时要求。
+- **域分离。** 将规范化配对服务地址与公开槽位绑定进 `w` 派生盐和协议上下文。先确定 `w` 派生、上下文编码、授权加密和恢复消息格式。配对服务不接收完整短码、秘密部分、可离线核对的摘要或明文授权。
+- **交付完整授权。** 交付 [ShareReady.Capability](../../../engine/share.go) 对应的完整 [Suite 0x02 授权](../../../core/link/link.go)，保留读取密钥、发送端身份摘要、分享 ID、有序中转地址与节点别名。依赖原始域名的路由缩写在发送端展开，跨主备入口保持路由不变。配对层不接触分享签名私钥，正式握手继续验证描述符和发送端身份。
 
 ### 九位数字、容量与防烧码
 
@@ -118,7 +116,7 @@ flowchart LR
 ### 接收端
 
 - **浏览器**首页兼容完整链接、分离密钥和取件码。`/p` 是可收藏的极简数字输入页，自动聚焦并保留自建部署的路径前缀。已有裸链接的密钥补全流程保持原语义。
-- 只忽略 ASCII 空格和连字符，保留前导零。识别到完整九位才懒加载配对模块，回车或点击「取件」提交一次，保留最后一位输错后的纠正机会。短码和授权不进入 URL、历史记录、持久化存储或诊断。
+- 底层协议解析仅接受 ASCII 空格和连字符并保留前导零；各端用户输入入口额外清理首尾空白及常见空白/横杠分隔符（不从混排文本中提取数字）。识别到完整九位才懒加载配对模块，回车或点击「取件」提交一次，保留最后一位输错后的纠正机会。短码和授权不进入 URL、历史记录、持久化存储或诊断。
 - **受限内置浏览器**直接访问 `/p` 时立即展示无凭据的系统浏览器外跳引导（不先让用户输入）；在首页提交九位码同样拦截外跳，避免消耗一次性码。无效或过期允许原地重输；服务繁忙或网络异常提供重试。
 - **桌面端**接收框自动识别九位数字，使用当前入口直达文件浏览。仅配置自定义前端时提供切回官方入口的选项。
 - **CLI** 支持 `wind get --code <九位数字>` 和 `wind get --code` 隐藏输入，可指定前端入口。命令行参数可能留在 Shell 历史中。桌面端和 CLI 均不持久化短码或将其写入诊断日志。
@@ -135,7 +133,7 @@ flowchart LR
 
 **接收入口决定配对服务，分享授权决定文件中转。** 发送端和接收端按同一入口配置找到配对服务。自建入口缺少配对能力时保留完整链接，不向官方回退。服务发现只提供地址，不授予向新地址转发账号票据或设备凭据的权限。
 
-自建站点使用 CSP 时，页面须允许同源 Worker。仅[派生 Worker 自身的响应](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy#csp_in_workers)需要允许 WebAssembly（`script-src 'wasm-unsafe-eval'`）。派生失败在认证前结束，不消耗尝试额度。
+自建站点使用严格 CSP 时，页面须允许同源 Worker，仅[配对 Worker 自身的响应](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy#csp_in_workers)需要放行 WebAssembly（`script-src 'wasm-unsafe-eval'`）。派生失败在认证前结束，不消耗尝试额度。
 
 | 部署 | 配对服务 |
 |---|---|
@@ -162,14 +160,7 @@ flowchart LR
 
 | 阶段 | 交付与退出条件 |
 |---|---|
-| 0. 独立授权（已完成） | [Go 编解码](../../../core/link/portable.go) 与 [Web 解码](../../../web/src/crypto/suite02-portable.ts) 共用[互操作向量](../../../core/testvectors/v2-identity.json)。链接缩写按原页面展开，换入口或清除一次 JOIN 的副本不影响重试 |
-| 1.1 凭据与地址（已完成） | [Go](../../../core/pairing/code.go) 和 [Web](../../../web/src/pairing/code.ts) 共用[取件码及配对地址向量](../../../core/testvectors/pairing.json)，按[依赖规则](../../../web/scripts/dependency-boundaries/policies.mjs)隔离网络 I/O |
-| 1.2.1 密钥确认（已完成） | [Go](../../../core/pairing/internal/spake2/) 和 [Web](../../../web/src/pairing/spake2/) 用 [RFC 9382 附录 B 四组向量](../../../core/testvectors/spake2-rfc9382.json) 验证 TT、派生和双向确认。验证对端后才交出 `Ke` |
-| 1.2.2a 配对上下文（已完成） | [Go](../../../core/pairing/context.go) 和 [Web](../../../web/src/pairing/context.ts) 共用[角色身份、派生盐与密钥确认 AAD 向量](../../../core/testvectors/pairing.json) |
-| 1.2.2b-1 密码标量（已完成） | [Go](../../../core/pairing/derive.go) 和 [Web](../../../web/src/pairing/derive.ts) 通过[独立派生向量](../../../core/testvectors/pairing-derive.json)，覆盖前导零、服务基址规范化和字节序 |
-| 1.2.2b-2 对端公开点（已完成） | [Go](../../../core/pairing/internal/spake2/point.go) 和 [Web](../../../web/src/pairing/spake2/point.ts) 共用[点校验向量](../../../core/testvectors/spake2-points.json)，覆盖标准常量、编码边界和子群约束 |
-| 1.2.2b-3 密钥交换 | 在秘密运算前校验对端点。Web 复用本次派生的 Worker，避免重复加载曲线后端。完成恒时审查及独立实现交叉验证后固化交换向量 |
-| 1.2.2c 授权交付与凭据边界 | 确定授权加密和恢复消息格式，实现五帧状态机。定义配对专用票据与设备凭据绑定规则 |
+| 1. 核心协议与凭据边界 | `core/pairing/` 与 `web/src/pairing/` 实现五帧状态机，按[依赖规则](../../../web/scripts/dependency-boundaries/policies.mjs)隔离网络 I/O。用 RFC 9382 附录 B 的 P-256 向量验证 TT、KDF 和确认 MAC。Ed25519 向量经独立实现交叉验证和密码学审查后固化到 `core/testvectors/`。定义配对专用票据与设备凭据绑定规则 |
 | 2. 单分片配对服务 | `relay-rust/crates/relay-pairing/` 共享租约、配额和限流逻辑。官方 Worker、自建 Cloudflare 与原生适配器共用恢复、满载拒绝和异常回收用例 |
 | 3. 引擎与 CLI | `engine/internal/share/` 统一生命周期裁决，保持 `shareActivity.mu → task.mu` 锁序。接入按需签发配对票据、续期和连接复用。CLI 跑通两种模式、多机并发与首次 JOIN 超时重试 |
 | 4. Web 与桌面端 | 接入首页、带路径前缀的 `/p`、内置浏览器外跳、授权接管及结束访问。经 `host/desktop/` 接入桌面发码和取件，补齐中英文状态 |
