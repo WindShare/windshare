@@ -24,14 +24,21 @@ pub(super) fn read(file: impl Fn(&Path) -> Option<String>) -> Resources {
         let relative = group_path(&membership, controller).unwrap_or_else(|| Path::new(""));
         for group in relative.ancestors() {
             let path = Path::new(mount).join(group).join(name);
-            if let Some(value) = file(&path) {
-                let Ok(limit) = value.trim().parse::<u64>() else {
-                    continue;
-                };
-                if limit == 0 {
-                    continue;
-                }
-                memory_bytes = memory_bytes.map(|total| total.min(limit));
+            let Some(value) = file(&path) else {
+                continue;
+            };
+            let text = value.trim();
+            if text == "max" {
+                continue;
+            }
+            match text.parse::<u64>() {
+                Ok(limit) => memory_bytes = memory_bytes.map(|total| total.min(limit)),
+                Err(error) => tracing::warn!(
+                    event = "relay_cgroup_memory_limit_invalid",
+                    path = %path.display(),
+                    %error,
+                    "Ignoring malformed cgroup memory limit"
+                ),
             }
         }
     }

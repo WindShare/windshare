@@ -1,6 +1,7 @@
 use super::*;
 
 const MIB: u64 = 1024 * 1024;
+const MEMINFO_8_GIB: (&str, &str) = ("/proc/meminfo", "MemTotal:    8388608 kB\nMemFree: 0 kB");
 
 fn read(files: &[(&str, &str)]) -> Resources {
     linux::read(|path| {
@@ -32,9 +33,8 @@ fn capacity_tiers_respect_both_memory_and_open_file_headroom() {
 
 #[test]
 fn linux_limits_include_ancestors_and_legacy_or_namespaced_container_roots() {
-    let meminfo = ("/proc/meminfo", "MemTotal:    8388608 kB\nMemFree: 0 kB");
     let nested = read(&[
-        meminfo,
+        MEMINFO_8_GIB,
         ("/proc/self/cgroup", "0::/system.slice/relay.service"),
         (
             "/sys/fs/cgroup/system.slice/relay.service/memory.max",
@@ -51,7 +51,7 @@ fn linux_limits_include_ancestors_and_legacy_or_namespaced_container_roots() {
     assert_eq!(nested.open_files, Some(1024));
 
     let legacy = read(&[
-        meminfo,
+        MEMINFO_8_GIB,
         (
             "/proc/self/cgroup",
             "2:cpu:/wrong\n1:memory,cpuacct:/docker/a",
@@ -67,90 +67,67 @@ fn linux_limits_include_ancestors_and_legacy_or_namespaced_container_roots() {
     ]);
     assert_eq!(legacy.memory_bytes, Some(256 * MIB));
     let root = read(&[
-        meminfo,
+        MEMINFO_8_GIB,
         ("/proc/self/cgroup", "0::/"),
         ("/sys/fs/cgroup/memory.max", "134217728"),
     ]);
     assert_eq!(root.memory_bytes, Some(128 * MIB));
     assert_eq!(
-        read(&[meminfo, ("/sys/fs/cgroup/memory.max", "max")]).memory_bytes,
+        read(&[MEMINFO_8_GIB, ("/sys/fs/cgroup/memory.max", "max")]).memory_bytes,
         Some(8192 * MIB)
     );
     assert_eq!(read(&[]).memory_bytes, None);
 }
 
 #[test]
-fn linux_ignores_unparseable_and_zero_cgroup_memory_limits() {
-    let meminfo = ("/proc/meminfo", "MemTotal:    8388608 kB\nMemFree: 0 kB");
-    let limits = (
-        "/proc/self/limits",
-        "Max open files        8192    8192    files",
-    );
-
-    for bad in [
-        "-1",
-        "-1\n",
-        "",
-        "   \n",
-        "unlimited",
-        "not-a-number",
-        "0",
-        "0\n",
+fn linux_cgroup_limits_distinguish_invalid_text_from_zero() {
+    const ABOVE_U64_MAX: &str = "18446744073709551616";
+    for path in [
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
     ] {
-        let unified = read(&[
-            meminfo,
-            limits,
-            ("/proc/self/cgroup", "0::/system.slice/relay.service"),
-            ("/sys/fs/cgroup/system.slice/relay.service/memory.max", bad),
-            ("/sys/fs/cgroup/memory.max", "max"),
-        ]);
-        assert_eq!(
-            unified.memory_bytes,
-            Some(8192 * MIB),
-            "unified bad limit {bad:?} must not clamp MemTotal"
-        );
-        assert_eq!(
-            CapacityDefaults::from_resources(unified).public_connections,
-            4096,
-            "unified bad limit {bad:?} must not collapse default capacity"
-        );
+        for invalid in [
+            "-1\n",
+            "",
+            "   \n",
+            "unlimited",
+            "not-a-number",
+            ABOVE_U64_MAX,
+        ] {
+            let host = read(&[MEMINFO_8_GIB, (path, invalid)]);
+            assert_eq!(host.memory_bytes, Some(8192 * MIB), "{path}: {invalid:?}");
+            assert_eq!(
+                CapacityDefaults::from_resources(host).public_connections,
+                4096
+            );
+        }
 
-        let legacy = read(&[
-            meminfo,
-            limits,
-            ("/proc/self/cgroup", "1:memory:/docker/a"),
-            ("/sys/fs/cgroup/memory/docker/a/memory.limit_in_bytes", bad),
-        ]);
+        let zero = read(&[MEMINFO_8_GIB, (path, "0\n")]);
+        assert_eq!(zero.memory_bytes, Some(0), "{path}");
         assert_eq!(
-            legacy.memory_bytes,
-            Some(8192 * MIB),
-            "legacy bad limit {bad:?} must not clamp MemTotal"
-        );
-        assert_eq!(
-            CapacityDefaults::from_resources(legacy).public_connections,
-            4096,
-            "legacy bad limit {bad:?} must not collapse default capacity"
+            CapacityDefaults::from_resources(zero).public_connections,
+            64
         );
     }
+}
 
-    // A valid parent or sibling cgroup limit must still apply when another file is unparseable or zero.
-    let mixed = read(&[
-        meminfo,
-        limits,
-        (
-            "/proc/self/cgroup",
-            "0::/system.slice/relay.service\n1:memory:/docker/a",
-        ),
-        (
-            "/sys/fs/cgroup/system.slice/relay.service/memory.max",
-            "1073741824\n",
-        ),
-        ("/sys/fs/cgroup/memory/docker/a/memory.limit_in_bytes", "-1"),
-        ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "0"),
-    ]);
-    assert_eq!(mixed.memory_bytes, Some(1024 * MIB));
-    assert_eq!(
-        CapacityDefaults::from_resources(mixed).public_connections,
-        512
-    );
+#[test]
+fn linux_cgroup_limits_keep_the_strictest_valid_ancestor_or_child() {
+    for (child, parent, expected) in [
+        ("invalid", "1073741824", 1024 * MIB),
+        ("268435456", "invalid", 256 * MIB),
+        ("0", "1073741824", 0),
+        ("invalid", "0", 0),
+    ] {
+        let resources = read(&[
+            MEMINFO_8_GIB,
+            ("/proc/self/cgroup", "0::/system.slice/relay.service"),
+            (
+                "/sys/fs/cgroup/system.slice/relay.service/memory.max",
+                child,
+            ),
+            ("/sys/fs/cgroup/system.slice/memory.max", parent),
+        ]);
+        assert_eq!(resources.memory_bytes, Some(expected), "{child} / {parent}");
+    }
 }
