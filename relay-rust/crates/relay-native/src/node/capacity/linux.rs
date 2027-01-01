@@ -31,13 +31,14 @@ pub(super) fn read(file: impl Fn(&Path) -> Option<String>) -> Resources {
             if text == "max" {
                 continue;
             }
+            // A zero-byte limit must still win over a more permissive parent.
             match text.parse::<u64>() {
                 Ok(limit) => memory_bytes = memory_bytes.map(|total| total.min(limit)),
                 Err(error) => tracing::warn!(
                     event = "relay_cgroup_memory_limit_invalid",
                     path = %path.display(),
                     %error,
-                    "Ignoring malformed cgroup memory limit"
+                    "Ignoring malformed cgroup memory limit. Check relay_capacity_defaults against the container budget."
                 ),
             }
         }

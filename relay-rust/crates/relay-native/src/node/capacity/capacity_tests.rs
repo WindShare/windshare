@@ -2,6 +2,8 @@ use super::*;
 
 const MIB: u64 = 1024 * 1024;
 const MEMINFO_8_GIB: (&str, &str) = ("/proc/meminfo", "MemTotal:    8388608 kB\nMemFree: 0 kB");
+const UNIFIED_LIMIT: &str = "/sys/fs/cgroup/memory.max";
+const LEGACY_LIMIT: &str = "/sys/fs/cgroup/memory/memory.limit_in_bytes";
 
 fn read(files: &[(&str, &str)]) -> Resources {
     linux::read(|path| {
@@ -60,20 +62,17 @@ fn linux_limits_include_ancestors_and_legacy_or_namespaced_container_roots() {
             "/sys/fs/cgroup/memory/docker/a/memory.limit_in_bytes",
             "268435456",
         ),
-        (
-            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-            "9223372036854771712",
-        ),
+        (LEGACY_LIMIT, "9223372036854771712"),
     ]);
     assert_eq!(legacy.memory_bytes, Some(256 * MIB));
     let root = read(&[
         MEMINFO_8_GIB,
         ("/proc/self/cgroup", "0::/"),
-        ("/sys/fs/cgroup/memory.max", "134217728"),
+        (UNIFIED_LIMIT, "134217728"),
     ]);
     assert_eq!(root.memory_bytes, Some(128 * MIB));
     assert_eq!(
-        read(&[MEMINFO_8_GIB, ("/sys/fs/cgroup/memory.max", "max")]).memory_bytes,
+        read(&[MEMINFO_8_GIB, (UNIFIED_LIMIT, "max")]).memory_bytes,
         Some(8192 * MIB)
     );
     assert_eq!(read(&[]).memory_bytes, None);
@@ -82,10 +81,7 @@ fn linux_limits_include_ancestors_and_legacy_or_namespaced_container_roots() {
 #[test]
 fn linux_cgroup_limits_distinguish_invalid_text_from_zero() {
     const ABOVE_U64_MAX: &str = "18446744073709551616";
-    for path in [
-        "/sys/fs/cgroup/memory.max",
-        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-    ] {
+    for path in [UNIFIED_LIMIT, LEGACY_LIMIT] {
         for invalid in [
             "-1\n",
             "",
@@ -108,6 +104,21 @@ fn linux_cgroup_limits_distinguish_invalid_text_from_zero() {
             CapacityDefaults::from_resources(zero).public_connections,
             64
         );
+    }
+}
+
+#[test]
+fn linux_malformed_limit_preserves_other_capacity_bounds() {
+    let invalid = (UNIFIED_LIMIT, "");
+    let legacy = (LEGACY_LIMIT, "268435456");
+    let files = ("/proc/self/limits", "Max open files 1024 8192 files");
+    for (probes, expected) in [
+        (&[MEMINFO_8_GIB, invalid, legacy][..], 128),
+        (&[MEMINFO_8_GIB, invalid, files], 512),
+        (&[invalid, files], 64),
+    ] {
+        let profile = CapacityDefaults::from_resources(read(probes));
+        assert_eq!(profile.public_connections, expected, "{probes:?}");
     }
 }
 
