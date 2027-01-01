@@ -65,9 +65,12 @@ receipts. JSON readiness goes to stdout and traces go to stderr.
   `node.ceiling` can bound `daily_bytes`, `bytes_per_second` and `connections`.
   Owner traffic bypasses public pacing and the public daily budget.
 - At startup, Linux and Windows select a power of two from 64 to 4,096,
-  budgeting 2 MiB per public connection. Linux also applies the lowest visible
-  cgroup memory limit and budgets two open files per connection. Unknown memory
-  defaults to 64. The console accepts overrides of at least 2. Role pools
+  budgeting 2 MiB per public connection. Linux applies the lowest valid cgroup
+  memory limit (including zero) and budgets two open files per connection.
+  If startup logs `relay_cgroup_memory_limit_invalid`, check `relay_capacity_defaults`.
+  With no other limit, sizing can use host memory. Set `node.ceiling.connections`
+  to cap public connections. Unknown host memory defaults to 64.
+  The console accepts overrides of at least 2. Role pools
   and per-source limits still apply. Authority nodes retain the base limits.
 - `node.access` sets credentials, trusted issuers and share limits.
   `max_resident_shares` defaults to 1,024 or twice the automatic public limit,
