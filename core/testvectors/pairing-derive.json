@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "kind": "pairing-derive",
+  "description": "WindShare v1 password scalars. Independent Python hashlib.scrypt, SHA-512 and integer reduction. Fixed-width big-endian hex for RFC 9382 transcripts.",
+  "cases": [
+    {
+      "name": "grouped",
+      "service": "WSS://API.Example.org:443/v1/pairing/",
+      "code": "042 193 605",
+      "wBigEndian": "08c9f49e2a5a361aa755c17aa9e6bde7237d0a0ae43ea3056351163d84645767"
+    },
+    {
+      "name": "zero-secret",
+      "service": "https://api.example.org/v1/pairing",
+      "code": "042-000-000",
+      "wBigEndian": "019f182add90040319f26f9f70905a3ee85206b3e64cba605f63e93aec9ee120"
+    },
+    {
+      "name": "leading-zero-scalar",
+      "service": "https://example.org/Team/%76%32/pairing/",
+      "code": "000012340",
+      "wBigEndian": "00b1e2f7331a75b25f4a5045a29147adfd125a39ae6165f06b84d2efd46b0c4c"
+    },
+    {
+      "name": "loopback",
+      "service": "ws://[::1]:80/dev/",
+      "code": "999999999",
+      "wBigEndian": "03b4f47537976b5b5788e7b1d4533bf843cfcf6d4b773213e436302a64068963"
+    }
+  ]
+}

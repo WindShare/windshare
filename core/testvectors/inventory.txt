@@ -1,6 +1,7 @@
 diagnostic-correlation-v1.json
 ed25519-acceptance.json
 envelope-sample.json
+pairing-derive.json
 pairing.json
 path-policy.json
 receiver-recovery.json

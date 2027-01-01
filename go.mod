@@ -27,6 +27,7 @@ require (
 	// TerminalCanvas clips only at grapheme boundaries and measures combining,
 	// East Asian wide, and emoji clusters in terminal display cells.
 	github.com/rivo/uniseg v0.4.7
+	golang.org/x/crypto v0.60.0
 	golang.org/x/mod v0.42.0
 	// Capability and relay hosts share IDNA compatibility mapping; pinning x/net
 	// directly also holds the audited security floor.
@@ -54,6 +55,5 @@ require (
 	github.com/pion/turn/v5 v5.1.3 // indirect
 	github.com/wlynxg/anet v0.0.5 // indirect
 	github.com/x448/float16 v0.8.4 // indirect
-	golang.org/x/crypto v0.60.0 // indirect
 	golang.org/x/time v0.14.0 // indirect
 )

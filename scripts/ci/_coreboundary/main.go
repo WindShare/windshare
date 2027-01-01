@@ -35,10 +35,12 @@ var allowedThirdPartyModules = map[string]struct{}{
 	"golang.org/x/text":            {},
 }
 
-// IDNA is pure text processing; accepting it must not authorize x/net's socket
-// and transport packages in the reusable core.
+// Keep IDNA and the pairing KDF's dependency closure package-scoped.
+// Both modules also ship networking and transport implementations.
 var allowedThirdPartyPackages = map[string]string{
-	"golang.org/x/net/idna": "golang.org/x/net",
+	"golang.org/x/crypto/pbkdf2": "golang.org/x/crypto",
+	"golang.org/x/crypto/scrypt": "golang.org/x/crypto",
+	"golang.org/x/net/idna":      "golang.org/x/net",
 }
 
 var prohibitedPackageCapabilities = []pathFamily{

@@ -29,6 +29,8 @@ Web consumers run under `make web`; Rust consumers run under `make rust`.
   canonical content payloads and protocol semantics.
 - `pairing.json` covers pickup codes, service endpoints, SPAKE2 role identities,
   and the service/slot binding for the `w` salt and confirmation AAD (base64).
+- `pairing-derive.json` pins [v1 password scalars](../../docs/plans/short-code-pairing/plan.md#协议与授权)
+  as 32-byte big-endian hex, calculated independently with Python hashlib and integer arithmetic.
 - `spake2-rfc9382.json` pins the four [RFC 9382 Appendix B](https://www.rfc-editor.org/rfc/rfc9382.html#appendix-B)
   transcripts and confirmation outputs independently of the Go generator.
 - `ed25519-acceptance.json`: independent public-key and signature acceptance decisions

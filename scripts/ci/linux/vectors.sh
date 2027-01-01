@@ -12,7 +12,7 @@ echo "-- verify account authority vectors"
 go test -count=1 ./core/serviceauthority
 
 echo "-- verify protocol-contract vectors"
-go test -count=1 ./core/internal/protocolcontract ./core/pairing/internal/spake2
+go test -count=1 ./core/internal/protocolcontract ./core/pairing/...
 
 echo "-- verify peer-signaling vectors"
 go test -count=1 ./connectivity/v2signal

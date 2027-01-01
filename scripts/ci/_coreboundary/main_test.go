@@ -99,6 +99,14 @@ func TestPackagePolicyEnforcesCoreAndModuleBoundaries(t *testing.T) {
 			},
 		},
 		{
+			name: "pairing scrypt does not authorize SSH transport",
+			pkg: listedPackage{
+				ImportPath: "golang.org/x/crypto/ssh",
+				Module:     &listedModule{Path: "golang.org/x/crypto"},
+			},
+			wantProblem: "not allowlisted",
+		},
+		{
 			name: "IDNA text processing is a package-scoped exception",
 			pkg: listedPackage{
 				ImportPath: "golang.org/x/net/idna",
