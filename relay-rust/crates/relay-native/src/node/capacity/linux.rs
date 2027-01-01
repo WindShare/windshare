@@ -24,12 +24,22 @@ pub(super) fn read(file: impl Fn(&Path) -> Option<String>) -> Resources {
         let relative = group_path(&membership, controller).unwrap_or_else(|| Path::new(""));
         for group in relative.ancestors() {
             let path = Path::new(mount).join(group).join(name);
-            if let Some(value) = file(&path) {
-                let limit = match value.trim() {
-                    "max" => continue,
-                    text => text.parse::<u64>().unwrap_or_default(),
-                };
-                memory_bytes = memory_bytes.map(|total| total.min(limit));
+            let Some(value) = file(&path) else {
+                continue;
+            };
+            let text = value.trim();
+            if text == "max" {
+                continue;
+            }
+            // A zero-byte limit must still win over a more permissive parent.
+            match text.parse::<u64>() {
+                Ok(limit) => memory_bytes = memory_bytes.map(|total| total.min(limit)),
+                Err(error) => tracing::warn!(
+                    event = "relay_cgroup_memory_limit_invalid",
+                    path = %path.display(),
+                    %error,
+                    "Ignoring malformed cgroup memory limit. Check relay_capacity_defaults against the container budget."
+                ),
             }
         }
     }
