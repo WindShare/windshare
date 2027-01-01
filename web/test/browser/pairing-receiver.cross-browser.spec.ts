@@ -1,15 +1,21 @@
 import { ed25519 } from '@noble/curves/ed25519.js'
-import { expect, test } from '@playwright/test'
+import { expect, type Page, test } from '@playwright/test'
 
 import { canonicalRelayDialEndpoint } from '../../src/network/contracts/relay-endpoint'
 import { PairingCode } from '../../src/pairing/code'
 import { pairingContext, RECEIVER_IDENTITY, SENDER_IDENTITY } from '../../src/pairing/context'
 import { respond } from '../../src/pairing/spake2/confirmation'
 import { Transcript } from '../../src/pairing/spake2/transcript'
-import { portable, seal, senderReceipt, vector } from '../protocol/pairing-fixtures'
+import { portable, seal, senderReceipt, senderRecoveryRequest, vector } from '../protocol/pairing-fixtures'
 import { BROWSER_CONTRACT_HOST_PATH } from './contract-host'
 
-test('a fresh pickup worker after cancellation authenticates an independent sender', async ({ page }) => {
+test('a fresh pickup worker after cancellation authenticates an independent sender', ({ page }) =>
+  pickup(page, 'intact'))
+
+test('a lost WSP4 is recovered from the same sender without repeating the exchange', ({ page }) =>
+  pickup(page, 'lost'))
+
+async function pickup(page: Page, frame: 'intact' | 'lost') {
   const service = String(vector.service)
   const digits = String(vector.code)
   // Only the Playwright host sees this test sender and the known scalar.
@@ -57,7 +63,17 @@ test('a fresh pickup worker after cancellation authenticates an independent send
   const link = portable('mixed-routes')
   const ke = key.takeBytes()
   const payload = seal(ke, cB, link.bytes)
-  const result = await attempt.evaluate(async ({ delivery }, payload) => {
+  // Keep the ciphertext on the sender until the browser proves possession
+  // of the recovery key using only the repeated confirmation.
+  const ready = await attempt.evaluateHandle(async ({ delivery }, proof) => {
+    if (!proof) return { delivery, request: undefined }
+    const recovery = await delivery.beginRecovery(Uint8Array.from(proof))
+    return { delivery: recovery, request: [...await recovery.request()] }
+  }, frame === 'lost' ? [...cB] : null)
+  if (frame === 'lost') {
+    expect(await ready.evaluate(({ request }) => request)).toEqual([...senderRecoveryRequest(ke, cB, 1)])
+  }
+  const result = await ready.evaluate(async ({ delivery }, payload) => {
     const opened = await delivery.open(Uint8Array.from(payload))
     let capability!: import('../../src/crypto/suite02-link').Suite02CapabilityLink
     opened.accept(value => {
@@ -72,4 +88,4 @@ test('a fresh pickup worker after cancellation authenticates an independent send
   expect(result.shareId).toBe(link.shareId)
   expect(result.relays.map(canonicalRelayDialEndpoint)).toEqual(link.dialEndpoints)
   expect(result.aliases).toEqual(link.nodeAliases)
-})
+}

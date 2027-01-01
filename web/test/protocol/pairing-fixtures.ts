@@ -20,6 +20,7 @@ export const sealed = bytes(
 export const receiptKey = bytes('9390f073154b659eddbf6efee68e6dba9bdccbd1fde18edec282fecb670a1511')
 export const expectedReceipt = bytes('fb1ab8994b5471d76e58494a6e4d64d1038206e58c692cb73fd896b75f2b3ed3')
 export const recovery = bytes('8706d7819733136ee98ac017f9a15fcc5e52dbe678258bd8acb4fdd7a1286959')
+export const expectedRequest = bytes('000000014fd9ec1c1a0812899fddeb38152926c6d876f1154522e48ff4be83fdbf3a5ae0')
 
 const identity = loadVectorFile(new URL('../../../core/testvectors/v2-identity.json', import.meta.url)).cases[0]!
 const links = identity.links as {
@@ -44,4 +45,13 @@ export function senderReceipt(ke: Uint8Array, cB: Uint8Array, frame: Uint8Array)
   const material = hkdfSync('sha256', ke, cB, 'windshare/pairing/v1/delivery', 64)
   const key = new Uint8Array(material, 32)
   return createHmac('sha256', key).update('windshare/pairing/v1/receipt\0').update(frame).digest()
+}
+
+export function senderRecoveryRequest(ke: Uint8Array, cB: Uint8Array, number: number) {
+  const material = hkdfSync('sha256', ke, cB, 'windshare/pairing/v1/delivery', 96)
+  const counter = Buffer.alloc(4)
+  counter.writeUInt32BE(number)
+  const mac = createHmac('sha256', new Uint8Array(material, 64))
+    .update('windshare/pairing/v1/recovery\0').update(cB).update(counter).digest()
+  return Uint8Array.from(Buffer.concat([counter, mac]))
 }

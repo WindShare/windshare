@@ -25,7 +25,7 @@ function unavailable() {
 }
 
 export function deliveryHandoff(
-  capability: Suite02CapabilityLink, receiptKey: Bytes, proof: Bytes, sealed: Bytes,
+  capability: Suite02CapabilityLink, receiptKey: Bytes, payload: Bytes,
   subtle: SubtleCrypto, close: () => void,
 ): OpenedDelivery {
   let state: Suite02CapabilityLink | 'adopting' | 'accepted' | 'closed' = capability
@@ -36,8 +36,7 @@ export function deliveryHandoff(
     if (typeof state !== 'string') discard(state)
     state = 'closed'
     receiptKey.fill(0)
-    proof.fill(0)
-    sealed.fill(0)
+    payload.fill(0)
     tag?.fill(0)
     tag = undefined
   }
@@ -66,9 +65,7 @@ export function deliveryHandoff(
       const key = await subtle.importKey('raw', receiptKey, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
       receiptKey.fill(0)
       if (state !== 'accepted') throw unavailable()
-      // The recovery path receives cB and the envelope separately. Both
-      // paths authenticate the same bytes, with no transport-supplied ID.
-      const result = new Uint8Array(await subtle.sign('HMAC', key, concatBytes([DOMAIN, proof, sealed])))
+      const result = new Uint8Array(await subtle.sign('HMAC', key, concatBytes([DOMAIN, payload])))
       if (state !== 'accepted') {
         result.fill(0)
         throw unavailable()
@@ -90,10 +87,8 @@ export function deliveryHandoff(
 
   return {
     accept, receipt, destroy,
-    async replayReceipt(payload) {
-      if (payload.byteLength !== proof.length + sealed.length ||
-          !equalBytes(proof, payload.subarray(0, proof.length)) ||
-          !equalBytes(sealed, payload.subarray(proof.length))) throw unavailable()
+    async replayReceipt(duplicate) {
+      if (!equalBytes(payload, duplicate)) throw unavailable()
       return receipt()
     },
   }

@@ -61,16 +61,20 @@ describe('pickup worker ownership', () => {
     worker.reply('cA')
     const { delivery } = await exchanging
     receiver.destroy()
-    const confirming = delivery.confirmSender(frame)
-    await expect(delivery.confirmSender(frame)).rejects.toThrow(/consumed/u)
+    const confirming = delivery.beginRecovery(frame)
+    await expect(delivery.beginRecovery(frame)).rejects.toThrow(/consumed/u)
     expect(worker.requests.map(request => request.kind)).toEqual(['password', 'pB', 'cB'])
     expect(worker.terminate).not.toHaveBeenCalled()
     const ke = worker.reply('key', 16)
-    const confirmed = await confirming
+    const recovery = await confirming
     expect(ke).toEqual(new Uint8Array(16))
-    await expect(delivery.confirmSender(frame)).rejects.toThrow()
+    await expect(delivery.beginRecovery(frame)).rejects.toThrow()
+    await recovery.request()
+    await recovery.request()
+    expect(worker.requests.map(request => request.kind)).toEqual(['password', 'pB', 'cB'])
     controller.abort()
-    await expect(confirmed.openSealed(frame)).rejects.toBe(controller.signal.reason)
+    await expect(recovery.request()).rejects.toBe(controller.signal.reason)
+    await expect(recovery.open(frame)).rejects.toBe(controller.signal.reason)
     expect(worker.terminate).toHaveBeenCalledOnce()
   })
 
@@ -93,7 +97,7 @@ describe('pickup worker ownership', () => {
 
   it.each(['queued', 'delivered'])('discards a %s key on cancellation before handoff', async timing => {
     const delivery = await readyForDelivery()
-    const confirming = delivery.confirmSender(frame)
+    const confirming = delivery.beginRecovery(frame)
     if (timing === 'queued') controller.abort()
     const stale = worker.reply('key', 16)
     if (timing === 'delivered') controller.abort()
@@ -114,8 +118,8 @@ describe('pickup worker ownership', () => {
 
   it('closes on bad frame lengths before dispatch', async () => {
     const delivery = await readyForDelivery()
-    await expect(delivery.confirmSender(frame.subarray(1))).rejects.toThrow()
-    await expect(delivery.confirmSender(frame)).rejects.toThrow()
+    await expect(delivery.beginRecovery(frame.subarray(1))).rejects.toThrow()
+    await expect(delivery.beginRecovery(frame)).rejects.toThrow()
     expect(worker.requests).toHaveLength(2)
     expect(worker.terminate).toHaveBeenCalledOnce()
   })

@@ -14,7 +14,8 @@ import type { OpenedDelivery } from '../../src/pairing/receipt'
 import { startExchange } from '../../src/pairing/spake2/exchange'
 import { SharedKey } from '../../src/pairing/spake2/shared-key'
 import {
-  expectedKe, expectedReceipt, pointB, portable, proofB, receiptKey, recovery, scalar, seal, sealed, vector, x,
+  expectedKe, expectedReceipt, expectedRequest, pointB, portable, proofB, receiptKey, recovery as recoveryKey,
+  scalar, seal, sealed, senderRecoveryRequest, vector, x,
 } from './pairing-fixtures'
 
 const payload = concatBytes([proofB, sealed])
@@ -62,7 +63,7 @@ describe('WSP4 delivery', () => {
     const opening = attempt.open(buffer.subarray(1, -1))
     buffer.fill(0)
     await expect(attempt.open(new Uint8Array())).rejects.toThrow()
-    await expect(attempt.confirmSender(proofB)).rejects.toThrow()
+    await expect(attempt.beginRecovery(proofB)).rejects.toThrow()
     const delivery = await opening
     expectPrivate(delivery)
     attempt.destroy()
@@ -76,23 +77,33 @@ describe('WSP4 delivery', () => {
     expect(retained).toEqual(await parseSuite02CapabilityLink(portable('implicit-origin').url))
   })
 
-  it('can verify a replacement proof before any ciphertext arrives', async () => {
+  it('recovers Go’s WSP4 after losing the original, a request and a retransmission', async () => {
     const attempt = await receiver()
     const proof = proofB.slice()
-    const verifying = attempt.confirmSender(proof)
+    const verifying = attempt.beginRecovery(proof)
     proof.fill(0)
-    const confirmed = await verifying
-    expectPrivate(confirmed)
+    const recovery = await verifying
+    expectPrivate(recovery)
     attempt.destroy()
     await expect(attempt.open(payload)).rejects.toThrow()
-    const ciphertext = sealed.slice()
-    const opening = confirmed.openSealed(ciphertext)
-    ciphertext.fill(0)
-    await expect(confirmed.openSealed(sealed)).rejects.toThrow()
+    const lost = await recovery.request()
+    expect(lost).toEqual(expectedRequest)
+    lost.fill(0)
+    expect(await recovery.request()).toEqual(senderRecoveryRequest(expectedKe, proofB, 2))
+    expect(await recovery.request()).toEqual(senderRecoveryRequest(expectedKe, proofB, 3))
+    const replay = payload.slice()
+    const opening = recovery.open(replay)
+    replay.fill(0)
+    await expect(recovery.open(payload)).rejects.toThrow()
+    await expect(recovery.request()).rejects.toThrow()
     const delivery = await opening
-    confirmed.destroy()
+    recovery.destroy()
+    await expect(delivery.receipt()).rejects.toThrow()
     expect(acceptDelivery(delivery)).toEqual(await parseSuite02CapabilityLink(portable('implicit-origin').url))
+    expect(() => delivery.accept(() => true)).toThrow()
     expect(await delivery.receipt()).toEqual(expectedReceipt)
+    expect(await delivery.replayReceipt(payload)).toEqual(expectedReceipt)
+    await expect(delivery.replayReceipt(flip(payload, 0))).rejects.toThrow()
     delivery.destroy()
   })
 
@@ -100,12 +111,12 @@ describe('WSP4 delivery', () => {
     const other = await receiver(() => flip(x(), 0))
     await expect(other.open(payload)).rejects.toThrow()
     const wrongProof = await receiver()
-    await expect(wrongProof.confirmSender(flip(proofB, 0))).rejects.toThrow()
-    await expect(wrongProof.confirmSender(proofB)).rejects.toThrow()
-    const confirmed = await (await receiver()).confirmSender(proofB)
-    const otherFrame = seal(flip(expectedKe, 0), flip(proofB, 0), portable('implicit-origin').bytes)
-    await expect(confirmed.openSealed(otherFrame.subarray(proofB.length))).rejects.toThrow()
-    await expect(confirmed.openSealed(sealed)).rejects.toThrow()
+    await expect(wrongProof.beginRecovery(flip(proofB, 0))).rejects.toThrow()
+    await expect(wrongProof.beginRecovery(proofB)).rejects.toThrow()
+    const recovery = await (await receiver()).beginRecovery(proofB)
+    const otherFrame = seal(flip(expectedKe, 0), proofB, portable('implicit-origin').bytes)
+    await expect(recovery.open(otherFrame)).rejects.toThrow()
+    await expect(recovery.open(payload)).rejects.toThrow()
   })
 
   it.each([
@@ -165,6 +176,69 @@ function observe(after?: (operation: string) => void) {
 function expectCleared(bytes: Uint8Array) {
   expect(bytes).toEqual(new Uint8Array(bytes.length))
 }
+
+describe('WSP4 recovery requests', () => {
+  it('reserves distinct counters before concurrent signatures and erases temporary tags', async () => {
+    const { attempt, captured, pending } = observe()
+    const recovery = await attempt.beginRecovery(proofB)
+    const requests = await Promise.all([recovery.request(), recovery.request()])
+    expect(requests).toEqual([expectedRequest, senderRecoveryRequest(expectedKe, proofB, 2)])
+    expectCleared(captured.get('sign')!)
+    expect(pending.confirm).toHaveBeenCalledOnce()
+    recovery.destroy()
+    expectCleared(captured.get('deriveBits')!)
+  })
+
+  it.each(['importKey', 'sign'])('cancels recovery during %s without releasing a request', async operation => {
+    const reason = new Error('pickup cancelled')
+    let requesting = false
+    const { attempt, captured, controller } = observe(step => {
+      if (requesting && step === operation) controller.abort(reason)
+    })
+    const recovery = await attempt.beginRecovery(proofB)
+    requesting = true
+    await expect(recovery.request()).rejects.toBe(reason)
+    await expect(recovery.open(payload)).rejects.toBe(reason)
+    expectCleared(captured.get('deriveBits')!)
+    if (operation === 'sign') expectCleared(captured.get('sign')!)
+    else expect(captured.has('sign')).toBe(false)
+  })
+
+  it('lets a delayed original win against an in-flight signature without losing the handoff', async () => {
+    let opening: Promise<OpenedDelivery> | undefined
+    const { attempt, captured } = observe(step => {
+      if (step === 'sign') opening ??= recovery.open(payload)
+    })
+    const recovery = await attempt.beginRecovery(proofB)
+    await expect(recovery.request()).rejects.toThrow(/consumed/u)
+    expectCleared(captured.get('sign')!)
+    expectCleared(captured.get('deriveBits')!.subarray(-recoveryKey.length))
+    const delivery = await opening!
+    recovery.destroy()
+    expect(acceptDelivery(delivery)).toEqual(await parseSuite02CapabilityLink(portable('implicit-origin').url))
+    expect(await delivery.receipt()).toEqual(expectedReceipt)
+    expectCleared(captured.get('deriveBits')!)
+    delivery.destroy()
+  })
+
+  it('keeps the original session and skips the reserved counter after provider failure', async () => {
+    let failed = false
+    const { attempt, pending } = observe(step => {
+      if (step === 'sign' && !failed) {
+        failed = true
+        throw new Error('private provider details')
+      }
+    })
+    const recovery = await attempt.beginRecovery(proofB)
+    await expect(recovery.request()).rejects.toThrow(/^Pairing recovery unavailable$/u)
+    expect(await recovery.request()).toEqual(senderRecoveryRequest(expectedKe, proofB, 2))
+    const delivery = await recovery.open(payload)
+    expect(pending.confirm).toHaveBeenCalledOnce()
+    expect(delivery.accept(() => false)).toBe(false)
+    await expect(delivery.receipt()).rejects.toThrow()
+    await expect(recovery.request()).rejects.toThrow()
+  })
+})
 
 describe('WSP5 receipt', () => {
   it('rejects adoption from an abort listener registered before the delivery', async () => {
@@ -289,23 +363,24 @@ describe('delivery ownership', () => {
 
   it('lets only the current owner discard keys while waiting for retransmission', async () => {
     const { attempt, captured } = observe()
-    const confirmed = await attempt.confirmSender(proofB)
+    const recovery = await attempt.beginRecovery(proofB)
     attempt.destroy()
     const material = captured.get('deriveBits')!
-    expect(material.slice(-recovery.length)).toEqual(recovery)
+    expect(material.slice(-recoveryKey.length)).toEqual(recoveryKey)
     expect(captured.has('decrypt')).toBe(false)
-    confirmed.destroy()
+    recovery.destroy()
     expectCleared(material)
-    await expect(confirmed.openSealed(sealed)).rejects.toThrow()
+    await expect(recovery.request()).rejects.toThrow()
+    await expect(recovery.open(payload)).rejects.toThrow()
   })
 
-  it('retires the recovery key as soon as WSP4 opens', async () => {
+  it('skips recovery key derivation for an intact WSP4', async () => {
     const { attempt, captured, ke } = observe()
     const delivery = await attempt.open(payload)
     expectCleared(ke)
     expectCleared(captured.get('decrypt')!)
     const material = captured.get('deriveBits')!
-    expect(material).toEqual(concatBytes([new Uint8Array(32), receiptKey, new Uint8Array(32)]))
+    expect(material).toEqual(concatBytes([new Uint8Array(32), receiptKey]))
     delivery.destroy()
     delivery.destroy()
     expectCleared(material)
@@ -322,18 +397,23 @@ describe('delivery ownership', () => {
     }
     for (const length of [0, proofB.length - 1, proofB.length + 1]) {
       const { attempt, pending } = observe()
-      await expect(attempt.confirmSender(new Uint8Array(length))).rejects.toThrow()
+      await expect(attempt.beginRecovery(new Uint8Array(length))).rejects.toThrow()
       expect(pending.confirm).not.toHaveBeenCalled()
       expect(pending.destroy).toHaveBeenCalledOnce()
     }
   })
 
-  it.each([overhead, maximum + 1])('also bounds recovered frames of total size %d', async length => {
+  it.each([
+    ['truncated', new Uint8Array(overhead)], ['oversized', new Uint8Array(maximum + 1)],
+    ['changed proof', flip(payload, 0)], ['missing proof', sealed],
+  ] as const)('retires recovery before decryption on invalid WSP4 (%s)', async (_, invalid) => {
     const { attempt, captured } = observe()
-    const confirmed = await attempt.confirmSender(proofB)
-    await expect(confirmed.openSealed(new Uint8Array(length - proofB.length))).rejects.toThrow()
+    const recovery = await attempt.beginRecovery(proofB)
+    await expect(recovery.open(invalid)).rejects.toThrow()
+    expect(captured.has('decrypt')).toBe(false)
     expectCleared(captured.get('deriveBits')!)
-    await expect(confirmed.openSealed(sealed)).rejects.toThrow()
+    await expect(recovery.open(payload)).rejects.toThrow()
+    await expect(recovery.request()).rejects.toThrow()
   })
 
   it.each(['importKey', 'deriveBits', 'decrypt', 'digest'])('discards results on abort during %s', async operation => {
