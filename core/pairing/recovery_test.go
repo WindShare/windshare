@@ -116,7 +116,7 @@ func TestDeliveryRecovery(t *testing.T) {
 		_, _, foreign := exchange(t)
 		for _, change := range []func([]byte) []byte{
 			func(b []byte) []byte { return b[:senderProofBytes] },
-			func([]byte) []byte { return make([]byte, maxDeliveryBytes+1) },
+			func([]byte) []byte { return make([]byte, MaxDeliveryBytes+1) },
 			func(b []byte) []byte { b[0] ^= 1; return b },
 			func(b []byte) []byte { b[len(b)-1] ^= 1; return b },
 			func(b []byte) []byte { copy(b[senderProofBytes:], foreign[senderProofBytes:]); return b },

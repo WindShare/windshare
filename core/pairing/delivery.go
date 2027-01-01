@@ -22,7 +22,8 @@ const (
 	gcmNonceBytes    = 12
 	gcmTagBytes      = 16
 	deliveryOverhead = senderProofBytes + gcmNonceBytes + gcmTagBytes
-	maxDeliveryBytes = deliveryOverhead + link.MaximumPortableBytes
+	MinDeliveryBytes = deliveryOverhead + 1
+	MaxDeliveryBytes = deliveryOverhead + link.MaximumPortableBytes
 
 	deliveryDomain = contextDomain + "/delivery"
 	aesKeyBytes    = 32
@@ -156,7 +157,7 @@ func (c *deliveryCache) retire() {
 }
 
 func validDeliverySize(payload []byte) bool {
-	return len(payload) > deliveryOverhead && len(payload) <= maxDeliveryBytes
+	return len(payload) >= MinDeliveryBytes && len(payload) <= MaxDeliveryBytes
 }
 
 // Both paths supply the original WSP4 with its already verified cB.

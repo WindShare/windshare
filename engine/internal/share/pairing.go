@@ -66,6 +66,10 @@ type PairingOffer struct {
 	generation uint64
 }
 
+// The transport may request activation only once local authentication is
+// ready. Until its acknowledgement the code remains private to the offer.
+type PairingActivation struct{ offer PairingOffer }
+
 type PairingLease struct {
 	offer PairingOffer
 	epoch uint64
@@ -173,9 +177,9 @@ func (o PairingOffer) update(fn func(*pairingState, time.Time) error) error {
 	})
 }
 
-// Activate claims the registration once, then derives the password outside
-// both lifecycle locks. Only the successful return starts the pickup window.
-func (o PairingOffer) Activate(binding pairing.Context) (PairingLease, error) {
+// Prepare claims a reserved slot once, then derives the password outside
+// both lifecycle locks. No network wait should consume the pickup window.
+func (o PairingOffer) Prepare(binding pairing.Context) (PairingActivation, error) {
 	var previous pairing.Code
 	err := o.update(func(s *pairingState, _ time.Time) error {
 		if s.status.Phase != PairingRegistering || s.epoch != 0 {
@@ -186,7 +190,7 @@ func (o PairingOffer) Activate(binding pairing.Context) (PairingLease, error) {
 		return nil
 	})
 	if err != nil {
-		return PairingLease{}, err
+		return PairingActivation{}, err
 	}
 	code, err := pairing.NewCode(binding.Slot())
 	for err == nil && code == previous {
@@ -194,31 +198,45 @@ func (o PairingOffer) Activate(binding pairing.Context) (PairingLease, error) {
 	}
 	if err != nil {
 		o.RegistrationFailed()
-		return PairingLease{}, err
+		return PairingActivation{}, err
 	}
 	sender, err := pairing.NewSender(binding, code)
 	if err != nil {
 		o.RegistrationFailed()
-		return PairingLease{}, err
+		return PairingActivation{}, err
 	}
-	var lease PairingLease
-	err = o.update(func(s *pairingState, now time.Time) error {
+	err = o.update(func(s *pairingState, _ time.Time) error {
 		if s.status.Phase != PairingRegistering {
 			return pairing.ErrInactive
 		}
 		s.sender, s.code = sender, code
+		s.event("prepared", 0)
+		return nil
+	})
+	if err != nil {
+		sender.Destroy()
+		return PairingActivation{}, err
+	}
+	return PairingActivation{o}, nil
+}
+
+// Activate accepts the service's live acknowledgement for this registration.
+// Close, replacement and registration failure can all win while it is in flight.
+func (p PairingActivation) Activate() (PairingLease, error) {
+	var lease PairingLease
+	err := p.offer.update(func(s *pairingState, now time.Time) error {
+		if s.status.Phase != PairingRegistering {
+			return pairing.ErrInactive
+		}
 		s.attempts = make(map[uint64]*pickupAttempt)
 		s.status.Phase = PairingActive
 		if s.status.Mode == SinglePickup {
 			s.status.ExpiresAt = now.Add(singlePickupWindow)
 		}
-		lease = PairingLease{o, s.epoch}
+		lease = PairingLease{p.offer, s.epoch}
 		s.event("activated", 0)
 		return nil
 	})
-	if err != nil {
-		sender.Destroy()
-	}
 	return lease, err
 }
 

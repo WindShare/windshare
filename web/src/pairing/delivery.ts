@@ -12,6 +12,12 @@ const INFO = new TextEncoder().encode(DELIVERY_DOMAIN)
 const NONCE_BYTES = 12
 const TAG_BYTES = 16
 const DELIVERY_OVERHEAD = HASH_BYTES + NONCE_BYTES + TAG_BYTES
+export const MAX_DELIVERY_BYTES = DELIVERY_OVERHEAD + MAX_PORTABLE_CAPABILITY_BYTES
+
+export function validDeliverySize(size: number) {
+  return size > DELIVERY_OVERHEAD && size <= MAX_DELIVERY_BYTES
+}
+
 const RECEIPT_END = AES_256_KEY_BYTES + HASH_BYTES
 const RECOVERY_END = RECEIPT_END + HASH_BYTES
 
@@ -26,7 +32,7 @@ function invalidDelivery() {
 }
 
 function snapshotPayload(input: Uint8Array): Bytes {
-  if (input.byteLength <= DELIVERY_OVERHEAD || input.byteLength > DELIVERY_OVERHEAD + MAX_PORTABLE_CAPABILITY_BYTES) {
+  if (!validDeliverySize(input.byteLength)) {
     throw invalidDelivery()
   }
   // The worker and WebCrypto outlive the transport's borrowed frame.

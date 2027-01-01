@@ -14,13 +14,13 @@ import (
 const (
 	recoveryDomain       = contextDomain + "/recovery\x00"
 	recoveryCounterBytes = 4
-	recoveryRequestBytes = recoveryCounterBytes + sha256.Size
+	RecoveryRequestBytes = recoveryCounterBytes + sha256.Size
 )
 
 // A lost WSP4 leaves the receiver with no ciphertext to authenticate.
 // Bind the request to the confirmed transcript and a fresh request number.
 func recoveryRequest(key, cB []byte, number uint32) []byte {
-	counter := make([]byte, recoveryCounterBytes, recoveryRequestBytes)
+	counter := make([]byte, recoveryCounterBytes, RecoveryRequestBytes)
 	binary.BigEndian.PutUint32(counter, number)
 	mac := hmac.New(sha256.New, key)
 	_, _ = mac.Write([]byte(recoveryDomain))
@@ -48,7 +48,7 @@ func (d PendingReceipt) RecoveryProof() []byte {
 // fresh, authenticated request. Invalid or stale requests return nil.
 func (d PendingReceipt) Recover(request []byte) []byte {
 	c := d.state
-	if c == nil || len(request) != recoveryRequestBytes {
+	if c == nil || len(request) != RecoveryRequestBytes {
 		return nil
 	}
 	c.mu.Lock()

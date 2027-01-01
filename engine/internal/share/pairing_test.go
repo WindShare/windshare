@@ -108,7 +108,11 @@ func activatePickup(t *testing.T, c *Controller, binding pairing.Context, mode P
 	if err != nil {
 		t.Fatal(err)
 	}
-	lease, err := offer.Activate(binding)
+	prepared, err := offer.Prepare(binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := prepared.Activate()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,9 +249,16 @@ func TestPairingReplacementAndWakeFenceAsyncResults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pending, err := stale.Prepare(binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stale.Prepare(binding); !errors.Is(err, pairing.ErrInactive) {
+		t.Fatal("reserved slot bound twice")
+	}
 	offer, first := activatePickup(t, c, binding, SinglePickup)
 	firstCode := first.Code()
-	if _, err := stale.Activate(binding); !errors.Is(err, pairing.ErrInactive) {
+	if _, err := pending.Activate(); !errors.Is(err, pairing.ErrInactive) {
 		t.Fatal("late registration replaced active lease")
 	}
 	stale.Close()
@@ -262,14 +273,14 @@ func TestPairingReplacementAndWakeFenceAsyncResults(t *testing.T) {
 		t.Fatal("replacement did not withdraw previous lease")
 	}
 	replacement.Close()
-	if _, err := replacement.Activate(binding); !errors.Is(err, pairing.ErrInactive) || second.Code() != (pairing.Code{}) {
+	if _, err := replacement.Prepare(binding); !errors.Is(err, pairing.ErrInactive) || second.Code() != (pairing.Code{}) {
 		t.Fatal("closed offer reactivated")
 	}
 	failed, err := c.BeginPairing(SinglePickup)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := failed.Activate(pairing.Context{}); err == nil || c.PairingStatus().Phase != PairingFailed {
+	if _, err := failed.Prepare(pairing.Context{}); err == nil || c.PairingStatus().Phase != PairingFailed {
 		t.Fatal("failed registration remained live")
 	}
 	_, third := activatePickup(t, c, binding, SinglePickup)

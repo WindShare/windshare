@@ -175,7 +175,7 @@ func TestCapabilityDelivery(t *testing.T) {
 		capability.Relays[1] += strings.Repeat("a", link.MaximumPortableBytes-len(plain))
 		clear(plain)
 		pending, _, wire := deliver(t, receiver, sender, capability)
-		if len(wire) != maxDeliveryBytes {
+		if len(wire) != MaxDeliveryBytes {
 			t.Fatal("incorrect maximum frame budget")
 		}
 		opened, err := pending.Open(wire)
@@ -207,7 +207,7 @@ func TestCapabilityDelivery(t *testing.T) {
 	}{
 		{"missing", func([]byte) []byte { return nil }, ErrInvalidDelivery},
 		{"proof only", func(b []byte) []byte { return b[:senderProofBytes] }, ErrInvalidDelivery},
-		{"oversize", func([]byte) []byte { return make([]byte, maxDeliveryBytes+1) }, ErrInvalidDelivery},
+		{"oversize", func([]byte) []byte { return make([]byte, MaxDeliveryBytes+1) }, ErrInvalidDelivery},
 		{"truncated", func(b []byte) []byte { return b[:len(b)-1] }, ErrInvalidDelivery},
 		{"trailing", func(b []byte) []byte { return append(b, 0) }, ErrInvalidDelivery},
 		{"proof", func(b []byte) []byte { b[0] ^= 1; return b }, ErrAuthentication},

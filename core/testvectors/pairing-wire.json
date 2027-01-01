@@ -1,0 +1,349 @@
+{
+  "version": 1,
+  "kind": "pairing-wire",
+  "description": "Binary pairing messages by WebSocket direction. Payloads are synthetic, not cryptographic fixtures.",
+  "cases": [
+    {
+      "direction": "fromSender",
+      "hex": "01010102030401",
+      "name": "single",
+      "valid": true
+    },
+    {
+      "direction": "fromSender",
+      "hex": "01010102030402",
+      "name": "reusable",
+      "valid": true
+    },
+    {
+      "direction": "fromSender",
+      "hex": "010201020304303432abababababababababababababababababababababababababababababababab",
+      "name": "activate",
+      "valid": true
+    },
+    {
+      "direction": "fromSender",
+      "hex": "010301020304303432abababababababababababababababababababababababababababababababab",
+      "name": "renew",
+      "valid": true
+    },
+    {
+      "direction": "fromSender",
+      "hex": "010401020304303432abababababababababababababababababababababababababababababababab00000003",
+      "name": "resume",
+      "valid": true
+    },
+    {
+      "direction": "fromSender",
+      "hex": "010501020304303432abababababababababababababababababababababababababababababababab",
+      "name": "release",
+      "valid": true
+    },
+    {
+      "direction": "fromSender",
+      "hex": "0110303432ababababababababababababababababababababababababababababababababcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd1111111111111111111111111111111111111111111111111111111111111111",
+      "name": "answer",
+      "valid": true
+    },
+    {
+      "direction": "fromSender",
+      "hex": "0111303432ababababababababababababababababababababababababababababababababcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd3333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333",
+      "name": "deliver",
+      "valid": true
+    },
+    {
+      "direction": "fromSender",
+      "hex": "0112303432ababababababababababababababababababababababababababababababababcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd2222222222222222222222222222222222222222222222222222222222222222",
+      "name": "supply",
+      "valid": true
+    },
+    {
+      "direction": "fromSender",
+      "hex": "0113303432ababababababababababababababababababababababababababababababababcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd02",
+      "name": "refuse",
+      "valid": true
+    },
+    {
+      "direction": "fromSender",
+      "hex": "0114303432ababababababababababababababababababababababababababababababababcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "name": "finish",
+      "valid": true
+    },
+    {
+      "direction": "toSender",
+      "hex": "014101020304303432abababababababababababababababababababababababababababababababab",
+      "name": "reserved",
+      "valid": true
+    },
+    {
+      "direction": "toSender",
+      "hex": "014201020304002d",
+      "name": "live",
+      "valid": true
+    },
+    {
+      "direction": "toSender",
+      "hex": "014301020304",
+      "name": "released",
+      "valid": true
+    },
+    {
+      "direction": "toSender",
+      "hex": "01440102030401",
+      "name": "lost",
+      "valid": true
+    },
+    {
+      "direction": "toSender",
+      "hex": "01440102030402",
+      "name": "full",
+      "valid": true
+    },
+    {
+      "direction": "toSender",
+      "hex": "01440102030403",
+      "name": "forbidden",
+      "valid": true
+    },
+    {
+      "direction": "toSender",
+      "hex": "01440102030404",
+      "name": "generation",
+      "valid": true
+    },
+    {
+      "direction": "toSender",
+      "hex": "01440102030405",
+      "name": "throttled",
+      "valid": true
+    },
+    {
+      "direction": "toSender",
+      "hex": "0150303432ababababababababababababababababababababababababababababababababcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd1111111111111111111111111111111111111111111111111111111111111111",
+      "name": "incoming",
+      "valid": true
+    },
+    {
+      "direction": "toSender",
+      "hex": "0151303432ababababababababababababababababababababababababababababababababcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd2222222222222222222222222222222222222222222222222222222222222222",
+      "name": "proof",
+      "valid": true
+    },
+    {
+      "direction": "toSender",
+      "hex": "0152303432ababababababababababababababababababababababababababababababababcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "name": "departed",
+      "valid": true
+    },
+    {
+      "direction": "toSender",
+      "hex": "0153303432ababababababababababababababababababababababababababababababababcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "name": "reconnecting",
+      "valid": true
+    },
+    {
+      "direction": "toSender",
+      "hex": "0154303432ababababababababababababababababababababababababababababababababcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd000000072222222222222222222222222222222222222222222222222222222222222222",
+      "name": "request",
+      "valid": true
+    },
+    {
+      "direction": "toSender",
+      "hex": "0155303432ababababababababababababababababababababababababababababababababcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd2222222222222222222222222222222222222222222222222222222222222222",
+      "name": "receipt",
+      "valid": true
+    },
+    {
+      "direction": "fromJoin",
+      "hex": "01813034321111111111111111111111111111111111111111111111111111111111111111",
+      "name": "join",
+      "valid": true
+    },
+    {
+      "direction": "fromJoin",
+      "hex": "0182303432cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "name": "rejoin",
+      "valid": true
+    },
+    {
+      "direction": "fromJoin",
+      "hex": "01832222222222222222222222222222222222222222222222222222222222222222",
+      "name": "prove",
+      "valid": true
+    },
+    {
+      "direction": "fromJoin",
+      "hex": "0184000000072222222222222222222222222222222222222222222222222222222222222222",
+      "name": "recover",
+      "valid": true
+    },
+    {
+      "direction": "fromJoin",
+      "hex": "01852222222222222222222222222222222222222222222222222222222222222222",
+      "name": "acknowledge",
+      "valid": true
+    },
+    {
+      "direction": "toJoin",
+      "hex": "01c1cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd1111111111111111111111111111111111111111111111111111111111111111",
+      "name": "answered",
+      "valid": true
+    },
+    {
+      "direction": "toJoin",
+      "hex": "01c23333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333",
+      "name": "delivered",
+      "valid": true
+    },
+    {
+      "direction": "toJoin",
+      "hex": "01c32222222222222222222222222222222222222222222222222222222222222222",
+      "name": "recoveryProof",
+      "valid": true
+    },
+    {
+      "direction": "toJoin",
+      "hex": "01c401",
+      "name": "unavailable",
+      "valid": true
+    },
+    {
+      "direction": "toJoin",
+      "hex": "01c402",
+      "name": "busy",
+      "valid": true
+    },
+    {
+      "direction": "toJoin",
+      "hex": "01c403",
+      "name": "rateLimited",
+      "valid": true
+    },
+    {
+      "direction": "fromSender",
+      "hex": "01010000000001",
+      "name": "noRequest",
+      "valid": false
+    },
+    {
+      "direction": "fromSender",
+      "hex": "010401020304303432abababababababababababababababababababababababababababababababab00000000",
+      "name": "noEpoch",
+      "valid": false
+    },
+    {
+      "direction": "fromSender",
+      "hex": "01010102030403",
+      "name": "unknownMode",
+      "valid": false
+    },
+    {
+      "direction": "fromSender",
+      "hex": "0103010203043034320000000000000000000000000000000000000000000000000000000000000000",
+      "name": "noToken",
+      "valid": false
+    },
+    {
+      "direction": "fromSender",
+      "hex": "0114303432abababababababababababababababababababababababababababababababab00000000000000000000000000000000",
+      "name": "noAttempt",
+      "valid": false
+    },
+    {
+      "direction": "fromSender",
+      "hex": "0111303432ababababababababababababababababababababababababababababababababcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333",
+      "name": "emptyDelivery",
+      "valid": false
+    },
+    {
+      "direction": "toSender",
+      "hex": "014101020304303a322222222222222222222222222222222222222222222222222222222222222222",
+      "name": "invalidSlot",
+      "valid": false
+    },
+    {
+      "direction": "toSender",
+      "hex": "0141010203043034320000000000000000000000000000000000000000000000000000000000000000",
+      "name": "emptyToken",
+      "valid": false
+    },
+    {
+      "direction": "toSender",
+      "hex": "0152303432abababababababababababababababababababababababababababababababab00000000000000000000000000000000",
+      "name": "emptyAttempt",
+      "valid": false
+    },
+    {
+      "direction": "toSender",
+      "hex": "014300000000",
+      "name": "emptyRequest",
+      "valid": false
+    },
+    {
+      "direction": "toSender",
+      "hex": "0142010203040000",
+      "name": "emptyTTL",
+      "valid": false
+    },
+    {
+      "direction": "toSender",
+      "hex": "01440102030406",
+      "name": "unknownRejection",
+      "valid": false
+    },
+    {
+      "direction": "fromJoin",
+      "hex": "0181303a321111111111111111111111111111111111111111111111111111111111111111",
+      "name": "badSlot",
+      "valid": false
+    },
+    {
+      "direction": "fromJoin",
+      "hex": "01813034323132333435361111111111111111111111111111111111111111111111111111111111111111",
+      "name": "extraDigits",
+      "valid": false
+    },
+    {
+      "direction": "fromJoin",
+      "hex": "018230343200000000000000000000000000000000",
+      "name": "missingAttempt",
+      "valid": false
+    },
+    {
+      "direction": "fromJoin",
+      "hex": "0184000000002222222222222222222222222222222222222222222222222222222222222222",
+      "name": "zeroCounter",
+      "valid": false
+    },
+    {
+      "direction": "toJoin",
+      "hex": "02c32222222222222222222222222222222222222222222222222222222222222222",
+      "name": "badVersion",
+      "valid": false
+    },
+    {
+      "direction": "toJoin",
+      "hex": "01c1000000000000000000000000000000001111111111111111111111111111111111111111111111111111111111111111",
+      "name": "emptyID",
+      "valid": false
+    },
+    {
+      "direction": "toJoin",
+      "hex": "01c2333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333",
+      "name": "shortDelivery",
+      "valid": false
+    },
+    {
+      "direction": "toJoin",
+      "hex": "01c404",
+      "name": "unknownRefusal",
+      "valid": false
+    },
+    {
+      "direction": "toJoin",
+      "hex": "01c3222222222222222222222222222222222222222222222222222222222222222200",
+      "name": "trailingBytes",
+      "valid": false
+    }
+  ]
+}

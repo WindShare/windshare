@@ -2398,6 +2398,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "windshare-relay-pairing"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde_json",
+]
+
+[[package]]
 name = "winnow"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

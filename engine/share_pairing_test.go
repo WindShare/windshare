@@ -99,6 +99,15 @@ func requestPickup(t *testing.T, lease share.PairingLease, binding pairing.Conte
 	return pickupRequest{attempt, cA, delivery}
 }
 
+func preparePickup(t *testing.T, offer share.PairingOffer, binding pairing.Context) share.PairingActivation {
+	t.Helper()
+	prepared, err := offer.Prepare(binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return prepared
+}
+
 func TestSinglePickupCommitsOneSessionAndRecoversOnlyThatDelivery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		current, binding := newPickupShare(t)
@@ -108,9 +117,17 @@ func TestSinglePickupCommitsOneSessionAndRecoversOnlyThatDelivery(t *testing.T) 
 			t.Fatal(err)
 		}
 		time.Sleep(3 * time.Minute)
-		lease, err := offer.Activate(binding)
+		prepared := preparePickup(t, offer, binding)
+		time.Sleep(5 * time.Second)
+		if status := c.PairingStatus(); status.Phase != share.PairingRegistering || !status.ExpiresAt.IsZero() {
+			t.Fatal("local preparation started the pickup window")
+		}
+		lease, err := prepared.Activate()
 		if err != nil || time.Until(c.PairingStatus().ExpiresAt) != 2*time.Minute {
 			t.Fatal("registration latency shortened the window", err)
+		}
+		if _, err := prepared.Activate(); !errors.Is(err, pairing.ErrInactive) {
+			t.Fatal("duplicate activation restarted the pickup window")
 		}
 		requests := []pickupRequest{requestPickup(t, lease, binding), requestPickup(t, lease, binding)}
 		type result struct {
@@ -201,7 +218,7 @@ func TestReusablePickupDoesNotRenewIdleOrResetFailures(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		lease, err := offer.Activate(binding)
+		lease, err := preparePickup(t, offer, binding).Activate()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -253,7 +270,7 @@ func TestSinglePickupUnconfirmedAtOriginalDeadline(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		lease, err := offer.Activate(binding)
+		lease, err := preparePickup(t, offer, binding).Activate()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -276,7 +293,7 @@ func TestShareStopFencesPendingAndAuthenticatedPickupsButKeepsReady(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	lease, err := offer.Activate(binding)
+	lease, err := preparePickup(t, offer, binding).Activate()
 	if err != nil {
 		t.Fatal(err)
 	}

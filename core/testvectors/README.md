@@ -29,6 +29,8 @@ Web consumers run under `make web`; Rust consumers run under `make rust`.
   canonical content payloads and protocol semantics.
 - `pairing.json` covers pickup codes, service endpoints, SPAKE2 role identities,
   and the service/slot binding for the `w` salt and confirmation AAD (base64).
+- `pairing-wire.json` pins the four directions of the pairing service protocol
+  (hex), including malformed frames. Browsers consume only the two `/join` directions.
 - `pairing-derive.json` pins [v1 password scalars](../../docs/plans/short-code-pairing/plan.md#协议与授权)
   as 32-byte big-endian hex, calculated independently with Python hashlib and integer arithmetic.
 - `spake2-points.json` pins the WindShare edwards25519 peer point policy for both roles.
