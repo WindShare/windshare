@@ -152,6 +152,23 @@ func canonicalizeRelayAuthority(parsed *url.URL) error {
 	return nil
 }
 
+// HasShareRoute checks a normalized relay URL before a share selects its own
+// route. ParseQuery would discard pairs containing literal semicolons, which
+// are valid in opaque admission credentials.
+func HasShareRoute(dialURL string) bool {
+	_, query, ok := strings.Cut(dialURL, "?")
+	if !ok {
+		return false
+	}
+	for pair := range strings.SplitSeq(query, "&") {
+		key, _, _ := strings.Cut(pair, "=")
+		if decoded, err := url.QueryUnescape(key); err != nil || decoded == ShareRouteQuery {
+			return true
+		}
+	}
+	return false
+}
+
 func validRelayQuery(query string) bool {
 	for index := 0; index < len(query); index++ {
 		character := query[index]

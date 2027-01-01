@@ -105,63 +105,121 @@
       "keyString": "AgABAgMEBQYHCAkKCwwNDg8kQqCgOKPbpFQm33t9wk_E",
       "links": [
         {
+          "dialEndpoints": [
+            "wss://share.example/v2/ws"
+          ],
           "name": "implicit-origin",
+          "nodeAliases": [],
+          "portableB64": "AQIAAQIDBAUGBwgJCgsMDQ4PJEKgoDij26RUJt97fcJPxLVVvuvDkniwWU6VPgEAABVodHRwczovL3NoYXJlLmV4YW1wbGU=",
           "relays": [
             "https://share.example"
           ],
           "url": "https://share.example/app/tVW-68OSeLBZTpU-#AgABAgMEBQYHCAkKCwwNDg8kQqCgOKPbpFQm33t9wk_E"
         },
         {
+          "dialEndpoints": [
+            "wss://share.example/v2/ws"
+          ],
           "name": "same-origin-websocket",
+          "nodeAliases": [],
+          "portableB64": "AQIAAQIDBAUGBwgJCgsMDQ4PJEKgoDij26RUJt97fcJPxLVVvuvDkniwWU6VPgEAABN3c3M6Ly9zaGFyZS5leGFtcGxl",
           "relays": [
             "https://share.example"
           ],
           "url": "https://share.example/tVW-68OSeLBZTpU-#AgABAgMEBQYHCAkKCwwNDg8kQqCgOKPbpFQm33t9wk_E"
         },
         {
+          "dialEndpoints": [
+            "wss://share.example/v2/ws"
+          ],
+          "name": "alternate-frontend",
+          "nodeAliases": [],
+          "portableB64": "AQIAAQIDBAUGBwgJCgsMDQ4PJEKgoDij26RUJt97fcJPxLVVvuvDkniwWU6VPgEAABN3c3M6Ly9zaGFyZS5leGFtcGxl",
+          "relays": [
+            "wss://share.example"
+          ],
+          "url": "https://backup.example/mount/tVW-68OSeLBZTpU-?r=wss%3A%2F%2Fshare.example#AgABAgMEBQYHCAkKCwwNDg8kQqCgOKPbpFQm33t9wk_E"
+        },
+        {
+          "dialEndpoints": [
+            "wss://share.example/v2/ws"
+          ],
           "name": "default-port",
+          "nodeAliases": [],
+          "portableB64": "AQIAAQIDBAUGBwgJCgsMDQ4PJEKgoDij26RUJt97fcJPxLVVvuvDkniwWU6VPgEAABl3c3M6Ly9zaGFyZS5leGFtcGxlOjA0NDMv",
           "relays": [
             "https://share.example"
           ],
           "url": "https://SHARE.example:443/app/tVW-68OSeLBZTpU-#AgABAgMEBQYHCAkKCwwNDg8kQqCgOKPbpFQm33t9wk_E"
         },
         {
+          "dialEndpoints": [
+            "ws://localhost:8484/v2/ws"
+          ],
           "name": "local-port",
+          "nodeAliases": [],
+          "portableB64": "AQIAAQIDBAUGBwgJCgsMDQ4PJEKgoDij26RUJt97fcJPxLVVvuvDkniwWU6VPgEAABN3czovL2xvY2FsaG9zdDo4NDg0",
           "relays": [
             "http://localhost:8484"
           ],
           "url": "http://localhost:8484/app/tVW-68OSeLBZTpU-#AgABAgMEBQYHCAkKCwwNDg8kQqCgOKPbpFQm33t9wk_E"
         },
         {
+          "dialEndpoints": [
+            "ws://[::1]:8484/v2/ws"
+          ],
           "name": "ipv6",
+          "nodeAliases": [],
+          "portableB64": "AQIAAQIDBAUGBwgJCgsMDQ4PJEKgoDij26RUJt97fcJPxLVVvuvDkniwWU6VPgEAAA93czovL1s6OjFdOjg0ODQ=",
           "relays": [
             "http://[::1]:8484"
           ],
           "url": "http://[::1]:8484/tVW-68OSeLBZTpU-#AgABAgMEBQYHCAkKCwwNDg8kQqCgOKPbpFQm33t9wk_E"
         },
         {
+          "dialEndpoints": [
+            "wss://relay.example/v2/ws"
+          ],
           "name": "other-origin",
+          "nodeAliases": [],
+          "portableB64": "AQIAAQIDBAUGBwgJCgsMDQ4PJEKgoDij26RUJt97fcJPxLVVvuvDkniwWU6VPgEAABN3c3M6Ly9yZWxheS5leGFtcGxl",
           "relays": [
             "wss://relay.example"
           ],
           "url": "https://share.example/tVW-68OSeLBZTpU-?r=wss%3A%2F%2Frelay.example#AgABAgMEBQYHCAkKCwwNDg8kQqCgOKPbpFQm33t9wk_E"
         },
         {
+          "dialEndpoints": [
+            "wss://share.example/app/v2/ws"
+          ],
           "name": "relay-subpath",
+          "nodeAliases": [],
+          "portableB64": "AQIAAQIDBAUGBwgJCgsMDQ4PJEKgoDij26RUJt97fcJPxLVVvuvDkniwWU6VPgEAABd3c3M6Ly9zaGFyZS5leGFtcGxlL2FwcA==",
           "relays": [
             "wss://share.example/app"
           ],
           "url": "https://share.example/app/tVW-68OSeLBZTpU-?r=wss%3A%2F%2Fshare.example%2Fapp#AgABAgMEBQYHCAkKCwwNDg8kQqCgOKPbpFQm33t9wk_E"
         },
         {
+          "dialEndpoints": [
+            "wss://share.example/v2/ws?token=abc"
+          ],
           "name": "relay-query",
+          "nodeAliases": [],
+          "portableB64": "AQIAAQIDBAUGBwgJCgsMDQ4PJEKgoDij26RUJt97fcJPxLVVvuvDkniwWU6VPgEAAB13c3M6Ly9zaGFyZS5leGFtcGxlP3Rva2VuPWFiYw==",
           "relays": [
             "wss://share.example?token=abc"
           ],
           "url": "https://share.example/tVW-68OSeLBZTpU-?r=wss%3A%2F%2Fshare.example%3Ftoken%3Dabc#AgABAgMEBQYHCAkKCwwNDg8kQqCgOKPbpFQm33t9wk_E"
         },
         {
+          "dialEndpoints": [
+            "wss://share.example/v2/ws",
+            "wss://relay.example/v2/ws"
+          ],
           "name": "multiple-relays",
+          "nodeAliases": [],
+          "portableB64": "AQIAAQIDBAUGBwgJCgsMDQ4PJEKgoDij26RUJt97fcJPxLVVvuvDkniwWU6VPgIAABN3c3M6Ly9zaGFyZS5leGFtcGxlABN3c3M6Ly9yZWxheS5leGFtcGxl",
           "relays": [
             "https://share.example",
             "wss://relay.example"
@@ -169,17 +227,105 @@
           "url": "https://share.example/tVW-68OSeLBZTpU-?r=-\u0026r=wss%3A%2F%2Frelay.example#AgABAgMEBQYHCAkKCwwNDg8kQqCgOKPbpFQm33t9wk_E"
         },
         {
+          "dialEndpoints": [
+            "wss://relay.example/v2/ws",
+            "ws://localhost:8484/v2/ws"
+          ],
           "name": "origin-after-remote",
+          "nodeAliases": [],
+          "portableB64": "AQIAAQIDBAUGBwgJCgsMDQ4PJEKgoDij26RUJt97fcJPxLVVvuvDkniwWU6VPgIAABVodHRwczovL3JlbGF5LmV4YW1wbGUAE3dzOi8vbG9jYWxob3N0Ojg0ODQ=",
           "relays": [
             "https://relay.example",
             "http://localhost:8484"
           ],
           "url": "http://localhost:8484/app/tVW-68OSeLBZTpU-?r=relay.example\u0026r=-#AgABAgMEBQYHCAkKCwwNDg8kQqCgOKPbpFQm33t9wk_E"
+        },
+        {
+          "dialEndpoints": [],
+          "name": "directory-only",
+          "nodeAliases": [
+            "jp1",
+            "sg1"
+          ],
+          "portableB64": "AQIAAQIDBAUGBwgJCgsMDQ4PJEKgoDij26RUJt97fcJPxLVVvuvDkniwWU6VPgACAANqcDEAA3NnMQ==",
+          "relays": [],
+          "url": "https://share.example/tVW-68OSeLBZTpU-?n=jp1\u0026n=sg1#AgABAgMEBQYHCAkKCwwNDg8kQqCgOKPbpFQm33t9wk_E"
+        },
+        {
+          "dialEndpoints": [
+            "wss://xn--5nqy36c.example:8443/%C3%A9%7C%2Fteam%5E/v2/ws?token=a%2fb+~\u0026flag\u0026token=x;share_id=other",
+            "wss://share.example/v2/ws"
+          ],
+          "name": "mixed-routes",
+          "nodeAliases": [
+            "sg1",
+            "jp1"
+          ],
+          "portableB64": "AQIAAQIDBAUGBwgJCgsMDQ4PJEKgoDij26RUJt97fcJPxLVVvuvDkniwWU6VPgICAFZodHRwczovL+aWh+S7ti5leGFtcGxlOjg0NDMvw6klN0MlMkZ0ZWFtJTVFLz90b2tlbj1hJTJmYit+JmZsYWcmdG9rZW49eDtzaGFyZV9pZD1vdGhlcgATd3NzOi8vc2hhcmUuZXhhbXBsZQADc2cxAANqcDE=",
+          "relays": [
+            "https://文件.example:8443/é%7C%2Fteam%5E/?token=a%2fb+~\u0026flag\u0026token=x;share_id=other",
+            "https://share.example"
+          ],
+          "url": "https://share.example/app/tVW-68OSeLBZTpU-?n=sg1\u0026n=jp1\u0026r=https%3A%2F%2F%E6%96%87%E4%BB%B6.example%3A8443%2F%C3%A9%257C%252Fteam%255E%2F%3Ftoken%3Da%252fb%2B~%26flag%26token%3Dx%3Bshare_id%3Dother\u0026r=-#AgABAgMEBQYHCAkKCwwNDg8kQqCgOKPbpFQm33t9wk_E"
         }
       ],
       "name": "suite-02-link-and-keys",
       "pkHashB64": "JEKgoDij26RUJt97fcJPxA==",
       "readSecretB64": "AAECAwQFBgcICQoLDA0ODw==",
+      "rejectedPortable": [
+        {
+          "name": "missing-route",
+          "portableB64": "AQIAAQIDBAUGBwgJCgsMDQ4PJEKgoDij26RUJt97fcJPxLVVvuvDkniwWU6VPgAA"
+        },
+        {
+          "name": "origin-marker",
+          "portableB64": "AQIAAQIDBAUGBwgJCgsMDQ4PJEKgoDij26RUJt97fcJPxLVVvuvDkniwWU6VPgEAAAEt"
+        },
+        {
+          "name": "hostname-shorthand",
+          "portableB64": "AQIAAQIDBAUGBwgJCgsMDQ4PJEKgoDij26RUJt97fcJPxLVVvuvDkniwWU6VPgEAAA1yZWxheS5leGFtcGxl"
+        },
+        {
+          "name": "reserved-query",
+          "portableB64": "AQIAAQIDBAUGBwgJCgsMDQ4PJEKgoDij26RUJt97fcJPxLVVvuvDkniwWU6VPgEAACJodHRwczovL3JlbGF5LmV4YW1wbGU/JTczaGFyZV9pZD14"
+        },
+        {
+          "name": "invalid-second-relay",
+          "portableB64": "AQIAAQIDBAUGBwgJCgsMDQ4PJEKgoDij26RUJt97fcJPxLVVvuvDkniwWU6VPgIAABVodHRwczovL3JlbGF5LmV4YW1wbGUAGmh0dHBzOi8vb3RoZXIuZXhhbXBsZS8lMkUu"
+        },
+        {
+          "name": "userinfo",
+          "portableB64": "AQIAAQIDBAUGBwgJCgsMDQ4PJEKgoDij26RUJt97fcJPxLVVvuvDkniwWU6VPgEAACNodHRwczovL3VzZXI6cGFzc3dvcmRAcmVsYXkuZXhhbXBsZQ=="
+        },
+        {
+          "name": "fragment",
+          "portableB64": "AQIAAQIDBAUGBwgJCgsMDQ4PJEKgoDij26RUJt97fcJPxLVVvuvDkniwWU6VPgEAABpodHRwczovL3JlbGF5LmV4YW1wbGUvI2tleQ=="
+        },
+        {
+          "name": "invalid-utf8",
+          "portableB64": "AQIAAQIDBAUGBwgJCgsMDQ4PJEKgoDij26RUJt97fcJPxLVVvuvDkniwWU6VPgEAABdodHRwczovL3JlbGF5LmV4YW1wbGUv/w=="
+        },
+        {
+          "name": "leading-bom",
+          "portableB64": "AQIAAQIDBAUGBwgJCgsMDQ4PJEKgoDij26RUJt97fcJPxLVVvuvDkniwWU6VPgEAABjvu79odHRwczovL3JlbGF5LmV4YW1wbGU="
+        },
+        {
+          "name": "unescaped-path",
+          "portableB64": "AQIAAQIDBAUGBwgJCgsMDQ4PJEKgoDij26RUJt97fcJPxLVVvuvDkniwWU6VPgEAABlodHRwczovL3JlbGF5LmV4YW1wbGUvYXxi"
+        },
+        {
+          "name": "invalid-alias",
+          "portableB64": "AQIAAQIDBAUGBwgJCgsMDQ4PJEKgoDij26RUJt97fcJPxLVVvuvDkniwWU6VPgABAANKUDE="
+        },
+        {
+          "name": "duplicate-alias",
+          "portableB64": "AQIAAQIDBAUGBwgJCgsMDQ4PJEKgoDij26RUJt97fcJPxLVVvuvDkniwWU6VPgACAANqcDEAA2pwMQ=="
+        },
+        {
+          "name": "combined-count",
+          "portableB64": "AQIAAQIDBAUGBwgJCgsMDQ4PJEKgoDij26RUJt97fcJPxLVVvuvDkniwWU6VPgEIABVodHRwczovL3JlbGF5LmV4YW1wbGUAAWEAAWIAAWMAAWQAAWUAAWYAAWcAAWg="
+        }
+      ],
       "senderPublicKeyB64": "Kay64UG8yvCyLhqU000LxzYeUm0L/hLIl5S8kyKWbdc=",
       "senderSeedB64": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=",
       "shareId": "tVW-68OSeLBZTpU-",

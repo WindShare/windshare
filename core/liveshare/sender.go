@@ -431,10 +431,7 @@ func (g randomRevisionIDs) NewFileRevision() (content.FileRevision, error) {
 }
 
 func commitSenderPreparation(sender *PreparedSender, authority senderAuthority, catalogState senderCatalog) {
-	sender.capability = authority.capability
-	sender.capability.ReadSecret = append([]byte(nil), authority.capability.ReadSecret...)
-	sender.capability.PKHash = append([]byte(nil), authority.capability.PKHash...)
-	sender.capability.Relays = append([]string(nil), authority.capability.Relays...)
+	sender.capability = authority.capability.Clone()
 	sender.descriptor = catalogState.descriptor
 	sender.descriptorObject = catalogState.descriptorObject
 	sender.committedRoot = catalogState.committedRoot
@@ -450,11 +447,7 @@ func (sender *PreparedSender) Capability() link.Link {
 	if sender.closed {
 		return link.Link{}
 	}
-	result := sender.capability
-	result.ReadSecret = append([]byte(nil), result.ReadSecret...)
-	result.PKHash = append([]byte(nil), result.PKHash...)
-	result.Relays = append([]string(nil), result.Relays...)
-	return result
+	return sender.capability.Clone()
 }
 
 // SelectedRootSummary returns the display-only selection fact frozen from the

@@ -5,11 +5,14 @@ import { describe, expect, it } from 'vitest'
 import { openDescriptorObjectBootstrap } from '../../src/crypto/sender-object'
 import { deriveSuite02DescriptorKey, deriveSuite02SessionAuthKey } from '../../src/crypto/suite02-key-derivation'
 import {
+  cloneSuite02Capability,
   decodeSuite02CapabilityKey,
   encodeSuite02CapabilityKey,
   parseSuite02CapabilityLink,
   suite02SenderKeyHash,
 } from '../../src/crypto/suite02-link'
+import { decodePortableCapability, MAX_PORTABLE_CAPABILITY_BYTES } from '../../src/crypto/suite02-portable'
+import { SUITE02_KEY_BYTES, SUITE02_SHARE_ID_BYTES } from '../../src/crypto/suite02-format'
 import {
   LaneResponseAuthority,
   LANE_REJECT,
@@ -20,7 +23,7 @@ import {
   verifyLaneAccept,
   verifyLaneReject,
 } from '../../src/session/lane-codec'
-import { canonicalRelayEndpoint } from '../../src/network/contracts/relay-endpoint'
+import { canonicalRelayDialEndpoint, canonicalRelayEndpoint } from '../../src/network/contracts/relay-endpoint'
 import {
   CHALLENGE_PURPOSE,
   REGISTRATION_MODE,
@@ -78,7 +81,15 @@ interface IdentityVector extends VectorCase {
   readonly shareIdRawB64: string
   readonly shareId: string
   readonly keyString: string
-  readonly links: readonly { readonly name: string; readonly url: string; readonly relays: readonly string[] }[]
+  readonly links: readonly {
+    readonly name: string
+    readonly url: string
+    readonly relays: readonly string[]
+    readonly dialEndpoints: readonly string[]
+    readonly nodeAliases: readonly string[]
+    readonly portableB64: string
+  }[]
+  readonly rejectedPortable: readonly { readonly name: string; readonly portableB64: string }[]
   readonly copiedLinks: readonly {
     readonly name: string
     readonly url: string
@@ -227,10 +238,57 @@ describe('suite-02 Web runtime contract', () => {
     for (const test of identity.links) {
       const parsed = await parseSuite02CapabilityLink(test.url)
       expect(parsed.relays, test.name).toEqual(test.relays)
+      expect(parsed.nodeAliases, test.name).toEqual(test.nodeAliases)
       expect(parsed.shareId, test.name).toBe(identity.shareId)
       expect(parsed.readSecret, test.name).toEqual(bytes(identity.readSecretB64))
       expect(parsed.pkHash, test.name).toEqual(bytes(identity.pkHashB64))
     }
+  })
+
+  it('accepts Go deliveries without a page and retains the original identity and dial routes across retries', async () => {
+    for (const test of identity.links) {
+      const fromLink = await parseSuite02CapabilityLink(test.url)
+      const delivery = Buffer.from(test.portableB64, 'base64')
+      const decoding = decodePortableCapability(delivery)
+      delivery.fill(0)
+      const retained = await decoding
+      const attempt = cloneSuite02Capability(retained)
+      attempt.readSecret.fill(0)
+      attempt.pkHash.fill(0)
+      attempt.shareIdRaw.fill(0)
+      const retry = cloneSuite02Capability(retained)
+      expect(fromLink.relays.map(canonicalRelayDialEndpoint), test.name).toEqual(test.dialEndpoints)
+      expect({ ...retry, relays: retry.relays.map(canonicalRelayDialEndpoint) }, test.name)
+        .toEqual({ ...fromLink, relays: test.dialEndpoints })
+    }
+  })
+
+  it('rejects ambiguous or invalid portable routes before opening a share', async () => {
+    for (const test of identity.rejectedPortable) {
+      await expect(decodePortableCapability(bytes(test.portableB64)), test.name)
+        .rejects.toMatchObject({ code: 'malformed-link' })
+    }
+  })
+
+  it('rejects unknown formats, substituted identities and incomplete or extended deliveries', async () => {
+    const valid = bytes(identity.links.find(test => test.name === 'relay-query')!.portableB64)
+    const idOffset = 1 + SUITE02_KEY_BYTES
+    for (const offset of [0, 1, idOffset - 1, idOffset, idOffset + SUITE02_SHARE_ID_BYTES - 1]) {
+      await expect(decodePortableCapability(flip(valid, offset))).rejects.toThrow()
+    }
+    for (let end = 0; end < valid.length; end++) {
+      await expect(decodePortableCapability(valid.subarray(0, end))).rejects.toThrow()
+    }
+    await expect(decodePortableCapability(Uint8Array.of(...valid, 0))).rejects.toThrow()
+    const oversized = new Uint8Array(MAX_PORTABLE_CAPABILITY_BYTES + 1).fill(0x61)
+    oversized.set(valid)
+    const lengthOffset = idOffset + SUITE02_SHARE_ID_BYTES + 2
+    const lengths = new DataView(oversized.buffer)
+    lengths.setUint16(lengthOffset, MAX_PORTABLE_CAPABILITY_BYTES - lengthOffset - 2)
+    await expect(decodePortableCapability(oversized.subarray(0, MAX_PORTABLE_CAPABILITY_BYTES)))
+      .resolves.toMatchObject({ shareId: identity.shareId })
+    lengths.setUint16(lengthOffset, oversized.length - lengthOffset - 2)
+    await expect(decodePortableCapability(oversized)).rejects.toThrow()
   })
 
   it('accepts and rejects copied link spellings exactly as Go does', async () => {

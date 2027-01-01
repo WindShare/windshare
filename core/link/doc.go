@@ -1,4 +1,4 @@
-// Package link constructs and parses sender-authenticated capability URLs:
+// Package link represents sender-authenticated read capabilities. Their URL form is:
 //
 //	https://<frontend>/<shareId>[?<relay-hints>]#<base64url(suite||readSecret||pkHash)>
 //
@@ -9,5 +9,9 @@
 // receiver in boundary trimming, removal of inner tabs and newlines, dot-segment
 // resolution before taking the route, and reading the fragment verbatim. Each
 // fragment is one canonical key payload; a separately entered key may include a
-// leading '#'. Split emits canonical keys for Merge. All operations are pure.
+// leading '#'. Split emits canonical keys for Merge.
+//
+// EncodePortable and DecodePortable carry the same authority without a page.
+// They require explicit relay bases or directory aliases. The bytes are secret
+// plaintext and rely on the delivery channel for authentication and encryption.
 package link

@@ -173,7 +173,7 @@ type ReceiveTask struct {
 
 func (engine *Engine) StartReceive(ctx context.Context, request ReceiveRequest) (*ReceiveTask, error) {
 	// Admission transfers value ownership before asynchronous work can outlive its caller.
-	capability := cloneLink(request.Capability)
+	capability := request.Capability.Clone()
 	var discovery relayset.CandidateDiscovery
 	var resolvedRelays []string
 	if request.Session == nil {
@@ -235,14 +235,6 @@ func (engine *Engine) StartReceive(ctx context.Context, request ReceiveRequest) 
 		return nil, err
 	}
 	return &ReceiveTask{Task: current, tracker: tracker}, nil
-}
-
-func cloneLink(value link.Link) link.Link {
-	value.ReadSecret = append([]byte(nil), value.ReadSecret...)
-	value.PKHash = append([]byte(nil), value.PKHash...)
-	value.Relays = append([]string(nil), value.Relays...)
-	value.NodeAliases = append([]string(nil), value.NodeAliases...)
-	return value
 }
 
 func projectReceivePause(paused receive.Pause) ReceivePause {

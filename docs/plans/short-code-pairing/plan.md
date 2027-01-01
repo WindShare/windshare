@@ -44,7 +44,7 @@ flowchart LR
 
 - **SPAKE2。** Go 使用 `filippo.io/edwards25519`，Web 按需加载 `@noble/curves/ed25519.js`。采用 [RFC 9382 §6](https://www.rfc-editor.org/rfc/rfc9382.html#section-6) 的 edwards25519、SHA-256、HKDF、HMAC 及标准 $M, N$ 常量。
 - **域分离。** 将规范化配对服务地址与公开槽位绑定进 `w` 派生盐和协议上下文。先确定 `w` 派生、上下文编码、授权加密和恢复消息格式。配对服务不接收完整短码、秘密部分、可离线核对的摘要或明文授权。
-- **交付完整授权。** 交付 [ShareReady.Capability](../../../engine/share.go) 对应的完整 [Suite 0x02 授权](../../../core/link/link.go)，保留读取密钥、发送端身份摘要、分享 ID、有序中转地址与节点别名。依赖原始域名的路由缩写在发送端展开，跨主备入口保持路由不变。配对层不接触分享签名私钥，正式握手继续验证描述符和发送端身份。
+- **交付完整授权。** 用户开码时才对已发布的 [ShareReady.Capability](../../../engine/share.go) 调用 [EncodePortable](../../../core/link/portable.go)。缺少显式路由或超过 16 KiB 时在申请槽位前返回，原链接照常可用。载荷含读取密钥，须由配对会话认证加密，禁止记录或持久化。配对层不接触签名私钥，正式握手继续验证描述符和发送端身份。
 
 ### 九位数字、容量与防烧码
 
@@ -158,6 +158,7 @@ flowchart LR
 
 | 阶段 | 交付与退出条件 |
 |---|---|
+| 0. 独立授权（已完成） | [Go 编解码](../../../core/link/portable.go) 与 [Web 解码](../../../web/src/crypto/suite02-portable.ts) 共用[互操作向量](../../../core/testvectors/v2-identity.json)。链接缩写按原页面展开，换入口或清除一次 JOIN 的副本不影响重试 |
 | 1. 核心协议与凭据边界 | `core/pairing/` 与 `web/src/pairing/` 实现五帧状态机，按[依赖规则](../../../web/scripts/dependency-boundaries/policies.mjs)隔离网络 I/O。用 RFC 9382 附录 B 的 P-256 向量验证 TT、KDF 和确认 MAC。Ed25519 向量经独立实现交叉验证和密码学审查后固化到 `core/testvectors/`。定义配对专用票据与设备凭据绑定规则 |
 | 2. 单分片配对服务 | `relay-rust/crates/relay-pairing/` 共享租约、配额和限流逻辑。官方 Worker、自建 Cloudflare 与原生适配器共用恢复、满载拒绝和异常回收用例 |
 | 3. 引擎与 CLI | `engine/internal/share/` 统一生命周期裁决，保持 `shareActivity.mu → task.mu` 锁序。接入按需签发配对票据、续期和连接复用。CLI 跑通两种模式、多机并发与首次 JOIN 超时重试 |

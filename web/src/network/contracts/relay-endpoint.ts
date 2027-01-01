@@ -1,7 +1,7 @@
 import { concatBytes, encodeBase64Url } from '../../crypto/bytes'
 import { sha256 } from '../../crypto/digest'
 import { type CryptoRuntime, defaultCryptoRuntime } from '../../crypto/webcrypto'
-import { SUITE02_SHARE_ID_BYTES as RELAY_SHARE_ID_BYTES } from '../../crypto/suite02-link'
+import { SUITE02_SHARE_ID_BYTES as RELAY_SHARE_ID_BYTES } from '../../crypto/suite02-format'
 import { stripRawUrlCredentials } from '../../security/url-sanitizer'
 import { canonicalNetworkHostname } from './network-host'
 
@@ -206,6 +206,13 @@ export function safeRelayIdentity(raw: string): string {
   }
 }
 
+export function assertNoShareRoute(dialEndpoint: string): void {
+  if (new URL(dialEndpoint).searchParams.has(RELAY_SHARE_ROUTE_QUERY)) {
+    // Even a matching value would make a deployment address share-specific.
+    throw new TypeError(`v2 relay base reserves ${RELAY_SHARE_ROUTE_QUERY} for share routing`)
+  }
+}
+
 export async function relayEndpointForShare(
   raw: string,
   shareId: Uint8Array,
@@ -216,10 +223,7 @@ export async function relayEndpointForShare(
   }
   const route = encodeBase64Url(shareId)
   const endpoint = await canonicalRelayEndpoint(raw, runtime)
-  if (new URL(endpoint.dialEndpoint).searchParams.has(RELAY_SHARE_ROUTE_QUERY)) {
-    // Even a matching value would make a deployment address share-specific.
-    throw new TypeError(`v2 relay base reserves ${RELAY_SHARE_ROUTE_QUERY} for share routing`)
-  }
+  assertNoShareRoute(endpoint.dialEndpoint)
   // Preserve admission query bytes: URLSearchParams serialization can change credentials.
   const separator = endpoint.dialEndpoint.includes('?') ? '&' : '?'
   return Object.freeze({

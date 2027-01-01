@@ -3,9 +3,8 @@ package relayset
 import (
 	"errors"
 	"net/http"
-	"net/url"
-	"strings"
 
+	"github.com/windshare/windshare/core/networkendpoint"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
 )
@@ -35,19 +34,8 @@ func (candidate Candidate) validatedEndpoint() (v2.RelayEndpoint, error) {
 	if err != nil {
 		return v2.RelayEndpoint{}, errors.Join(ErrCandidate, err)
 	}
-	parsed, err := url.Parse(endpoint.DialURL)
-	if err != nil {
-		return v2.RelayEndpoint{}, ErrCandidate
-	}
-	for pair := range strings.SplitSeq(parsed.RawQuery, "&") {
-		key, _, _ := strings.Cut(pair, "=")
-		decoded, err := url.QueryUnescape(key)
-		if err != nil {
-			return v2.RelayEndpoint{}, ErrCandidate
-		}
-		if decoded == v2.ShareRouteQuery {
-			return v2.RelayEndpoint{}, errors.Join(ErrCandidate, ErrReservedRelayQuery)
-		}
+	if networkendpoint.HasShareRoute(endpoint.DialURL) {
+		return v2.RelayEndpoint{}, errors.Join(ErrCandidate, ErrReservedRelayQuery)
 	}
 	// Dynamic authorization is acquired only for a registration attempt.
 	if key, ok := candidate.Authorization.(StaticKey); ok && !validBearer(string(key)) {

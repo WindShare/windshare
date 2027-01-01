@@ -63,6 +63,32 @@ test('production curve boundary works with the active browser capabilities', asy
   })
 })
 
+test('Go portable capabilities preserve relay routing and open the signed descriptor after handoff', async ({ page }) => {
+  const identity = loadVectorFile(new URL('../../../core/testvectors/v2-identity.json', import.meta.url)).cases[0]!
+  const deliveries = identity.links as { portableB64: string; dialEndpoints: string[] }[]
+  await page.goto(BROWSER_CONTRACT_HOST_PATH)
+  const result = await page.evaluate(async ({ payloads, descriptor }) => {
+    const portablePath = '/src/crypto/suite02-portable.ts'
+    const { decodePortableCapability } = await import(portablePath) as typeof import('../../src/crypto/suite02-portable')
+    const endpointPath = '/src/network/contracts/relay-endpoint.ts'
+    const { canonicalRelayDialEndpoint } = await import(endpointPath) as typeof import('../../src/network/contracts/relay-endpoint')
+    const recordsPath = '/src/catalog/records.ts'
+    const { openShareDescriptor } = await import(recordsPath) as typeof import('../../src/catalog/records')
+    const bytes = (value: string) => Uint8Array.from(atob(value), char => char.charCodeAt(0))
+    const routes = []
+    for (const payload of payloads) {
+      const plaintext = bytes(payload)
+      const capability = await decodePortableCapability(plaintext)
+      plaintext.fill(0)
+      routes.push(capability.relays.map(canonicalRelayDialEndpoint))
+      await openShareDescriptor(bytes(descriptor), capability)
+      capability.readSecret.fill(0)
+    }
+    return routes
+  }, { payloads: deliveries.map(entry => entry.portableB64), descriptor: descriptorObjectVector.objectB64 })
+  expect(result).toEqual(deliveries.map(entry => entry.dialEndpoints))
+})
+
 test('authenticates the bootstrap descriptor even when native Ed25519 rejects valid signatures', async ({ page }) => {
   const identity = loadVectorFile(new URL('../../../core/testvectors/v2-identity.json', import.meta.url)).cases[0]
   const keyString = identity?.keyString

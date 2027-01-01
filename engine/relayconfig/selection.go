@@ -164,7 +164,7 @@ func validateRelayAddress(address string) (networkendpoint.Relay, error) {
 	if err != nil {
 		return networkendpoint.Relay{}, relayAddressError{cause: err}
 	}
-	if err := (relayset.Candidate{PublicURL: address}).Validate(); errors.Is(err, ErrReservedRelayQuery) {
+	if networkendpoint.HasShareRoute(endpoint.DialURL) {
 		return networkendpoint.Relay{}, relayAddressError{cause: ErrReservedRelayQuery}
 	}
 	return endpoint, nil

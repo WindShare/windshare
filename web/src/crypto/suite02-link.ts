@@ -1,4 +1,4 @@
-import { concatBytes, decodeBase64Url, encodeBase64Url, equalBytes } from './bytes'
+import { concatBytes, copyBytes, decodeBase64Url, encodeBase64Url, equalBytes } from './bytes'
 import { CryptoError } from './errors'
 import { sha256 } from './digest'
 import {
@@ -25,7 +25,7 @@ export {
 
 const TEXT_ENCODER = new TextEncoder()
 const ORIGIN_RELAY_HINT = '-'
-const MAX_RELAY_HINTS = 8
+export const MAX_RELAY_HINTS = 8
 const SENDER_KEY_DOMAIN = TEXT_ENCODER.encode('windshare/v2 sender-key\0')
 const SHARE_ID_DOMAIN = TEXT_ENCODER.encode('windshare/v2 share-id\0')
 
@@ -41,6 +41,19 @@ export interface Suite02CapabilityLink extends Suite02CapabilityKey {
   /** Ordered relay bases with origin shorthand expanded. */
   readonly relays: readonly string[]
   readonly nodeAliases: readonly string[]
+}
+
+/** A JOIN may erase its own key even when the caller retains authority to retry. */
+export function cloneSuite02Capability(link: Suite02CapabilityLink): Suite02CapabilityLink {
+  return Object.freeze({
+    suite: link.suite,
+    readSecret: copyBytes(link.readSecret),
+    pkHash: copyBytes(link.pkHash),
+    shareIdRaw: copyBytes(link.shareIdRaw),
+    shareId: link.shareId,
+    relays: Object.freeze([...link.relays]),
+    nodeAliases: Object.freeze([...link.nodeAliases]),
+  })
 }
 
 export async function suite02ShareIdRaw(
@@ -81,18 +94,29 @@ export async function decodeSuite02CapabilityKey(
 ): Promise<Suite02CapabilityKey> {
   const raw = decodeBase64Url(encoded)
   try {
-    if (
-      encoded.length !== SUITE02_KEY_CHARACTERS ||
-      raw?.byteLength !== SUITE02_KEY_BYTES ||
-      raw[0] !== SUITE02
-    ) {
+    if (encoded.length !== SUITE02_KEY_CHARACTERS || raw === undefined) {
       throw new CryptoError(
         'malformed-key',
         'Suite-02 capability key must be 44 canonical unpadded base64url characters',
       )
     }
-    const readSecret = raw.slice(1, 1 + SUITE02_READ_SECRET_BYTES)
-    const pkHash = raw.slice(1 + SUITE02_READ_SECRET_BYTES)
+    return await decodeSuite02KeyBytes(raw, runtime)
+  } finally {
+    raw?.fill(0)
+  }
+}
+
+export async function decodeSuite02KeyBytes(
+  raw: Uint8Array,
+  runtime: CryptoRuntime,
+): Promise<Suite02CapabilityKey> {
+  if (raw.byteLength !== SUITE02_KEY_BYTES || raw[0] !== SUITE02) {
+    throw new CryptoError('malformed-key', 'Invalid Suite-02 capability key')
+  }
+  // The owner may clear a decrypted delivery buffer as soon as decoding starts.
+  const readSecret = copyBytes(raw.subarray(1, 1 + SUITE02_READ_SECRET_BYTES))
+  const pkHash = copyBytes(raw.subarray(1 + SUITE02_READ_SECRET_BYTES))
+  try {
     const share = await shareIdentity(pkHash, runtime)
     return Object.freeze({
       suite: SUITE02,
@@ -101,8 +125,9 @@ export async function decodeSuite02CapabilityKey(
       shareIdRaw: share.raw,
       shareId: share.text,
     })
-  } finally {
-    raw?.fill(0)
+  } catch (error) {
+    readSecret.fill(0)
+    throw error
   }
 }
 
@@ -129,19 +154,22 @@ export async function encodeSuite02CapabilityKey(
   })
 }
 
+export function validateRelayHints(hints: readonly string[], nodeAliases: readonly string[]): void {
+  if (
+    hints.length + nodeAliases.length > MAX_RELAY_HINTS || hints.includes('') ||
+    nodeAliases.some(alias => !validNodeAlias(alias)) || new Set(nodeAliases).size !== nodeAliases.length
+  ) {
+    throw new CryptoError('malformed-link', 'Invalid relay hints')
+  }
+}
+
 // Resolve against the capability's URL before UI code can substitute its own
 // page origin. A separately entered key uses the page that supplies its route.
 export function parseRelayHints(url: URL): Pick<Suite02CapabilityLink, 'relays' | 'nodeAliases'> {
   const hints = url.searchParams.getAll('r')
   const nodeAliases = url.searchParams.getAll('n')
-  const count = hints.length + nodeAliases.length
-  if (
-    count > MAX_RELAY_HINTS || hints.includes('') ||
-    nodeAliases.some(alias => !validNodeAlias(alias)) || new Set(nodeAliases).size !== nodeAliases.length
-  ) {
-    throw new CryptoError('malformed-link', 'Invalid relay hints')
-  }
-  if (count === 0) hints.push(ORIGIN_RELAY_HINT)
+  validateRelayHints(hints, nodeAliases)
+  if (hints.length + nodeAliases.length === 0) hints.push(ORIGIN_RELAY_HINT)
   const relays = hints.map(hint => {
     if (hint === ORIGIN_RELAY_HINT) return url.origin
     return hint.includes('://') ? hint : `https://${hint}`

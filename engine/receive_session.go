@@ -170,7 +170,7 @@ type ReceiveSession struct {
 }
 
 func (engine *Engine) OpenReceiveSession(ctx context.Context, request ReceiveSessionRequest) (*ReceiveSession, error) {
-	capability := cloneLink(request.Capability)
+	capability := request.Capability.Clone()
 	known, discovery, resolveErr := engine.network.Resolve(capability)
 	if resolveErr != nil {
 		return nil, resolveErr

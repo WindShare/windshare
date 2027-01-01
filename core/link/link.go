@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -28,6 +29,8 @@ const (
 	SenderAuthenticatedShareIDBytes = 12
 	// PKHashBytes is the truncated sender Ed25519 public-key hash width.
 	PKHashBytes = 16
+
+	keyBytes = 1 + ReadSecretBytes + PKHashBytes
 )
 
 const (
@@ -66,6 +69,16 @@ type Link struct {
 	ShareID     string   // suite-specific base64url relay route; never an encryption input
 	Relays      []string // Ordered relay bases with origin shorthand expanded by Parse and Merge.
 	NodeAliases []string // Directory names are resolved by the application, never by the parser.
+}
+
+// Clone gives each owner independent buffers so a finished attempt can clear
+// its read secret without invalidating a retained capability or a later retry.
+func (l Link) Clone() Link {
+	l.ReadSecret = bytes.Clone(l.ReadSecret)
+	l.PKHash = bytes.Clone(l.PKHash)
+	l.Relays = slices.Clone(l.Relays)
+	l.NodeAliases = slices.Clone(l.NodeAliases)
+	return l
 }
 
 // SenderKeyHash binds a suite-0x02 capability to its Ed25519 sender identity.
@@ -131,7 +144,7 @@ func (l Link) URL(base string) (string, error) {
 // SplitURL 输出「裸链接 + 密钥串」两段(分离密钥,§6.10):由工具代剪,
 // 杜绝用户手工截断出错;两段经不同渠道分发,密钥不落单渠道。
 func (l Link) SplitURL(base string) (bare, key string, err error) {
-	if err := validateIdentityForSuite(l); err != nil {
+	if _, err := l.validatedShareID(); err != nil {
 		return "", "", err
 	}
 	u, _, err := parseAbsoluteURL(base)
@@ -150,20 +163,30 @@ func (l Link) SplitURL(base string) (bare, key string, err error) {
 
 // KeyString encodes suite||readSecret||pkHash with strict unpadded base64url.
 func (l Link) KeyString() (string, error) {
+	if err := l.validateKey(); err != nil {
+		return "", err
+	}
+	var key [keyBytes]byte
+	return base64.RawURLEncoding.EncodeToString(l.appendKey(key[:0])), nil
+}
+
+func (l Link) validateKey() error {
 	if l.Suite != SuiteSenderAuthenticated {
-		return "", fmt.Errorf("%w(suite 0x%02x)", ErrUnknownSuite, l.Suite)
+		return fmt.Errorf("%w(suite 0x%02x)", ErrUnknownSuite, l.Suite)
 	}
 	if len(l.ReadSecret) != ReadSecretBytes {
-		return "", fmt.Errorf("%w: readSecret must be %d bytes, got %d", ErrMalformedFragment, ReadSecretBytes, len(l.ReadSecret))
+		return fmt.Errorf("%w: readSecret must be %d bytes, got %d", ErrMalformedFragment, ReadSecretBytes, len(l.ReadSecret))
 	}
 	if len(l.PKHash) != PKHashBytes {
-		return "", fmt.Errorf("%w: pkHash must be %d bytes, got %d", ErrMalformedFragment, PKHashBytes, len(l.PKHash))
+		return fmt.Errorf("%w: pkHash must be %d bytes, got %d", ErrMalformedFragment, PKHashBytes, len(l.PKHash))
 	}
-	buf := make([]byte, 0, 1+ReadSecretBytes+PKHashBytes)
+	return nil
+}
+
+func (l Link) appendKey(buf []byte) []byte {
 	buf = append(buf, l.Suite)
 	buf = append(buf, l.ReadSecret...)
-	buf = append(buf, l.PKHash...)
-	return base64.RawURLEncoding.EncodeToString(buf), nil
+	return append(buf, l.PKHash...)
 }
 
 // Parse 解析完整能力链接。fragment 缺失返回 ErrMissingFragment,接收侧据此
@@ -238,7 +261,7 @@ func Merge(bare, key string) (Link, error) {
 	if err != nil {
 		return Link{}, err
 	}
-	if err := validateIdentityForSuite(l); err != nil {
+	if _, err := l.validatedShareID(); err != nil {
 		return Link{}, err
 	}
 	return l, nil
@@ -250,7 +273,7 @@ func attachEmbeddedKey(l Link, u *url.URL) (Link, error) {
 	if err != nil {
 		return Link{}, err
 	}
-	if err := validateIdentityForSuite(l); err != nil {
+	if _, err := l.validatedShareID(); err != nil {
 		return Link{}, err
 	}
 	return l, nil
@@ -264,7 +287,7 @@ func parseBare(raw string) (Link, *url.URL, error) {
 		return Link{}, nil, err
 	}
 	shareID := routeSegment(u)
-	if err := validBareShareID(shareID); err != nil {
+	if _, err := decodeShareID(shareID); err != nil {
 		return Link{}, nil, err
 	}
 	relays, aliases, err := parseRelayHints(u, query)
@@ -394,33 +417,30 @@ func whatwgPreprocess(s string) string {
 	}, s)
 }
 
-func validBareShareID(s string) error {
+func decodeShareID(s string) ([]byte, error) {
+	if len(s) != strictRawURLEncoding.EncodedLen(SenderAuthenticatedShareIDBytes) {
+		return nil, ErrMalformedShareID
+	}
 	raw, err := strictRawURLEncoding.DecodeString(s)
 	if err != nil || len(raw) != SenderAuthenticatedShareIDBytes {
-		return fmt.Errorf("%w:%q", ErrMalformedShareID, s)
+		return nil, ErrMalformedShareID
 	}
-	return nil
+	return raw, nil
 }
 
-func validateIdentityForSuite(l Link) error {
-	raw, err := strictRawURLEncoding.DecodeString(l.ShareID)
+func (l Link) validatedShareID() ([]byte, error) {
+	if err := l.validateKey(); err != nil {
+		return nil, err
+	}
+	raw, err := decodeShareID(l.ShareID)
 	if err != nil {
-		return fmt.Errorf("%w:%q", ErrMalformedShareID, l.ShareID)
-	}
-	if l.Suite != SuiteSenderAuthenticated {
-		return fmt.Errorf("%w(suite 0x%02x)", ErrUnknownSuite, l.Suite)
-	}
-	if len(raw) != SenderAuthenticatedShareIDBytes {
-		return fmt.Errorf("%w:%q", ErrMalformedShareID, l.ShareID)
-	}
-	if len(l.PKHash) != PKHashBytes {
-		return fmt.Errorf("%w: pkHash must be %d bytes, got %d", ErrMalformedFragment, PKHashBytes, len(l.PKHash))
+		return nil, err
 	}
 	expected, err := ShareIDForSenderKeyHash(l.PKHash)
 	if err != nil || !constantTimeStringEqual(expected, l.ShareID) {
-		return ErrKeyMismatch
+		return nil, ErrKeyMismatch
 	}
-	return nil
+	return raw, nil
 }
 
 func constantTimeStringEqual(left, right string) bool {
@@ -479,14 +499,13 @@ func decodeCanonicalKey(s string) (suite byte, secret, pkHash []byte, err error)
 	if raw[0] != SuiteSenderAuthenticated {
 		return 0, nil, nil, fmt.Errorf("%w(suite 0x%02x)", ErrUnknownSuite, raw[0])
 	}
-	const encodedBytes = 1 + ReadSecretBytes + PKHashBytes
-	if len(raw) != encodedBytes {
+	if len(raw) != keyBytes {
 		return 0, nil, nil, fmt.Errorf(
 			"%w: got %d bytes, suite 0x%02x requires %d",
 			ErrMalformedFragment,
 			len(raw),
 			raw[0],
-			encodedBytes,
+			keyBytes,
 		)
 	}
 	return raw[0], bytes.Clone(raw[1 : 1+ReadSecretBytes]), bytes.Clone(raw[1+ReadSecretBytes:]), nil

@@ -3,7 +3,6 @@ package v2
 import (
 	"encoding/base64"
 	"fmt"
-	"net/url"
 	"strings"
 
 	"github.com/windshare/windshare/core/networkendpoint"
@@ -36,17 +35,11 @@ func RelayEndpointForShare(raw string, shareID ShareID) (RelayEndpoint, error) {
 	if !nonzero(shareID[:]) {
 		return RelayEndpoint{}, fmt.Errorf("%w: relay routing share ID", ErrIdentity)
 	}
-	_, query, hasQuery := strings.Cut(endpoint.DialURL, "?")
-	for pair := range strings.SplitSeq(query, "&") {
-		key, _, _ := strings.Cut(pair, "=")
-		decoded, err := url.QueryUnescape(key)
-		if err != nil || decoded == ShareRouteQuery {
-			// Even a matching value would make a deployment address share-specific.
-			return RelayEndpoint{}, fmt.Errorf("%w: relay base reserves %s for share routing", ErrIdentity, ShareRouteQuery)
-		}
+	if networkendpoint.HasShareRoute(endpoint.DialURL) {
+		return RelayEndpoint{}, fmt.Errorf("%w: relay base reserves %s for share routing", ErrIdentity, ShareRouteQuery)
 	}
 	separator := "?"
-	if hasQuery {
+	if strings.Contains(endpoint.DialURL, "?") {
 		separator = "&"
 	}
 	// Re-encoding admission parameters can change signed query credentials.
