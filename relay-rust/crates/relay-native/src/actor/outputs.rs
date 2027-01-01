@@ -114,6 +114,9 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                 connection,
                 control,
             } => {
+                if let Control::Error(error) = &control {
+                    self.relay.observer_mut().refused(connection, *error);
+                }
                 if matches!(control, Control::Registered(_))
                     && let Some(residency) = &self.residency
                     && let Some(port) = self.ports.get(&connection)

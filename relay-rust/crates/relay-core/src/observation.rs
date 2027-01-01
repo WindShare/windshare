@@ -89,6 +89,7 @@ pub enum RelayDecision {
         result: crate::share::WorkResult,
     },
     HandshakeClosed(crate::handshake::CloseReason),
+    ControlExpired,
     Restored {
         connections: usize,
         retained_generations: usize,
@@ -117,6 +118,7 @@ impl RelayDecision {
             | Self::ProbeAccepted { .. }
             | Self::ProbeRejected { .. }
             | Self::ConnectionSilent { .. }
+            | Self::ControlExpired
             | Self::ResponsibilityReleased
             | Self::StopAcknowledged { .. }
             | Self::RegistrationAuthorized(_)

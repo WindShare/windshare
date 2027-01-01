@@ -34,6 +34,8 @@ pub async fn serve(
         return Ok(());
     };
     drop(http_permit);
+    let report =
+        connection::observation::Report::upgraded(connection, ingress.node.metrics.clone());
     // Default TCP close may retain and transmit queued bytes after the application
     // drops its handles. Abortive close makes joined transport teardown a release fact.
     SockRef::from(&upgrade.stream).set_linger(Some(Duration::ZERO))?;
@@ -72,7 +74,7 @@ pub async fn serve(
         connection::run(
             socket,
             handle.tx.clone(),
-            connection,
+            report,
             stopping,
             handle.generation.clone(),
             upgrade.admission,

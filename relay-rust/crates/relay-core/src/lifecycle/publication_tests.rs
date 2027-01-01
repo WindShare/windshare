@@ -8,7 +8,10 @@ fn every_event_expires_pending_ownership_before_accepting_success_or_new_work() 
         let commit = fixture.publish(&mut engine);
         let event = match trigger {
             0 => Event::Tick,
-            1 => Event::CheckJoin(fixture.share()),
+            1 => Event::CheckJoin {
+                share: fixture.share(),
+                connection: connection(2, 1),
+            },
             2 => fixture.reserve_event(commit.deadline()),
             _ => Event::OwnershipCommitted(commit.id()),
         };

@@ -32,6 +32,25 @@ fn observe_listener(node: &Runtime, limits: ConnectionLimits) -> Arc<Capacity> {
 }
 
 #[test]
+fn connection_totals_survive_log_sampling_and_summary_reads() {
+    use crate::connection::observation::Report;
+    let node = Runtime::default();
+    let events = capture_events(|| {
+        for id in 1..=3 {
+            drop(Report::upgraded(connection(id), node.metrics.clone()));
+        }
+    });
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["fields"]["event"], "connection_ended");
+    for _ in 0..2 {
+        let fields = load_fields(&node);
+        assert_eq!(fields["connections_ended_total"], 3);
+        assert_eq!(fields["connection_details_suppressed_total"], 2);
+        assert_eq!(fields["connection_drain_expired_total"], 0);
+    }
+}
+
+#[test]
 fn source_limits_follow_the_effective_pool_configuration() {
     let node = Runtime::default();
     let _listener = observe_listener(

@@ -57,6 +57,7 @@ struct Harness {
     events: mpsc::Receiver<Event>,
     shutdown: watch::Sender<bool>,
     task: tokio::task::JoinHandle<Result<()>>,
+    metrics: crate::node::Metrics,
     blocked: Arc<Notify>,
     dropped: Arc<AtomicBool>,
     _directory: tempfile::TempDir,
@@ -88,14 +89,16 @@ impl Harness {
         )
         .unwrap();
         let generation = Generation::new(fixture.identity(), database);
+        let node = crate::node::Runtime::default();
+        let metrics = node.metrics.clone();
         let task = tokio::spawn(generation.track(run(
             server,
             tx,
-            connection(1),
+            Report::upgraded(connection(1), metrics.clone()),
             stopping,
             generation.clone(),
             crate::test_support::socket_admission(),
-            crate::node::Runtime::default(),
+            node,
         )));
         let Event::Connected(_, port) = events.recv().await.unwrap() else {
             panic!("connection admission")
@@ -106,6 +109,7 @@ impl Harness {
                 events,
                 shutdown,
                 task,
+                metrics,
                 blocked,
                 dropped,
                 _directory: directory,
@@ -129,7 +133,9 @@ impl Harness {
                         !self.task.is_finished(),
                         "supervisor did not wait for the kernel receipt"
                     );
-                    applied.send(()).unwrap();
+                    applied
+                        .send(crate::connection::observation::Protocol::default())
+                        .unwrap();
                     break;
                 }
                 Event::Writable(_) => {}
@@ -241,6 +247,8 @@ async fn terminal_drain_has_one_deadline_and_releases_pending_messages() {
     port.finish();
     host.released().await.unwrap();
     assert_eq!(started.elapsed(), SOCKET_TIMEOUT);
+    assert_eq!(host.metrics.lifecycle().drain_expired.get(), 1);
+    assert_eq!(host.metrics.lifecycle().ended.get(), 1);
     assert_eq!(slots.available_permits(), CONTROL_QUEUE_FRAMES);
 }
 
@@ -258,6 +266,7 @@ async fn capacity_refusal_drain_uses_shorter_deadline_than_normal_drain() {
     // supervisor must reclaim the control slot after REFUSAL_DRAIN_TIMEOUT.
     host.released().await.unwrap();
     assert_eq!(started.elapsed(), REFUSAL_DRAIN_TIMEOUT);
+    assert_eq!(host.metrics.lifecycle().drain_expired.get(), 1);
     assert!(REFUSAL_DRAIN_TIMEOUT < SOCKET_TIMEOUT);
     assert_eq!(
         host.client.next().await.unwrap().unwrap(),
@@ -307,4 +316,85 @@ async fn invalid_input_cancels_writer_and_releases_transport() {
         .unwrap();
     assert!(host.released().await.is_err());
     assert!(port.control(vec![1]).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn peer_close_code_survives_drain_timeout_without_recording_close_text() {
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+    let (mut host, port) = Harness::new().await;
+    let events = crate::test_support::capture_events_async(async {
+        host.client
+            .send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Away,
+                reason: "must-not-appear".into(),
+            })))
+            .await
+            .unwrap();
+        // Holding the port prevents the writer from settling, even though the
+        // reader has already completed the peer side of the handshake.
+        host.released().await.unwrap();
+    })
+    .await;
+    drop(port);
+    let ends: Vec<_> = events
+        .iter()
+        .filter(|event| event["fields"]["event"] == "connection_ended")
+        .collect();
+    assert_eq!(ends.len(), 1);
+    let fields = &ends[0]["fields"];
+    assert_eq!(fields["connection_id"], 1);
+    assert_eq!(fields["generation"], 1);
+    assert_eq!(fields["peer_close_code"], 1001);
+    assert_eq!(fields["trigger_source"], "peer");
+    assert_eq!(fields["cleanup"], "DeadlineExpired");
+    assert_eq!(fields["release_confirmed"], true);
+    assert!(!fields.to_string().contains("must-not-appear"));
+    assert_eq!(host.metrics.lifecycle().read_errors.get(), 0);
+}
+
+#[tokio::test]
+async fn abrupt_eof_is_a_read_failure_not_a_close_frame() {
+    use tokio::io::AsyncWriteExt;
+    let (mut host, _port) = Harness::new().await;
+    host.client.get_mut().shutdown().await.unwrap();
+    assert!(host.released().await.is_err());
+    assert_eq!(host.metrics.lifecycle().read_errors.get(), 1);
+    assert_eq!(host.metrics.lifecycle().write_errors.get(), 0);
+    assert_eq!(host.metrics.lifecycle().ended.get(), 1);
+}
+
+#[test]
+fn drain_evidence_preserves_local_trigger_and_distinguishes_task_errors() {
+    use crate::connection::observation::{Decision, Operation, Protocol};
+    use tokio_tungstenite::tungstenite::Error;
+    let metrics = crate::node::Metrics::default();
+    let events = crate::test_support::capture_events(|| {
+        let mut report = Report::upgraded(connection(4), metrics.clone());
+        report.closing(Trigger::Local, Closure::Drain);
+        let _ = tasks::observe(
+            Ok(Completion::Read(Ok(ReaderExit::Close(None)))),
+            &mut report,
+        );
+        let error = Error::Io(io::Error::from(io::ErrorKind::BrokenPipe));
+        let (_, trigger, result) =
+            tasks::observe(Ok(Completion::Write(Err(error.into()))), &mut report);
+        assert!(result.is_err());
+        assert_eq!(trigger, Trigger::WriteError);
+        report.cleanup = Cleanup::Completed;
+        report.protocol = Some(Protocol {
+            operation: Some(Operation::Join),
+            decision: Decision::Refused(windshare_relay_core::error_frame::ErrorFrame::NotFound),
+            ..Protocol::default()
+        });
+    });
+    let fields = &events[0]["fields"];
+    assert_eq!(fields["operation"], "join");
+    assert_eq!(fields["admitted_role"], "control");
+    assert_eq!(fields["outcome"], "not_found");
+    assert_eq!(fields["trigger_source"], "local");
+    assert_eq!(fields["peer_close_seen"], true);
+    assert!(fields.get("peer_close_code").is_none());
+    assert_eq!(fields["write_error"], "broken_pipe");
+    assert_eq!(metrics.lifecycle().write_errors.get(), 1);
+    assert_eq!(metrics.lifecycle().read_errors.get(), 0);
 }

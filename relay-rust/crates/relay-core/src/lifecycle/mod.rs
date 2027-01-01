@@ -274,7 +274,7 @@ impl<O: Observer> ShareLifecycle<O> {
                 stop_id,
             } => self.terminate(credential, stop_id, now),
             Event::StopFinished { work, result } => self.finish_stop(work, result, now),
-            Event::CheckJoin(share) => self.join(share),
+            Event::CheckJoin { share, .. } => self.join(share),
             Event::Join { request, session } => self.join_session(request, session, now),
             Event::Tick => Action::None,
         };

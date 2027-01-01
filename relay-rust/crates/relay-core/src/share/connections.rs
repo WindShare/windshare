@@ -216,7 +216,7 @@ impl<O: Observer> ShareRelay<O> {
         }));
     }
 
-    fn close_handshake(
+    pub(super) fn close_handshake(
         &mut self,
         connection: ConnectionRef,
         reason: CloseReason,

@@ -30,7 +30,10 @@ impl<O: Observer> ShareRelay<O> {
             || self.lifecycle.phase() != crate::lifecycle::Phase::Published
         {
             self.lifecycle_event(
-                Event::CheckJoin(request.share()),
+                Event::CheckJoin {
+                    share: request.share(),
+                    connection,
+                },
                 Some(connection),
                 now,
                 step,

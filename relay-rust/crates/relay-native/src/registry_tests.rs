@@ -206,7 +206,10 @@ async fn rebuild_waits_for_writer_destruction_and_fences_old_callbacks() {
                 connection::run(
                     server,
                     old.tx.clone(),
-                    connection,
+                    connection::observation::Report::upgraded(
+                        connection,
+                        crate::node::Metrics::default(),
+                    ),
                     stopping,
                     old.generation.clone(),
                     crate::test_support::socket_admission(),
@@ -320,7 +323,10 @@ async fn cancelled_connection_supervisor_keeps_host_lease_until_children_exit() 
                 connection::run(
                     server,
                     old.tx.clone(),
-                    reference(1),
+                    connection::observation::Report::upgraded(
+                        reference(1),
+                        crate::node::Metrics::default(),
+                    ),
                     stopping,
                     old.generation.clone(),
                     admission,

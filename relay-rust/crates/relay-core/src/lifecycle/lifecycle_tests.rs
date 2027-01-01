@@ -240,7 +240,13 @@ impl Fixture {
     }
 
     fn join(&self, engine: &mut ShareLifecycle<Recorder>, at: UnixMillis) -> Effects<'static> {
-        engine.handle(Event::CheckJoin(self.share()), at)
+        engine.handle(
+            Event::CheckJoin {
+                share: self.share(),
+                connection: connection(2, 1),
+            },
+            at,
+        )
     }
 
     fn reserve_event(&self, at: UnixMillis) -> Event<'static> {

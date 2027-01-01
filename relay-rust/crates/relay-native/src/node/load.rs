@@ -27,6 +27,7 @@ impl Runtime {
             by_tier.observe(&registrations, share, tier);
         });
         let summary = self.snapshot();
+        let lifecycle = self.metrics.lifecycle();
         let connections = summary.connections.as_ref();
         let senders = connections.map(|c| &c.senders);
         let receivers = connections.map(|c| &c.receivers);
@@ -37,6 +38,16 @@ impl Runtime {
         let repeat = registrations.repeat_activations;
         tracing::info!(
             event = "node_load_summary",
+            connections_ended_total = lifecycle.ended.get(),
+            join_not_found_total = lifecycle.join_not_found.get(),
+            connection_silent_total = lifecycle.silent.get(),
+            connection_read_errors_total = lifecycle.read_errors.get(),
+            connection_write_errors_total = lifecycle.write_errors.get(),
+            connection_drain_expired_total = lifecycle.drain_expired.get(),
+            active_sessions_disconnected_total = lifecycle.active_disconnected.get(),
+            owner_detached_total = lifecycle.owner_detached.get(),
+            owner_resumed_total = lifecycle.owner_resumed.get(),
+            connection_details_suppressed_total = lifecycle.suppressed.get(),
             forwarded_bytes = summary.forwarded_bytes,
             wire_bytes = summary.wire_bytes,
             forwarding_nanoseconds = summary.forwarding_nanoseconds,

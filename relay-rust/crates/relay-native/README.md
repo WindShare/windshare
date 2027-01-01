@@ -16,7 +16,11 @@ through a service account use that account's allowance and receive a key scoped 
 also stops its active shares on this node. One host
 owns each database. Configuration changes preserve its endpoint identity and retained STOP
 receipts. JSON readiness goes to stdout and traces go to stderr.
-`RUST_LOG=debug` includes kernel decisions.
+`node_load_summary` includes process-lifetime connection counters. A disconnected
+active relay session can be an ordinary page exit or continue over another path.
+Use `connection_ended` for sampled anomalies or set `RUST_LOG=debug` for all
+upgraded connections. Correlate by node, generation and connection ID.
+`writer_drained` describes local writes only.
 
 ## Configuration
 

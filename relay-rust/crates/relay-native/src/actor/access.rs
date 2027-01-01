@@ -313,6 +313,7 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
         now: UnixMillis,
     ) -> Result<()> {
         let error = reason.error_frame();
+        self.relay.observer_mut().refused(connection, error);
         tracing::warn!(
             event = "share_control_access_refused",
             share = ?self.identity.share,

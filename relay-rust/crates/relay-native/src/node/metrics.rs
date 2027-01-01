@@ -96,6 +96,7 @@ struct SessionsState {
 
 #[derive(Default)]
 struct Inner {
+    lifecycle: crate::connection::observation::Counters,
     capacity: OnceLock<Weak<crate::connection::Capacity>>,
     sessions: RwLock<SessionsState>,
     registrations: super::idle::Registrations,
@@ -147,6 +148,10 @@ impl ForwardingRecorder {
 }
 
 impl Metrics {
+    pub(crate) fn lifecycle(&self) -> &crate::connection::observation::Counters {
+        &self.0.lifecycle
+    }
+
     pub(super) fn registrations(&self) -> &super::idle::Registrations {
         &self.0.registrations
     }

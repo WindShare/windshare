@@ -454,6 +454,14 @@ fn pending_stop_storage_cannot_hold_a_control_socket_indefinitely() {
     let deadline = relay.generations.control_deadline(&connection(99)).unwrap();
     let initial = fixture.stop(&mut relay);
     let expired = relay.handle(Input::Tick, deadline);
+    assert!(relay.observer().0.iter().any(|obs| matches!(
+        obs,
+        Observation::Relay {
+            connection: Some(target),
+            decision: RelayDecision::ControlExpired,
+            ..
+        } if *target == connection(99)
+    )));
     assert!(
         expired
             .outputs
@@ -645,6 +653,12 @@ fn vacant_join_bypasses_role_gate_and_host_refusal_cancels_fresh_reservation() {
         } if *target == joiner
     )));
     assert_eq!(gate.0, 0);
+    assert!(relay.observer().0.iter().any(|item| matches!(item,
+        Observation::Lifecycle(value)
+            if value.event == crate::lifecycle::ObservedEvent::CheckJoin
+                && value.decision == crate::lifecycle::Decision::Refused(crate::lifecycle::Refusal::NotFound)
+                && value.connection == Some(joiner)
+    )));
     let _ = relay.handle(Input::Closed(joiner), fixture.at);
 
     // Host RoleGate refusal on a valid fresh REGISTER cancels the lifecycle

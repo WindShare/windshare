@@ -1,10 +1,14 @@
-use super::{Admission, Closure, channel, transport::AdmittedSocket};
+use super::{
+    Admission, Closure, channel,
+    observation::{Cleanup, PeerClose, Report, Trigger},
+    transport::AdmittedSocket,
+};
 use crate::{
     actor::Event,
     config::{REFUSAL_DRAIN_TIMEOUT, SOCKET_TIMEOUT},
     generation::Generation,
 };
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use futures_util::{Stream, StreamExt};
 use std::{future::Future, sync::Arc};
 use tokio::{
@@ -15,12 +19,15 @@ use tokio::{
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 use windshare_relay_core::{ingress::FrameKind, lifecycle::ConnectionRef};
 
+mod tasks;
+use tasks::{Completion, ReaderExit};
+
 /// The caller must configure the transport so dropping both halves also releases
 /// its send buffers. TCP uses abortive close; a close request alone is not evidence.
 pub fn run<I>(
     socket: WebSocketStream<I>,
     events: mpsc::Sender<Event>,
-    connection: ConnectionRef,
+    report: Report,
     shutdown: watch::Receiver<bool>,
     generation: Generation,
     admission: Arc<Admission>,
@@ -31,14 +38,14 @@ where
 {
     let socket = AdmittedSocket::new(socket, Arc::clone(&admission));
     supervise(
-        socket, events, connection, shutdown, generation, admission, node,
+        socket, events, report, shutdown, generation, admission, node,
     )
 }
 
 async fn supervise<I>(
     socket: AdmittedSocket<WebSocketStream<I>>,
     events: mpsc::Sender<Event>,
-    connection: ConnectionRef,
+    mut report: Report,
     mut shutdown: watch::Receiver<bool>,
     generation: Generation,
     admission: Arc<Admission>,
@@ -47,17 +54,28 @@ async fn supervise<I>(
 where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let connection = report.connection;
     let (outbox, writer, mut closure) = channel(connection, Arc::clone(&admission), node.clone());
     let writer = writer.with_usage(admission.usage.clone(), node.clone());
     tokio::select! {
         result = events.send(Event::Connected(connection, Box::new(outbox))) => {
             // SendError owns the rejected event. Do not let an Outbox escape
             // tracked cleanup inside a task's returned error value.
-            result.map_err(|_| anyhow!("share actor unavailable"))?;
+            result.map_err(|_| {
+                report.before_tasks(Trigger::ActorUnavailable);
+                anyhow!("share actor unavailable")
+            })?;
         }
-        () = stopped(&mut shutdown) => return Ok(()),
-        () = generation.cancelled() => return Ok(()),
+        () = stopped(&mut shutdown) => {
+            report.before_tasks(Trigger::Shutdown);
+            return Ok(());
+        }
+        () = generation.cancelled() => {
+            report.before_tasks(Trigger::GenerationRetired);
+            return Ok(());
+        }
     }
+    report.running();
     let (sink, source) = socket.split();
     let flush = Arc::new(Notify::new());
     let mut tasks = JoinSet::new();
@@ -65,26 +83,29 @@ where
     let read_flush = Arc::clone(&flush);
     let read_closure = closure.clone();
     let reader = tasks.spawn(generation.track(async move {
-        read(source, read_events, connection, read_flush, read_closure).await
+        Completion::Read(read(source, read_events, connection, read_flush, read_closure).await)
     }));
     let write_events = events.clone();
     let writer = tasks.spawn(generation.track(async move {
-        writer
-            .run(sink, flush, write_events, connection, node.metrics.clone())
-            .await?;
-        Ok(Closure::Drain)
+        Completion::Write(
+            writer
+                .run(sink, flush, write_events, connection, node.metrics.clone())
+                .await,
+        )
     }));
     tracing::debug!(event = "connection_tasks_started", ?connection);
-    let (mode, result) = tokio::select! {
+    let (mode, trigger, result) = tokio::select! {
         biased;
-        () = stopped(&mut shutdown) => (Closure::Abort, Ok(())),
-        () = generation.cancelled() => (Closure::Abort, Ok(())),
+        () = stopped(&mut shutdown) => (Closure::Abort, Trigger::Shutdown, Ok(())),
+        () = generation.cancelled() => (Closure::Abort, Trigger::GenerationRetired, Ok(())),
         changed = closure.changed() => {
             let mode = if changed.is_ok() { *closure.borrow_and_update() } else { Closure::Abort };
-            (mode, Ok(()))
+            let trigger = if mode == Closure::Abort { Trigger::OutboxDropped } else { Trigger::Local };
+            (mode, trigger, Ok(()))
         }
-        completed = tasks.join_next() => outcome(completed),
+        completed = tasks.join_next() => tasks::observe(completed.expect("two owned connection tasks"), &mut report),
     };
+    report.closing(trigger, mode);
     tracing::debug!(event = "connection_closing", ?connection, ?mode);
     if !matches!(mode, Closure::Drain | Closure::Refuse) {
         reader.abort();
@@ -100,7 +121,7 @@ where
         &mut tasks,
         &mut shutdown,
         &generation,
-        connection,
+        &mut report,
         drain_budget,
     )
     .await;
@@ -115,59 +136,48 @@ where
     {
         // Server shutdown retains actors until they have consumed socket release,
         // not merely until the receipt has entered a mailbox.
-        let _ = applied.await;
+        report.protocol = applied.await.ok();
     }
     drop(admission);
     result.and(cleanup)
 }
 
 async fn drain(
-    tasks: &mut JoinSet<Result<Closure>>,
+    tasks: &mut JoinSet<Completion>,
     shutdown: &mut watch::Receiver<bool>,
     generation: &Generation,
-    connection: ConnectionRef,
+    report: &mut Report,
     budget: std::time::Duration,
 ) -> Result<()> {
     // One total deadline prevents terminal draining from being prolonged by
     // trickling progress; a server shutdown interrupts it immediately.
-    tokio::select! {
-        result = tokio::time::timeout(budget, join(tasks)) => {
+    report.cleanup = tokio::select! {
+        result = tokio::time::timeout(budget, join(tasks, report)) => {
             if let Ok(result) = result {
-                result
-            } else {
-                tracing::debug!(event = "connection_drain_expired", ?connection);
-                tasks.abort_all();
-                join(tasks).await
+                report.cleanup = Cleanup::Completed;
+                return result;
             }
+            tracing::debug!(event = "connection_drain_expired", connection = ?report.connection);
+            Cleanup::DeadlineExpired
         }
-        () = stopped(shutdown) => {
-            tasks.abort_all();
-            join(tasks).await
-        }
-        () = generation.cancelled() => {
-            tasks.abort_all();
-            join(tasks).await
-        }
-    }
+        () = stopped(shutdown) => Cleanup::Shutdown,
+        () = generation.cancelled() => Cleanup::GenerationRetired,
+    };
+    tasks.abort_all();
+    join(tasks, report).await
 }
 
-fn outcome(
-    completed: Option<std::result::Result<Result<Closure>, tokio::task::JoinError>>,
-) -> (Closure, Result<()>) {
-    match completed.expect("two owned connection tasks") {
-        Ok(Ok(mode)) => (mode, Ok(())),
-        Ok(Err(error)) => (Closure::Abort, Err(error)),
-        Err(error) => (Closure::Abort, Err(error.into())),
-    }
-}
-
-async fn join(tasks: &mut JoinSet<Result<Closure>>) -> Result<()> {
+async fn join(tasks: &mut JoinSet<Completion>, report: &mut Report) -> Result<()> {
     let mut result = Ok(());
     while let Some(completed) = tasks.join_next().await {
-        match completed {
-            Ok(Err(error)) => result = Err(error),
-            Err(error) if !error.is_cancelled() => result = Err(error.into()),
-            _ => {}
+        if completed
+            .as_ref()
+            .is_err_and(tokio::task::JoinError::is_cancelled)
+        {
+            continue;
+        }
+        if let Err(error) = tasks::observe(completed, report).2 {
+            result = Err(error);
         }
     }
     result
@@ -187,7 +197,7 @@ async fn read<S>(
     connection: ConnectionRef,
     flush: Arc<Notify>,
     closure: watch::Receiver<Closure>,
-) -> Result<Closure>
+) -> Result<ReaderExit>
 where
     S: Stream<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {
@@ -218,14 +228,14 @@ where
             }
             Message::Ping(_) => flush.notify_one(),
             Message::Pong(_) | Message::Binary(_) => {}
-            Message::Close(_) => {
+            Message::Close(frame) => {
                 flush.notify_one();
-                return Ok(Closure::Drain);
+                return Ok(ReaderExit::Close(frame.map(|value| value.code)));
             }
-            _ => bail!("expected a binary relay frame"),
+            _ => return Ok(ReaderExit::InvalidFrame),
         }
     }
-    Ok(Closure::Abort)
+    Ok(ReaderExit::EndOfStream)
 }
 
 #[cfg(test)]

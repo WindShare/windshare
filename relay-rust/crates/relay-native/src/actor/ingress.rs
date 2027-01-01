@@ -94,6 +94,8 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                 if !self.ports.contains_key(&connection) {
                     return Ok(());
                 }
+                let kind = FrameKind::classify(&frame);
+                self.relay.observer_mut().request(connection, kind);
                 let input = match Control::inspect(connection, &frame) {
                     Control::Authorize(request) => {
                         let begin = self.relay.handle(Input::Authorizing(&request), now);
@@ -106,7 +108,6 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                         Input::Register(request.resolve(decision, now))
                     }
                     Control::Ready(input) => {
-                        let kind = FrameKind::classify(&frame);
                         if let Some(reason) = self.control_access_refusal(kind, now) {
                             return self.refuse_connection_access(connection, kind, reason, now);
                         }
@@ -152,7 +153,7 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                 // destination port also destroys its unsubmitted queue.
                 tracing::debug!(event = "connection_released", share = ?self.identity.share, ?connection);
                 let step = self.relay.handle(Input::Closed(connection), now);
-                let _ = applied.send(());
+                let _ = applied.send(self.relay.observer_mut().closed(connection));
                 step
             }
         };
@@ -258,6 +259,7 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
         );
         if let Some(port) = self.ports.remove(&connection) {
             self.node.metrics.admission_refused();
+            self.relay.observer_mut().refused(connection, error);
             if port.control(error.encode().to_vec()).is_ok() {
                 port.finish_refusal();
             }

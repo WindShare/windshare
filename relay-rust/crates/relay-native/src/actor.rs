@@ -39,7 +39,10 @@ pub enum Event {
     Unsupported(ConnectionRef),
     Writable(ConnectionRef),
     Disconnected(ConnectionRef),
-    Closed(ConnectionRef, oneshot::Sender<()>),
+    Closed(
+        ConnectionRef,
+        oneshot::Sender<crate::connection::observation::Protocol>,
+    ),
 }
 
 // A socket owns a lease from lookup until its supervisor returns, including
