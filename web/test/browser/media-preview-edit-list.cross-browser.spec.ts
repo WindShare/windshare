@@ -18,14 +18,20 @@ const CASES = [
 ] as const
 
 for (const { fixture, targets, keyframes } of CASES) {
-  test(`presents a frame for ${fixture} in every browser`, async ({ page }) => {
+  test(`preserves the keyframe timeline and reports frame presentation for ${fixture}`, async ({ page, browserName }) => {
     const results = await presentSegments(page, fixture, targets)
+    // Windows WebKit can advertise H.264 without exposing either compositor callback.
+    // Only that runtime may reject presentation; a decoder timeout must still fail.
+    const missingCallbacks = browserName === 'webkit' && process.platform === 'win32' && await page.evaluate(() =>
+      !('requestVideoFrameCallback' in HTMLVideoElement.prototype) &&
+      !('cancelVideoFrameCallback' in HTMLVideoElement.prototype))
+    expect(results).toHaveLength(targets.length)
     for (const [index, observation] of results.entries()) {
       const context = JSON.stringify(observation)
-      expect(observation.outcome, context).toBe('presented')
+      expect(observation.outcome, context).toBe(missingCallbacks ? 'rejected-before-load' : 'presented')
       expect(observation.keyframeSeconds, context).toBeCloseTo(keyframes[index] ?? Number.NaN, 6)
       expect(observation.decodeSeconds, context).toBe(0)
-      expect(observation.mediaTime, context).toBe(0)
+      expect(observation.mediaTime, context).toBe(missingCallbacks ? null : 0)
     }
   })
 }
