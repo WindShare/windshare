@@ -71,7 +71,7 @@ export async function runDownloadScenario(
   const payload = randomBytes(fileBytes)
   const source = join(output, 'cloudflare.bin')
   await writeFile(source, payload)
-  const { vite, url } = await startProductFrontend(output)
+  const frontend = await startProductFrontend(output)
   let sender: DirectProcess | undefined
   const observation = observeBrowser(page)
   const { sockets, downloads } = observation
@@ -81,7 +81,7 @@ export async function runDownloadScenario(
   try {
     const senderTrace = join(output, 'sender.ndjson')
     sender = new DirectProcess(executable, [
-      'share', source, '--front-url', url, '--trace', senderTrace, '--browser-trace', '--block-size', String(BLOCK_BYTES),
+      'share', source, '--front-url', frontend.url, '--trace', senderTrace, '--browser-trace', '--block-size', String(BLOCK_BYTES),
     ], {
       cwd: REPOSITORY_ROOT,
       environment: { ...process.env, WINDSHARE_CONFIG_FILE: target.configPath },
@@ -175,7 +175,7 @@ export async function runDownloadScenario(
       await writeFile(testInfo.outputPath('browser-events.ndjson'), recovery.collected())
     } finally {
       try { await page.close() } finally {
-        try { await sender?.stop() } finally { await vite.close() }
+        try { await sender?.stop() } finally { await frontend.close() }
       }
     }
   }

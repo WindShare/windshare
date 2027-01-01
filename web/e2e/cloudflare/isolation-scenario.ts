@@ -31,11 +31,11 @@ export async function runCloudflareIsolationScenario(
   const source = join(output, 'isolation.bin')
   const senderTrace = join(output, 'sender.ndjson')
   await writeFile(source, payload)
-  const { vite, url } = await startProductFrontend(output)
+  const frontend = await startProductFrontend(output)
   let sender: DirectProcess | undefined
   try {
     sender = new DirectProcess(executable, [
-      'share', source, '--front-url', url, '--trace', senderTrace, '--block-size', String(ISOLATION_BLOCK_BYTES),
+      'share', source, '--front-url', frontend.url, '--trace', senderTrace, '--block-size', String(ISOLATION_BLOCK_BYTES),
     ], {
       cwd: REPOSITORY_ROOT,
       environment: { ...process.env, WINDSHARE_CONFIG_FILE: target.configPath },
@@ -53,6 +53,6 @@ export async function runCloudflareIsolationScenario(
   } finally {
     await page.close()
     await sender?.stop(PROCESS_STOP_TIMEOUT_MILLISECONDS)
-    await vite.close()
+    await frontend.close()
   }
 }

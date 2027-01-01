@@ -79,7 +79,7 @@ export async function runHotSwitchScenario(options: HotSwitchScenarioOptions): P
   const stack = new DirectProductStack(scenarioId, (trace) => {
     stackTraces.push(trace)
     console.info(JSON.stringify(trace))
-  })
+  }, { frontend: 'dev-modules' })
   const events = new NetworkEventLog()
   let redactor: CapabilityRedactor | undefined
   let routeMode: ResolvedHotSwitchRoute | undefined

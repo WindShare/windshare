@@ -92,7 +92,7 @@ test('Go and Chromium download over two TURN servers and the application relay',
   test.setTimeout(240_000)
   const dir = await mkdtemp(join(tmpdir(), 'windshare-parallel-turn-'))
   const receiver = join(dir, process.platform === 'win32' ? 'receive.exe' : 'receive')
-  const stack = new DirectProductStack('parallel-turn')
+  const stack = new DirectProductStack('parallel-turn', undefined, { frontend: 'dev-modules' })
   let server: DirectProcess | undefined
   let interrupted: DirectProcess | undefined
   try {
@@ -279,7 +279,7 @@ test('Go and Chromium transfer over TCP-only TURN and renew credentials over the
   test.setTimeout(240_000)
   const dir = await mkdtemp(join(tmpdir(), 'windshare-tcp-turn-handoff-'))
   const receiver = join(dir, process.platform === 'win32' ? 'receive.exe' : 'receive')
-  const stack = new DirectProductStack('tcp-turn-handoff')
+  const stack = new DirectProductStack('tcp-turn-handoff', undefined, { frontend: 'dev-modules' })
   let server: DirectProcess | undefined
   try {
     await Promise.all([
@@ -371,7 +371,7 @@ if (configuration) {
     const profile = saved.profiles[0]!
     const managed = process.env.WINDSHARE_TURN_SMOKE_SOURCE === 'managed'
     const dir = await mkdtemp(join(tmpdir(), 'windshare-real-turn-'))
-    const stack = new DirectProductStack('cloudflare-parallel-turn')
+    const stack = new DirectProductStack('cloudflare-parallel-turn', undefined, { frontend: 'dev-modules' })
     let fixture: Awaited<ReturnType<typeof startTURNFixture>> | undefined
     try {
       await stack.start()

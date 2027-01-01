@@ -1,19 +1,22 @@
 import { Transform } from 'node:stream'
-import { once } from 'node:events'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { connect, createServer, type Server, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { createServer as createViteServer, type ViteDevServer } from 'vite'
-
 import { RelayRequestProxy } from './relay-request-proxy'
 import { DirectProcess } from './direct-process'
 import { preparedDirectBinaryPaths, type DirectBinaryPaths } from './direct-product-binaries'
+import {
+  preparedProductFrontendDirectory,
+  serveBuiltProductFrontend,
+  startDevModuleFrontend,
+  type ProductFrontend,
+  type ProductFrontendMode,
+} from './product-frontend'
 
 const REPOSITORY_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
-const WEB_ROOT = join(REPOSITORY_ROOT, 'web')
 const PROCESS_READINESS_TIMEOUT_MILLISECONDS = 20_000
 const PROCESS_STOP_TIMEOUT_MILLISECONDS = 5_000
 const RELAY_LISTENING_PATTERN = /^\{[^\r\n]*"event":"listening"[^\r\n]*\}$/mu
@@ -50,15 +53,20 @@ export interface DirectDirectoryEntry {
   readonly bytes: Uint8Array
 }
 
+export interface DirectStackOptions {
+  readonly frontend?: ProductFrontendMode
+}
+
 export class DirectProductStack {
   readonly #scenarioId: string
   readonly #observe: (event: DirectStackTrace) => void
+  readonly #frontendMode: ProductFrontendMode
   readonly #processes: DirectProcess[] = []
   readonly #proxies: RelayCutProxy[] = []
   readonly #senderTracePaths = new WeakMap<DirectShare, string>()
   readonly #senders = new WeakMap<DirectShare, DirectProcess>()
   #rootDirectory: string | undefined
-  #vite: ViteDevServer | undefined
+  #frontend: ProductFrontend | undefined
   #binaries: DirectBinaryPaths | undefined
   #relayUrl: string | undefined
   #senderSequence = 0
@@ -67,12 +75,14 @@ export class DirectProductStack {
   constructor(
     scenarioId: string,
     observe: (event: DirectStackTrace) => void = writeStructuredTrace,
+    options: DirectStackOptions = {},
   ) {
     if (!/^[a-z0-9][a-z0-9-]{0,63}$/u.test(scenarioId)) {
       throw new TypeError('Direct browser scenario ID must be a stable portable token')
     }
     this.#scenarioId = scenarioId
     this.#observe = observe
+    this.#frontendMode = options.frontend ?? 'built-bundle'
   }
 
   async start(): Promise<void> {
@@ -232,9 +242,16 @@ export class DirectProductStack {
       }
     }
     this.#processes.length = 0
-    if (this.#vite !== undefined) {
-      await this.#vite.close().catch((error) => failures.push(error))
-      this.#vite = undefined
+    if (this.#frontend !== undefined) {
+      const operationId = `${this.#scenarioId}-frontend`
+      try {
+        await this.#frontend.close()
+        this.#trace(operationId, 'stopped')
+      } catch (error) {
+        this.#trace(operationId, 'failed')
+        failures.push(error)
+      }
+      this.#frontend = undefined
     }
     if (this.#rootDirectory !== undefined) {
       await rm(this.#rootDirectory, { recursive: true, force: true })
@@ -248,28 +265,20 @@ export class DirectProductStack {
   }
 
   async #startWebServer(): Promise<void> {
-    const vite = await createViteServer({
-      root: WEB_ROOT,
-      // Each stack owns its optimizer cache. Another local Vite instance must
-      // not reload a receiver after its one-time capability fragment is consumed.
-      cacheDir: join(this.#requireRoot(), 'vite-cache'),
-      logLevel: 'error',
-      server: { host: '127.0.0.1', port: 0, strictPort: true, hmr: false, watch: null },
-    })
-    this.#vite = vite
-    const listener = vite.httpServer
-    if (listener === null) throw new Error('Vite did not create its direct browser listener')
-    // Vite's listen helper treats port zero as its default development port.
-    // Bind the owned HTTP server directly so the OS reserves an ephemeral port
-    // without racing another stack or disturbing a local development server.
-    const listening = once(listener, 'listening')
-    listener.listen(0, '127.0.0.1')
-    await listening
-    const address = listener.address()
-    if (address === null || typeof address === 'string') {
-      throw new Error('Vite did not expose its direct browser listener')
+    const operationId = `${this.#scenarioId}-frontend`
+    this.#trace(operationId, 'started')
+    try {
+      this.#frontend = this.#frontendMode === 'dev-modules'
+        ? await startDevModuleFrontend(join(this.#requireRoot(), 'vite-cache'))
+        : await serveBuiltProductFrontend(
+            preparedProductFrontendDirectory(this.#requireBinaries().directory),
+          )
+      this.baseURL = this.#frontend.url
+      this.#trace(operationId, 'ready')
+    } catch (error) {
+      this.#trace(operationId, 'failed')
+      throw error
     }
-    this.baseURL = `http://127.0.0.1:${address.port}`
   }
 
   async #startRelay(): Promise<void> {

@@ -51,7 +51,11 @@ const RECOVERY_POLICY = createPeerRecoveryPolicy({
 test('recovers authenticated Chromium peer traffic without interrupting relay', async ({ page }, testInfo) => {
   const events = new NetworkEventLog()
   const stackTraces: DirectStackTrace[] = []
-  const stack = new DirectProductStack(SCENARIO_ID, (trace) => stackTraces.push(trace))
+  const stack = new DirectProductStack(
+    SCENARIO_ID,
+    (trace) => stackTraces.push(trace),
+    { frontend: 'dev-modules' },
+  )
   let failure: unknown
   let redactor: CapabilityRedactor | undefined
 

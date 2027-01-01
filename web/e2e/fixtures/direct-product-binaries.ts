@@ -4,6 +4,8 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
+import { buildProductFrontend, preparedProductFrontendDirectory } from './product-frontend.ts'
+
 const execFileAsync = promisify(execFile)
 const REPOSITORY_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const BUILD_OUTPUT_LIMIT_BYTES = 8 * 1024 * 1024
@@ -40,11 +42,13 @@ export function preparedDirectBinaryPaths(): DirectBinaryPaths {
 }
 
 export async function buildDirectProductBinaries(binaries: DirectBinaryPaths): Promise<void> {
-  // Both compilers must finish before cleanup may remove suite-owned binaries.
-  // Cargo keeps its incremental cache; scenarios receive an independent executable.
+  // All suite-owned builds must finish before cleanup may remove artifacts.
+  // Building the production web bundle alongside Go/Rust hides its ~300ms cost
+  // behind native compilation and eliminates per-test cold Vite transforms.
   const results = await Promise.allSettled([
     build('go', ['build', '-o', binaries.wind, './cmd/wind'], REPOSITORY_ROOT),
     buildNativeRelay(binaries.relay),
+    buildProductFrontend(preparedProductFrontendDirectory(binaries.directory)),
   ])
   const failures = results.flatMap(result => result.status === 'rejected' ? [result.reason] : [])
   if (failures.length !== 0) throw new AggregateError(failures, 'Direct product binary preparation failed')

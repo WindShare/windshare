@@ -14,7 +14,7 @@ export default async function prepareDirectProductBinaries(): Promise<() => Prom
   const previousDirectory = process.env[DIRECT_PRODUCT_BINARY_DIRECTORY_ENV]
   const removeBinaries = () => rm(directory, { recursive: true, force: true })
   const startedAt = Date.now()
-  console.info('Preparing browser-test binaries: Go wind and Rust relay-native')
+  console.info('Preparing browser-test artifacts: Go wind, Rust relay-native, and production web bundle')
   try {
     await buildDirectProductBinaries(binaries)
   } catch (error) {
@@ -32,7 +32,7 @@ export default async function prepareDirectProductBinaries(): Promise<() => Prom
   // restarted after a failure. Publish only the completed pair, and retain it
   // until all scenarios and their native processes have finished teardown.
   process.env[DIRECT_PRODUCT_BINARY_DIRECTORY_ENV] = directory
-  console.info(`Native browser-test binaries ready in ${Date.now() - startedAt} ms`)
+  console.info(`Browser-test artifacts ready in ${Date.now() - startedAt} ms`)
   return async () => {
     if (previousDirectory === undefined) delete process.env[DIRECT_PRODUCT_BINARY_DIRECTORY_ENV]
     else process.env[DIRECT_PRODUCT_BINARY_DIRECTORY_ENV] = previousDirectory
