@@ -45,7 +45,7 @@ func testPassword(t *testing.T, service, digits string) spake2.Password {
 	return password
 }
 
-func checkPairing(t *testing.T, a, b spake2.Password, match bool) {
+func startPairing(t *testing.T, a, b spake2.Password) ([]byte, *spake2.Pending, *spake2.Response) {
 	t.Helper()
 	pA, receiver, err := a.Start()
 	if err != nil {
@@ -57,13 +57,19 @@ func checkPairing(t *testing.T, a, b spake2.Password, match bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer response.Destroy()
+	t.Cleanup(response.Destroy)
 	cA, pending, err := receiver.Initiate(pB)
 	clear(pB)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pending.Destroy()
+	t.Cleanup(pending.Destroy)
+	return cA, pending, response
+}
+
+func checkPairing(t *testing.T, a, b spake2.Password, match bool) {
+	t.Helper()
+	cA, pending, response := startPairing(t, a, b)
 	cB, keyB, err := response.Confirm(cA)
 	clear(cA)
 	if !match {

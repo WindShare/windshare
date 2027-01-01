@@ -1,0 +1,300 @@
+package pairing
+
+import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/windshare/windshare/core/link"
+	"github.com/windshare/windshare/core/pairing/internal/spake2"
+)
+
+func deliveryLink(t *testing.T) link.Link {
+	t.Helper()
+	capability, err := link.Parse("https://share.example/app/tVW-68OSeLBZTpU-#AgABAgMEBQYHCAkKCwwNDg8kQqCgOKPbpFQm33t9wk_E")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return capability
+}
+
+func TestDeliveryKnownAnswer(t *testing.T) {
+	// Web Crypto HKDF + AES-GCM over v2-identity's implicit-origin capability,
+	// using the confirmed outputs of spake2.TestExchangeKnownAnswer.
+	decode := func(raw string) []byte {
+		t.Helper()
+		out, err := hex.DecodeString(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	ke := decode("13a5f12891deb61ed77780fd12bbce59")
+	cB := decode("098f2c0d723eb01473acbffd7c85212565245caceed8b6a7c16e51ad9cdf81bd")
+	sealed := decode("000102030405060708090a0b6c3b6cdc868a0a3d65a1f40bcbe4484b8fbbbf31f9affdbe08c5a22b89cc9aff9c270def" +
+		"05bf065fb7e42526e9023366d72dcb704e2b7e79275cf6c8de33ecbccc7e401c982680b87bc64643bbc3fbd6a1a1933dff7fd6")
+	aead, keys, err := deliveryCipher(ke, cB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer keys.destroy()
+	assertCleared(t, ke)
+	if !bytes.Equal(keys.receipt, decode("9390f073154b659eddbf6efee68e6dba9bdccbd1fde18edec282fecb670a1511")) ||
+		!bytes.Equal(keys.recovery, decode("8706d7819733136ee98ac017f9a15fcc5e52dbe678258bd8acb4fdd7a1286959")) {
+		t.Fatal("unexpected continuation keys")
+	}
+	got, err := decryptCapability(aead, cB, sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected, err := deliveryLink(t).EncodePortable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	actual, err := got.EncodePortable()
+	if err != nil || !bytes.Equal(actual, expected) {
+		t.Fatal("Web Crypto delivery changed the capability")
+	}
+	cB[0] ^= 1
+	if _, err := decryptCapability(aead, cB, sealed); !errors.Is(err, errDelivery) {
+		t.Fatal("wrong associated data accepted")
+	}
+}
+
+func TestCapabilityDelivery(t *testing.T) {
+	const digits = "042193605"
+	sender := testPassword(t, "https://example.org/team/pair", digits)
+	receiver := testPassword(t, "wss://EXAMPLE.org:443/team/pair/", digits)
+	want := deliveryLink(t)
+	want.Relays = append(want.Relays, "wss://relay.example/a%2Fb?token=abc")
+	want.NodeAliases = []string{"jp1", "sg1"}
+
+	t.Run("retained authority", func(t *testing.T) {
+		cA, pending, response := startPairing(t, receiver, sender)
+		source := want.Clone()
+		delivery, err := prepareDelivery(response, cA, source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer delivery.destroy()
+		assertDeliveryPrivate(t, delivery)
+		if duplicate, err := prepareDelivery(response, cA, source); !errors.Is(err, spake2.ErrConfirmation) || duplicate.payload() != nil {
+			t.Fatal("sender sealed a second delivery")
+		}
+		clear(source.ReadSecret)
+		clear(source.PKHash)
+		clear(source.Relays)
+		clear(source.NodeAliases)
+		wire := delivery.payload()
+		if bytes.Contains(wire, want.ReadSecret) || bytes.Contains(wire, []byte(want.Relays[1])) {
+			t.Fatal("plaintext authority on the wire")
+		}
+		first := bytes.Clone(wire)
+		clear(wire)
+		replay := delivery.payload()
+		if !bytes.Equal(replay, first) {
+			t.Fatal("retransmission changed after disposal of the first write")
+		}
+		got, keys, err := openDelivery(pending, replay)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertDeliveryPrivate(t, keys)
+		sent := delivery.state.keys
+		if !bytes.Equal(keys.receipt, sent.receipt) || !bytes.Equal(keys.recovery, sent.recovery) {
+			t.Fatal("receipt or recovery keys differ")
+		}
+		rejectDelivery(t, pending, first, spake2.ErrConfirmation)
+		clear(replay)
+		receipt, recovery := keys.receipt, keys.recovery
+		delivery.destroy()
+		alias := keys
+		var wg sync.WaitGroup
+		wg.Go(alias.destroy)
+		keys.destroy()
+		wg.Wait()
+		assertCleared(t, receipt, recovery)
+		if alias.receipt != nil || alias.recovery != nil {
+			t.Fatal("disposed MAC keys remained usable through a copy")
+		}
+		join := got.Clone()
+		clear(join.ReadSecret)
+		clear(join.PKHash)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatal("disposing the delivery or a failed JOIN corrupted a retry")
+		}
+	})
+
+	t.Run("authenticated malformed capability", func(t *testing.T) {
+		cA, pending, response := startPairing(t, receiver, sender)
+		cB, key, err := response.Confirm(cA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		aead, keys, err := deliveryCipher(key.TakeBytes(), cB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer keys.destroy()
+		plain, err := want.EncodePortable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clear(plain)
+		plain[1] ^= 1 // Unknown suite, sealed by the correct peer.
+		payload := aead.Seal(bytes.Clone(cB), nil, plain, cB)
+		rejectDelivery(t, pending, payload, errDelivery)
+	})
+
+	t.Run("disposal", func(t *testing.T) {
+		_, delivery := deliver(t, receiver, sender, want)
+		checkDeliveryDisposal(t, delivery)
+	})
+
+	t.Run("rejected input", func(t *testing.T) {
+		cA, _, response := startPairing(t, receiver, sender)
+		wrong := bytes.Clone(cA)
+		wrong[0] ^= 1
+		for _, proof := range [][]byte{wrong, cA} {
+			delivery, err := prepareDelivery(response, proof, want)
+			if !errors.Is(err, spake2.ErrConfirmation) || delivery.payload() != nil {
+				t.Fatal("released a delivery after failed authentication")
+			}
+		}
+		cA, _, response = startPairing(t, receiver, sender)
+		delivery, err := prepareDelivery(response, cA, link.Link{})
+		if err == nil || delivery.payload() != nil {
+			t.Fatal("released a malformed capability")
+		}
+		if _, err := prepareDelivery(response, cA, want); !errors.Is(err, spake2.ErrConfirmation) {
+			t.Fatal("failed encoding left a reusable attempt")
+		}
+	})
+
+	t.Run("maximum payload", func(t *testing.T) {
+		capability := want.Clone()
+		plain, err := capability.EncodePortable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		capability.Relays[1] += strings.Repeat("a", link.MaximumPortableBytes-len(plain))
+		clear(plain)
+		pending, delivery := deliver(t, receiver, sender, capability)
+		wire := delivery.payload()
+		if len(wire) != maxDeliveryBytes {
+			t.Fatal("incorrect maximum frame budget")
+		}
+		got, keys, err := openDelivery(pending, wire)
+		defer keys.destroy()
+		if err != nil || !reflect.DeepEqual(got, capability) {
+			t.Fatal("maximum capability did not survive delivery")
+		}
+	})
+
+	t.Run("cross session", func(t *testing.T) {
+		_, first := deliver(t, receiver, sender, want)
+		for _, whole := range []bool{true, false} {
+			pending, second := deliver(t, receiver, sender, want)
+			mixed := first.payload()
+			wantErr := spake2.ErrConfirmation
+			if !whole {
+				copy(mixed, second.payload()[:senderProofBytes])
+				wantErr = errDelivery
+			}
+			rejectDelivery(t, pending, mixed, wantErr)
+			rejectDelivery(t, pending, second.payload(), spake2.ErrConfirmation)
+		}
+	})
+
+	for _, tc := range []struct {
+		name    string
+		change  func([]byte) []byte
+		wantErr error
+	}{
+		{"missing", func([]byte) []byte { return nil }, errDelivery},
+		{"proof only", func(b []byte) []byte { return b[:senderProofBytes] }, errDelivery},
+		{"oversize", func([]byte) []byte { return make([]byte, maxDeliveryBytes+1) }, errDelivery},
+		{"truncated", func(b []byte) []byte { return b[:len(b)-1] }, errDelivery},
+		{"trailing", func(b []byte) []byte { return append(b, 0) }, errDelivery},
+		{"proof", func(b []byte) []byte { b[0] ^= 1; return b }, spake2.ErrConfirmation},
+		{"nonce", func(b []byte) []byte { b[senderProofBytes] ^= 1; return b }, errDelivery},
+		{"ciphertext", func(b []byte) []byte { b[senderProofBytes+gcmNonceBytes] ^= 1; return b }, errDelivery},
+		{"tag", func(b []byte) []byte { b[len(b)-1] ^= 1; return b }, errDelivery},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pending, delivery := deliver(t, receiver, sender, want)
+			rejectDelivery(t, pending, tc.change(delivery.payload()), tc.wantErr)
+			rejectDelivery(t, pending, delivery.payload(), spake2.ErrConfirmation)
+		})
+	}
+}
+
+func deliver(t *testing.T, a, b spake2.Password, capability link.Link) (*spake2.Pending, sealedDelivery) {
+	t.Helper()
+	cA, pending, response := startPairing(t, a, b)
+	delivery, err := prepareDelivery(response, cA, capability)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(delivery.destroy)
+	return pending, delivery
+}
+
+func rejectDelivery(t *testing.T, pending *spake2.Pending, wire []byte, want error) {
+	t.Helper()
+	got, keys, err := openDelivery(pending, wire)
+	if !errors.Is(err, want) || !reflect.DeepEqual(got, link.Link{}) || keys != (continuationKeys{}) {
+		t.Fatalf("expected %v without capability or keys, got %v", want, err)
+	}
+}
+
+func assertDeliveryPrivate(t *testing.T, value any) {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	if err != nil || string(raw) != "{}" {
+		t.Fatal("serialized delivery state")
+	}
+	for _, format := range []string{"%v", "%+v", "%#v", "%x", "%s"} {
+		if !strings.HasPrefix(fmt.Sprintf(format, value), "[pairing ") {
+			t.Fatal("formatted delivery state")
+		}
+	}
+}
+
+func assertCleared(t *testing.T, buffers ...[]byte) {
+	t.Helper()
+	for _, b := range buffers {
+		if len(b) == 0 || !bytes.Equal(b, make([]byte, len(b))) {
+			t.Fatal("retained delivery material")
+		}
+	}
+}
+
+func checkDeliveryDisposal(t *testing.T, delivery sealedDelivery) {
+	t.Helper()
+	original := delivery.payload()
+	cached := delivery.state.payload
+	keys := delivery.state.keys
+	receipt, recovery := keys.receipt, keys.recovery
+	alias := delivery
+	var wg sync.WaitGroup
+	wg.Go(alias.destroy)
+	inFlight := delivery.payload()
+	wg.Wait()
+	if inFlight != nil && !bytes.Equal(inFlight, original) {
+		t.Fatal("partially erased delivery released")
+	}
+	assertCleared(t, cached, receipt, recovery)
+	for _, closed := range []sealedDelivery{delivery, alias, {}} {
+		closed.destroy()
+		if closed.payload() != nil {
+			t.Fatal("closed cache released a delivery")
+		}
+	}
+}
