@@ -640,9 +640,7 @@ func TestSelectedPairSafeDuringRemoteDescriptionStart(t *testing.T) {
 		}
 		stop := make(chan struct{})
 		var readers sync.WaitGroup
-		readers.Add(1)
-		go func() {
-			defer readers.Done()
+		readers.Go(func() {
 			for {
 				select {
 				case <-stop:
@@ -654,7 +652,7 @@ func TestSelectedPairSafeDuringRemoteDescriptionStart(t *testing.T) {
 					runtime.Gosched()
 				}
 			}
-		}()
+		})
 		if err := conn.SetRemoteDescription(offer); err != nil {
 			close(stop)
 			readers.Wait()
