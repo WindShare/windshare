@@ -1,8 +1,8 @@
 import { copyBytes } from '../crypto/bytes'
-import type { Suite02CapabilityLink } from '../crypto/suite02-link'
 import { decodePortableCapability, MAX_PORTABLE_CAPABILITY_BYTES } from '../crypto/suite02-portable'
 import { AES_256_KEY_BYTES, type CryptoRuntime } from '../crypto/webcrypto'
 import { DELIVERY_DOMAIN } from './context'
+import { deliveryHandoff, type OpenedDelivery } from './receipt'
 import type { Pending, SharedKey } from './spake2/confirmation'
 import { HASH_BYTES } from './spake2/suite'
 
@@ -23,11 +23,6 @@ export interface DeliveryReceiver {
 
 export interface ConfirmedDelivery {
   openSealed(sealed: Uint8Array): Promise<OpenedDelivery>
-  destroy(): void
-}
-
-export interface OpenedDelivery {
-  takeCapability(): Suite02CapabilityLink
   destroy(): void
 }
 
@@ -152,26 +147,19 @@ export function deliveryReceiver(
 
   async function openSealed(verified: VerifiedDelivery, sealed: Bytes): Promise<OpenedDelivery> {
     if (!held) throw invalidDelivery()
-    let capability: Suite02CapabilityLink | undefined = await decrypt(verified, sealed, runtime)
-    retain({
-      destroy() {
-        capability?.readSecret.fill(0)
-        capability?.pkHash.fill(0)
-        capability?.shareIdRaw.fill(0)
-        capability = undefined
-        verified.keys.destroy()
-      },
-    })
+    const capability = await decrypt(verified, sealed, runtime)
+    verified.keys.recovery.fill(0)
+    const handoff = retain(deliveryHandoff(
+      capability, verified.keys.receipt, verified.proof, sealed, runtime.subtle, close,
+    ))
     return {
-      destroy: close,
-      // Only the application can decide whether it has accepted the authority.
-      takeCapability() {
+      ...handoff,
+      accept(adopt) {
+        // Earlier abort listeners can re-enter before close runs.
         signal.throwIfAborted()
-        if (!capability) throw new Error('Pairing capability already consumed')
-        const result = capability
-        capability = undefined
-        return result
+        return handoff.accept(adopt)
       },
+      destroy: close,
     }
   }
 

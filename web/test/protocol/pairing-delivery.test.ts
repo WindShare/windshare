@@ -4,15 +4,17 @@ import { beforeAll, describe, expect, it, vi } from 'vitest'
 import { concatBytes } from '../../src/crypto/bytes'
 import {
   cloneSuite02Capability, parseSuite02CapabilityLink, SUITE02_KEY_BYTES, SUITE02_SHARE_ID_BYTES,
+  type Suite02CapabilityLink,
 } from '../../src/crypto/suite02-link'
 import { MAX_PORTABLE_CAPABILITY_BYTES } from '../../src/crypto/suite02-portable'
 import { PairingCode } from '../../src/pairing/code'
 import { pairingContext } from '../../src/pairing/context'
 import { deliveryReceiver } from '../../src/pairing/delivery'
+import type { OpenedDelivery } from '../../src/pairing/receipt'
 import { startExchange } from '../../src/pairing/spake2/exchange'
 import { SharedKey } from '../../src/pairing/spake2/shared-key'
 import {
-  expectedKe, pointB, portable, proofB, receipt, recovery, scalar, seal, sealed, vector, x,
+  expectedKe, expectedReceipt, pointB, portable, proofB, receiptKey, recovery, scalar, seal, sealed, vector, x,
 } from './pairing-fixtures'
 
 const payload = concatBytes([proofB, sealed])
@@ -42,6 +44,15 @@ function expectPrivate(handle: object) {
   expect(inspect(handle)).not.toMatch(/Uint8Array|ArrayBuffer|CryptoKey/u)
 }
 
+function acceptDelivery(delivery: OpenedDelivery) {
+  let retained!: Suite02CapabilityLink
+  expect(delivery.accept(capability => {
+    retained = capability
+    return true
+  })).toBe(true)
+  return retained
+}
+
 describe('WSP4 delivery', () => {
   it('opens Go’s known answer from a borrowed frame and hands off one independent capability', async () => {
     const attempt = await receiver()
@@ -55,8 +66,9 @@ describe('WSP4 delivery', () => {
     const delivery = await opening
     expectPrivate(delivery)
     attempt.destroy()
-    const retained = delivery.takeCapability()
-    expect(() => delivery.takeCapability()).toThrow()
+    const retained = acceptDelivery(delivery)
+    expect(() => delivery.accept(() => true)).toThrow()
+    expect(await delivery.receipt()).toEqual(expectedReceipt)
     delivery.destroy()
     const join = cloneSuite02Capability(retained)
     join.readSecret.fill(0)
@@ -79,7 +91,8 @@ describe('WSP4 delivery', () => {
     await expect(confirmed.openSealed(sealed)).rejects.toThrow()
     const delivery = await opening
     confirmed.destroy()
-    expect(delivery.takeCapability()).toEqual(await parseSuite02CapabilityLink(portable('implicit-origin').url))
+    expect(acceptDelivery(delivery)).toEqual(await parseSuite02CapabilityLink(portable('implicit-origin').url))
+    expect(await delivery.receipt()).toEqual(expectedReceipt)
     delivery.destroy()
   })
 
@@ -120,7 +133,7 @@ describe('WSP4 delivery', () => {
     expect(frame).toHaveLength(maximum)
     const delivery = await (await receiver()).open(frame)
     const { relays } = await parseSuite02CapabilityLink(link.url)
-    expect(delivery.takeCapability().relays).toEqual([relays[0] + 'a'.repeat(plain.length - link.bytes.length)])
+    expect(acceptDelivery(delivery).relays).toEqual([relays[0] + 'a'.repeat(plain.length - link.bytes.length)])
     delivery.destroy()
   })
 })
@@ -137,7 +150,9 @@ function observe(after?: (operation: string) => void) {
       const method = Reflect.get(target, property, target).bind(target)
       return async (...args: unknown[]) => {
         const result = await method(...args)
-        if (property === 'deriveBits' || property === 'decrypt') captured.set(property, new Uint8Array(result))
+        if (property === 'deriveBits' || property === 'decrypt' || property === 'sign') {
+          captured.set(property, new Uint8Array(result))
+        }
         after?.(String(property))
         return result
       }
@@ -150,6 +165,116 @@ function observe(after?: (operation: string) => void) {
 function expectCleared(bytes: Uint8Array) {
   expect(bytes).toEqual(new Uint8Array(bytes.length))
 }
+
+describe('WSP5 receipt', () => {
+  it('rejects adoption from an abort listener registered before the delivery', async () => {
+    const controller = new AbortController()
+    const pending = { confirm: async () => new SharedKey(expectedKe.slice()), destroy: vi.fn() }
+    let adopted = false
+    let failure: unknown
+    controller.signal.addEventListener('abort', () => {
+      try {
+        delivery.accept(() => {
+          adopted = true
+          return true
+        })
+      } catch (error) {
+        failure = error
+      }
+    })
+    const delivery = await deliveryReceiver(pending, controller.signal, crypto).open(payload)
+    controller.abort()
+    expect(adopted).toBe(false)
+    expect(failure).toBe(controller.signal.reason)
+  })
+
+  it.each(['refused', 'threw'])('does not acknowledge when the destination %s', async decision => {
+    const { attempt, captured } = observe()
+    const delivery = await attempt.open(payload)
+    await expect(delivery.receipt()).rejects.toThrow()
+    await expect(delivery.replayReceipt(payload)).rejects.toThrow()
+    let rejected!: Suite02CapabilityLink
+    const adopt = () => delivery.accept(value => {
+      rejected = value
+      if (decision === 'threw') throw new Error('destination closed')
+      return false
+    })
+    if (decision === 'threw') expect(adopt).toThrow('destination closed')
+    else expect(adopt()).toBe(false)
+    expectCleared(rejected.readSecret)
+    expectCleared(rejected.pkHash)
+    expectCleared(rejected.shareIdRaw)
+    expectCleared(captured.get('deriveBits')!)
+    expect(() => delivery.accept(() => true)).toThrow()
+    await expect(delivery.receipt()).rejects.toThrow()
+    expect(captured.has('sign')).toBe(false)
+  })
+
+  it('signs once, replies to exact duplicates and isolates each outbound copy', async () => {
+    let signatures = 0
+    const { attempt, captured } = observe(step => { if (step === 'sign') signatures++ })
+    const delivery = await attempt.open(payload)
+    const retained = acceptDelivery(delivery)
+    expect(signatures).toBe(0)
+    for (const wrong of [payload.subarray(1), flip(payload, 0), flip(payload, proofB.length), flip(payload, payload.length - 1)]) {
+      await expect(delivery.replayReceipt(wrong)).rejects.toThrow()
+    }
+    const [first, duplicate] = await Promise.all([delivery.receipt(), delivery.replayReceipt(payload)])
+    expect(first).toEqual(expectedReceipt)
+    first.fill(0)
+    expect(duplicate).toEqual(expectedReceipt)
+    expect(await delivery.replayReceipt(payload)).toEqual(expectedReceipt)
+    expect(signatures).toBe(1)
+    expectCleared(captured.get('deriveBits')!)
+    expectPrivate(delivery)
+    delivery.destroy()
+    expectCleared(captured.get('sign')!)
+    await expect(delivery.receipt()).rejects.toThrow()
+    await expect(delivery.replayReceipt(payload)).rejects.toThrow()
+    expect(retained).toEqual(await parseSuite02CapabilityLink(portable('implicit-origin').url))
+  })
+
+  it('cannot reopen or revive an attempt cancelled during adoption', async () => {
+    const { attempt, controller, captured } = observe()
+    const delivery = await attempt.open(payload)
+    let retained!: Suite02CapabilityLink
+    expect(delivery.accept(value => {
+      expect(() => delivery.accept(() => true)).toThrow()
+      retained = value
+      controller.abort()
+      return true
+    })).toBe(true)
+    await expect(delivery.receipt()).rejects.toThrow()
+    expectCleared(captured.get('deriveBits')!)
+    expect(retained).toEqual(await parseSuite02CapabilityLink(portable('implicit-origin').url))
+  })
+
+  it.each(['importKey', 'sign'])('discards a late result after abort during %s', async operation => {
+    let signing = false
+    const { attempt, controller, captured } = observe(step => {
+      if (signing && step === operation) controller.abort()
+    })
+    const delivery = await attempt.open(payload)
+    const retained = acceptDelivery(delivery)
+    signing = true
+    await expect(delivery.receipt()).rejects.toThrow()
+    expectCleared(captured.get('deriveBits')!)
+    if (operation === 'sign') expectCleared(captured.get('sign')!)
+    else expect(captured.has('sign')).toBe(false)
+    expect(retained).toEqual(await parseSuite02CapabilityLink(portable('implicit-origin').url))
+  })
+
+  it('keeps the retry capability when signing fails and suppresses provider details', async () => {
+    const { attempt, captured } = observe(step => {
+      if (step === 'sign') throw new Error('provider details')
+    })
+    const delivery = await attempt.open(payload)
+    const retained = acceptDelivery(delivery)
+    await expect(delivery.receipt()).rejects.toThrow(/^Pairing receipt unavailable$/u)
+    expectCleared(captured.get('deriveBits')!)
+    expect(retained).toEqual(await parseSuite02CapabilityLink(portable('implicit-origin').url))
+  })
+})
 
 describe('delivery ownership', () => {
   it('disposes an already cancelled attempt before it can verify a proof', async () => {
@@ -174,17 +299,17 @@ describe('delivery ownership', () => {
     await expect(confirmed.openSealed(sealed)).rejects.toThrow()
   })
 
-  it('retains exactly the Go receipt and recovery keys until disposal', async () => {
+  it('retires the recovery key as soon as WSP4 opens', async () => {
     const { attempt, captured, ke } = observe()
     const delivery = await attempt.open(payload)
     expectCleared(ke)
     expectCleared(captured.get('decrypt')!)
     const material = captured.get('deriveBits')!
-    expect(material).toEqual(concatBytes([new Uint8Array(32), receipt, recovery]))
+    expect(material).toEqual(concatBytes([new Uint8Array(32), receiptKey, new Uint8Array(32)]))
     delivery.destroy()
     delivery.destroy()
     expectCleared(material)
-    expect(() => delivery.takeCapability()).toThrow()
+    expect(() => delivery.accept(() => true)).toThrow()
   })
 
   it('checks both frame bounds before contacting the worker', async () => {
@@ -248,11 +373,11 @@ describe('delivery ownership', () => {
     const first = observe()
     const unclaimed = await first.attempt.open(payload)
     first.controller.abort()
-    expect(() => unclaimed.takeCapability()).toThrow()
+    expect(() => unclaimed.accept(() => true)).toThrow()
     expectCleared(first.captured.get('deriveBits')!)
     const second = observe()
     const claimed = await second.attempt.open(payload)
-    const capability = claimed.takeCapability()
+    const capability = acceptDelivery(claimed)
     second.controller.abort()
     expectCleared(second.captured.get('deriveBits')!)
     expect(capability).toEqual(await parseSuite02CapabilityLink(portable('implicit-origin').url))

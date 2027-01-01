@@ -10,6 +10,7 @@ const encoder = new TextEncoder()
 export const RECEIVER_IDENTITY = `${DOMAIN}/receiver` // A
 export const SENDER_IDENTITY = `${DOMAIN}/sender` // B
 export const DELIVERY_DOMAIN = `${DOMAIN}/delivery`
+export const RECEIPT_DOMAIN = `${DOMAIN}/receipt\0`
 
 export interface PairingContext {
   readonly endpoint: PairingEndpoint

@@ -1,4 +1,4 @@
-import { createCipheriv, hkdfSync, randomBytes } from 'node:crypto'
+import { createCipheriv, createHmac, hkdfSync, randomBytes } from 'node:crypto'
 
 import { b64ToBytes, loadVectorFile } from '../vectors'
 
@@ -17,7 +17,8 @@ export const sealed = bytes(
   '000102030405060708090a0b6c3b6cdc868a0a3d65a1f40bcbe4484b8fbbbf31f9affdbe08c5a22b89cc9aff9c270def' +
   '05bf065fb7e42526e9023366d72dcb704e2b7e79275cf6c8de33ecbccc7e401c982680b87bc64643bbc3fbd6a1a1933dff7fd6',
 )
-export const receipt = bytes('9390f073154b659eddbf6efee68e6dba9bdccbd1fde18edec282fecb670a1511')
+export const receiptKey = bytes('9390f073154b659eddbf6efee68e6dba9bdccbd1fde18edec282fecb670a1511')
+export const expectedReceipt = bytes('fb1ab8994b5471d76e58494a6e4d64d1038206e58c692cb73fd896b75f2b3ed3')
 export const recovery = bytes('8706d7819733136ee98ac017f9a15fcc5e52dbe678258bd8acb4fdd7a1286959')
 
 const identity = loadVectorFile(new URL('../../../core/testvectors/v2-identity.json', import.meta.url)).cases[0]!
@@ -37,4 +38,10 @@ export function seal(ke: Uint8Array, cB: Uint8Array, plain: Uint8Array) {
   const cipher = createCipheriv('aes-256-gcm', Buffer.from(key), nonce)
   cipher.setAAD(cB)
   return Uint8Array.from(Buffer.concat([cB, nonce, cipher.update(plain), cipher.final(), cipher.getAuthTag()]))
+}
+
+export function senderReceipt(ke: Uint8Array, cB: Uint8Array, frame: Uint8Array) {
+  const material = hkdfSync('sha256', ke, cB, 'windshare/pairing/v1/delivery', 64)
+  const key = new Uint8Array(material, 32)
+  return createHmac('sha256', key).update('windshare/pairing/v1/receipt\0').update(frame).digest()
 }

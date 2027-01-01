@@ -6,7 +6,7 @@ import { PairingCode } from '../../src/pairing/code'
 import { pairingContext, RECEIVER_IDENTITY, SENDER_IDENTITY } from '../../src/pairing/context'
 import { respond } from '../../src/pairing/spake2/confirmation'
 import { Transcript } from '../../src/pairing/spake2/transcript'
-import { portable, seal, vector } from '../protocol/pairing-fixtures'
+import { portable, seal, senderReceipt, vector } from '../protocol/pairing-fixtures'
 import { BROWSER_CONTRACT_HOST_PATH } from './contract-host'
 
 test('a fresh pickup worker after cancellation authenticates an independent sender', async ({ page }) => {
@@ -55,13 +55,20 @@ test('a fresh pickup worker after cancellation authenticates an independent send
   const ctx = await pairingContext(service, new PairingCode(digits).slot())
   const { cB, key } = await respond(transcript, ctx.confirmationAAD, Uint8Array.from(proof))
   const link = portable('mixed-routes')
-  const payload = seal(key.takeBytes(), cB, link.bytes)
+  const ke = key.takeBytes()
+  const payload = seal(ke, cB, link.bytes)
   const result = await attempt.evaluate(async ({ delivery }, payload) => {
     const opened = await delivery.open(Uint8Array.from(payload))
-    const capability = opened.takeCapability()
+    let capability!: import('../../src/crypto/suite02-link').Suite02CapabilityLink
+    opened.accept(value => {
+      capability = value
+      return true
+    })
+    const receipt = await opened.receipt()
     opened.destroy()
-    return { shareId: capability.shareId, relays: capability.relays, aliases: capability.nodeAliases }
+    return { shareId: capability.shareId, relays: capability.relays, aliases: capability.nodeAliases, receipt: [...receipt] }
   }, [...payload])
+  expect(result.receipt).toEqual([...senderReceipt(ke, cB, payload)])
   expect(result.shareId).toBe(link.shareId)
   expect(result.relays.map(canonicalRelayDialEndpoint)).toEqual(link.dialEndpoints)
   expect(result.aliases).toEqual(link.nodeAliases)
