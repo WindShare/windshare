@@ -89,7 +89,7 @@ fn assert_fenced(fixture: &Fixture, engine: &mut ShareLifecycle<Recorder>, at: U
     assert_eq!(engine.phase(), Phase::Stopping);
     assert_eq!(engine.deadline(), None);
     assert_eq!(
-        engine.handle(Event::CheckJoin(fixture.share()), at).action,
+        fixture.join(engine, at).action,
         Action::Refused(Refusal::Stopped)
     );
     for event in [

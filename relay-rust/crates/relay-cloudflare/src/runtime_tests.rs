@@ -200,11 +200,11 @@ fn control(
     bytes: &[u8],
     decision: windshare_relay_core::access::RegistrationDecision,
 ) -> Result<()> {
-    use windshare_relay_core::ingress::Control;
+    use windshare_relay_core::ingress::{self, Control};
     let control = if bytes.len() > config::MAX_CONTROL_BYTES {
         Control::Ready(Input::Unsupported(connection))
     } else {
-        Control::inspect(connection, bytes)
+        ingress::inspect(connection, bytes).control
     };
     let input = match control {
         Control::Authorize(request) => {

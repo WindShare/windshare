@@ -98,7 +98,7 @@ impl Fixture {
         at: UnixMillis,
     ) -> RelayStep {
         let frame = self.frame(field);
-        match crate::ingress::Control::inspect(connection, &frame) {
+        match crate::ingress::inspect(connection, &frame).control {
             crate::ingress::Control::Authorize(request) => {
                 let mut begin = relay.handle(Input::Authorizing(&request), at);
                 if begin.refusal.is_some() {

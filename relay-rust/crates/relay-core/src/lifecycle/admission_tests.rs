@@ -177,7 +177,13 @@ fn wrong_route_resume_and_expired_requests_do_not_reserve_capacity() {
     assert_ne!(other_share, fixture.share());
     assert_eq!(
         engine
-            .handle(Event::CheckJoin(other_share), fixture.at)
+            .handle(
+                Event::CheckJoin {
+                    share: other_share,
+                    connection: connection(2, 1)
+                },
+                fixture.at
+            )
             .action,
         Action::Refused(Refusal::WrongShare)
     );

@@ -4,7 +4,7 @@ use tokio::time::Instant;
 use windshare_relay_core::{
     challenge::ChallengeSeed,
     clock::UnixMillis,
-    lifecycle::Incarnation,
+    lifecycle::{Decision, Incarnation, ObservedEvent, Refusal},
     observation::{Observation, Observer},
 };
 
@@ -62,6 +62,26 @@ pub struct Trace;
 impl Observer for Trace {
     fn observe(&mut self, observation: Observation) {
         match observation {
+            // A disconnect tests ownership even for a receiver. Only an accepted
+            // detach is evidence of owner loss. Routine JOIN misses are counted.
+            Observation::Lifecycle(value)
+                if matches!(
+                    (value.event, value.decision),
+                    (
+                        ObservedEvent::OwnerDisconnected,
+                        Decision::Refused(Refusal::StaleOperation)
+                    ) | (
+                        ObservedEvent::CheckJoin,
+                        Decision::Refused(Refusal::NotFound)
+                    )
+                ) =>
+            {
+                tracing::debug!(
+                    platform = "native", event = "lifecycle_decision", at = value.at.0,
+                    connection = ?value.connection, cause = ?value.event,
+                    before = ?value.before, after = ?value.after, decision = ?value.decision,
+                );
+            }
             Observation::Lifecycle(value) => tracing::info!(
                 platform = "native", event = "lifecycle_decision", at = value.at.0,
                 share = ?value.share, incarnation = ?value.incarnation,

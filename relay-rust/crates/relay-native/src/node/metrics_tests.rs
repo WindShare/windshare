@@ -91,6 +91,69 @@ fn activate(fixture: &Fixture, relay: &mut ShareRelay<NodeTrace>, key: SessionKe
     }
 }
 
+#[test]
+fn disconnects_count_only_confirmed_sessions_once_on_the_lost_participant() {
+    let fixture = Fixture::new();
+    let metrics = Metrics::default();
+    let (mut relay, [abandoned, first, sibling, last]) =
+        joined_sessions(&fixture, NodeTrace::new(metrics.clone()));
+    let totals = metrics.lifecycle();
+    let at = fixture.now(false);
+    for key in [first, sibling, last] {
+        activate(&fixture, &mut relay, key);
+    }
+    let _ = relay.handle(Input::Disconnected(abandoned.receiver()), at);
+    assert_eq!(totals.active_disconnected.get(), 0);
+    let _ = relay.handle(Input::Disconnected(first.receiver()), at);
+    let _ = relay.handle(Input::Closed(first.receiver()), at);
+    assert_eq!(
+        relay
+            .observer_mut()
+            .closed(first.receiver())
+            .active_disconnected,
+        1
+    );
+    assert_eq!(totals.active_disconnected.get(), 1);
+    assert_eq!(totals.owner_detached.get(), 0);
+    let _ = relay.handle(Input::Disconnected(first.sender()), at);
+    let _ = relay.handle(Input::Closed(first.sender()), at);
+    let owner = relay.observer_mut().closed(first.sender());
+    assert_eq!(owner.active_disconnected, 2);
+    assert_eq!(
+        owner.role,
+        Some(windshare_relay_core::handshake::ConnectionRole::Sender)
+    );
+    for key in [sibling, last] {
+        let _ = relay.handle(Input::Closed(key.receiver()), at);
+        let receiver = relay.observer_mut().closed(key.receiver());
+        assert_eq!(receiver.active_disconnected, 0);
+        assert_eq!(
+            receiver.retirement,
+            Some(windshare_relay_core::sessions::RetirementReason::OwnerDisconnected)
+        );
+    }
+    assert_eq!(totals.active_disconnected.get(), 3);
+    assert_eq!(totals.owner_detached.get(), 1);
+    assert_eq!(totals.owner_resumed.get(), 0);
+}
+
+#[test]
+fn silence_is_counted_once_even_when_release_arrives_later() {
+    let fixture = Fixture::new();
+    let metrics = Metrics::default();
+    let (mut relay, []) = joined_sessions(&fixture, NodeTrace::new(metrics.clone()));
+    let deadline = relay.deadline().unwrap();
+    let _ = relay.handle(Input::Tick, deadline);
+    let _ = relay.handle(Input::Tick, deadline);
+    let _ = relay.handle(Input::Closed(connection(1)), deadline);
+    assert_eq!(
+        relay.observer_mut().closed(connection(1)).close,
+        Some(crate::connection::observation::ProtocolClose::Silent)
+    );
+    assert_eq!(metrics.lifecycle().silent.get(), 1);
+    assert_eq!(metrics.lifecycle().owner_detached.get(), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn idle_intervals_end_on_confirmation_and_restart_only_after_the_last_session() {
     let fixture = Fixture::new();

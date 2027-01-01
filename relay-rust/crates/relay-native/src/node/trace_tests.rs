@@ -2,6 +2,59 @@ use super::*;
 use std::time::Duration;
 use tokio::time::advance;
 
+#[test]
+fn registration_deadline_preserves_the_stage_that_expired_on_release() {
+    use crate::{
+        config::limits,
+        test_support::{Fixture, connection, work},
+    };
+    use windshare_relay_core::{
+        handshake::CloseReason,
+        share::{Input, Output, ShareRelay},
+    };
+    let fixture = Fixture::new();
+    let at = fixture.now(false);
+    let sender = connection(1);
+    for expected in [
+        ProtocolClose::Handshake(CloseReason::Expired),
+        ProtocolClose::ActivationExpired,
+    ] {
+        let metrics = Metrics::default();
+        let (mut relay, _) = ShareRelay::restore(
+            fixture.identity(),
+            limits(),
+            None,
+            NodeTrace::new(metrics.clone()),
+            at,
+        )
+        .unwrap();
+        fixture.begin(&mut relay, false);
+        if expected == ProtocolClose::ActivationExpired {
+            let send = |frame| Input::Control {
+                connection: sender,
+                frame,
+            };
+            let proof = fixture.bytes("registerProofB64");
+            let upload = fixture.bytes("descriptorUploadB64");
+            assert_eq!(relay.handle(send(&proof), at).refusal, None);
+            let _pending = work(relay.handle(send(&upload), at));
+        }
+        let deadline = relay.deadline().unwrap();
+        let step = relay.handle(Input::Tick, deadline);
+        assert!(step.outputs.iter().any(|output| matches!(output,
+            Output::Close(id) if *id == sender
+        )));
+        let _ = relay.handle(Input::Disconnected(sender), deadline);
+        let _ = relay.handle(Input::Closed(sender), deadline);
+        let info = relay.observer_mut().closed(sender);
+        assert_eq!(info.close, Some(expected));
+        assert_eq!(
+            metrics.lifecycle().owner_detached.get(),
+            u64::from(expected == ProtocolClose::ActivationExpired)
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn resume_keeps_history_but_grace_expiry_and_stop_retire_it() {
     let metrics = Metrics::default();

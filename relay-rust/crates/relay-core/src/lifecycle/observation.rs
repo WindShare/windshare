@@ -230,7 +230,7 @@ pub(super) const fn event_context(
             Some(work.pending().id()),
             Some(work.pending().id().connection()),
         ),
-        Event::CheckJoin(_) => (ObservedEvent::CheckJoin, None, None),
+        Event::CheckJoin { connection, .. } => (ObservedEvent::CheckJoin, None, Some(*connection)),
         Event::Join { request, .. } => (ObservedEvent::Join, None, Some(request.connection())),
         Event::Tick => (ObservedEvent::Tick, None, None),
     }

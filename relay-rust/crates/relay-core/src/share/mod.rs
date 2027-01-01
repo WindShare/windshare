@@ -213,6 +213,11 @@ impl<O: Observer> ShareRelay<O> {
         &self.observer
     }
 
+    /// Hosts may drain their observations after a transition has completed.
+    pub const fn observer_mut(&mut self) -> &mut O {
+        &mut self.observer
+    }
+
     fn flush_lifecycle(&mut self) {
         for item in self.lifecycle.observer_mut().0.drain(..) {
             self.observer.observe(item);
@@ -289,7 +294,14 @@ impl<O: Observer> ShareRelay<O> {
                 Key::Lifecycle => {
                     self.lifecycle_event(crate::lifecycle::Event::Tick, None, now, step);
                 }
-                Key::Handshake(connection) | Key::Control(connection) => {
+                Key::Handshake(connection) => self.close_handshake(
+                    connection,
+                    crate::handshake::CloseReason::Expired,
+                    now,
+                    step,
+                ),
+                Key::Control(connection) => {
+                    self.trace(Some(connection), RelayDecision::ControlExpired, now);
                     self.disconnect(connection, now, step);
                 }
                 Key::Liveness(connection) => self.expire_liveness(connection, now, step),

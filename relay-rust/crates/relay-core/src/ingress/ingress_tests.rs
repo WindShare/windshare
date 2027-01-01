@@ -33,7 +33,7 @@ fn canonical_client_controls_share_one_inbound_vocabulary() {
         let frame = bytes(fixture[field].as_str().unwrap());
         assert_eq!(FrameKind::classify(&frame), kind, "{field}");
         assert!(!matches!(
-            Control::inspect(connection(), &frame),
+            inspect(connection(), &frame).control,
             Control::Ready(Input::Unsupported(_))
         ));
     }
@@ -52,7 +52,9 @@ fn canonical_client_controls_share_one_inbound_vocabulary() {
 fn only_valid_fresh_registration_requests_host_authorization() {
     let fixture: serde_json::Value = session_case("relay-capacity-registration");
     let fresh = bytes(fixture["registerInitB64"].as_str().unwrap());
-    let Control::Authorize(request) = Control::inspect(connection(), &fresh) else {
+    let inspected = inspect(connection(), &fresh);
+    assert_eq!(inspected.operation, Some(Operation::Register));
+    let Control::Authorize(request) = inspected.control else {
         panic!("fresh registration needs service authorization");
     };
     assert_eq!(request.connection(), connection());
@@ -60,13 +62,18 @@ fn only_valid_fresh_registration_requests_host_authorization() {
         request.registration(),
         RegisterInit::decode(&fresh).unwrap().registration(),
     );
-    for frame in [
-        bytes(fixture["resumeInitB64"].as_str().unwrap()),
-        fresh[..fresh.len() - 1].to_vec(),
-        b"WS2R".to_vec(),
+    for (frame, intent) in [
+        (
+            bytes(fixture["resumeInitB64"].as_str().unwrap()),
+            Some(Operation::Resume),
+        ),
+        (fresh[..fresh.len() - 1].to_vec(), None),
+        (b"WS2R".to_vec(), None),
     ] {
+        let inspected = inspect(connection(), &frame);
+        assert_eq!(inspected.operation, intent);
         assert!(matches!(
-            Control::inspect(connection(), &frame),
+            inspected.control,
             Control::Ready(Input::Control { connection: target, frame: original })
                 if target == connection() && original == frame
         ));
@@ -78,13 +85,13 @@ fn unknown_short_and_response_headers_never_enter_control_protocol() {
     for frame in [&b""[..], &b"WS2"[..], b"WS2Z", b"WS2K", b"WS2E", b"WS2A"] {
         assert_eq!(FrameKind::classify(frame), FrameKind::Unsupported);
         assert!(matches!(
-            Control::inspect(connection(), frame),
+            inspect(connection(), frame).control,
             Control::Ready(Input::Unsupported(target)) if target == connection()
         ));
     }
     assert_eq!(FrameKind::classify(b"WS2O"), FrameKind::Opaque);
     assert!(matches!(
-        Control::inspect(connection(), b"WS2O"),
+        inspect(connection(), b"WS2O").control,
         Control::Ready(Input::Unsupported(_))
     ));
 }

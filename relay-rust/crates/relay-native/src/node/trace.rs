@@ -1,16 +1,20 @@
 use super::metrics::Metrics;
+use crate::connection::observation::{Decision as Outcome, Operation, Protocol, ProtocolClose};
 use crate::environment::Trace;
+use std::collections::BTreeMap;
 use windshare_relay_core::{
+    error_frame::ErrorFrame,
     identifiers::ShareId,
-    lifecycle::{ObservedEvent, Phase},
-    observation::{Observation, Observer},
-    sessions::{Decision, SessionKey},
+    lifecycle::{self, ConnectionRef, ObservedEvent, Phase},
+    observation::{Observation, Observer, RelayDecision},
+    sessions::{Decision, EndReason, RetirementReason, SessionKey},
 };
 
 pub struct NodeTrace {
     metrics: Metrics,
     registration: Option<ShareId>,
     sessions: Vec<SessionKey>,
+    connections: BTreeMap<ConnectionRef, Protocol>,
 }
 
 impl NodeTrace {
@@ -19,6 +23,103 @@ impl NodeTrace {
             metrics,
             registration: None,
             sessions: Vec::new(),
+            connections: BTreeMap::new(),
+        }
+    }
+
+    pub fn closed(&mut self, connection: ConnectionRef) -> Protocol {
+        let info = self.connections.remove(&connection).unwrap_or_default();
+        // Several internal refusals share a wire result. Count the same
+        // decision the release receipt reports, once per JOIN.
+        if info.operation == Some(Operation::Join)
+            && info.decision == Outcome::Refused(ErrorFrame::NotFound)
+        {
+            self.metrics.lifecycle().join_not_found.increment();
+        }
+        info
+    }
+
+    pub fn request(&mut self, connection: ConnectionRef, operation: Operation) {
+        if let Some(info) = self.connections.get_mut(&connection) {
+            info.operation.get_or_insert(operation);
+        }
+    }
+
+    pub fn refused(&mut self, connection: ConnectionRef, error: ErrorFrame) {
+        if let Some(info) = self.connections.get_mut(&connection) {
+            info.decision = Outcome::Refused(error);
+        }
+    }
+
+    fn closing(&mut self, connection: ConnectionRef, reason: ProtocolClose) {
+        if let Some(info) = self.connections.get_mut(&connection) {
+            info.close.get_or_insert(reason);
+        }
+    }
+
+    fn lifecycle(&mut self, value: &lifecycle::Observation) {
+        if value.before != value.after || value.event == ObservedEvent::Restore {
+            self.phase_changed(value.share, value.after);
+        }
+        if let Some((connection, reason)) = ProtocolClose::from_lifecycle(value) {
+            self.closing(connection, reason);
+        }
+        let totals = self.metrics.lifecycle();
+        if value.decision == lifecycle::Decision::Detached {
+            totals.owner_detached.increment();
+        }
+        let Some(info) = value
+            .connection
+            .and_then(|id| self.connections.get_mut(&id))
+        else {
+            return;
+        };
+        match value.decision {
+            lifecycle::Decision::Registered => {
+                // An admitted challenge or a pending ownership write can still fail.
+                if info.operation == Some(Operation::Resume) {
+                    totals.owner_resumed.increment();
+                }
+                info.decision = Outcome::Registered;
+            }
+            lifecycle::Decision::Joined(_) => info.decision = Outcome::Joined,
+            lifecycle::Decision::Stopped => info.decision = Outcome::Stopped,
+            _ => {}
+        }
+    }
+
+    fn relay(&mut self, connection: Option<ConnectionRef>, decision: RelayDecision) {
+        if decision.is_admission_refusal() {
+            self.metrics.admission_refused();
+        }
+        let Some(connection) = connection else { return };
+        match decision {
+            RelayDecision::Connected | RelayDecision::ControlCapacity { .. } => {
+                self.connections.entry(connection).or_default();
+            }
+            RelayDecision::ConnectionSilent { .. } => {
+                self.metrics.lifecycle().silent.increment();
+                self.closing(connection, ProtocolClose::Silent);
+            }
+            RelayDecision::HandshakeClosed(reason) => {
+                self.closing(connection, ProtocolClose::Handshake(reason));
+            }
+            RelayDecision::ControlExpired => {
+                self.closing(connection, ProtocolClose::ControlExpired);
+            }
+            RelayDecision::Rejected(
+                windshare_relay_core::share::Error::Frame(_)
+                | windshare_relay_core::share::Error::ProbeNonce,
+            ) => self.closing(connection, ProtocolClose::InvalidControl),
+            RelayDecision::RoleAdmitted(role) => {
+                if let Some(info) = self.connections.get_mut(&connection) {
+                    info.role = Some(role);
+                }
+            }
+            RelayDecision::HandshakeRateLimited => {
+                self.connections.entry(connection).or_default().decision = Outcome::RateLimited;
+            }
+            _ => {}
         }
     }
 
@@ -49,18 +150,37 @@ impl NodeTrace {
             return;
         }
         self.metrics.begin(key);
+        if let Some(info) = self.connections.get_mut(&key.receiver()) {
+            info.decision = Outcome::Active;
+        }
         if self.sessions.is_empty() {
             self.metrics.registrations().activate(key.share());
         }
         self.sessions.push(key);
     }
 
-    fn retire(&mut self, key: SessionKey) {
+    fn retire(&mut self, key: SessionKey, reason: RetirementReason) {
+        if let Some(info) = self.connections.get_mut(&key.receiver()) {
+            info.retirement = Some(reason);
+        }
         // A JOIN that never reached sender confirmation can also retire.
         let Some(index) = self.sessions.iter().position(|session| *session == key) else {
             return;
         };
         self.sessions.swap_remove(index);
+        // Only the lost participant owns the interruption. Retiring a sender
+        // can affect many receivers, whose later socket closes do not count again.
+        let lost = match reason {
+            RetirementReason::OwnerDisconnected => Some(key.sender()),
+            RetirementReason::Ended(EndReason::ReceiverDisconnected) => Some(key.receiver()),
+            _ => None,
+        };
+        if let Some(id) = lost {
+            self.metrics.lifecycle().active_disconnected.increment();
+            if let Some(info) = self.connections.get_mut(&id) {
+                info.active_disconnected += 1;
+            }
+        }
         self.metrics.end(key);
         if self.sessions.is_empty() {
             self.metrics.registrations().last_session_ended(key.share());
@@ -71,19 +191,17 @@ impl NodeTrace {
 impl Observer for NodeTrace {
     fn observe(&mut self, observation: Observation) {
         match observation {
-            Observation::Lifecycle(value)
-                if value.before != value.after || value.event == ObservedEvent::Restore =>
-            {
-                self.phase_changed(value.share, value.after);
-            }
+            Observation::Lifecycle(value) => self.lifecycle(&value),
             Observation::Session(value) => match value.decision {
                 Decision::Active => self.activate(value.session),
-                Decision::Retired(_) => self.retire(value.session),
+                Decision::Retired(reason) => self.retire(value.session, reason),
                 _ => {}
             },
-            Observation::Relay { decision, .. } if decision.is_admission_refusal() => {
-                self.metrics.admission_refused();
-            }
+            Observation::Relay {
+                connection,
+                decision,
+                ..
+            } => self.relay(connection, decision),
             Observation::Delivery(value)
                 if matches!(
                     value.decision,
@@ -92,7 +210,7 @@ impl Observer for NodeTrace {
             {
                 self.metrics.queue_refused();
             }
-            _ => {}
+            Observation::Delivery(_) => {}
         }
         Trace.observe(observation);
     }

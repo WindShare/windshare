@@ -36,6 +36,19 @@ struct RoleHarness {
 }
 
 impl RoleHarness {
+    async fn release(&self, id: u64) -> connection::observation::Protocol {
+        let (reply, received) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(Event::Disconnected(reference(id)))
+            .await
+            .unwrap();
+        self.tx
+            .send(Event::Closed(reference(id), reply))
+            .await
+            .unwrap();
+        timeout(TEST_BUDGET, received).await.unwrap().unwrap()
+    }
+
     async fn send(&self, id: u64, frame: Vec<u8>) {
         self.tx
             .send(Event::Control(reference(id), frame))
@@ -147,6 +160,101 @@ async fn assert_refused(writer: &mut Writer, expected: ErrorFrame) {
 }
 
 #[tokio::test]
+async fn resume_intent_survives_disconnect_before_credential() {
+    use connection::observation::{Decision, Operation};
+    let fixture = Fixture::new();
+    let at = resume_now(&fixture);
+    let share = fixture.identity().share;
+    let capacity = unit_capacity(at);
+    with_role_actor(Runtime::default(), &fixture, at, vec![], async |harness| {
+        let (_lease, _writer, _) = harness
+            .connect(&capacity, 1, share, CapacityTier::Standard, at)
+            .await;
+        harness.send(1, fixture.bytes("resumeInitB64")).await;
+        let pending = harness.release(1).await;
+        assert_eq!(pending.operation, Some(Operation::Resume));
+        assert_eq!(pending.decision, Decision::Pending);
+        assert_eq!(harness.node.metrics.lifecycle().owner_resumed.get(), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn misrouted_join_counts_the_same_not_found_as_the_release_receipt() {
+    use connection::observation::{Decision, Operation};
+    let fixture = Fixture::new();
+    let at = fixture.now(false);
+    let share = fixture.identity().share;
+    let capacity = unit_capacity(at);
+    with_role_actor(Runtime::default(), &fixture, at, vec![], async |harness| {
+        let (_lease, mut writer, _) = harness
+            .connect(&capacity, 2, share, CapacityTier::Standard, at)
+            .await;
+        let mut join = fixture.bytes("joinB64");
+        let offset = join
+            .windows(share.as_bytes().len())
+            .position(|window| window == share.as_bytes())
+            .unwrap();
+        join[offset] ^= 1;
+        harness.send(2, join).await;
+        assert_refused(&mut writer, ErrorFrame::NotFound).await;
+        let miss = harness.release(2).await;
+        assert_eq!(miss.operation, Some(Operation::Join));
+        assert_eq!(miss.decision, Decision::Refused(ErrorFrame::NotFound));
+        assert_eq!(harness.node.metrics.lifecycle().join_not_found.get(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn owner_resume_counts_after_confirmation_not_challenge_or_fresh_publish() {
+    let fixture = Fixture::new();
+    let at = fixture.now(false);
+    let share = fixture.identity().share;
+    let capacity = unit_capacity(at);
+    with_role_actor(
+        Runtime::default(),
+        &fixture,
+        at,
+        vec![fixture.seed(false), resume_seed(&fixture)],
+        async |harness| {
+            let totals = harness.node.metrics.lifecycle();
+            let (lease, mut writer, _) = harness
+                .connect(&capacity, 1, share, CapacityTier::Standard, at)
+                .await;
+            harness.send(1, fixture.bytes("registerInitB64")).await;
+            let _challenge = read(&mut writer).await;
+            harness.send(1, fixture.bytes("registerProofB64")).await;
+            harness.send(1, fixture.bytes("descriptorUploadB64")).await;
+            let _registered = read(&mut writer).await;
+            let owner = harness.release(1).await;
+            assert_eq!(
+                owner.decision,
+                connection::observation::Decision::Registered
+            );
+            assert_eq!(totals.owner_detached.get(), 1);
+            assert_eq!(totals.owner_resumed.get(), 0);
+            drop((lease, writer));
+            let now = resume_now(&fixture);
+            harness
+                .now
+                .store(now.0, std::sync::atomic::Ordering::SeqCst);
+            let (_lease, mut writer, _) = harness
+                .connect(&capacity, 2, share, CapacityTier::Standard, now)
+                .await;
+            harness.send(2, fixture.bytes("resumeInitB64")).await;
+            harness.send(2, fixture.bytes("resumeCredentialB64")).await;
+            let _challenge = read(&mut writer).await;
+            assert_eq!(totals.owner_resumed.get(), 0);
+            harness.send(2, fixture.bytes("resumeProofB64")).await;
+            let _registered = read(&mut writer).await;
+            assert_eq!(totals.owner_resumed.get(), 1);
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn unauthenticated_resume_and_vacant_join_never_occupy_host_role_pools() {
     let fixture = Fixture::new();
     let share = fixture.identity().share;
@@ -178,6 +286,14 @@ async fn unauthenticated_resume_and_vacant_join_never_occupy_host_role_pools() {
             assert_eq!((snap.senders.in_use, snap.controls.in_use), (0, 1));
             harness.send(10, fixture.bytes("resumeProofB64")).await;
             assert_refused(&mut writer, ErrorFrame::NotFound).await;
+            let probe_info = harness.release(10).await;
+            assert_eq!(
+                probe_info.operation,
+                Some(connection::observation::Operation::Resume)
+            );
+            let totals = harness.node.metrics.lifecycle();
+            assert_eq!(totals.join_not_found.get(), 0);
+            assert_eq!(totals.owner_resumed.get(), 0);
             drop(probe);
 
             // 2) With both host role pools full, denied anonymous REGISTER and vacant
@@ -215,8 +331,22 @@ async fn unauthenticated_resume_and_vacant_join_never_occupy_host_role_pools() {
                 harness.send(id, frame).await;
                 assert_refused(&mut writer, expected).await;
                 assert_eq!(*closure.borrow(), Closure::Drain);
+                let info = harness.release(id).await;
+                assert_eq!(info.role, None);
+                assert_eq!(
+                    info.decision,
+                    connection::observation::Decision::Refused(expected)
+                );
+                if expected == ErrorFrame::NotFound {
+                    assert_eq!(
+                        info.operation,
+                        Some(connection::observation::Operation::Join)
+                    );
+                }
                 drop(lease);
             }
+            assert_eq!(totals.join_not_found.get(), 1);
+            assert_eq!(totals.owner_detached.get(), 0);
             let after = capacity.snapshot();
             assert_eq!(
                 (after.senders.refusals(), after.receivers.refusals()),
@@ -343,6 +473,12 @@ async fn full_share_flushes_admission_before_close_and_accepts_a_later_stop() {
                 assert_closed(visitor_writer).await;
                 assert_eq!(*visitor_closure.borrow(), Closure::Drain);
             }
+            assert_eq!(
+                harness.release(1).await.close,
+                Some(connection::observation::ProtocolClose::Handshake(
+                    windshare_relay_core::handshake::CloseReason::Expired
+                ))
+            );
             assert_eq!(*retry_closure.borrow(), Closure::Open);
             assert_eq!(harness.node.snapshot().admission_refusals, 1);
             harness.send(retry, fixture.bytes("stopInitB64")).await;

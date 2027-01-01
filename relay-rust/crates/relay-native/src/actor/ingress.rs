@@ -3,8 +3,9 @@ use crate::connection::{Outbox, Refusal};
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use windshare_relay_core::{
+    error_frame::ErrorFrame,
     identifiers::ShareId,
-    ingress::{Control, FrameKind},
+    ingress::{self, Control, FrameKind},
     lifecycle::ConnectionRef,
     sessions::OpaqueHeader,
     share::{Error, Input, Output, RelayStep, RoleDecision, RoleGate, RoleRequest},
@@ -94,7 +95,11 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                 if !self.ports.contains_key(&connection) {
                     return Ok(());
                 }
-                let input = match Control::inspect(connection, &frame) {
+                let inspected = ingress::inspect(connection, &frame);
+                if let Some(operation) = inspected.operation {
+                    self.relay.observer_mut().request(connection, operation);
+                }
+                let input = match inspected.control {
                     Control::Authorize(request) => {
                         let begin = self.relay.handle(Input::Authorizing(&request), now);
                         if let Some(error) = begin.refusal {
@@ -106,7 +111,7 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                         Input::Register(request.resolve(decision, now))
                     }
                     Control::Ready(input) => {
-                        let kind = FrameKind::classify(&frame);
+                        let kind = inspected.kind;
                         if let Some(reason) = self.control_access_refusal(kind, now) {
                             return self.refuse_connection_access(connection, kind, reason, now);
                         }
@@ -152,7 +157,7 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                 // destination port also destroys its unsubmitted queue.
                 tracing::debug!(event = "connection_released", share = ?self.identity.share, ?connection);
                 let step = self.relay.handle(Input::Closed(connection), now);
-                let _ = applied.send(());
+                let _ = applied.send(self.relay.observer_mut().closed(connection));
                 step
             }
         };
@@ -244,26 +249,12 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
             available,
             required
         );
-        self.refuse_capacity(connection, now)?;
+        self.refuse_control(
+            connection,
+            ErrorFrame::Admission(crate::config::ADMISSION_RETRY),
+            now,
+        )?;
         Ok(true)
-    }
-
-    fn refuse_capacity(
-        &mut self,
-        connection: ConnectionRef,
-        now: windshare_relay_core::clock::UnixMillis,
-    ) -> Result<()> {
-        let error = windshare_relay_core::error_frame::ErrorFrame::Admission(
-            crate::config::ADMISSION_RETRY,
-        );
-        if let Some(port) = self.ports.remove(&connection) {
-            self.node.metrics.admission_refused();
-            if port.control(error.encode().to_vec()).is_ok() {
-                port.finish_refusal();
-            }
-        }
-        let step = self.relay.handle(Input::Disconnected(connection), now);
-        self.outputs(step)
     }
 
     pub(super) fn pump(&mut self, connection: ConnectionRef) -> Result<()> {

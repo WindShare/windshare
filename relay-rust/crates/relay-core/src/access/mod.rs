@@ -33,8 +33,14 @@ pub struct RegistrationRequest {
 
 impl RegistrationRequest {
     pub fn from_frame(connection: ConnectionRef, frame: &[u8]) -> Option<Self> {
-        let init = RegisterInit::decode(frame).ok()?;
-        (init.mode() == RegistrationMode::Fresh).then_some(Self { connection, init })
+        Self::from_init(connection, RegisterInit::decode(frame).ok()?)
+    }
+
+    pub(crate) fn from_init(connection: ConnectionRef, init: RegisterInit) -> Option<Self> {
+        match init.mode() {
+            RegistrationMode::Fresh => Some(Self { connection, init }),
+            RegistrationMode::Resume => None,
+        }
     }
 
     pub const fn connection(&self) -> ConnectionRef {

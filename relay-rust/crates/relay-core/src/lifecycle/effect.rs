@@ -89,7 +89,10 @@ pub enum Event<'f> {
         result: StopResult,
     },
     /// Inspects readiness without allocating a receiver admission.
-    CheckJoin(ShareId),
+    CheckJoin {
+        share: ShareId,
+        connection: ConnectionRef,
+    },
     /// Consumes a completed receiver handshake after the host reserves capacity.
     Join {
         /// Connection-bound request, including its original absolute deadline.
