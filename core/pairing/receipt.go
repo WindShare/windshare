@@ -15,7 +15,7 @@ const receiptDomain = contextDomain + "/receipt\x00"
 
 // WSP5 authenticates the exact WSP4 payload, including cB and the GCM
 // envelope. Routing identifiers supplied by the service are not evidence.
-func deliveryMAC(key, payload []byte) []byte {
+func receiptMAC(key, payload []byte) []byte {
 	mac := hmac.New(sha256.New, key)
 	_, _ = mac.Write([]byte(receiptDomain))
 	_, _ = mac.Write(payload)
@@ -31,10 +31,10 @@ func (d sealedDelivery) confirmReceipt(receipt []byte) bool {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.payload == nil {
+	if c.phase != awaitingReceipt {
 		return false
 	}
-	expected := deliveryMAC(c.keys.receipt, c.payload)
+	expected := receiptMAC(c.keys.receipt, c.payload)
 	defer clear(expected)
 	if !hmac.Equal(receipt, expected) {
 		return false
@@ -84,7 +84,7 @@ func (d openedDelivery) accept(adopt func(link.Link) bool) (accepted bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.receiptKey != nil {
-		h.tag = deliveryMAC(h.receiptKey, h.payload)
+		h.tag = receiptMAC(h.receiptKey, h.payload)
 		clear(h.receiptKey)
 		h.receiptKey = nil
 	}

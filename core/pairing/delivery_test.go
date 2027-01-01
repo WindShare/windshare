@@ -39,37 +39,54 @@ func TestDeliveryKnownAnswer(t *testing.T) {
 	cB := decode("098f2c0d723eb01473acbffd7c85212565245caceed8b6a7c16e51ad9cdf81bd")
 	sealed := decode("000102030405060708090a0b6c3b6cdc868a0a3d65a1f40bcbe4484b8fbbbf31f9affdbe08c5a22b89cc9aff9c270def" +
 		"05bf065fb7e42526e9023366d72dcb704e2b7e79275cf6c8de33ecbccc7e401c982680b87bc64643bbc3fbd6a1a1933dff7fd6")
-	aead, keys, err := deliveryCipher(ke, cB)
+	keys, err := deriveDeliveryKeys(ke, cB)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer keys.destroy()
 	assertDeliveryPrivate(t, keys)
-	assertCleared(t, ke)
+	encryption := keys.encryption
+	aead, err := keys.takeCipher()
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertCleared(t, ke, encryption)
 	if !bytes.Equal(keys.receipt, decode("9390f073154b659eddbf6efee68e6dba9bdccbd1fde18edec282fecb670a1511")) ||
 		!bytes.Equal(keys.recovery, decode("8706d7819733136ee98ac017f9a15fcc5e52dbe678258bd8acb4fdd7a1286959")) {
 		t.Fatal("unexpected continuation keys")
 	}
 	// Independently calculated with Node's crypto.createHmac over the same WSP4.
-	tag := deliveryMAC(keys.receipt, bytes.Join([][]byte{cB, sealed}, nil))
+	tag := receiptMAC(keys.receipt, bytes.Join([][]byte{cB, sealed}, nil))
 	if !bytes.Equal(tag, decode("fb1ab8994b5471d76e58494a6e4d64d1038206e58c692cb73fd896b75f2b3ed3")) {
 		t.Fatal("unexpected WSP5 receipt")
+	}
+	// Web Crypto HMAC over the recovery domain, cB and the first big-endian counter.
+	request := recoveryRequest(keys.recovery, cB, 1)
+	if !bytes.Equal(request, decode("000000014fd9ec1c1a0812899fddeb38152926c6d876f1154522e48ff4be83fdbf3a5ae0")) {
+		t.Fatal("unexpected recovery request")
 	}
 	got, err := decryptCapability(aead, cB, sealed)
 	if err != nil {
 		t.Fatal(err)
 	}
-	expected, err := deliveryLink(t).EncodePortable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	actual, err := got.EncodePortable()
-	if err != nil || !bytes.Equal(actual, expected) {
-		t.Fatal("Web Crypto delivery changed the capability")
-	}
+	assertSameCapability(t, deliveryLink(t), got)
 	cB[0] ^= 1
 	if _, err := decryptCapability(aead, cB, sealed); !errors.Is(err, errDelivery) {
 		t.Fatal("wrong associated data accepted")
+	}
+}
+
+func assertSameCapability(t *testing.T, want, got link.Link) {
+	t.Helper()
+	expected, err := want.EncodePortable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(expected)
+	actual, err := got.EncodePortable()
+	defer clear(actual)
+	if err != nil || !bytes.Equal(actual, expected) {
+		t.Fatal("delivery changed the portable capability")
 	}
 }
 
@@ -90,24 +107,18 @@ func TestCapabilityDelivery(t *testing.T) {
 		}
 		defer delivery.destroy()
 		assertDeliveryPrivate(t, delivery)
-		if duplicate, err := prepareDelivery(response, cA, source); !errors.Is(err, spake2.ErrConfirmation) || duplicate.payload() != nil {
+		if duplicate, err := prepareDelivery(response, cA, source); !errors.Is(err, spake2.ErrConfirmation) || duplicate.releaseInitial() != nil {
 			t.Fatal("sender sealed a second delivery")
 		}
 		clear(source.ReadSecret)
 		clear(source.PKHash)
 		clear(source.Relays)
 		clear(source.NodeAliases)
-		wire := delivery.payload()
+		wire := delivery.releaseInitial()
 		if bytes.Contains(wire, want.ReadSecret) || bytes.Contains(wire, []byte(want.Relays[1])) {
 			t.Fatal("plaintext authority on the wire")
 		}
-		first := bytes.Clone(wire)
-		clear(wire)
-		replay := delivery.payload()
-		if !bytes.Equal(replay, first) {
-			t.Fatal("retransmission changed after disposal of the first write")
-		}
-		opened, err := openDelivery(pending, replay)
+		opened, err := openDelivery(pending, wire)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -116,8 +127,8 @@ func TestCapabilityDelivery(t *testing.T) {
 		if !bytes.Equal(key, delivery.state.keys.receipt) {
 			t.Fatal("receipt keys differ")
 		}
-		rejectDelivery(t, pending, first, spake2.ErrConfirmation)
-		clear(replay)
+		rejectDelivery(t, pending, wire, spake2.ErrConfirmation)
+		clear(wire)
 		got := acceptDelivery(t, opened)
 		assertCleared(t, key)
 		delivery.destroy()
@@ -136,11 +147,15 @@ func TestCapabilityDelivery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		aead, keys, err := deliveryCipher(key.TakeBytes(), cB)
+		keys, err := deriveDeliveryKeys(key.TakeBytes(), cB)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer keys.destroy()
+		aead, err := keys.takeCipher()
+		if err != nil {
+			t.Fatal(err)
+		}
 		plain, err := want.EncodePortable()
 		if err != nil {
 			t.Fatal(err)
@@ -162,13 +177,13 @@ func TestCapabilityDelivery(t *testing.T) {
 		wrong[0] ^= 1
 		for _, proof := range [][]byte{wrong, cA} {
 			delivery, err := prepareDelivery(response, proof, want)
-			if !errors.Is(err, spake2.ErrConfirmation) || delivery.payload() != nil {
+			if !errors.Is(err, spake2.ErrConfirmation) || delivery.releaseInitial() != nil {
 				t.Fatal("released a delivery after failed authentication")
 			}
 		}
 		cA, _, response = startPairing(t, receiver, sender)
 		delivery, err := prepareDelivery(response, cA, link.Link{})
-		if err == nil || delivery.payload() != nil {
+		if err == nil || delivery.releaseInitial() != nil {
 			t.Fatal("released a malformed capability")
 		}
 		if _, err := prepareDelivery(response, cA, want); !errors.Is(err, spake2.ErrConfirmation) {
@@ -185,7 +200,7 @@ func TestCapabilityDelivery(t *testing.T) {
 		capability.Relays[1] += strings.Repeat("a", link.MaximumPortableBytes-len(plain))
 		clear(plain)
 		pending, delivery := deliver(t, receiver, sender, capability)
-		wire := delivery.payload()
+		wire := delivery.releaseInitial()
 		if len(wire) != maxDeliveryBytes {
 			t.Fatal("incorrect maximum frame budget")
 		}
@@ -198,16 +213,18 @@ func TestCapabilityDelivery(t *testing.T) {
 
 	t.Run("cross session", func(t *testing.T) {
 		_, first := deliver(t, receiver, sender, want)
+		original := first.releaseInitial()
 		for _, whole := range []bool{true, false} {
 			pending, second := deliver(t, receiver, sender, want)
-			mixed := first.payload()
+			wire := second.releaseInitial()
+			mixed := bytes.Clone(original)
 			wantErr := spake2.ErrConfirmation
 			if !whole {
-				copy(mixed, second.payload()[:senderProofBytes])
+				copy(mixed, wire[:senderProofBytes])
 				wantErr = errDelivery
 			}
 			rejectDelivery(t, pending, mixed, wantErr)
-			rejectDelivery(t, pending, second.payload(), spake2.ErrConfirmation)
+			rejectDelivery(t, pending, wire, spake2.ErrConfirmation)
 		}
 	})
 
@@ -228,8 +245,9 @@ func TestCapabilityDelivery(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pending, delivery := deliver(t, receiver, sender, want)
-			rejectDelivery(t, pending, tc.change(delivery.payload()), tc.wantErr)
-			rejectDelivery(t, pending, delivery.payload(), spake2.ErrConfirmation)
+			wire := delivery.releaseInitial()
+			rejectDelivery(t, pending, tc.change(bytes.Clone(wire)), tc.wantErr)
+			rejectDelivery(t, pending, wire, spake2.ErrConfirmation)
 		})
 	}
 }
@@ -277,14 +295,14 @@ func assertCleared(t *testing.T, buffers ...[]byte) {
 
 func checkDeliveryDisposal(t *testing.T, delivery sealedDelivery) {
 	t.Helper()
-	original := delivery.payload()
 	cached := delivery.state.payload
+	original := bytes.Clone(cached)
 	keys := delivery.state.keys
 	receipt, recovery := keys.receipt, keys.recovery
 	alias := delivery
 	var wg sync.WaitGroup
 	wg.Go(alias.destroy)
-	inFlight := delivery.payload()
+	inFlight := delivery.releaseInitial()
 	wg.Wait()
 	if inFlight != nil && !bytes.Equal(inFlight, original) {
 		t.Fatal("partially erased delivery released")
@@ -292,7 +310,7 @@ func checkDeliveryDisposal(t *testing.T, delivery sealedDelivery) {
 	assertCleared(t, cached, receipt, recovery)
 	for _, closed := range []sealedDelivery{delivery, alias, {}} {
 		closed.destroy()
-		if closed.payload() != nil {
+		if closed.releaseInitial() != nil || closed.recoveryProof() != nil {
 			t.Fatal("closed cache released a delivery")
 		}
 	}

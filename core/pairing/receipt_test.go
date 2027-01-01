@@ -26,22 +26,20 @@ func acceptDelivery(t *testing.T, opened openedDelivery) link.Link {
 func TestDeliveryReceipt(t *testing.T) {
 	password := testPassword(t, "https://example.org/team/pair", "042193605")
 	want := deliveryLink(t)
-	exchange := func(t *testing.T) (sealedDelivery, openedDelivery) {
+	exchange := func(t *testing.T) (sealedDelivery, openedDelivery, []byte) {
 		t.Helper()
 		pending, sender := deliver(t, password, password, want)
-		wire := sender.payload()
+		wire := sender.releaseInitial()
 		opened, err := openDelivery(pending, wire)
-		clear(wire)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(opened.destroy)
-		return sender, opened
+		return sender, opened, wire
 	}
 
 	t.Run("rejection", func(t *testing.T) {
-		sender, opened := exchange(t)
-		wire := sender.payload()
+		_, opened, wire := exchange(t)
 		key := opened.state.receiptKey
 		var rejected link.Link
 		if opened.accept(func(capability link.Link) bool {
@@ -58,8 +56,7 @@ func TestDeliveryReceipt(t *testing.T) {
 	})
 
 	t.Run("retransmission", func(t *testing.T) {
-		sender, opened := exchange(t)
-		wire := sender.payload()
+		sender, opened, wire := exchange(t)
 		if opened.receipt() != nil || opened.replayReceipt(wire) != nil {
 			t.Fatal("decryption acknowledged delivery")
 		}
@@ -83,17 +80,17 @@ func TestDeliveryReceipt(t *testing.T) {
 		if !bytes.Equal(replay, opened.receipt()) || !sender.confirmReceipt(replay) {
 			t.Fatal("exact replay did not produce the original receipt")
 		}
-		if sender.confirmReceipt(replay) || sender.payload() != nil {
+		if sender.confirmReceipt(replay) || sender.recoveryProof() != nil {
 			t.Fatal("confirmed twice or retained recovery")
 		}
 	})
 
 	t.Run("invalid receipts preserve recovery", func(t *testing.T) {
-		sender, opened := exchange(t)
-		_, other := exchange(t)
+		sender, opened, wire := exchange(t)
+		_, other, _ := exchange(t)
 		acceptDelivery(t, opened)
 		acceptDelivery(t, other)
-		wire, receipt := sender.payload(), opened.receipt()
+		receipt := opened.receipt()
 		bad := bytes.Clone(receipt)
 		bad[0] ^= 1
 		wrongFrame := bytes.Clone(wire)
@@ -101,9 +98,9 @@ func TestDeliveryReceipt(t *testing.T) {
 		keys := sender.state.keys
 		for _, invalid := range [][]byte{
 			nil, receipt[1:], append(bytes.Clone(receipt), 0), bad, other.receipt(),
-			deliveryMAC(keys.recovery, wire), deliveryMAC(keys.receipt, wrongFrame),
+			receiptMAC(keys.recovery, wire), receiptMAC(keys.receipt, wrongFrame),
 		} {
-			if sender.confirmReceipt(invalid) || !bytes.Equal(sender.payload(), wire) {
+			if sender.confirmReceipt(invalid) || !bytes.Equal(sender.recoveryProof(), wire[:senderProofBytes]) {
 				t.Fatal("invalid receipt changed sender state")
 			}
 		}
@@ -115,7 +112,7 @@ func TestDeliveryReceipt(t *testing.T) {
 	})
 
 	t.Run("close during handoff", func(t *testing.T) {
-		sender, opened := exchange(t)
+		_, opened, wire := exchange(t)
 		before := opened.state.capability.Clone()
 		started, resume := make(chan struct{}), make(chan struct{})
 		alias := opened
@@ -137,11 +134,11 @@ func TestDeliveryReceipt(t *testing.T) {
 		if !accepted || !reflect.DeepEqual(retained, before) {
 			t.Fatal("cancellation revoked application authority")
 		}
-		assertClosedHandoff(t, alias, sender.payload())
+		assertClosedHandoff(t, alias, wire)
 	})
 
 	t.Run("concurrent duplicates", func(t *testing.T) {
-		sender, opened := exchange(t)
+		sender, opened, _ := exchange(t)
 		var admissions, confirmations atomic.Int32
 		var wg sync.WaitGroup
 		for range 8 {
@@ -167,8 +164,7 @@ func TestDeliveryReceipt(t *testing.T) {
 	})
 
 	t.Run("destruction", func(t *testing.T) {
-		sender, opened := exchange(t)
-		wire := sender.payload()
+		sender, opened, wire := exchange(t)
 		acceptDelivery(t, opened)
 		tag, payload := opened.state.tag, opened.state.payload
 		receipt := opened.receipt()
