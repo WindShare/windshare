@@ -11,8 +11,10 @@ import { useHistory } from '../trends/use-history'
 
 export type DailyMetric = 'volume' | 'egress' | 'created' | 'active'
 
+const DEFAULT_TREND_RANGE = 'hours'
+
 export function useMonitoring(api: AuthorityClient, page: 'overview' | 'trends' | undefined) {
-  const { show, ...trends } = useTrendRange<Series['range']>('live')
+  const { show, ...trends } = useTrendRange<Series['range']>(DEFAULT_TREND_RANGE)
   // A short round trip should reuse the sample and its deadline. Only the
   // visible range polls or joins a manual refresh alongside the live snapshot.
   const analyzing = page === 'trends'
@@ -46,7 +48,7 @@ export function useFleetTrends({ analyzing, trends, show }: Monitoring, activity
     inspectHour: (highlight: Highlight) => open('hours', highlightTarget(highlight)),
     inspectDay: (start: number, key: DailyMetric) =>
       open('days', metric(key === 'volume' || key === 'egress' ? 'bandwidth' : 'growth', start, key)),
-    details: () => open('live', metric('bandwidth')),
+    details: () => open(DEFAULT_TREND_RANGE, metric('bandwidth')),
   }
   return { visitedList, shortcuts, trends: { ...trends, activity, series, back: () => back('#overview') } }
 }

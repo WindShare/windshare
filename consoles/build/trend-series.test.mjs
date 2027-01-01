@@ -113,7 +113,7 @@ test('relay previews preserve closed slots and exclude the open minute from the 
   const open = report(1, 1, 99)
   const series = liveSeries({ minutes: [idle, null, minute, partial, open] }, 2)
   assert.deepEqual(previewSamples(series, 'egress'), {
-    kind: 'sampled', peak: 10, samples: [{ value: 0, partial: false }, null, null, { value: 10, partial: true }],
+    kind: 'sampled', metric: 'egress', peak: 10, samples: [{ value: 0, partial: false }, null, null, { value: 10, partial: true }],
   })
   const shares = previewSamples(series, 'shares')
   assert.deepEqual(shares.samples[2], { value: 8, partial: false })

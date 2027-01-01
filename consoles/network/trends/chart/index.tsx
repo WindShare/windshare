@@ -1,29 +1,21 @@
 import { useId, useMemo, useState, type PointerEvent } from 'react'
-import { Bytes } from '../../ui/layout'
-import { useCopy } from '../../ui/use-locale'
-import { networkCopy } from '../locales'
-import type { TrendFormat } from './format'
-import { partialGroup, samplesFor } from './sampling'
-import { isLiveRelayTrend, metrics, type Group, type Metric, type Series, type Summary } from './series'
+import { Bytes } from '../../../ui/layout'
+import { useCopy } from '../../../ui/use-locale'
+import { networkCopy } from '../../locales'
+import { SampleDetails } from '../SampleDetails'
+import type { TrendFormat } from '../format'
+import { partialGroup, samplesFor } from '../sampling'
+import { isLiveRelayTrend, metrics, type Group, type Metric, type Series, type Summary } from '../series'
+import { chartScale } from './scale'
 import './chart.css'
 
-const MIN_BAR_PERCENT = 5
-const pairedScale = { average: 'egress', recorded: 'volume' } as const
-
-function scale(key: Metric) {
-  return key === 'average' || key === 'recorded' ? pairedScale[key] : key
-}
+const MIN_BAR_PX = 3
 
 function describe(series: Series, group: Group, format: TrendFormat, missing: string, collecting: string) {
   const rows = metrics(series, group)
   const liveRelay = isLiveRelayTrend(series, group)
-  // Compare paired rates and volumes directly. Independent scales keep rare errors visible.
-  const maxima = new Map<Metric, number>()
-  for (const key of rows) {
-    const peak = Math.max(...series.points.map(point => Number(point?.values[key] ?? 0)))
-    maxima.set(scale(key), Math.max(maxima.get(scale(key)) ?? 0, peak))
-  }
-  return series.points.map(point => {
+  const scale = chartScale(series, rows)
+  const columns = series.points.map(point => {
     if (!point) return null
     const sources = format.detail(point, group)
     const partial = partialGroup(point, group)
@@ -36,11 +28,12 @@ function describe(series: Series, group: Group, format: TrendFormat, missing: st
       const n = point.values[key]
       const text = n === undefined ? missing : format.value(key, n, point.nodePeak?.capacityMbps)
       description.push(label + ' ' + text)
-      const height = n ? Math.max(MIN_BAR_PERCENT, 100 * Number(n) / (maxima.get(scale(key)) ?? 1)) : 0
+      const height = n ? `max(${MIN_BAR_PX}px, ${100 * scale.fraction(key, n)}%)` : undefined
       return { key, label, height, n, text }
     })
     return { start: point.start, time, sources, partial, open, bars, tick, description: description.filter(Boolean).join(', ') }
   })
+  return { columns, scale }
 }
 
 function Amount({ n, text }: { n?: number | bigint; text: string }) {
@@ -86,7 +79,7 @@ interface ChartProps {
 export function TrendChart({ series, group, format, title, index: selected, pin, resume, emphasis }: ChartProps) {
   const t = useCopy(networkCopy)
   const radio = useId()
-  const columns = useMemo(() => describe(series, group, format, t.noSample, t.collectingMinutes), [series, group, format, t])
+  const { columns, scale } = useMemo(() => describe(series, group, format, t.noSample, t.collectingMinutes), [series, group, format, t])
   // Scrubbing previews the bars only. All tables read the board's selected period.
   const [hovered, hover] = useState<number | null>(null)
   const preview = hovered === null ? -1 : columns.findIndex(column => column?.start === hovered)
@@ -101,6 +94,8 @@ export function TrendChart({ series, group, format, title, index: selected, pin,
   if (!point) {
     return <small role="status">{t.historyEmpty}</small>
   }
+  const time = (pinVisible && preview >= 0 && current !== checked ? t.preview + ' · ' : '') + point.time
+  const reference = format.reference(point)
 
   function select(index: number) {
     const column = columns[index]
@@ -126,8 +121,13 @@ export function TrendChart({ series, group, format, title, index: selected, pin,
             {liveService ? t.liveSummary : t.resumeFollowing}
           </button>}
         </span>
+        {(scale.rate !== undefined || scale.volume !== undefined) && <span className="trend-scale">
+          {t.scaleMax} {scale.rate !== undefined && format.value('egress', scale.rate)}
+          {scale.rate !== undefined && scale.volume !== undefined && ' · '}
+          {scale.volume !== undefined && <Bytes value={String(scale.volume)} />}
+        </span>}
         {point.sources && <span className="trend-sources" data-gap={point.partial}>{point.sources}</span>}
-        <strong>{pinVisible && preview >= 0 && current !== checked && t.preview + ' · '}{point.time}</strong>
+        {reference ? <SampleDetails label={time}>{reference}</SampleDetails> : <strong>{time}</strong>}
       </div>
       <div className="trend-labels">{point.bars.map(bar =>
         <span key={bar.key} data-emphasis={emphasis === bar.key}>{bar.label}</span>)}</div>
@@ -141,7 +141,7 @@ export function TrendChart({ series, group, format, title, index: selected, pin,
               checked={index === checked} onChange={() => select(index)}
               onClick={index === following ? () => select(index) : undefined} />
             {column.bars.map(({ key, n, height }) => <svg key={key} aria-hidden="true" data-metric={key}>
-              {height ? <rect y={100 - height + '%'} width="100%" height={height + '%'} rx="2" />
+              {height ? <rect y={`calc(100% - ${height})`} width="100%" height={height} rx="2" />
                 : <line x2="100%" y1="100%" y2="100%" data-missing={n === undefined} />}
             </svg>)}
           </label>

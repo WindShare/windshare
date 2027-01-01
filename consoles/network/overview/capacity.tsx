@@ -36,7 +36,7 @@ export function NodeCapacity({ data, api, nodes }: { data: HistoryData; api: Aut
       const current = nodes.find(node => node.spec.node_key === id)
       const name = alias ?? current?.spec.alias
       const ratio = peak.bps / BITS_PER_MEGABIT / peak.capacity_mbps
-      const hour = format.peak(peak) + ' UTC'
+      const hour = format.peak(peak)
       return <button key={id} type="button" className="quiet" aria-haspopup="dialog"
         onClick={() => inspect({ id, alias: name, enrolled: !!current, ...peak })}>
         <strong className="capacity-name" title={id}>{name ?? id.slice(0, 10) + '…'}</strong>
@@ -44,7 +44,7 @@ export function NodeCapacity({ data, api, nodes }: { data: HistoryData; api: Aut
           <span className="sr-only">{t.nodeHighTotal} </span>
           {high === null ? <MissingMetric label={t.noInterval} /> : <strong>{format.value('high', high)}</strong>}
         </span>
-        <span className="capacity-peak" title={hour}>
+        <span className="capacity-peak" title={[hour, format.reference(peak)].join(' · ')}>
           <svg aria-hidden="true"><rect width={Math.min(ratio, 1) * 100 + '%'} height="100%" /></svg>
           <span className="sr-only">{t.peakUtilization} {hour} </span>
           <span>{format.utilization(peak.bps, peak.capacity_mbps)}</span>
@@ -54,7 +54,7 @@ export function NodeCapacity({ data, api, nodes }: { data: HistoryData; api: Aut
       </button>
     })}
     {selected && <NodeHistoryDialog api={api} range="hours" relay={selected} initialGroup="bandwidth" close={() => inspect(undefined)}>
-      <small>{t.peakUtilization} · {format.time(selected)} UTC · {t.peakWindows[selected.window]}{' '}
+      <small>{t.peakUtilization} · {format.time(selected)} · {t.peakWindows[selected.window]}{' '}
         {format.value('egress', selected.bps, selected.capacity_mbps)}</small>
     </NodeHistoryDialog>}
   </section>

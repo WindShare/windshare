@@ -66,9 +66,8 @@ function PeriodDetails({ view, point, format, group, points, comparison, change 
   comparison: ComparisonState; change: (state: ComparisonState) => void
 }) {
   const [selected, inspect] = useState<HistoryTarget>()
-  const time = format.time(point) + ' UTC'
   return <>
-    {group === 'service' && <ListenerCounts point={point} time={time} />}
+    {group === 'service' && <ListenerCounts point={point} time={format.time(point)} />}
     {view.kind === 'fleet' && <NodeComparison api={view.api} range={view.range} nodes={view.nodes}
       group={group} point={point} points={points} format={format} state={comparison} change={change} inspect={inspect} />}
     {selected && <NodeHistoryDialog api={view.api} range={view.range} relay={selected} initialGroup={group}
@@ -93,8 +92,7 @@ function Board({ series, summary, board, view, children }: BoardProps) {
   const service = selected === 'service'
   const totals = view.kind === 'live' && !resume
   const report = totals ? view.activity : point?.api
-  const zone = view.kind === 'live' ? '' : ' UTC'
-  const time = totals ? view.duration : point && format.time(point) + zone
+  const time = totals ? view.duration : point && format.time(point)
   const title = service && series.scope === 'node' ? t.relayIncidents : t.trendGroups[selected]
   const gaps = series.points.some(row => row && partialGroup(row, selected))
   const hasData = (view.kind !== 'live' && gaps)

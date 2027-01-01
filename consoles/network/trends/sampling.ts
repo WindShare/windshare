@@ -57,7 +57,7 @@ export function previewSamples({ range, points }: Series, metric: PreviewMetric)
     return { value, partial: partialMetric(point, metric) }
   })
   const observed = samples.filter(sample => sample !== null)
-  if (observed.length) return { kind: 'sampled', samples, peak: Math.max(...observed.map(sample => sample.value)) } as const
+  if (observed.length) return { kind: 'sampled', metric, samples, peak: Math.max(...observed.map(sample => sample.value)) } as const
   if (points.at(-1)?.values[metric] !== undefined) return { kind: 'collecting' } as const
   return { kind: 'empty' } as const
 }

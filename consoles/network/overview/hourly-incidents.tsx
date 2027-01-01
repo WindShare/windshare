@@ -51,7 +51,7 @@ function IncidentDisclosure({ data, inspect, format }: {
     <div className="incident-actions">
       {!expanded && <div className="incident-shortcuts">
         {shortcuts(data.highlights).map(highlight => {
-          const peak = t.peakPeriod + ' ' + format.time(highlight.peak) + ' UTC'
+          const peak = t.peakPeriod + ' ' + format.time(highlight.peak)
           return <button key={highlight.metric === 'errors' ? highlight.source : highlight.metric}
             type="button" className="quiet" title={peak} onClick={() => inspect(highlight)}>
             <HighlightTotal highlight={highlight} data={data} format={format} display="shortcut" />

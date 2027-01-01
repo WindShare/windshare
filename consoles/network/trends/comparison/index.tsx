@@ -130,7 +130,7 @@ export function NodeComparison({ point, points, format, group, nodes, state, cha
     // Only an explicit sort should become a preference when the table is reopened.
     change({ kind: open ? 'expanded' : 'collapsed', sort: state.kind === 'highlight' ? undefined : state.sort })
   }
-  return <Breakdown className="comparison" title={t.compareNodes} coverage={format.time(point) + ' UTC'} summary={null}
+  return <Breakdown className="comparison" title={t.compareNodes} coverage={format.time(point)} summary={null}
     disclosure={{ open: state.kind !== 'collapsed', toggle }}>
     {order.column === 'timeoutSeconds' && <small>{t.timeoutScope}</small>}
     <PeriodNodes key={query.range + '/' + key} start={point.start} poll={poll} {...query} nodes={nodes} format={format}

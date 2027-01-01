@@ -36,7 +36,7 @@ export function RequestSummary({ api, range, format, inspect }: {
       const sample = api.limits[source]
       return sample && <button key={source} type="button" className="quiet limit-peak"
         onClick={() => inspect(sample.peak.start, { source, counter: 'rate_limited' })}>
-        {t.apiSources[source]} · 429 {t.peakPeriod} · {format.peak(sample.peak)}{!live && ' UTC'} <Icon name="right" size={14} />
+        {t.apiSources[source]} · 429 {t.peakPeriod} · {format.peak(sample.peak)} <Icon name="right" size={14} />
       </button>
     })}
   </div>

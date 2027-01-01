@@ -7,8 +7,8 @@ import { serverErrorRatio } from './api-traffic'
 import type { Activity, ApiCounts, CollectionMinutes } from './model'
 import { collectionGap, groupRelayGap, unknownTimeout } from './sampling'
 import type { Group, Metric, Point, Series } from './series'
+import { trendClock } from './time'
 
-const MILLIS_PER_SECOND = 1000
 const PERCENT_DIGITS = 2
 
 export function activityDuration({ minutes, window_seconds }: Activity, locale: Locale) {
@@ -61,22 +61,11 @@ export function trendFormat(locale: Locale, range: Series['range']) {
     return rate.value + ' ' + rate.unit
   }
 
-  const stamp = new Intl.DateTimeFormat(locale, live
-    ? { timeStyle: 'medium', hourCycle: 'h23' }
-    : { timeZone: 'UTC', month: 'short', day: 'numeric',
-      ...(range === 'hours' && { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) })
-  const tick = new Intl.DateTimeFormat(locale, range === 'days'
-    ? { timeZone: 'UTC', month: 'short', day: 'numeric' }
-    : { timeZone: live ? undefined : 'UTC', timeStyle: 'short', hourCycle: 'h23' })
-  const dateTime = new Intl.DateTimeFormat(locale, {
-    timeZone: live ? undefined : 'UTC', month: 'numeric', day: 'numeric',
-    hour: '2-digit', minute: '2-digit', second: live ? '2-digit' : undefined, hourCycle: 'h23',
-  })
-  const peak = range === 'hours' ? dateTime : stamp
+  const clock = trendClock(locale, range)
   function time({ start, end }: Pick<Point, 'start' | 'end'>) {
-    const first = stamp.format(start * MILLIS_PER_SECOND)
+    const first = clock.stamp(start)
     if (end === undefined) return first
-    const span = start === end ? first : first + ' – ' + stamp.format(end * MILLIS_PER_SECOND)
+    const span = start === end ? first : first + ' – ' + clock.stamp(end)
     return end - start + 1 < SECONDS_PER_MINUTE ? span + ' · ' + t.partialMinute : span
   }
 
@@ -105,8 +94,9 @@ export function trendFormat(locale: Locale, range: Series['range']) {
   const intervals = { live: t.localMinute, hours: t.hourly, days: t.daily }
   return {
     labels, peakLabels: t.peakWindows, value, utilization, capacityRate, time, sources, detail, collection,
-    tick: (point: Point) => tick.format((point.end ?? point.start) * MILLIS_PER_SECOND),
-    peak: (point: Pick<Point, 'start'>) => peak.format(point.start * MILLIS_PER_SECOND),
+    tick: (point: Point) => clock.tick(point.end ?? point.start),
+    peak: (point: Pick<Point, 'start'>) => clock.stamp(point.start),
+    reference: (point: Pick<Point, 'start'>) => clock.reference?.(point.start),
     interval: intervals[range],
   }
 }

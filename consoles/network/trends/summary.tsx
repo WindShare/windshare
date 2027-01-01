@@ -9,7 +9,7 @@ import { peakPeriod, type Highlight } from './highlights'
 import { primaryIncident, type RelayIncident } from './incidents'
 import { collectionGap, previewSamples, trendCoverage, type PreviewMetric } from './sampling'
 import type { Group, Series, Summary } from './series'
-import { Sparkline } from './Sparkline'
+import { Sparkline } from './chart/Sparkline'
 import type { HistoryData } from './use-history'
 
 function IncidentTotal({ metric, values, reason }: {
@@ -125,8 +125,8 @@ export function HistoryHighlights({ data, jump }: {
       return <button key={key} type="button" data-metric={metric}
         onClick={() => jump(highlight)}>
         <HighlightTotal highlight={highlight} data={data} format={format} display="detail" />
-        <span className="highlight-time" title={format.time(peak) + ' UTC'}>
-          <span>{label + format.peak(peak)}&nbsp;UTC</span>
+        <span className="highlight-time" title={format.reference(peak)}>
+          <span>{label + format.peak(peak)}</span>
           <Icon name="right" size={14} />
         </span>
       </button>

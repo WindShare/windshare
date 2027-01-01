@@ -28,7 +28,9 @@
   color: var(--muted);
   font-size: .78rem;
 }
-.trend-heading strong { color: var(--ink); font-weight: 610; }
+.trend-heading strong, .trend-heading .sample-details > summary { color: var(--ink); font-weight: 610; }
+.trend-heading .sample-details { text-align: end; }
+.trend-scale { font-variant-numeric: tabular-nums; text-wrap: balance; }
 .trend-ticks {
   display: flex;
   justify-content: space-between;

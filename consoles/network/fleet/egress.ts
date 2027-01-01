@@ -1,8 +1,9 @@
-import { BITS_PER_MEGABIT } from './health'
+import { BITS_PER_MEGABIT } from './health.ts'
 
 const MEGABITS_PER_GIGABIT = 1_000
 const RATE_SIGNIFICANT_DIGITS = 3
 const MIN_VISIBLE_RATE = 0.01
+export const MIN_VISIBLE_BPS = MIN_VISIBLE_RATE * BITS_PER_MEGABIT
 
 export function formatRate(value: number, locale: string) {
   // Small control frames must remain distinguishable from a fully idle relay.
