@@ -27,7 +27,8 @@ Web consumers run under `make web`; Rust consumers run under `make rust`.
 
 - `v2-*`: capability links, signed bootstrap descriptors, authenticated sessions,
   canonical content payloads and protocol semantics.
-- `pairing.json` covers pickup code syntax and the service base shared by both WebSocket roles.
+- `pairing.json` covers pickup codes, service endpoints, SPAKE2 role identities,
+  and the service/slot binding for the `w` salt and confirmation AAD (base64).
 - `spake2-rfc9382.json` pins the four [RFC 9382 Appendix B](https://www.rfc-editor.org/rfc/rfc9382.html#appendix-B)
   transcripts and confirmation outputs independently of the Go generator.
 - `ed25519-acceptance.json`: independent public-key and signature acceptance decisions

@@ -10,7 +10,7 @@ import (
 
 func pairingCases(t *testing.T) []any {
 	t.Helper()
-	return []any{pairingCodes(t), pairingEndpoints(t)}
+	return []any{pairingCodes(t), pairingEndpoints(t), pairingContexts(t)}
 }
 
 func pairingCodes(t *testing.T) any {
@@ -87,4 +87,35 @@ func pairingEndpoints(t *testing.T) any {
 		}
 	}
 	return map[string]any{"name": "endpoints", "accepted": accepted, "rejected": rejected}
+}
+
+func pairingContexts(t *testing.T) any {
+	t.Helper()
+	inputs := []struct{ service, slot string }{
+		{"HTTPS://API.Example.org:0443/v1/pairing/", "042"},
+		{"wss://api.example.org/v1/pairing", "042"},
+		{"https://api.example.org/v1/pairing", "043"},
+		{"https://api.example.org/team/v1/pairing", "042"},
+		{"https://例子.测试:8443/取件%20码", "000"},
+		{"ws://[::1]:80/dev/", "999"},
+	}
+	bindings := make([]any, 0, len(inputs))
+	for _, input := range inputs {
+		slot, err := pairing.ParseSlot(input.slot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, err := pairing.NewContext(input.service, slot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bindings = append(bindings, map[string]string{
+			"service": input.service, "slot": input.slot, "baseURL": ctx.Endpoint().BaseURL,
+			"wSalt": b64(ctx.WSalt()), "confirmationAAD": b64(ctx.ConfirmationAAD()),
+		})
+	}
+	return map[string]any{
+		"name": "contexts", "identityA": pairing.ReceiverIdentity, "identityB": pairing.SenderIdentity,
+		"bindings": bindings,
+	}
 }

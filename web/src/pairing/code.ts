@@ -7,6 +7,12 @@ declare const secret: unique symbol
 export type PairingSlot = string & { readonly [slot]: true }
 export type PairingSecret = string & { readonly [secret]: true }
 
+export function assertPairingSlot(raw: string): asserts raw is PairingSlot {
+  if (typeof raw !== 'string' || raw.length !== SLOT_DIGITS || /\D/u.test(raw)) {
+    throw new TypeError('Invalid pairing slot')
+  }
+}
+
 export class PairingCode {
   // Private fields keep credentials out of object spreads, logs and JSON.
   readonly #digits: string

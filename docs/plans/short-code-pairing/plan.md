@@ -38,12 +38,12 @@ flowchart LR
     B --> J["正式 JOIN"] --> T["现有 P2P、中转和续传"]
 ```
 
-配对服务与文件中转均按不可信处理。配对服务可观察来源、槽位、时间和流量，只转发在线会话的协议消息，不提供公开查表或离线信箱。用户仍须信任输入取件码的设备和网页。
+配对服务与文件中转均按不可信处理。配对服务可观察来源、槽位、时间和流量，只转发在线会话消息，不接收完整短码、秘密部分、可离线核对的摘要或明文授权，不提供公开查表或离线信箱。用户仍须信任输入取件码的设备和网页。
 
 ### 协议与授权
 
 - **SPAKE2。** 接收端为 A，发送端为 B。采用 [RFC 9382 §6](https://www.rfc-editor.org/rfc/rfc9382.html#section-6) 的 edwards25519、SHA-256、HKDF、HMAC 及标准 $M, N$ 常量。Go 使用 `filippo.io/edwards25519`。Web 曲线后端按需加载，选型须满足 [§7](https://www.rfc-editor.org/rfc/rfc9382.html#section-7) 的点校验和恒时要求，尤其要审查 [Noble 对非基点秘密标量乘法的限制](https://github.com/paulmillr/noble-curves#constant-timeness)。
-- **域分离。** 将规范化服务基址与三位公开槽位绑定进 `w` 派生盐和协议上下文。配对服务不接收完整短码、秘密部分、可离线核对的摘要或明文授权。
+- **配对上下文。** 令 `D = windshare/pairing/v1`，A、B 身份依次为 `D/receiver`、`D/sender`。对 `D/用途 || 0x00 || 三位槽位 || 规范化服务基址` 取 SHA-256（文本用 ASCII），用途 `w` 和 `confirmation` 分别对应派生盐和密钥确认 AAD。六位秘密仅在本地参与 `w` 派生。模式、账号和租约不进入上下文，不能用上下文证明会话连续性。
 - **服务基址。** HTTPS 与 WSS 统一为 HTTPS 基址，保留挂载路径，去掉默认端口和末尾斜杠。仅本机回环允许 HTTP/WS。拒绝用户信息、查询参数、片段和有歧义的路径。双方用同一基址认证，连接时才分别追加 `/sender`、`/join` 并使用 WebSocket。
 - **交付完整授权。** 用户开码时才对已发布的 [ShareReady.Capability](../../../engine/share.go) 调用 [EncodePortable](../../../core/link/portable.go)。缺少显式路由或超过 16 KiB 时在申请槽位前返回，原链接照常可用。载荷含读取密钥，须由配对会话认证加密，禁止记录或持久化。配对层不接触签名私钥，正式握手继续验证描述符和发送端身份。
 
@@ -93,14 +93,14 @@ flowchart LR
 1. **准备接管。** 用户提交后，浏览器检查运行环境、加载接收运行时并预留本次打开意图。已有操作阻止切换时就地提示，不发起认证。取消、改输或新导航使旧意图失效。
 2. **认证并提交。** 接收端用公开槽位路由，按 [RFC 9382 §3.1](https://www.rfc-editor.org/rfc/rfc9382.html#section-3.1) 交换 `WSP1(pA)`、`WSP2(pB)`。发出 `WSP3(cA)` 前复查打开意图与接管条件，避免已取消的请求消费一次码。发送端验证 `cA` 后按第 3 节提交授权，以 `WSP4` 一并发送 `cB` 和授权密文。
 3. **接管与确认。** 接收端先验证 `cB`，再解密、校验授权并复查当前意图。仅在成功接管、可独立重试后发送受会话保护的 `WSP5`。意图失效或拒绝接管时不确认。重复交付幂等确认，不重复打开。
-4. **打开分享。** 确认发送失败也继续打开。浏览器走 [BrowserReceiverGateway](../../../web/src/application/browser-share/gateway.ts)，桌面端用 [OpenReceiveSession](../../../host/desktop/receive.go#L165) 浏览，下载与 CLI 复用 `ReceiveTask`。首次 JOIN 超时后，三端保留内存授权供原地重试，无需重新输码。发送端收到确认才更新取件状态。
+4. **打开分享。** 接管后立即 JOIN，与限时发送 `WSP5` 并行，回执失败不影响打开。浏览器走 [BrowserReceiverGateway](../../../web/src/application/browser-share/gateway.ts)，桌面端用 [OpenReceiveSession](../../../host/desktop/receive.go#L165) 浏览，下载与 CLI 复用 `ReceiveTask`。首次 JOIN 超时后，三端保留内存授权供原地重试，无需重新输码。发送端收到确认才更新取件状态。
 
 ### 断线与不确定结果
 
 | 中断时点 | 处理 |
 |---|---|
 | 提交前 | 结算本次认证。仍有效且有额度的码允许用户再次提交。接收端不自动重复认证 |
-| 已提交，尚未确认 | 一次性码拒绝所有新会话。仅允许能证明连续性的原会话在有界窗口内凭会话 MAC 重取同一份密文，公开会话 ID 不足以恢复；截止时间取恢复期限和原码期限中较早者 |
+| 已提交，尚未确认 | 一次性码拒绝新会话。若整帧 `WSP4` 丢失，恢复时先补发原 `cB`，接收端验证后才能取出 `Ke`。重发同一份密文前须验证原会话的恢复请求 MAC，公开会话 ID 不足以恢复。截止时间取恢复期限和原码期限中较早者 |
 | 接收端已接管，确认丢失 | 接收端继续打开分享。发送端超时显示「未确认送达」，一次性码保持已消费，提示可重新生成。不得推断没有人获得授权 |
 | 关闭、换码、过期或分享停止 | 停止重发并释放缓存。已经发出的密文可能到达，旧确认不得更新新码的状态 |
 
@@ -162,7 +162,8 @@ flowchart LR
 | 0. 独立授权（已完成） | [Go 编解码](../../../core/link/portable.go) 与 [Web 解码](../../../web/src/crypto/suite02-portable.ts) 共用[互操作向量](../../../core/testvectors/v2-identity.json)。链接缩写按原页面展开，换入口或清除一次 JOIN 的副本不影响重试 |
 | 1.1 凭据与地址（已完成） | [Go](../../../core/pairing/code.go) 和 [Web](../../../web/src/pairing/code.ts) 共用[取件码及配对地址向量](../../../core/testvectors/pairing.json)，按[依赖规则](../../../web/scripts/dependency-boundaries/policies.mjs)隔离网络 I/O |
 | 1.2.1 密钥确认（已完成） | [Go](../../../core/pairing/internal/spake2/) 和 [Web](../../../web/src/pairing/spake2/) 用 [RFC 9382 附录 B 四组向量](../../../core/testvectors/spake2-rfc9382.json) 验证 TT、派生和双向确认。验证对端后才交出 `Ke` |
-| 1.2.2 核心协议与凭据边界 | 确定 `w` 派生、上下文编码、授权加密和恢复消息格式，实现五帧状态机。edwards25519 向量经独立实现交叉验证和密码学审查后固化到 `core/testvectors/`。定义配对专用票据与设备凭据绑定规则 |
+| 1.2.2a 配对上下文（已完成） | [Go](../../../core/pairing/context.go) 和 [Web](../../../web/src/pairing/context.ts) 共用[角色身份、派生盐与密钥确认 AAD 向量](../../../core/testvectors/pairing.json) |
+| 1.2.2b 核心协议与凭据边界 | 确定 `w` 派生、授权加密和恢复消息格式，实现五帧状态机。edwards25519 向量经独立实现交叉验证和密码学审查后固化到 `core/testvectors/`。定义配对专用票据与设备凭据绑定规则 |
 | 2. 单分片配对服务 | `relay-rust/crates/relay-pairing/` 共享租约、配额和限流逻辑。官方 Worker、自建 Cloudflare 与原生适配器共用恢复、满载拒绝和异常回收用例 |
 | 3. 引擎与 CLI | `engine/internal/share/` 统一生命周期裁决，保持 `shareActivity.mu → task.mu` 锁序。接入按需签发配对票据、续期和连接复用。CLI 跑通两种模式、多机并发与首次 JOIN 超时重试 |
 | 4. Web 与桌面端 | 接入首页、带路径前缀的 `/p`、内置浏览器外跳、授权接管及结束访问。经 `host/desktop/` 接入桌面发码和取件，补齐中英文状态 |

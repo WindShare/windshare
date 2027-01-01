@@ -1,7 +1,7 @@
 {
   "version": 1,
   "kind": "pairing",
-  "description": "Pickup code spelling, service identity and role-specific WebSocket addresses.",
+  "description": "Pickup codes, service endpoints and public SPAKE2 inputs for WindShare pairing.",
   "cases": [
     {
       "accepted": [
@@ -205,6 +205,55 @@
         "https://example.org/%c2%85",
         "https://example.org/%"
       ]
+    },
+    {
+      "bindings": [
+        {
+          "baseURL": "https://api.example.org/v1/pairing",
+          "confirmationAAD": "n0UjQB11txyF+NsdEQdoR0RvgzjWlTvAm4Rl32pEF30=",
+          "service": "HTTPS://API.Example.org:0443/v1/pairing/",
+          "slot": "042",
+          "wSalt": "tUQppM3ad/1KXgID8ifsjdzdhSs1ovUbu68X4P3UzGY="
+        },
+        {
+          "baseURL": "https://api.example.org/v1/pairing",
+          "confirmationAAD": "n0UjQB11txyF+NsdEQdoR0RvgzjWlTvAm4Rl32pEF30=",
+          "service": "wss://api.example.org/v1/pairing",
+          "slot": "042",
+          "wSalt": "tUQppM3ad/1KXgID8ifsjdzdhSs1ovUbu68X4P3UzGY="
+        },
+        {
+          "baseURL": "https://api.example.org/v1/pairing",
+          "confirmationAAD": "WydrQMpiZbIdrEitGpqUXdmE6t2yESPopoMtfYh8MzY=",
+          "service": "https://api.example.org/v1/pairing",
+          "slot": "043",
+          "wSalt": "m5vI9h/Am9c2LCNzrLbeK2JLzWEji317DTN+7TApyd0="
+        },
+        {
+          "baseURL": "https://api.example.org/team/v1/pairing",
+          "confirmationAAD": "HTZijzKCgj8c0xqpBcNfl8DVvwuyt8Q/Sy8/DWfqwJ0=",
+          "service": "https://api.example.org/team/v1/pairing",
+          "slot": "042",
+          "wSalt": "DwThHmFcq/3Lp74VKePRXnBzZ3/peGy2HuPEKvWmFak="
+        },
+        {
+          "baseURL": "https://xn--fsqu00a.xn--0zwm56d:8443/%E5%8F%96%E4%BB%B6%20%E7%A0%81",
+          "confirmationAAD": "KSy+xXkwyqFKcVg11F/6m5tLyF2+Vg2NKr6kKoqouRU=",
+          "service": "https://例子.测试:8443/取件%20码",
+          "slot": "000",
+          "wSalt": "nalc0xNN/+MUHG9+nUm27qJnPyH9wDSAyaWYIa0o8tU="
+        },
+        {
+          "baseURL": "http://[::1]/dev",
+          "confirmationAAD": "d0Glu3An1FjRWWst1JrVW/2Jm3M3Uy1sLkFjI+hSzdA=",
+          "service": "ws://[::1]:80/dev/",
+          "slot": "999",
+          "wSalt": "J7rKGbIaNbF0co1FHncFL2WnyG9NNEeSx6dCiMv6XFU="
+        }
+      ],
+      "identityA": "windshare/pairing/v1/receiver",
+      "identityB": "windshare/pairing/v1/sender",
+      "name": "contexts"
     }
   ]
 }
