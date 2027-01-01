@@ -76,7 +76,7 @@
   .zone-table { display: grid; grid-auto-flow: column; grid-template-rows: repeat(7, auto); grid-auto-columns: minmax(0, 1fr); }
   .zone-table :is(thead, tbody, tr) { display: contents; }
   .zone-table :is(th, td) { padding: .3rem .2rem; font-size: .79rem; border: 0; text-align: end; }
-  .zone-table thead th { position: static; background: none; text-align: start; font-weight: 450; }
+  .zone-table thead th { background: none; text-align: start; font-weight: 450; }
   .zone-table tr > :first-child { text-align: end; border-bottom: 1px solid var(--line); }
   .zone-table thead th:first-child { text-align: start; }
 }
@@ -112,7 +112,8 @@ th, td { padding: 1.08rem 1.25rem; text-align: start; vertical-align: middle; }
 .nodes-table th, .nodes-table td { padding: 1rem clamp(.55rem, 1.2cqw, .95rem); }
 .nodes-table :is(small, .version-inline) code { white-space: nowrap; }
 .nodes-table .node-egress > span { display: inline-block; }
-thead th { position: sticky; top: 0; z-index: 1; background: var(--surface-muted); color: var(--muted); font-size: .79rem; font-weight: 580; }
+thead th { background: var(--surface-muted); color: var(--muted); font-size: .79rem; font-weight: 580; }
+.table-wrap thead th, .comparison-rows thead th { position: sticky; top: 0; z-index: 1; }
 tbody tr + tr > * { border-top: 1px solid var(--line); }
 tbody th { max-width: 18rem; font-weight: 610; overflow-wrap: anywhere; }
 tbody tr:hover, tbody tr:focus-within { background: var(--surface-hover); }
