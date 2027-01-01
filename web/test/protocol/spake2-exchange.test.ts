@@ -7,20 +7,11 @@ import { pairingContext, RECEIVER_IDENTITY, SENDER_IDENTITY } from '../../src/pa
 import { respond } from '../../src/pairing/spake2/confirmation'
 import { startExchange } from '../../src/pairing/spake2/exchange'
 import { Transcript } from '../../src/pairing/spake2/transcript'
-import { loadVectorFile } from '../vectors'
+import { bigEndian, expectedKe, pointB, proofB, scalar, vector, x } from './pairing-fixtures'
 
-// Mirror Go's TestExchangeKnownAnswer until independent review of the profile.
 const bytes = (hex: string) => Uint8Array.from(Buffer.from(hex, 'hex'))
-const { cases } = loadVectorFile(new URL('../../../core/testvectors/pairing-derive.json', import.meta.url))
-const vector = cases.find(v => v.name === 'leading-zero-scalar')!
-const bigEndian = bytes(String(vector.wBigEndian))
-const scalar = () => bigEndian.slice().reverse()
-const x = () => bytes('0201' + '00'.repeat(30))
 const pointA = bytes('ab8d558326303f006bcc52097d2e50e54c8b927ef4a72667e09338790bd1229d')
-const pointB = bytes('f01b1920c65b001224457a110bf598fd24a9cfc9013afacbcb751605bb873e72')
 const proofA = bytes('626b4a122e6c23aaceb9eeec1964cf4846503eaa66b1a284a79f994c6af35476')
-const proofB = bytes('098f2c0d723eb01473acbffd7c85212565245caceed8b6a7c16e51ad9cdf81bd')
-const expected = bytes('13a5f12891deb61ed77780fd12bbce59')
 const identity = bytes('01' + '00'.repeat(31))
 let aad: Uint8Array<ArrayBuffer>
 
@@ -51,7 +42,7 @@ describe('SPAKE2 receiver', () => {
     receiver.destroy()
     cA.fill(0)
     const key = await pending.confirm(proofB)
-    expect(key.takeBytes()).toEqual(expected)
+    expect(key.takeBytes()).toEqual(expectedKe)
     expect(() => key.takeBytes()).toThrow()
     await expect(pending.confirm(proofB)).rejects.toThrow()
   })

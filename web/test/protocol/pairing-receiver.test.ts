@@ -43,11 +43,11 @@ async function ready() {
   return (await start).receiver
 }
 
-async function pendingConfirmation() {
+async function readyForDelivery() {
   const receiver = await ready()
   const exchange = receiver.initiate(frame)
   worker.reply('cA')
-  return (await exchange).pending
+  return (await exchange).delivery
 }
 
 describe('pickup worker ownership', () => {
@@ -59,17 +59,18 @@ describe('pickup worker ownership', () => {
     await expect(receiver.initiate(frame)).rejects.toThrow(/consumed/u)
     expect(worker.requests[1]).toEqual({ kind: 'pB', bytes: frame })
     worker.reply('cA')
-    const { pending } = await exchanging
+    const { delivery } = await exchanging
     receiver.destroy()
-    const confirming = pending.confirm(frame)
-    await expect(pending.confirm(frame)).rejects.toThrow(/consumed/u)
+    const confirming = delivery.confirmSender(frame)
+    await expect(delivery.confirmSender(frame)).rejects.toThrow(/consumed/u)
     expect(worker.requests.map(request => request.kind)).toEqual(['password', 'pB', 'cB'])
     expect(worker.terminate).not.toHaveBeenCalled()
-    worker.reply('key', 16)
-    const key = await confirming
-    expect(key.takeBytes()).toEqual(new Uint8Array(16).fill(1))
-    await expect(pending.confirm(frame)).rejects.toThrow()
+    const ke = worker.reply('key', 16)
+    const confirmed = await confirming
+    expect(ke).toEqual(new Uint8Array(16))
+    await expect(delivery.confirmSender(frame)).rejects.toThrow()
     controller.abort()
+    await expect(confirmed.openSealed(frame)).rejects.toBe(controller.signal.reason)
     expect(worker.terminate).toHaveBeenCalledOnce()
   })
 
@@ -91,8 +92,8 @@ describe('pickup worker ownership', () => {
   })
 
   it.each(['queued', 'delivered'])('discards a %s key on cancellation before handoff', async timing => {
-    const pending = await pendingConfirmation()
-    const confirming = pending.confirm(frame)
+    const delivery = await readyForDelivery()
+    const confirming = delivery.confirmSender(frame)
     if (timing === 'queued') controller.abort()
     const stale = worker.reply('key', 16)
     if (timing === 'delivered') controller.abort()
@@ -112,9 +113,9 @@ describe('pickup worker ownership', () => {
   })
 
   it('closes on bad frame lengths before dispatch', async () => {
-    const pending = await pendingConfirmation()
-    await expect(pending.confirm(frame.subarray(1))).rejects.toThrow()
-    await expect(pending.confirm(frame)).rejects.toThrow()
+    const delivery = await readyForDelivery()
+    await expect(delivery.confirmSender(frame.subarray(1))).rejects.toThrow()
+    await expect(delivery.confirmSender(frame)).rejects.toThrow()
     expect(worker.requests).toHaveLength(2)
     expect(worker.terminate).toHaveBeenCalledOnce()
   })

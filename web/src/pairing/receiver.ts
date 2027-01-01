@@ -1,7 +1,8 @@
+import { defaultCryptoRuntime } from '../crypto/webcrypto'
 import type { PairingCode } from './code'
 import type { PairingContext } from './context'
+import { deliveryReceiver, type DeliveryReceiver } from './delivery'
 import type { Pending } from './spake2/confirmation'
-import type { Receiver } from './spake2/exchange'
 import { SharedKey } from './spake2/shared-key'
 import { HASH_BYTES, KEY_BYTES, POINT_BYTES } from './spake2/suite'
 
@@ -23,7 +24,13 @@ const replies = {
 
 type Step = ReceiverRequest['kind']
 
+interface PickupReceiver {
+  initiate(pB: Uint8Array): Promise<{ cA: Bytes, delivery: DeliveryReceiver }>
+  destroy(): void
+}
+
 class Attempt {
+  readonly #runtime = defaultCryptoRuntime()
   readonly #worker: Worker
   readonly #signal: AbortSignal
   #step: Step | 'closed' = 'password'
@@ -89,7 +96,7 @@ class Attempt {
     const pA = await this.#request({
       kind: 'password', bytes: password, salt: context.wSalt, aad: context.confirmationAAD,
     })
-    const receiver: Receiver = {
+    const receiver: PickupReceiver = {
       initiate: pB => this.#initiate(pB),
       destroy: () => this.#destroy('pB'),
     }
@@ -105,7 +112,9 @@ class Attempt {
       },
       destroy: () => this.#destroy('cB'),
     }
-    return { cA, pending }
+    // The pickup intent outlives the worker. Keep Ke inside the protocol and
+    // preserve the same cancellation authority through capability handoff.
+    return { cA, delivery: deliveryReceiver(pending, this.#signal, this.#runtime) }
   }
 
   #frame(step: 'pB' | 'cB', input: Uint8Array) {

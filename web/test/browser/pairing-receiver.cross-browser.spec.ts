@@ -1,16 +1,15 @@
 import { ed25519 } from '@noble/curves/ed25519.js'
 import { expect, test } from '@playwright/test'
 
+import { canonicalRelayDialEndpoint } from '../../src/network/contracts/relay-endpoint'
 import { PairingCode } from '../../src/pairing/code'
 import { pairingContext, RECEIVER_IDENTITY, SENDER_IDENTITY } from '../../src/pairing/context'
 import { respond } from '../../src/pairing/spake2/confirmation'
 import { Transcript } from '../../src/pairing/spake2/transcript'
-import { loadVectorFile } from '../vectors'
+import { portable, seal, vector } from '../protocol/pairing-fixtures'
 import { BROWSER_CONTRACT_HOST_PATH } from './contract-host'
 
 test('a fresh pickup worker after cancellation authenticates an independent sender', async ({ page }) => {
-  const { cases } = loadVectorFile(new URL('../../../core/testvectors/pairing-derive.json', import.meta.url))
-  const vector = cases.find(v => v.name === 'leading-zero-scalar')!
   const service = String(vector.service)
   const digits = String(vector.code)
   // Only the Playwright host sees this test sender and the known scalar.
@@ -38,8 +37,8 @@ test('a fresh pickup worker after cancellation authenticates an independent send
     const aborted = await cancelled.then(() => false, error => error === controller.signal.reason)
 
     const { pA, receiver } = await startReceiver(ctx, code, new AbortController().signal)
-    const { cA, pending } = await receiver.initiate(Uint8Array.from(peer))
-    return { aborted, pA, cA, pending }
+    const { cA, delivery } = await receiver.initiate(Uint8Array.from(peer))
+    return { aborted, pA, cA, delivery }
   }, { service, digits, peer: [...pB] })
   const { aborted, point, proof } = await attempt.evaluate(({ aborted, pA, cA }) =>
     ({ aborted, point: [...pA], proof: [...cA] }))
@@ -55,13 +54,15 @@ test('a fresh pickup worker after cancellation authenticates an independent send
   )
   const ctx = await pairingContext(service, new PairingCode(digits).slot())
   const { cB, key } = await respond(transcript, ctx.confirmationAAD, Uint8Array.from(proof))
-  const result = await attempt.evaluate(async ({ pending }, proof) => {
-    const key = await pending.confirm(Uint8Array.from(proof))
-    const json = JSON.stringify(key)
-    const bytes = [...key.takeBytes()]
-    let consumed = false
-    try { key.takeBytes() } catch { consumed = true }
-    return { json, bytes, consumed }
-  }, [...cB])
-  expect(result).toEqual({ json: '{}', bytes: [...key.takeBytes()], consumed: true })
+  const link = portable('mixed-routes')
+  const payload = seal(key.takeBytes(), cB, link.bytes)
+  const result = await attempt.evaluate(async ({ delivery }, payload) => {
+    const opened = await delivery.open(Uint8Array.from(payload))
+    const capability = opened.takeCapability()
+    opened.destroy()
+    return { shareId: capability.shareId, relays: capability.relays, aliases: capability.nodeAliases }
+  }, [...payload])
+  expect(result.shareId).toBe(link.shareId)
+  expect(result.relays.map(canonicalRelayDialEndpoint)).toEqual(link.dialEndpoints)
+  expect(result.aliases).toEqual(link.nodeAliases)
 })

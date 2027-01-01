@@ -9,6 +9,7 @@ const encoder = new TextEncoder()
 // RFC 9382 transcript order stays the same on both sides of a pickup.
 export const RECEIVER_IDENTITY = `${DOMAIN}/receiver` // A
 export const SENDER_IDENTITY = `${DOMAIN}/sender` // B
+export const DELIVERY_DOMAIN = `${DOMAIN}/delivery`
 
 export interface PairingContext {
   readonly endpoint: PairingEndpoint
