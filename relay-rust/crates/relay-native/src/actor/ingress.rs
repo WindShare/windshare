@@ -257,32 +257,6 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
         Ok(true)
     }
 
-    // Host policy may refuse before the kernel produces any control output.
-    // Such replies share the kernel's outcome vocabulary and drain budgets.
-    pub(super) fn refuse_control(
-        &mut self,
-        connection: ConnectionRef,
-        error: ErrorFrame,
-        now: windshare_relay_core::clock::UnixMillis,
-    ) -> Result<()> {
-        if let Some(port) = self.ports.remove(&connection) {
-            let capacity = matches!(error, ErrorFrame::Admission(_));
-            if capacity {
-                self.node.metrics.admission_refused();
-            }
-            self.relay.observer_mut().refused(connection, error);
-            if port.control(error.encode().to_vec()).is_ok() {
-                if capacity {
-                    port.finish_refusal();
-                } else {
-                    port.finish();
-                }
-            }
-        }
-        let step = self.relay.handle(Input::Disconnected(connection), now);
-        self.outputs(step)
-    }
-
     pub(super) fn pump(&mut self, connection: ConnectionRef) -> Result<()> {
         self.enforce_access_if_changed()?;
         let Some(attribution) = self.attribution() else {

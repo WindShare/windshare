@@ -61,15 +61,8 @@ impl NodeTrace {
         if value.before != value.after || value.event == ObservedEvent::Restore {
             self.phase_changed(value.share, value.after);
         }
-        match value.decision {
-            lifecycle::Decision::CommitOwnership { replaced: Some(id) } => {
-                self.closing(id, ProtocolClose::OwnerReplaced);
-            }
-            lifecycle::Decision::Stop {
-                cleanup: lifecycle::StopCleanup::Owner(id),
-                ..
-            } => self.closing(id, ProtocolClose::ShareStopped),
-            _ => {}
+        if let Some((connection, reason)) = ProtocolClose::from_lifecycle(value) {
+            self.closing(connection, reason);
         }
         let totals = self.metrics.lifecycle();
         if value.decision == lifecycle::Decision::Detached {

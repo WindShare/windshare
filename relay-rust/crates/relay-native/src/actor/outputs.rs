@@ -4,6 +4,8 @@ use anyhow::{Result, anyhow, bail, ensure};
 use std::collections::VecDeque;
 use tokio::time::Instant;
 use windshare_relay_core::{
+    clock::UnixMillis,
+    error_frame::ErrorFrame,
     flow::Counts,
     lifecycle::ConnectionRef,
     sessions::encode_descriptor,
@@ -114,9 +116,6 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                 connection,
                 control,
             } => {
-                if let Control::Error(error) = &control {
-                    self.relay.observer_mut().refused(connection, *error);
-                }
                 if matches!(control, Control::Registered(_))
                     && let Some(residency) = &self.residency
                     && let Some(port) = self.ports.get(&connection)
@@ -126,15 +125,7 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                 self.send(connection, control, ControlBudget::Protocol)?
             }
             Output::Close(connection) => {
-                // Only an explicit kernel close drains ordered replies. Failure,
-                // overflow and actor teardown abort instead of retaining writers.
-                if let Some(port) = self.ports.remove(&connection) {
-                    if refusal_close == Some(connection) {
-                        port.finish_refusal();
-                    } else {
-                        port.finish();
-                    }
-                }
+                self.finish_port(connection, refusal_close);
                 None
             }
             Output::Work(work) => {
@@ -167,12 +158,47 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
         })
     }
 
+    // Host policy can refuse before a kernel decision. Use the same ordered
+    // reply and release path so the recorded outcome matches the attempted send.
+    pub(super) fn refuse_control(
+        &mut self,
+        connection: ConnectionRef,
+        error: ErrorFrame,
+        now: UnixMillis,
+    ) -> Result<()> {
+        let refusal_close = matches!(error, ErrorFrame::Admission(_)).then_some(connection);
+        if refusal_close.is_some() {
+            self.node.metrics.admission_refused();
+        }
+        if let Some(step) = self.send(connection, Control::Error(error), ControlBudget::Protocol)? {
+            return self.outputs(step);
+        }
+        self.finish_port(connection, refusal_close);
+        let step = self.relay.handle(Input::Disconnected(connection), now);
+        self.outputs(step)
+    }
+
+    fn finish_port(&mut self, connection: ConnectionRef, refusal_close: Option<ConnectionRef>) {
+        // Only explicit closes drain ordered replies. Overflow and actor
+        // teardown abort instead of retaining writers.
+        if let Some(port) = self.ports.remove(&connection) {
+            if refusal_close == Some(connection) {
+                port.finish_refusal();
+            } else {
+                port.finish();
+            }
+        }
+    }
+
     fn send(
         &mut self,
         connection: ConnectionRef,
         control: Control,
         budget: ControlBudget,
     ) -> Result<Option<RelayStep>> {
+        if let Control::Error(error) = &control {
+            self.relay.observer_mut().refused(connection, *error);
+        }
         let kind = control_kind(&control);
         let probe = matches!(control, Control::ProbeAck(_));
         let admission = matches!(control, Control::Registered(_) | Control::Descriptor { .. });

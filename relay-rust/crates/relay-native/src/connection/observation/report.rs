@@ -2,11 +2,7 @@ use super::{Decision, Fault, Protocol, ProtocolClose, counters::Incident};
 use crate::{connection::Closure, node::Metrics};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-use windshare_relay_core::{
-    handshake::ConnectionRole,
-    lifecycle::ConnectionRef,
-    sessions::{EndReason, RetirementReason},
-};
+use windshare_relay_core::{handshake::ConnectionRole, lifecycle::ConnectionRef};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(in crate::connection) enum Trigger {
@@ -101,15 +97,12 @@ impl Report {
         self.end = End::Closing(trigger, mode);
     }
 
-    fn routine_departure(&self) -> bool {
-        matches!(
-            self.end,
-            End::Closing(Trigger::Shutdown | Trigger::GenerationRetired, _)
-        ) || (matches!(self.end, End::Closing(Trigger::PeerClose, _))
+    fn normal_peer_close(&self) -> bool {
+        matches!(self.end, End::Closing(Trigger::PeerClose, _))
             && matches!(
                 self.peer_close,
                 PeerClose::WithoutCode | PeerClose::Code(CloseCode::Normal | CloseCode::Away)
-            ))
+            )
     }
 
     fn account(&self) {
@@ -126,24 +119,35 @@ impl Report {
         }
     }
 
-    fn quiet_disconnect(&self, info: &Protocol) -> bool {
-        if info.close.is_some() || !self.read_error.is_some_and(Fault::is_disconnect) {
+    fn expected_disconnect(&self, info: &Protocol) -> bool {
+        if info.close.is_some() {
             return false;
         }
-        match (&info.decision, info.role) {
-            // Upgrade probes and one-shot STOP clients deliberately skip the
-            // close handshake. Never excuse a failed or incomplete reply.
-            (Decision::Pending, None) => info.operation.is_none(),
-            (Decision::Stopped, None) => self.writer_drained,
-            // A receiver cancelling its read can yield EOF without a Close.
-            // Keep the raw count, but EOF alone cannot prove a transfer failed.
-            (Decision::Active, Some(ConnectionRole::Receiver)) => {
-                self.read_error == Some(Fault::MissingClose)
-                    && info.retirement
-                        == Some(RetirementReason::Ended(EndReason::ReceiverDisconnected))
+        let read_disconnect = self.read_error.is_some_and(Fault::is_disconnect);
+        if info.receiver_departed() {
+            // The last credit or settlement can race a receiver leaving. Only a
+            // peer-initiated normal Close explains a subsequent socket write fault.
+            if self.normal_peer_close() {
+                return self
+                    .write_error
+                    .is_none_or(|fault| fault == Fault::SendAfterClose || fault.is_disconnect());
             }
-            _ => false,
+            // Cancelling a read can look like EOF, reset or abort depending on
+            // the OS. Without a Close, retain independent write failures as WARN.
+            return matches!(self.end, End::Closing(Trigger::ReadError, _))
+                && read_disconnect
+                && matches!(
+                    self.write_error,
+                    None | Some(Fault::Closed | Fault::SendAfterClose)
+                );
         }
+        // Upgrade probes and one-shot STOP clients deliberately skip the close
+        // handshake. A failed or incomplete reply still needs investigation.
+        read_disconnect
+            && self.write_error.is_none()
+            && info.role.is_none()
+            && ((info.operation.is_none() && info.decision == Decision::Pending)
+                || (info.completed_stop() && self.writer_drained))
     }
 
     fn incident(&self) -> Option<Incident> {
@@ -159,21 +163,26 @@ impl Report {
         let Some(info) = &self.protocol else {
             return Some(Incident::Internal);
         };
-        let interrupted = info.active_disconnected != 0 && !self.routine_departure();
+        let interrupted = info.active_disconnected != 0
+            && !self.normal_peer_close()
+            && !matches!(
+                self.end,
+                End::Closing(Trigger::Shutdown | Trigger::GenerationRetired, _)
+            );
         if interrupted && info.role == Some(ConnectionRole::Sender) {
             return Some(Incident::SenderLoss);
         }
         if self.cleanup == Cleanup::DeadlineExpired {
             return Some(Incident::Drain);
         }
+        if self.expected_disconnect(info) {
+            return None;
+        }
         if self.write_error.is_some() {
             return Some(Incident::Write);
         }
         if info.close == Some(ProtocolClose::Silent) {
             return Some(Incident::Silent);
-        }
-        if self.quiet_disconnect(info) {
-            return None;
         }
         if interrupted {
             return Some(Incident::ReceiverLoss);

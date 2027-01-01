@@ -11,7 +11,8 @@ pub use windshare_relay_core::ingress::Operation;
 use windshare_relay_core::{
     error_frame::ErrorFrame,
     handshake::{CloseReason, ConnectionRole},
-    sessions::RetirementReason,
+    lifecycle::{self, ConnectionRef, ObservedEvent, StopCleanup},
+    sessions::{EndReason, RetirementReason},
 };
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -59,10 +60,36 @@ impl Decision {
 pub enum ProtocolClose {
     Silent,
     Handshake(CloseReason),
+    ActivationExpired,
     ControlExpired,
     OwnerReplaced,
     ShareStopped,
     InvalidControl,
+}
+
+impl ProtocolClose {
+    pub fn from_lifecycle(value: &lifecycle::Observation) -> Option<(ConnectionRef, Self)> {
+        use lifecycle::Decision as Action;
+        match (value.event, value.decision) {
+            // The reservation shares the handshake deadline. Expiring it first
+            // removes the socket timer, so no HandshakeClosed event follows.
+            (ObservedEvent::Deadline, Action::Released) => {
+                Some((value.connection?, Self::Handshake(CloseReason::Expired)))
+            }
+            (ObservedEvent::Deadline, Action::Detached) => {
+                Some((value.connection?, Self::ActivationExpired))
+            }
+            (_, Action::CommitOwnership { replaced: Some(id) }) => Some((id, Self::OwnerReplaced)),
+            (
+                _,
+                Action::Stop {
+                    cleanup: StopCleanup::Owner(id),
+                    ..
+                },
+            ) => Some((id, Self::ShareStopped)),
+            _ => None,
+        }
+    }
 }
 
 /// Owned by the share actor until the existing physical-release receipt.
@@ -77,6 +104,21 @@ pub struct Protocol {
 }
 
 impl Protocol {
+    fn receiver_departed(&self) -> bool {
+        self.role == Some(ConnectionRole::Receiver)
+            && self.decision == Decision::Active
+            && self.retirement == Some(RetirementReason::Ended(EndReason::ReceiverDisconnected))
+    }
+
+    fn completed_stop(&self) -> bool {
+        // A signed STOP on an absent route completes cleanup without a revocation receipt.
+        self.operation == Some(Operation::Stop)
+            && matches!(
+                self.decision,
+                Decision::Stopped | Decision::Refused(ErrorFrame::NotFound)
+            )
+    }
+
     fn operation(&self) -> Option<&'static str> {
         self.operation.map(|op| match op {
             Operation::Register => "register",

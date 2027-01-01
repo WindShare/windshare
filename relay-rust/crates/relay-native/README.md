@@ -17,10 +17,11 @@ also stops its active shares on this node. One host
 owns each database. Configuration changes preserve its endpoint identity and retained STOP
 receipts. JSON readiness goes to stdout and traces go to stderr.
 
-`node_load_summary` counts transport errors even on routine exits. Active
-sessions can end on a page exit or a switch to another path. JOIN misses
-include all JOIN decisions mapped to `NotFound`. Sender loss affecting active
-sessions has a separate WARN budget from receiver disconnects.
+`node_load_summary` counts raw transport errors, including receiver exits and
+one-shot STOP cleanup. A receiver reset alone cannot establish transfer failure.
+`active_sessions_disconnected_total` also includes page exits and path switches.
+JOIN misses include all JOIN decisions mapped to `NotFound`. Sender loss affecting
+active sessions has a separate WARN budget from receiver disconnects.
 
 For every upgraded connection's `connection_ended` event, set
 `RUST_LOG=info,windshare_relay_native::connection::observation::report=debug`.
