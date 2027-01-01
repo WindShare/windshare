@@ -147,6 +147,7 @@ func NewSelectionRequest(generation uint64, waveStarted time.Time, sequence uint
 		Sequence: sequence, Now: now,
 	}
 	for _, ip := range addresses {
+		ip = ip.Unmap()
 		request.IPv4 = request.IPv4 || ip.Is4()
 		request.IPv6 = request.IPv6 || ip.Is6()
 	}

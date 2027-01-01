@@ -3,6 +3,8 @@ package icepolicy
 import (
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/netip"
 	"os"
 	"reflect"
 	"slices"
@@ -661,5 +663,86 @@ func TestFullDirectoryPoolAllowsPriorityUpgradeWithoutAddingTargets(t *testing.T
 	profile := SelectAttemptProfile(pool, selection(), GenerationFacts{})
 	if got := profile.Endpoints(); len(got) == 0 || got[0].URL != node.STUN[0] || got[0].Priority != DirectoryNodeSTUNPriority {
 		t.Fatalf("late active node did not supersede draining metadata: %+v", got)
+	}
+}
+
+func TestNewSelectionRequestUnmapsIPv4MappedAddresses(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0).UTC()
+	fromParseIP, ok := netip.AddrFromSlice(net.ParseIP("192.0.2.1"))
+	if !ok {
+		t.Fatal("netip.AddrFromSlice(net.ParseIP) failed")
+	}
+
+	tests := []struct {
+		name      string
+		addresses []netip.Addr
+		wantIPv4  bool
+		wantIPv6  bool
+	}{
+		{
+			name:      "ipv4-mapped ipv6 literal",
+			addresses: []netip.Addr{netip.MustParseAddr("::ffff:192.0.2.1")},
+			wantIPv4:  true,
+			wantIPv6:  false,
+		},
+		{
+			name:      "ipv4-mapped from net.ParseIP slice",
+			addresses: []netip.Addr{fromParseIP},
+			wantIPv4:  true,
+			wantIPv6:  false,
+		},
+		{
+			name:      "ipv4-mapped plus native ipv6 dual-stack",
+			addresses: []netip.Addr{netip.MustParseAddr("::ffff:192.0.2.1"), netip.MustParseAddr("2001:db8::1")},
+			wantIPv4:  true,
+			wantIPv6:  true,
+		},
+		{
+			name:      "native ipv4",
+			addresses: []netip.Addr{netip.MustParseAddr("192.0.2.1")},
+			wantIPv4:  true,
+			wantIPv6:  false,
+		},
+		{
+			name:      "native ipv6",
+			addresses: []netip.Addr{netip.MustParseAddr("2001:db8::1")},
+			wantIPv4:  false,
+			wantIPv6:  true,
+		},
+		{
+			name:      "invalid zero address",
+			addresses: []netip.Addr{{}},
+			wantIPv4:  false,
+			wantIPv6:  false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := NewSelectionRequest(1, now, 1, now, tc.addresses)
+			if req.IPv4 != tc.wantIPv4 || req.IPv6 != tc.wantIPv6 {
+				t.Fatalf("NewSelectionRequest(%v) = (IPv4=%t, IPv6=%t), want (IPv4=%t, IPv6=%t)",
+					tc.addresses, req.IPv4, req.IPv6, tc.wantIPv4, tc.wantIPv6)
+			}
+		})
+	}
+
+	pool, err := NewICEEndpointPool([]Endpoint{
+		{ID: "v4-only", URL: "stun:198.51.100.1:3478", Family: "ipv4", Trust: "reviewed", Priority: 10, Enabled: true},
+		{ID: "v6-only", URL: "stun:[2001:db8::1]:3478", Family: "ipv6", Trust: "reviewed", Priority: 10, Enabled: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mappedReq := NewSelectionRequest(1, now, 1, now, []netip.Addr{netip.MustParseAddr("::ffff:192.0.2.1")})
+	profile := SelectAttemptProfile(pool, mappedReq, GenerationFacts{})
+	if got := profile.EndpointIDs(); !slices.Equal(got, []string{"v4-only"}) {
+		t.Fatalf("SelectAttemptProfile with IPv4-mapped address selected %v, want [v4-only]", got)
+	}
+
+	v4Profile := SelectAttemptProfile(pool, NewSelectionRequest(1, now, 1, now, []netip.Addr{netip.MustParseAddr("192.0.2.1")}), GenerationFacts{})
+	rebound := RebindAttemptProfile(v4Profile, mappedReq, GenerationFacts{})
+	if got := rebound.EndpointIDs(); !slices.Equal(got, []string{"v4-only"}) {
+		t.Fatalf("RebindAttemptProfile with IPv4-mapped address kept %v, want [v4-only]", got)
 	}
 }
