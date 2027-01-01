@@ -68,7 +68,7 @@ export default defineConfig([
   {
     // Pure domain, sanitization, verification, and env helpers must stay testable
     // in plain Node without Durable Object or edge entrypoint runtime coupling.
-    files: ['src/env.ts', 'src/model.ts', 'src/sanitize.ts', 'src/verify.ts', 'src/wall/*.ts'],
+    files: ['src/env.ts', 'src/http/media-type.ts', 'src/model.ts', 'src/sanitize.ts', 'src/verify.ts', 'src/wall/*.ts'],
     rules: {
       'no-restricted-imports': ['error', {
         patterns: [{

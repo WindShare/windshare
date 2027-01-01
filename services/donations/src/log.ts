@@ -11,6 +11,7 @@ import type { RequestSourceRejectionReason } from './source'
 export type WebhookRejectionReason =
   | 'invalid_signature'
   | 'afdian_verify_failed'
+  | 'unsupported_media_type'
   | 'invalid_payload'
   | 'payload_too_deep'
   | 'body_too_large'

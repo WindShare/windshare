@@ -43,6 +43,25 @@ import {
 
 const AFDIAN_PAID_STATUS = 2
 const NO_STORE_HEADERS = Object.freeze({ 'Cache-Control': 'no-store' })
+const WEBHOOK_MEDIA_TYPES = {
+  afdian: 'application/json',
+  kofi: 'application/x-www-form-urlencoded',
+  nowpayments: 'application/json',
+} as const
+
+async function readWebhookBody(request: Request, provider: keyof typeof WEBHOOK_MEDIA_TYPES) {
+  if (!hasMediaType(request, WEBHOOK_MEDIA_TYPES[provider])) {
+    // Distinguish provider header changes from payload errors without logging untrusted headers.
+    const reason = 'unsupported_media_type'
+    logWebhookRejected({ provider, reason })
+    return { ok: false, response: jsonResponse({ error: reason }, 400, NO_STORE_HEADERS) } as const
+  }
+
+  const body = await readBoundedText(request, MAX_WEBHOOK_BODY_BYTES)
+  if (body.ok) return body
+  logWebhookRejected({ provider, reason: body.reason })
+  return { ok: false, response: jsonResponse({ error: body.reason }, 413, NO_STORE_HEADERS) } as const
+}
 
 async function donationExistsInWall(
   env: DonationsEnv,
@@ -188,16 +207,8 @@ export async function handleAfdianWebhook(
     logWebhookRejected({ provider: 'afdian', reason: 'invalid_signature' })
     return jsonResponse({ error: 'forbidden' }, 403, NO_STORE_HEADERS)
   }
-  if (!hasMediaType(request, 'application/json')) {
-    logWebhookRejected({ provider: 'afdian', reason: 'invalid_payload' })
-    return jsonResponse({ error: 'unsupported_media_type' }, 400, NO_STORE_HEADERS)
-  }
-
-  const bodyResult = await readBoundedText(request, MAX_WEBHOOK_BODY_BYTES)
-  if (!bodyResult.ok) {
-    logWebhookRejected({ provider: 'afdian', reason: 'body_too_large' })
-    return jsonResponse({ error: 'body_too_large' }, 413, NO_STORE_HEADERS)
-  }
+  const bodyResult = await readWebhookBody(request, 'afdian')
+  if (!bodyResult.ok) return bodyResult.response
 
   const parsedJson = parseJsonObject(bodyResult.text)
   const webhook = parseAfdianWebhookPayload(parsedJson)
@@ -261,16 +272,8 @@ async function verifyAndParseKofiRequest(
   | { readonly ok: true; readonly payload: KofiWebhookPayload }
   | { readonly ok: false; readonly response: Response }
 > {
-  if (!hasMediaType(request, 'application/x-www-form-urlencoded')) {
-    logWebhookRejected({ provider: 'kofi', reason: 'invalid_payload' })
-    return { ok: false, response: jsonResponse({ error: 'unsupported_media_type' }, 400, NO_STORE_HEADERS) }
-  }
-
-  const bodyResult = await readBoundedText(request, MAX_WEBHOOK_BODY_BYTES)
-  if (!bodyResult.ok) {
-    logWebhookRejected({ provider: 'kofi', reason: 'body_too_large' })
-    return { ok: false, response: jsonResponse({ error: 'body_too_large' }, 413, NO_STORE_HEADERS) }
-  }
+  const bodyResult = await readWebhookBody(request, 'kofi')
+  if (!bodyResult.ok) return bodyResult
 
   const rawObject = parseKofiFormDataObject(bodyResult.text)
   if (rawObject === null) {
@@ -348,16 +351,8 @@ async function verifyAndParseNowPaymentsRequest(
   | { readonly ok: true; readonly ipn: NowPaymentsIpnPayload }
   | { readonly ok: false; readonly response: Response }
 > {
-  if (!hasMediaType(request, 'application/json')) {
-    logWebhookRejected({ provider: 'nowpayments', reason: 'invalid_payload' })
-    return { ok: false, response: jsonResponse({ error: 'unsupported_media_type' }, 400, NO_STORE_HEADERS) }
-  }
-
-  const bodyResult = await readBoundedText(request, MAX_WEBHOOK_BODY_BYTES)
-  if (!bodyResult.ok) {
-    logWebhookRejected({ provider: 'nowpayments', reason: 'body_too_large' })
-    return { ok: false, response: jsonResponse({ error: 'body_too_large' }, 413, NO_STORE_HEADERS) }
-  }
+  const bodyResult = await readWebhookBody(request, 'nowpayments')
+  if (!bodyResult.ok) return bodyResult
 
   const signature = request.headers.get('x-nowpayments-sig')
   if (signature === null) {
