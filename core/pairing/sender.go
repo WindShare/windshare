@@ -10,7 +10,7 @@ import (
 
 var (
 	ErrInvalidRequest = errors.New("pairing: invalid receiver request")
-	ErrAuthentication = errors.New("pairing: receiver authentication failed")
+	ErrAuthentication = errors.New("pairing: peer authentication failed")
 	ErrInactive       = errors.New("pairing: inactive protocol state")
 )
 

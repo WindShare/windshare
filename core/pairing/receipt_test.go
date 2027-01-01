@@ -11,10 +11,10 @@ import (
 	"github.com/windshare/windshare/core/link"
 )
 
-func acceptDelivery(t *testing.T, opened openedDelivery) link.Link {
+func acceptDelivery(t *testing.T, opened OpenedDelivery) link.Link {
 	t.Helper()
 	var retained link.Link
-	if !opened.accept(func(capability link.Link) bool {
+	if !opened.Accept(func(capability link.Link) bool {
 		retained = capability
 		return true
 	}) {
@@ -26,14 +26,14 @@ func acceptDelivery(t *testing.T, opened openedDelivery) link.Link {
 func TestDeliveryReceipt(t *testing.T) {
 	offer := testSender(t, "https://example.org/team/pair", "042193605")
 	want := deliveryLink(t)
-	exchange := func(t *testing.T) (PendingReceipt, openedDelivery, []byte) {
+	exchange := func(t *testing.T) (PendingReceipt, OpenedDelivery, []byte) {
 		t.Helper()
 		pending, sender, wire := deliver(t, offer.password, offer, want)
-		opened, err := openDelivery(pending, wire)
+		opened, err := pending.Open(wire)
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(opened.destroy)
+		t.Cleanup(opened.Destroy)
 		return sender, opened, wire
 	}
 
@@ -41,9 +41,9 @@ func TestDeliveryReceipt(t *testing.T) {
 		_, opened, wire := exchange(t)
 		key := opened.state.receiptKey
 		var rejected link.Link
-		if opened.accept(func(capability link.Link) bool {
+		if opened.Accept(func(capability link.Link) bool {
 			rejected = capability
-			if opened.receipt() != nil || opened.replayReceipt(wire) != nil {
+			if opened.Receipt() != nil || opened.ReplayReceipt(wire) != nil {
 				t.Fatal("acknowledged before acceptance")
 			}
 			return false
@@ -54,29 +54,39 @@ func TestDeliveryReceipt(t *testing.T) {
 		assertClosedHandoff(t, opened, wire)
 	})
 
+	t.Run("missing adopter", func(t *testing.T) {
+		_, opened, wire := exchange(t)
+		capability, key := opened.state.capability, opened.state.receiptKey
+		if opened.Accept(nil) {
+			t.Fatal("accepted without an adopter")
+		}
+		assertCleared(t, capability.ReadSecret, capability.PKHash, key)
+		assertClosedHandoff(t, opened, wire)
+	})
+
 	t.Run("retransmission", func(t *testing.T) {
 		sender, opened, wire := exchange(t)
-		if opened.receipt() != nil || opened.replayReceipt(wire) != nil {
+		if opened.Receipt() != nil || opened.ReplayReceipt(wire) != nil {
 			t.Fatal("decryption acknowledged delivery")
 		}
 		acceptDelivery(t, opened)
-		first := opened.receipt()
+		first := opened.Receipt()
 		if len(first) != sha256.Size {
 			t.Fatal("missing WSP5")
 		}
-		if opened.accept(func(link.Link) bool { t.Fatal("opened twice"); return true }) {
+		if opened.Accept(func(link.Link) bool { t.Fatal("opened twice"); return true }) {
 			t.Fatal("accepted twice")
 		}
 		clear(first)
 		for _, offset := range []int{0, senderProofBytes, len(wire) - 1} {
 			altered := bytes.Clone(wire)
 			altered[offset] ^= 1
-			if opened.replayReceipt(altered) != nil {
+			if opened.ReplayReceipt(altered) != nil {
 				t.Fatal("replied to a different WSP4")
 			}
 		}
-		replay := opened.replayReceipt(wire)
-		if !bytes.Equal(replay, opened.receipt()) || !sender.Confirm(replay) {
+		replay := opened.ReplayReceipt(wire)
+		if !bytes.Equal(replay, opened.Receipt()) || !sender.Confirm(replay) {
 			t.Fatal("exact replay did not produce the original receipt")
 		}
 		if sender.Confirm(replay) || sender.RecoveryProof() != nil {
@@ -89,14 +99,14 @@ func TestDeliveryReceipt(t *testing.T) {
 		_, other, _ := exchange(t)
 		acceptDelivery(t, opened)
 		acceptDelivery(t, other)
-		receipt := opened.receipt()
+		receipt := opened.Receipt()
 		bad := bytes.Clone(receipt)
 		bad[0] ^= 1
 		wrongFrame := bytes.Clone(wire)
 		wrongFrame[len(wrongFrame)-1] ^= 1
 		keys := sender.state.keys
 		for _, invalid := range [][]byte{
-			nil, receipt[1:], append(bytes.Clone(receipt), 0), bad, other.receipt(),
+			nil, receipt[1:], append(bytes.Clone(receipt), 0), bad, other.Receipt(),
 			receiptMAC(keys.recovery, wire), receiptMAC(keys.receipt, wrongFrame),
 		} {
 			if sender.Confirm(invalid) || !bytes.Equal(sender.RecoveryProof(), wire[:senderProofBytes]) {
@@ -119,7 +129,7 @@ func TestDeliveryReceipt(t *testing.T) {
 		var accepted bool
 		var wg sync.WaitGroup
 		wg.Go(func() {
-			accepted = alias.accept(func(capability link.Link) bool {
+			accepted = alias.Accept(func(capability link.Link) bool {
 				close(started)
 				<-resume
 				retained = capability
@@ -127,7 +137,7 @@ func TestDeliveryReceipt(t *testing.T) {
 			})
 		})
 		<-started
-		opened.destroy()
+		opened.Destroy()
 		close(resume)
 		wg.Wait()
 		if !accepted || !reflect.DeepEqual(retained, before) {
@@ -142,7 +152,7 @@ func TestDeliveryReceipt(t *testing.T) {
 		var wg sync.WaitGroup
 		for range 8 {
 			wg.Go(func() {
-				opened.accept(func(link.Link) bool {
+				opened.Accept(func(link.Link) bool {
 					admissions.Add(1)
 					return true
 				})
@@ -151,7 +161,7 @@ func TestDeliveryReceipt(t *testing.T) {
 		wg.Wait()
 		for range 8 {
 			wg.Go(func() {
-				if sender.Confirm(opened.receipt()) {
+				if sender.Confirm(opened.Receipt()) {
 					confirmations.Add(1)
 				}
 			})
@@ -166,30 +176,30 @@ func TestDeliveryReceipt(t *testing.T) {
 		sender, opened, wire := exchange(t)
 		acceptDelivery(t, opened)
 		tag, payload := opened.state.tag, opened.state.payload
-		receipt := opened.receipt()
+		receipt := opened.Receipt()
 		var wg sync.WaitGroup
 		wg.Go(sender.Destroy)
-		wg.Go(opened.destroy)
+		wg.Go(opened.Destroy)
 		wg.Go(func() { sender.Confirm(receipt) })
-		inFlight := opened.replayReceipt(wire)
+		inFlight := opened.ReplayReceipt(wire)
 		wg.Wait()
 		if inFlight != nil && !bytes.Equal(inFlight, receipt) {
 			t.Fatal("partially cleared receipt escaped")
 		}
 		assertCleared(t, tag, payload)
 		assertClosedHandoff(t, opened, wire)
-		assertClosedHandoff(t, openedDelivery{}, wire)
+		assertClosedHandoff(t, OpenedDelivery{}, wire)
 		if sender.Confirm(receipt) || (PendingReceipt{}).Confirm(receipt) {
 			t.Fatal("closed sender confirmed")
 		}
 	})
 }
 
-func assertClosedHandoff(t *testing.T, opened openedDelivery, wire []byte) {
+func assertClosedHandoff(t *testing.T, opened OpenedDelivery, wire []byte) {
 	t.Helper()
-	if opened.receipt() != nil || opened.replayReceipt(wire) != nil ||
-		opened.accept(func(link.Link) bool { t.Fatal("revived handoff"); return true }) {
+	if opened.Receipt() != nil || opened.ReplayReceipt(wire) != nil ||
+		opened.Accept(func(link.Link) bool { t.Fatal("revived handoff"); return true }) {
 		t.Fatal("closed handoff was usable")
 	}
-	opened.destroy()
+	opened.Destroy()
 }

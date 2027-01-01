@@ -13,7 +13,6 @@ import (
 	"sync/atomic"
 
 	"github.com/windshare/windshare/core/link"
-	"github.com/windshare/windshare/core/pairing/internal/spake2"
 )
 
 const (
@@ -31,7 +30,7 @@ const (
 	materialBytes  = receiptEnd + sha256.Size
 )
 
-var errDelivery = errors.New("pairing: invalid capability delivery")
+var ErrInvalidDelivery = errors.New("pairing: invalid capability delivery")
 
 // PreparedDelivery holds both copies so the offer owner can commit under
 // its lifecycle lock without encoding, allocating or copying a frame.
@@ -160,49 +159,29 @@ func validDeliverySize(payload []byte) bool {
 	return len(payload) > deliveryOverhead && len(payload) <= maxDeliveryBytes
 }
 
-func openDelivery(pending *spake2.Pending, payload []byte) (openedDelivery, error) {
-	if !validDeliverySize(payload) {
-		pending.Destroy()
-		return openedDelivery{}, errDelivery
-	}
-	keys, err := confirmSender(pending, payload[:senderProofBytes])
-	if err != nil {
-		return openedDelivery{}, err
-	}
-	return keys.open(payload)
-}
-
-func confirmSender(pending *spake2.Pending, cB []byte) (deliveryKeys, error) {
-	shared, err := pending.Confirm(cB)
-	if err != nil {
-		return deliveryKeys{}, err
-	}
-	return deriveDeliveryKeys(shared.TakeBytes(), cB)
-}
-
 // Both paths supply the original WSP4 with its already verified cB.
 // Only the receipt key may outlive decryption, and only on success.
-func (keys *deliveryKeys) open(payload []byte) (openedDelivery, error) {
+func (keys *deliveryKeys) open(payload []byte) (OpenedDelivery, error) {
 	defer keys.destroy()
 	aead, err := keys.takeCipher()
 	if err != nil {
-		return openedDelivery{}, err
+		return OpenedDelivery{}, err
 	}
 	capability, err := decryptCapability(aead, payload[:senderProofBytes], payload[senderProofBytes:])
 	if err != nil {
-		return openedDelivery{}, errDelivery
+		return OpenedDelivery{}, ErrInvalidDelivery
 	}
 	h := &handoff{
 		capability: capability, receiptKey: keys.receipt, payload: bytes.Clone(payload),
 	}
 	keys.receipt = nil
-	return openedDelivery{h}, nil
+	return OpenedDelivery{h}, nil
 }
 
 func decryptCapability(aead cipher.AEAD, cB, ciphertext []byte) (link.Link, error) {
 	plain, err := aead.Open(nil, nil, ciphertext, cB)
 	if err != nil {
-		return link.Link{}, errDelivery
+		return link.Link{}, ErrInvalidDelivery
 	}
 	defer clear(plain)
 	return link.DecodePortable(plain)
@@ -237,7 +216,7 @@ func (k *deliveryKeys) takeCipher() (cipher.AEAD, error) {
 func deriveDeliveryKeys(ke, cB []byte) (deliveryKeys, error) {
 	defer clear(ke)
 	if len(ke) != sha256.Size/2 || len(cB) != senderProofBytes {
-		return deliveryKeys{}, errDelivery
+		return deliveryKeys{}, ErrInvalidDelivery
 	}
 	// Fixed, non-overlapping outputs in delivery, receipt, recovery order.
 	material, err := hkdf.Key(sha256.New, ke, cB, deliveryDomain, materialBytes)

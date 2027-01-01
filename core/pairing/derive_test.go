@@ -55,7 +55,14 @@ func TestDeriveW(t *testing.T) {
 				IdentityA: ReceiverIdentity, IdentityB: SenderIdentity, AAD: ctx.confirmationAAD,
 			})
 			defer peer.Destroy()
-			checkPairing(t, password, Sender{peer}, true)
+			want := deliveryLink(t)
+			receiver, _, wire := deliver(t, password, Sender{peer}, want)
+			opened, err := receiver.Open(wire)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer opened.Destroy()
+			assertSameCapability(t, want, acceptDelivery(t, opened))
 		})
 	}
 }
@@ -78,6 +85,9 @@ func TestDeriveWRejectsUnboundCode(t *testing.T) {
 	} {
 		if s, err := NewSender(tc.ctx, tc.code); !errors.Is(err, ErrInvalidCode) || s != (Sender{}) {
 			t.Fatal("accepted missing or mismatched credentials")
+		}
+		if wire, r, err := StartReceiver(tc.ctx, tc.code); !errors.Is(err, ErrInvalidCode) || wire != nil || r != (Receiver{}) {
+			t.Fatal("started pickup with missing or mismatched credentials")
 		}
 	}
 }

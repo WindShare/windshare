@@ -43,7 +43,9 @@ func (d PendingReceipt) Confirm(receipt []byte) bool {
 	return true
 }
 
-type openedDelivery struct{ state *handoff }
+// OpenedDelivery allows one application handoff. Copies share the decision
+// and can acknowledge exact retransmissions until Destroy.
+type OpenedDelivery struct{ state *handoff }
 
 type handoff struct {
 	mu         sync.Mutex
@@ -53,16 +55,17 @@ type handoff struct {
 	tag        []byte
 }
 
-func (openedDelivery) Format(state fmt.State, _ rune) {
+func (OpenedDelivery) Format(state fmt.State, _ rune) {
 	_, _ = io.WriteString(state, "[pairing handoff]")
 }
 
-// adopt must synchronously retain the authority for independent JOIN retries
-// before returning true. Never call application code under the protocol lock.
-// Cancellation during adoption can suppress WSP5 but cannot revoke ownership.
-func (d openedDelivery) accept(adopt func(link.Link) bool) (accepted bool) {
+// Accept calls adopt at most once, outside the protocol lock. It must check
+// pickup intent and retain the capability for independent JOIN retries before
+// returning true. A nil or rejecting callback forfeits the capability.
+// Destroy during adoption can suppress WSP5 but cannot revoke a true result.
+func (d OpenedDelivery) Accept(adopt func(link.Link) bool) (accepted bool) {
 	h := d.state
-	if h == nil || adopt == nil {
+	if h == nil {
 		return false
 	}
 	h.mu.Lock()
@@ -75,10 +78,10 @@ func (d openedDelivery) accept(adopt func(link.Link) bool) (accepted bool) {
 	defer func() {
 		if !accepted {
 			discardCapability(capability)
-			d.destroy()
+			d.Destroy()
 		}
 	}()
-	if !adopt(capability) {
+	if adopt == nil || !adopt(capability) {
 		return false
 	}
 	h.mu.Lock()
@@ -91,7 +94,9 @@ func (d openedDelivery) accept(adopt func(link.Link) bool) (accepted bool) {
 	return true
 }
 
-func (d openedDelivery) receipt() []byte {
+// Receipt returns an independent WSP5, or nil before acceptance or after
+// disposal. JOIN can proceed without waiting for the receipt to be sent.
+func (d OpenedDelivery) Receipt() []byte {
 	if d.state == nil {
 		return nil
 	}
@@ -100,9 +105,8 @@ func (d openedDelivery) receipt() []byte {
 	return bytes.Clone(d.state.tag)
 }
 
-// Replayed WSP4 must never trigger a second handoff or acknowledge a
-// different frame. Each network write can dispose its own copy.
-func (d openedDelivery) replayReceipt(payload []byte) []byte {
+// ReplayReceipt returns a copy of WSP5 only for the exact accepted WSP4.
+func (d OpenedDelivery) ReplayReceipt(payload []byte) []byte {
 	h := d.state
 	if h == nil {
 		return nil
@@ -115,7 +119,7 @@ func (d openedDelivery) replayReceipt(payload []byte) []byte {
 	return bytes.Clone(h.tag)
 }
 
-func (d openedDelivery) destroy() {
+func (d OpenedDelivery) Destroy() {
 	h := d.state
 	if h == nil {
 		return

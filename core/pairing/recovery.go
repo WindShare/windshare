@@ -9,8 +9,6 @@ import (
 	"io"
 	"math"
 	"sync"
-
-	"github.com/windshare/windshare/core/pairing/internal/spake2"
 )
 
 const (
@@ -70,7 +68,9 @@ func (d PendingReceipt) Recover(request []byte) []byte {
 	return bytes.Clone(c.payload)
 }
 
-type deliveryRecovery struct{ state *recoveryState }
+// DeliveryRecovery owns the original session until WSP4 arrives or the
+// caller closes the recovery window. It cannot start a new authentication.
+type DeliveryRecovery struct{ state *recoveryState }
 
 type recoveryState struct {
 	mu     sync.Mutex
@@ -79,19 +79,23 @@ type recoveryState struct {
 	issued uint32
 }
 
-func (deliveryRecovery) Format(state fmt.State, _ rune) {
+func (DeliveryRecovery) Format(state fmt.State, _ rune) {
 	_, _ = io.WriteString(state, "[pairing recovery]")
 }
 
-func beginRecovery(pending *spake2.Pending, cB []byte) (deliveryRecovery, error) {
-	keys, err := confirmSender(pending, cB)
+// BeginRecovery consumes the same attempt as Open, even for an invalid cB.
+// After success, route any delayed original WSP4 to DeliveryRecovery.Open.
+func (r DeliveryReceiver) BeginRecovery(cB []byte) (DeliveryRecovery, error) {
+	keys, err := r.confirmSender(cB)
 	if err != nil {
-		return deliveryRecovery{}, err
+		return DeliveryRecovery{}, err
 	}
-	return deliveryRecovery{&recoveryState{proof: bytes.Clone(cB), keys: keys}}, nil
+	return DeliveryRecovery{&recoveryState{proof: bytes.Clone(cB), keys: keys}}, nil
 }
 
-func (r deliveryRecovery) request() []byte {
+// Request returns a fresh authenticated request for each retry, or nil
+// once the handle is inactive or its request counter is exhausted.
+func (r DeliveryRecovery) Request() []byte {
 	s := r.state
 	if s == nil {
 		return nil
@@ -105,23 +109,26 @@ func (r deliveryRecovery) request() []byte {
 	return recoveryRequest(s.keys.recovery, s.proof, s.issued)
 }
 
-// A delayed original and an authenticated retransmission are interchangeable.
-// Consume the keys once even on failure, just like the intact delivery path.
-func (r deliveryRecovery) open(payload []byte) (openedDelivery, error) {
+// Open accepts either a delayed original or its retransmission. The first
+// frame consumes the keys even on failure, just as for an intact delivery.
+func (r DeliveryRecovery) Open(payload []byte) (OpenedDelivery, error) {
 	s := r.state
 	if s == nil {
-		return openedDelivery{}, errDelivery
+		return OpenedDelivery{}, ErrInactive
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.proof == nil {
+		return OpenedDelivery{}, ErrInactive
+	}
 	defer s.retire()
 	if !validDeliverySize(payload) || !bytes.Equal(s.proof, payload[:senderProofBytes]) {
-		return openedDelivery{}, errDelivery
+		return OpenedDelivery{}, ErrInvalidDelivery
 	}
 	return s.keys.open(payload)
 }
 
-func (r deliveryRecovery) destroy() {
+func (r DeliveryRecovery) Destroy() {
 	s := r.state
 	if s == nil {
 		return

@@ -104,7 +104,7 @@ func checkExchange(t *testing.T, a, b *transcript, aad []byte, wantA, wantB, wan
 			t.Fatal("expected exactly one transfer of Ke")
 		}
 	}
-	if key, err := pending.Confirm(cB); !errors.Is(err, ErrConfirmation) || key != nil {
+	if key, err := pending.Confirm(cB); !errors.Is(err, ErrExchange) || key != nil {
 		t.Fatal("repeated confirmation released a key")
 	}
 	if _, _, err := b.respond(aad, cA); !errors.Is(err, ErrTranscript) {
@@ -157,10 +157,11 @@ func TestRejectsInvalidConfirmations(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, incoming := range [][]byte{tc.b, cB} {
-				if key, err := pending.Confirm(incoming); !errors.Is(err, ErrConfirmation) || key != nil {
-					t.Fatal("A released a key after invalid proof")
-				}
+			if key, err := pending.Confirm(tc.b); !errors.Is(err, ErrConfirmation) || key != nil {
+				t.Fatal("A accepted invalid proof")
+			}
+			if key, err := pending.Confirm(cB); !errors.Is(err, ErrExchange) || key != nil {
+				t.Fatal("A reused an exchange after invalid proof")
 			}
 		})
 	}
@@ -177,13 +178,15 @@ func TestSecretsArePrivateAndDisposable(t *testing.T) {
 	}
 	assertPrivate(t, p)
 	state := p.slot.Load()
-	p.Destroy()
+	if !p.Destroy() || p.Destroy() {
+		t.Fatal("pending confirmation must retire exactly once")
+	}
 	for _, b := range [][]byte{raw, state.ke, state.expected} {
 		if !bytes.Equal(b, make([]byte, len(b))) {
 			t.Fatal("secret buffer survived disposal")
 		}
 	}
-	if key, err := p.Confirm(decode(t, v.CB)); err == nil || key != nil {
+	if key, err := p.Confirm(decode(t, v.CB)); !errors.Is(err, ErrExchange) || key != nil {
 		t.Fatal("cancelled confirmation released a key")
 	}
 	_, key, err := v.transcript(t).respond(nil, cA)
@@ -243,7 +246,7 @@ func TestCopiesShareOneConfirmation(t *testing.T) {
 		copyOfPending := *pending
 		go func() {
 			key, err := copyOfPending.Confirm(cB)
-			if err != nil && !errors.Is(err, ErrConfirmation) {
+			if err != nil && !errors.Is(err, ErrExchange) {
 				t.Error(err)
 			}
 			results <- key
@@ -269,7 +272,7 @@ func TestZeroValuesFailClosed(t *testing.T) {
 	if _, _, err := new(transcript).initiate(nil); !errors.Is(err, ErrTranscript) {
 		t.Fatal("empty transcript accepted")
 	}
-	if key, err := new(Pending).Confirm(nil); key != nil || !errors.Is(err, ErrConfirmation) {
+	if key, err := new(Pending).Confirm(nil); key != nil || !errors.Is(err, ErrExchange) {
 		t.Fatal("empty pending confirmation released a key")
 	}
 	if new(SharedKey).TakeBytes() != nil {

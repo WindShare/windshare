@@ -116,11 +116,11 @@ func TestSenderLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer receipt.Destroy()
-		opened, err := openDelivery(receiver, wire)
+		opened, err := receiver.Open(wire)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer opened.destroy()
+		defer opened.Destroy()
 		assertSameCapability(t, want, acceptDelivery(t, opened))
 	})
 
@@ -151,13 +151,13 @@ func TestSenderLifecycle(t *testing.T) {
 		})
 		prepared.Destroy()
 		defer receipt.Destroy()
-		opened, err := openDelivery(receiver, wire)
+		opened, err := receiver.Open(wire)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer opened.destroy()
+		defer opened.Destroy()
 		assertSameCapability(t, want, acceptDelivery(t, opened))
-		if !receipt.Confirm(opened.receipt()) {
+		if !receipt.Confirm(opened.Receipt()) {
 			t.Fatal("stale cleanup revoked the winning delivery")
 		}
 	})

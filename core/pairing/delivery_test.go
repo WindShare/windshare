@@ -71,7 +71,7 @@ func TestDeliveryKnownAnswer(t *testing.T) {
 	}
 	assertSameCapability(t, deliveryLink(t), got)
 	cB[0] ^= 1
-	if _, err := decryptCapability(aead, cB, sealed); !errors.Is(err, errDelivery) {
+	if _, err := decryptCapability(aead, cB, sealed); !errors.Is(err, ErrInvalidDelivery) {
 		t.Fatal("wrong associated data accepted")
 	}
 }
@@ -111,7 +111,7 @@ func TestCapabilityDelivery(t *testing.T) {
 		if bytes.Contains(wire, want.ReadSecret) || bytes.Contains(wire, []byte(want.Relays[1])) {
 			t.Fatal("plaintext authority on the wire")
 		}
-		opened, err := openDelivery(pending, wire)
+		opened, err := pending.Open(wire)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -120,12 +120,12 @@ func TestCapabilityDelivery(t *testing.T) {
 		if !bytes.Equal(key, delivery.state.keys.receipt) {
 			t.Fatal("receipt keys differ")
 		}
-		rejectDelivery(t, pending, wire, spake2.ErrConfirmation)
+		rejectDelivery(t, pending, wire, ErrInactive)
 		clear(wire)
 		got := acceptDelivery(t, opened)
 		assertCleared(t, key)
 		delivery.Destroy()
-		opened.destroy()
+		opened.Destroy()
 		join := got.Clone()
 		clear(join.ReadSecret)
 		clear(join.PKHash)
@@ -158,7 +158,7 @@ func TestCapabilityDelivery(t *testing.T) {
 		defer clear(plain)
 		plain[1] ^= 1 // Unknown suite, sealed by the correct peer.
 		payload := aead.Seal(bytes.Clone(cB), nil, plain, cB)
-		rejectDelivery(t, pending, payload, errDelivery)
+		rejectDelivery(t, pending, payload, ErrInvalidDelivery)
 	})
 
 	t.Run("disposal", func(t *testing.T) {
@@ -178,8 +178,8 @@ func TestCapabilityDelivery(t *testing.T) {
 		if len(wire) != maxDeliveryBytes {
 			t.Fatal("incorrect maximum frame budget")
 		}
-		opened, err := openDelivery(pending, wire)
-		defer opened.destroy()
+		opened, err := pending.Open(wire)
+		defer opened.Destroy()
 		if err != nil || !reflect.DeepEqual(acceptDelivery(t, opened), capability) {
 			t.Fatal("maximum capability did not survive delivery")
 		}
@@ -190,13 +190,13 @@ func TestCapabilityDelivery(t *testing.T) {
 		for _, whole := range []bool{true, false} {
 			pending, _, wire := deliver(t, receiver, sender, want)
 			mixed := bytes.Clone(original)
-			wantErr := spake2.ErrConfirmation
+			wantErr := ErrAuthentication
 			if !whole {
 				copy(mixed, wire[:senderProofBytes])
-				wantErr = errDelivery
+				wantErr = ErrInvalidDelivery
 			}
 			rejectDelivery(t, pending, mixed, wantErr)
-			rejectDelivery(t, pending, wire, spake2.ErrConfirmation)
+			rejectDelivery(t, pending, wire, ErrInactive)
 		}
 	})
 
@@ -205,25 +205,25 @@ func TestCapabilityDelivery(t *testing.T) {
 		change  func([]byte) []byte
 		wantErr error
 	}{
-		{"missing", func([]byte) []byte { return nil }, errDelivery},
-		{"proof only", func(b []byte) []byte { return b[:senderProofBytes] }, errDelivery},
-		{"oversize", func([]byte) []byte { return make([]byte, maxDeliveryBytes+1) }, errDelivery},
-		{"truncated", func(b []byte) []byte { return b[:len(b)-1] }, errDelivery},
-		{"trailing", func(b []byte) []byte { return append(b, 0) }, errDelivery},
-		{"proof", func(b []byte) []byte { b[0] ^= 1; return b }, spake2.ErrConfirmation},
-		{"nonce", func(b []byte) []byte { b[senderProofBytes] ^= 1; return b }, errDelivery},
-		{"ciphertext", func(b []byte) []byte { b[senderProofBytes+gcmNonceBytes] ^= 1; return b }, errDelivery},
-		{"tag", func(b []byte) []byte { b[len(b)-1] ^= 1; return b }, errDelivery},
+		{"missing", func([]byte) []byte { return nil }, ErrInvalidDelivery},
+		{"proof only", func(b []byte) []byte { return b[:senderProofBytes] }, ErrInvalidDelivery},
+		{"oversize", func([]byte) []byte { return make([]byte, maxDeliveryBytes+1) }, ErrInvalidDelivery},
+		{"truncated", func(b []byte) []byte { return b[:len(b)-1] }, ErrInvalidDelivery},
+		{"trailing", func(b []byte) []byte { return append(b, 0) }, ErrInvalidDelivery},
+		{"proof", func(b []byte) []byte { b[0] ^= 1; return b }, ErrAuthentication},
+		{"nonce", func(b []byte) []byte { b[senderProofBytes] ^= 1; return b }, ErrInvalidDelivery},
+		{"ciphertext", func(b []byte) []byte { b[senderProofBytes+gcmNonceBytes] ^= 1; return b }, ErrInvalidDelivery},
+		{"tag", func(b []byte) []byte { b[len(b)-1] ^= 1; return b }, ErrInvalidDelivery},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pending, _, wire := deliver(t, receiver, sender, want)
 			rejectDelivery(t, pending, tc.change(bytes.Clone(wire)), tc.wantErr)
-			rejectDelivery(t, pending, wire, spake2.ErrConfirmation)
+			rejectDelivery(t, pending, wire, ErrInactive)
 		})
 	}
 }
 
-func prepare(t *testing.T, a spake2.Password, b Sender, capability link.Link) (*spake2.Pending, PreparedDelivery) {
+func prepare(t *testing.T, a spake2.Password, b Sender, capability link.Link) (DeliveryReceiver, PreparedDelivery) {
 	t.Helper()
 	cA, pending, attempt := startPairing(t, a, b)
 	auth, err := attempt.Authenticate(cA)
@@ -240,7 +240,7 @@ func prepare(t *testing.T, a spake2.Password, b Sender, capability link.Link) (*
 	return pending, delivery
 }
 
-func deliver(t *testing.T, a spake2.Password, b Sender, capability link.Link) (*spake2.Pending, PendingReceipt, []byte) {
+func deliver(t *testing.T, a spake2.Password, b Sender, capability link.Link) (DeliveryReceiver, PendingReceipt, []byte) {
 	t.Helper()
 	pending, prepared := prepare(t, a, b, capability)
 	wire, receipt, err := prepared.Commit()
@@ -251,10 +251,10 @@ func deliver(t *testing.T, a spake2.Password, b Sender, capability link.Link) (*
 	return pending, receipt, wire
 }
 
-func rejectDelivery(t *testing.T, pending *spake2.Pending, wire []byte, want error) {
+func rejectDelivery(t *testing.T, pending DeliveryReceiver, wire []byte, want error) {
 	t.Helper()
-	got, err := openDelivery(pending, wire)
-	if !errors.Is(err, want) || got != (openedDelivery{}) {
+	got, err := pending.Open(wire)
+	if !errors.Is(err, want) || got != (OpenedDelivery{}) {
 		t.Fatalf("expected %v without an opened delivery, got %v", want, err)
 	}
 }

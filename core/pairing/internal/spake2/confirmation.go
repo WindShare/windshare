@@ -55,7 +55,11 @@ func (t *transcript) initiate(aad []byte) (cA []byte, pending *Pending, err erro
 // Confirm consumes the attempt even on failure. A new attempt needs fresh
 // group elements, never another guess against this transcript.
 func (p *Pending) Confirm(cB []byte) (*SharedKey, error) {
-	return p.take().verify(cB)
+	state := p.take()
+	if state.expected == nil {
+		return nil, ErrExchange
+	}
+	return state.verify(cB)
 }
 
 func (state unconfirmed) verify(incoming []byte) (*SharedKey, error) {
@@ -68,7 +72,16 @@ func (state unconfirmed) verify(incoming []byte) (*SharedKey, error) {
 	return &SharedKey{protect(state.ke)}, nil
 }
 
-func (p *Pending) Destroy() { p.take().destroy() }
+// Destroy reports whether this call consumed the exchange. Even a malformed
+// delivery must compete with confirmation before reporting a peer error.
+func (p *Pending) Destroy() bool {
+	state := p.take()
+	if state.expected == nil {
+		return false
+	}
+	state.destroy()
+	return true
+}
 
 func (state unconfirmed) destroy() {
 	clear(state.ke)
