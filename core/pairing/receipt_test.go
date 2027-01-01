@@ -24,12 +24,11 @@ func acceptDelivery(t *testing.T, opened openedDelivery) link.Link {
 }
 
 func TestDeliveryReceipt(t *testing.T) {
-	password := testPassword(t, "https://example.org/team/pair", "042193605")
+	offer := testSender(t, "https://example.org/team/pair", "042193605")
 	want := deliveryLink(t)
-	exchange := func(t *testing.T) (sealedDelivery, openedDelivery, []byte) {
+	exchange := func(t *testing.T) (PendingReceipt, openedDelivery, []byte) {
 		t.Helper()
-		pending, sender := deliver(t, password, password, want)
-		wire := sender.releaseInitial()
+		pending, sender, wire := deliver(t, offer.password, offer, want)
 		opened, err := openDelivery(pending, wire)
 		if err != nil {
 			t.Fatal(err)
@@ -77,10 +76,10 @@ func TestDeliveryReceipt(t *testing.T) {
 			}
 		}
 		replay := opened.replayReceipt(wire)
-		if !bytes.Equal(replay, opened.receipt()) || !sender.confirmReceipt(replay) {
+		if !bytes.Equal(replay, opened.receipt()) || !sender.Confirm(replay) {
 			t.Fatal("exact replay did not produce the original receipt")
 		}
-		if sender.confirmReceipt(replay) || sender.recoveryProof() != nil {
+		if sender.Confirm(replay) || sender.RecoveryProof() != nil {
 			t.Fatal("confirmed twice or retained recovery")
 		}
 	})
@@ -100,12 +99,12 @@ func TestDeliveryReceipt(t *testing.T) {
 			nil, receipt[1:], append(bytes.Clone(receipt), 0), bad, other.receipt(),
 			receiptMAC(keys.recovery, wire), receiptMAC(keys.receipt, wrongFrame),
 		} {
-			if sender.confirmReceipt(invalid) || !bytes.Equal(sender.recoveryProof(), wire[:senderProofBytes]) {
+			if sender.Confirm(invalid) || !bytes.Equal(sender.RecoveryProof(), wire[:senderProofBytes]) {
 				t.Fatal("invalid receipt changed sender state")
 			}
 		}
 		cached := sender.state.payload
-		if !sender.confirmReceipt(receipt) {
+		if !sender.Confirm(receipt) {
 			t.Fatal("valid receipt rejected")
 		}
 		assertCleared(t, keys.receipt, keys.recovery, cached)
@@ -152,7 +151,7 @@ func TestDeliveryReceipt(t *testing.T) {
 		wg.Wait()
 		for range 8 {
 			wg.Go(func() {
-				if sender.confirmReceipt(opened.receipt()) {
+				if sender.Confirm(opened.receipt()) {
 					confirmations.Add(1)
 				}
 			})
@@ -169,9 +168,9 @@ func TestDeliveryReceipt(t *testing.T) {
 		tag, payload := opened.state.tag, opened.state.payload
 		receipt := opened.receipt()
 		var wg sync.WaitGroup
-		wg.Go(sender.destroy)
+		wg.Go(sender.Destroy)
 		wg.Go(opened.destroy)
-		wg.Go(func() { sender.confirmReceipt(receipt) })
+		wg.Go(func() { sender.Confirm(receipt) })
 		inFlight := opened.replayReceipt(wire)
 		wg.Wait()
 		if inFlight != nil && !bytes.Equal(inFlight, receipt) {
@@ -180,7 +179,7 @@ func TestDeliveryReceipt(t *testing.T) {
 		assertCleared(t, tag, payload)
 		assertClosedHandoff(t, opened, wire)
 		assertClosedHandoff(t, openedDelivery{}, wire)
-		if sender.confirmReceipt(receipt) || (sealedDelivery{}).confirmReceipt(receipt) {
+		if sender.Confirm(receipt) || (PendingReceipt{}).Confirm(receipt) {
 			t.Fatal("closed sender confirmed")
 		}
 	})

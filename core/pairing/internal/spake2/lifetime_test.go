@@ -107,7 +107,7 @@ func TestAttemptDisposal(t *testing.T) {
 				t.Fatal("failed attempt retained confirmation material")
 			}
 		}
-		if _, _, err := b.Confirm(state.expected); !errors.Is(err, ErrConfirmation) {
+		if _, _, err := b.Confirm(state.expected); !errors.Is(err, ErrExchange) {
 			t.Fatal("sender survived cancellation or failure")
 		}
 	}
@@ -126,7 +126,7 @@ func TestDuplicateCallbacksConsumeOnce(t *testing.T) {
 	cA, pending := consumeOnce(t, *a, ErrExchange, func(copy Receiver) ([]byte, *Pending, error) {
 		return copy.Initiate(pB)
 	})
-	cB, keyB := consumeOnce(t, *b, ErrConfirmation, func(copy Response) ([]byte, *SharedKey, error) {
+	cB, keyB := consumeOnce(t, *b, ErrExchange, func(copy Response) ([]byte, *SharedKey, error) {
 		return copy.Confirm(cA)
 	})
 	keyA, err := pending.Confirm(cB)
@@ -200,7 +200,7 @@ func TestConcurrentAttempts(t *testing.T) {
 	if proof, key, err := first.response.Confirm(second.cA); !errors.Is(err, ErrConfirmation) || proof != nil || key != nil {
 		t.Fatal("accepted another attempt's proof")
 	}
-	if _, _, err := first.response.Confirm(first.cA); !errors.Is(err, ErrConfirmation) {
+	if _, _, err := first.response.Confirm(first.cA); !errors.Is(err, ErrExchange) {
 		t.Fatal("retried a failed confirmation")
 	}
 	cB, keyB, err := second.response.Confirm(second.cA)

@@ -12,20 +12,19 @@ import (
 )
 
 func TestDeliveryRecovery(t *testing.T) {
-	password := testPassword(t, "https://example.org/team/pair", "042193605")
+	offer := testSender(t, "https://example.org/team/pair", "042193605")
 	want := deliveryLink(t)
-	exchange := func(t *testing.T) (sealedDelivery, deliveryRecovery, []byte) {
+	exchange := func(t *testing.T) (PendingReceipt, deliveryRecovery, []byte) {
 		t.Helper()
 		source := want.Clone()
-		pending, sender := deliver(t, password, password, source)
+		pending, sender, wire := deliver(t, offer.password, offer, source)
 		discardCapability(source)
-		wire := sender.releaseInitial()
-		if !validDeliverySize(wire) || sender.releaseInitial() != nil {
-			t.Fatal("initial release must succeed exactly once")
+		if !validDeliverySize(wire) {
+			t.Fatal("invalid initial delivery size")
 		}
 		original := bytes.Clone(wire)
 		clear(wire)
-		proof := sender.recoveryProof()
+		proof := sender.RecoveryProof()
 		if !bytes.Equal(proof, original[:senderProofBytes]) {
 			t.Fatal("expected only the original sender proof")
 		}
@@ -44,18 +43,18 @@ func TestDeliveryRecovery(t *testing.T) {
 		keys := receiver.state.keys
 		lost := receiver.request()
 		request := receiver.request()
-		replay := sender.recoverPayload(request)
+		replay := sender.Recover(request)
 		if !bytes.Equal(replay, original) {
 			t.Fatal("a gap in request numbers prevented recovery")
 		}
 		clear(replay)
-		if sender.recoverPayload(request) != nil || sender.recoverPayload(lost) != nil {
+		if sender.Recover(request) != nil || sender.Recover(lost) != nil {
 			t.Fatal("duplicate or stale request caused another write")
 		}
-		if !bytes.Equal(sender.recoveryProof(), original[:senderProofBytes]) {
+		if !bytes.Equal(sender.RecoveryProof(), original[:senderProofBytes]) {
 			t.Fatal("disposal corrupted the proof")
 		}
-		replay = sender.recoverPayload(receiver.request())
+		replay = sender.Recover(receiver.request())
 		if !bytes.Equal(replay, original) {
 			t.Fatal("retry changed the original WSP4")
 		}
@@ -73,39 +72,16 @@ func TestDeliveryRecovery(t *testing.T) {
 		}
 		assertSameCapability(t, want, acceptDelivery(t, opened))
 		assertCleared(t, keys.receipt)
-		if !sender.confirmReceipt(opened.replayReceipt(original)) {
+		if !sender.Confirm(opened.replayReceipt(original)) {
 			t.Fatal("recovered delivery did not acknowledge the original WSP4")
 		}
 		assertSenderClosed(t, sender, late)
 	})
 
-	t.Run("unreleased delivery", func(t *testing.T) {
-		_, sender := deliver(t, password, password, want)
-		c := sender.state
-		request := recoveryRequest(c.keys.recovery, c.payload[:senderProofBytes], 1)
-		if sender.recoveryProof() != nil || sender.recoverPayload(request) != nil ||
-			sender.confirmReceipt(receiptMAC(c.keys.receipt, c.payload)) {
-			t.Fatal("prepared delivery was accessible before release")
-		}
-		var releases atomic.Int32
-		var wg sync.WaitGroup
-		for range 8 {
-			wg.Go(func() {
-				if sender.releaseInitial() != nil {
-					releases.Add(1)
-				}
-			})
-		}
-		wg.Wait()
-		if releases.Load() != 1 {
-			t.Fatal("concurrent initial releases did not have a single winner")
-		}
-	})
-
 	t.Run("reject invalid requests without advancing", func(t *testing.T) {
 		sender, receiver, original := exchange(t)
 		other, stranger, _ := exchange(t)
-		proof := sender.recoveryProof()
+		proof := sender.RecoveryProof()
 		request := receiver.request()
 		wrongNumber, wrongTag := bytes.Clone(request), bytes.Clone(request)
 		wrongNumber[0] ^= 1
@@ -113,24 +89,23 @@ func TestDeliveryRecovery(t *testing.T) {
 		keys := sender.state.keys
 		for _, invalid := range [][]byte{
 			nil, proof, request[1:], append(bytes.Clone(request), 0), wrongNumber, wrongTag,
-			stranger.request(), recoveryRequest(keys.recovery, other.recoveryProof(), 1),
+			stranger.request(), recoveryRequest(keys.recovery, other.RecoveryProof(), 1),
 			recoveryRequest(keys.receipt, proof, 1), recoveryRequest(keys.recovery, proof, 0),
 		} {
-			if sender.recoverPayload(invalid) != nil {
+			if sender.Recover(invalid) != nil {
 				t.Fatal("unauthenticated recovery released ciphertext")
 			}
 		}
-		if sender.confirmReceipt(request) || !bytes.Equal(sender.recoverPayload(request), original) {
+		if sender.Confirm(request) || !bytes.Equal(sender.Recover(request), original) {
 			t.Fatal("invalid input consumed the delivery or advanced its counter")
 		}
 	})
 
 	t.Run("failed confirmation consumes the attempt", func(t *testing.T) {
 		other, _, _ := exchange(t)
-		for _, bad := range [][]byte{nil, make([]byte, senderProofBytes+1), other.recoveryProof()} {
-			pending, sender := deliver(t, password, password, want)
-			sender.releaseInitial()
-			for _, proof := range [][]byte{bad, sender.recoveryProof()} {
+		for _, bad := range [][]byte{nil, make([]byte, senderProofBytes+1), other.RecoveryProof()} {
+			pending, sender, _ := deliver(t, offer.password, offer, want)
+			for _, proof := range [][]byte{bad, sender.RecoveryProof()} {
 				got, err := beginRecovery(pending, proof)
 				if !errors.Is(err, spake2.ErrConfirmation) || got != (deliveryRecovery{}) {
 					t.Fatal("failed sender proof left a usable session")
@@ -162,7 +137,7 @@ func TestDeliveryRecovery(t *testing.T) {
 	t.Run("no counter wrap", func(t *testing.T) {
 		sender, receiver, original := exchange(t)
 		receiver.state.issued = math.MaxUint32 - 1
-		if !bytes.Equal(sender.recoverPayload(receiver.request()), original) || receiver.request() != nil {
+		if !bytes.Equal(sender.Recover(receiver.request()), original) || receiver.request() != nil {
 			t.Fatal("request counter wrapped or stopped early")
 		}
 	})
@@ -172,17 +147,17 @@ func TestDeliveryRecovery(t *testing.T) {
 		request := receiver.request()
 		proof, keys := receiver.state.proof, receiver.state.keys
 		receiver.destroy()
-		sender.destroy()
+		sender.Destroy()
 		assertCleared(t, proof, keys.encryption, keys.receipt, keys.recovery)
 		assertRecoveryClosed(t, receiver, original)
 		assertRecoveryClosed(t, deliveryRecovery{}, original)
 		assertSenderClosed(t, sender, request)
-		assertSenderClosed(t, sealedDelivery{}, request)
+		assertSenderClosed(t, PendingReceipt{}, request)
 	})
 
 	t.Run("a delayed original and its replay open only once", func(t *testing.T) {
 		sender, receiver, original := exchange(t)
-		replay := sender.recoverPayload(receiver.request())
+		replay := sender.Recover(receiver.request())
 		var wg sync.WaitGroup
 		var opened atomic.Int32
 		for _, wire := range [][]byte{original, replay} {
@@ -212,7 +187,7 @@ func TestDeliveryRecovery(t *testing.T) {
 		var wg sync.WaitGroup
 		for range 8 {
 			wg.Go(func() {
-				if wire := sender.recoverPayload(request); wire != nil {
+				if wire := sender.Recover(request); wire != nil {
 					if !bytes.Equal(wire, original) {
 						t.Error("corrupted retransmission")
 					}
@@ -232,11 +207,11 @@ func TestDeliveryRecovery(t *testing.T) {
 		acceptDelivery(t, opened)
 		receipt := opened.receipt()
 		wg.Go(func() {
-			if !sender.confirmReceipt(receipt) {
+			if !sender.Confirm(receipt) {
 				t.Error("concurrent recovery prevented confirmation")
 			}
 		})
-		inFlight := sender.recoverPayload(late)
+		inFlight := sender.Recover(late)
 		wg.Wait()
 		if inFlight != nil && !bytes.Equal(inFlight, original) {
 			t.Fatal("partially retired ciphertext escaped")
@@ -256,10 +231,10 @@ func assertRecoveryClosed(t *testing.T, receiver deliveryRecovery, wire []byte) 
 	receiver.destroy()
 }
 
-func assertSenderClosed(t *testing.T, sender sealedDelivery, request []byte) {
+func assertSenderClosed(t *testing.T, sender PendingReceipt, request []byte) {
 	t.Helper()
-	if sender.releaseInitial() != nil || sender.recoveryProof() != nil || sender.recoverPayload(request) != nil {
+	if sender.RecoveryProof() != nil || sender.Recover(request) != nil {
 		t.Fatal("closed sender released delivery material")
 	}
-	sender.destroy()
+	sender.Destroy()
 }

@@ -55,7 +55,7 @@ func TestDeriveW(t *testing.T) {
 				IdentityA: ReceiverIdentity, IdentityB: SenderIdentity, AAD: ctx.confirmationAAD,
 			})
 			defer peer.Destroy()
-			checkPairing(t, password, peer, true)
+			checkPairing(t, password, Sender{peer}, true)
 		})
 	}
 }
@@ -76,7 +76,7 @@ func TestDeriveWRejectsUnboundCode(t *testing.T) {
 		{ctx, Code{slot: ctx.Slot()}},
 		{ctx, other},
 	} {
-		if w, err := derivePassword(tc.ctx, tc.code); !errors.Is(err, ErrInvalidCode) || w != (spake2.Password{}) {
+		if s, err := NewSender(tc.ctx, tc.code); !errors.Is(err, ErrInvalidCode) || s != (Sender{}) {
 			t.Fatal("accepted missing or mismatched credentials")
 		}
 	}

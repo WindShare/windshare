@@ -31,22 +31,24 @@ func recoveryRequest(key, cB []byte, number uint32) []byte {
 	return mac.Sum(counter)
 }
 
-// Only cB may be repeated before the receiver proves it still holds the
-// original session. A transport buffer must never alias the cached frame.
-func (d sealedDelivery) recoveryProof() []byte {
+// RecoveryProof returns a copy of cB alone, or nil after retirement.
+// The receiver needs it to authenticate a request if all of WSP4 was lost.
+func (d PendingReceipt) RecoveryProof() []byte {
 	c := d.state
 	if c == nil {
 		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.phase != awaitingReceipt {
+	if c.payload == nil {
 		return nil
 	}
 	return bytes.Clone(c.payload[:senderProofBytes])
 }
 
-func (d sealedDelivery) recoverPayload(request []byte) []byte {
+// Recover returns an independent copy of the committed WSP4 only for a
+// fresh, authenticated request. Invalid or stale requests return nil.
+func (d PendingReceipt) Recover(request []byte) []byte {
 	c := d.state
 	if c == nil || len(request) != recoveryRequestBytes {
 		return nil
@@ -54,7 +56,7 @@ func (d sealedDelivery) recoverPayload(request []byte) []byte {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	number := binary.BigEndian.Uint32(request)
-	if c.phase != awaitingReceipt || number <= c.lastRecovery {
+	if c.payload == nil || number <= c.lastRecovery {
 		return nil
 	}
 	expected := recoveryRequest(c.keys.recovery, c.payload[:senderProofBytes], number)

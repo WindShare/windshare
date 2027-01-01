@@ -11,7 +11,7 @@ import (
 func TestPairingCredentials(t *testing.T) {
 	const service = "https://example.org/team/pair"
 	const digits = "042193605"
-	sender := testPassword(t, service, digits)
+	sender := testSender(t, service, digits)
 	for _, tc := range []struct {
 		name, service, digits string
 	}{
@@ -20,60 +20,60 @@ func TestPairingCredentials(t *testing.T) {
 		{"wrong service", "https://example.org/pair", digits},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			checkPairing(t, testPassword(t, tc.service, tc.digits), sender, false)
+			checkPairing(t, testSender(t, tc.service, tc.digits).password, sender, false)
 		})
 	}
 
 	// Failed attempts cannot consume or corrupt the sender's derivation.
-	receiver := testPassword(t, "wss://EXAMPLE.org:443/team/pair/", digits)
+	receiver := testSender(t, "wss://EXAMPLE.org:443/team/pair/", digits).password
 	for range 2 {
 		checkPairing(t, receiver, sender, true)
 	}
 }
 
-func testPassword(t *testing.T, service, digits string) spake2.Password {
+func testSender(t *testing.T, service, digits string) Sender {
 	t.Helper()
 	code, err := ParseCode(digits)
 	if err != nil {
 		t.Fatal(err)
 	}
-	password, err := derivePassword(contextForCode(t, service, digits), code)
+	sender, err := NewSender(contextForCode(t, service, digits), code)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(password.Destroy)
-	return password
+	t.Cleanup(sender.Destroy)
+	return sender
 }
 
-func startPairing(t *testing.T, a, b spake2.Password) ([]byte, *spake2.Pending, *spake2.Response) {
+func startPairing(t *testing.T, a spake2.Password, b Sender) ([]byte, *spake2.Pending, SenderAttempt) {
 	t.Helper()
 	pA, receiver, err := a.Start()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer receiver.Destroy()
-	pB, response, err := b.Answer(pA)
+	pB, attempt, err := b.Answer(pA)
 	clear(pA)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(response.Destroy)
+	t.Cleanup(attempt.Destroy)
 	cA, pending, err := receiver.Initiate(pB)
 	clear(pB)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(pending.Destroy)
-	return cA, pending, response
+	return cA, pending, attempt
 }
 
-func checkPairing(t *testing.T, a, b spake2.Password, match bool) {
+func checkPairing(t *testing.T, a spake2.Password, b Sender, match bool) {
 	t.Helper()
-	cA, pending, response := startPairing(t, a, b)
-	cB, keyB, err := response.Confirm(cA)
+	cA, pending, attempt := startPairing(t, a, b)
+	auth, err := attempt.Authenticate(cA)
 	clear(cA)
 	if !match {
-		if !errors.Is(err, spake2.ErrConfirmation) || cB != nil || keyB != nil {
+		if !errors.Is(err, ErrAuthentication) || auth != (AuthenticatedAttempt{}) {
 			t.Fatal("mismatched credentials released a proof or key")
 		}
 		return
@@ -81,14 +81,15 @@ func checkPairing(t *testing.T, a, b spake2.Password, match bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer keyB.Destroy()
+	cB, right := auth.take()
+	defer clear(cB)
+	defer clear(right)
 	keyA, err := pending.Confirm(cB)
 	if err != nil {
 		t.Fatal(err)
 	}
-	left, right := keyA.TakeBytes(), keyB.TakeBytes()
+	left := keyA.TakeBytes()
 	defer clear(left)
-	defer clear(right)
 	if len(left) == 0 || !bytes.Equal(left, right) {
 		t.Fatal("confirmed keys differ")
 	}

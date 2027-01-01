@@ -87,6 +87,11 @@ func (t *transcript) prepareResponse(aad []byte) (*Response, error) {
 // Only successful verification releases either cB or Ke to the sender.
 func (r *Response) Confirm(cA []byte) (cB []byte, key *SharedKey, err error) {
 	state := r.take()
+	// A late callback has no proof left to verify. Reporting a mismatch
+	// here would charge the sender's failure budget a second time.
+	if state.cB == nil {
+		return nil, nil, ErrExchange
+	}
 	key, err = state.verify(cA)
 	if err != nil {
 		clear(state.cB)

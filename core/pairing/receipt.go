@@ -22,16 +22,16 @@ func receiptMAC(key, payload []byte) []byte {
 	return mac.Sum(nil)
 }
 
-// Only the first authenticated receipt can advance the sender's attempt.
+// Confirm returns true only for the first valid WSP5 and retires recovery.
 // Invalid input must not evict a delivery that is still recoverable.
-func (d sealedDelivery) confirmReceipt(receipt []byte) bool {
+func (d PendingReceipt) Confirm(receipt []byte) bool {
 	c := d.state
 	if c == nil || len(receipt) != sha256.Size {
 		return false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.phase != awaitingReceipt {
+	if c.payload == nil {
 		return false
 	}
 	expected := receiptMAC(c.keys.receipt, c.payload)

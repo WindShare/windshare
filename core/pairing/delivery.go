@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/pairing/internal/spake2"
@@ -32,22 +33,24 @@ const (
 
 var errDelivery = errors.New("pairing: invalid capability delivery")
 
-// A prepared payload has no authority to send itself. The offer owner must
-// commit the authenticated attempt before releasing bytes to the transport.
-// Copies share the same cache so a late callback cannot revive a closed offer.
-type sealedDelivery struct{ state *deliveryCache }
+// PreparedDelivery holds both copies so the offer owner can commit under
+// its lifecycle lock without encoding, allocating or copying a frame.
+type PreparedDelivery struct {
+	ready *atomic.Pointer[preparedPayload]
+}
 
-type deliveryPhase uint8
+type preparedPayload struct {
+	wire  []byte
+	cache *deliveryCache
+}
 
-const (
-	deliveryRetired deliveryPhase = iota
-	deliveryPrepared
-	awaitingReceipt
-)
+// PendingReceipt owns recovery and confirmation for one committed WSP4.
+// The offer owner must gate retransmission on the same live offer and
+// destroy this handle when the recovery window closes.
+type PendingReceipt struct{ state *deliveryCache }
 
 type deliveryCache struct {
 	mu           sync.Mutex
-	phase        deliveryPhase
 	payload      []byte
 	keys         continuationKeys
 	lastRecovery uint32
@@ -69,57 +72,76 @@ func (continuationKeys) Format(state fmt.State, _ rune) {
 	_, _ = io.WriteString(state, "[pairing keys]")
 }
 
-func (sealedDelivery) Format(state fmt.State, _ rune) {
+func (PreparedDelivery) Format(state fmt.State, _ rune) {
 	_, _ = io.WriteString(state, "[pairing delivery]")
 }
 
-func prepareDelivery(response *spake2.Response, cA []byte, capability link.Link) (sealedDelivery, error) {
-	cB, shared, err := response.Confirm(cA)
-	if err != nil {
-		return sealedDelivery{}, err
+func (PendingReceipt) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, "[pairing pending receipt]")
+}
+
+// Prepare consumes the attempt even on local failure and borrows the
+// capability only for this call. Run it outside the share lifecycle lock.
+// No delivery bytes are available until Commit.
+func (a AuthenticatedAttempt) Prepare(capability link.Link) (PreparedDelivery, error) {
+	cB, ke := a.take()
+	if ke == nil {
+		return PreparedDelivery{}, ErrInactive
 	}
 	defer clear(cB)
-	defer shared.Destroy()
+	defer clear(ke)
 
 	plain, err := capability.EncodePortable()
 	if err != nil {
-		return sealedDelivery{}, err
+		return PreparedDelivery{}, err
 	}
 	defer clear(plain)
-	keys, err := deriveDeliveryKeys(shared.TakeBytes(), cB)
+	keys, err := deriveDeliveryKeys(ke, cB)
 	if err != nil {
-		return sealedDelivery{}, err
+		return PreparedDelivery{}, err
 	}
 	aead, err := keys.takeCipher()
 	if err != nil {
 		keys.destroy()
-		return sealedDelivery{}, err
+		return PreparedDelivery{}, err
 	}
 	payload := make([]byte, senderProofBytes, deliveryOverhead+len(plain))
 	copy(payload, cB)
 	payload = aead.Seal(payload, nil, plain, cB)
-	return sealedDelivery{&deliveryCache{
-		phase: deliveryPrepared, payload: payload, keys: keys.continuationKeys,
-	}}, nil
+	ready := new(atomic.Pointer[preparedPayload])
+	ready.Store(&preparedPayload{
+		wire:  bytes.Clone(payload),
+		cache: &deliveryCache{payload: payload, keys: keys.continuationKeys},
+	})
+	return PreparedDelivery{ready}, nil
 }
 
-// The offer owner releases WSP4 once at commit, before doing any I/O.
-// Even a failed first write must go through authenticated recovery.
-func (d sealedDelivery) releaseInitial() []byte {
-	c := d.state
-	if c == nil {
+func (d PreparedDelivery) take() *preparedPayload {
+	if d.ready == nil {
 		return nil
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.phase != deliveryPrepared {
-		return nil
-	}
-	c.phase = awaitingReceipt
-	return bytes.Clone(c.payload)
+	return d.ready.Swap(nil)
 }
 
-func (d sealedDelivery) destroy() {
+// Commit releases WSP4 once for this attempt. The caller must check the
+// share, generation, lease and deadline and consume any single-use offer
+// in the same critical section. Even a failed write requires recovery.
+func (d PreparedDelivery) Commit() ([]byte, PendingReceipt, error) {
+	p := d.take()
+	if p == nil {
+		return nil, PendingReceipt{}, ErrInactive
+	}
+	return p.wire, PendingReceipt{p.cache}, nil
+}
+
+func (d PreparedDelivery) Destroy() {
+	if p := d.take(); p != nil {
+		clear(p.wire)
+		p.cache.retire()
+	}
+}
+
+func (d PendingReceipt) Destroy() {
 	if d.state == nil {
 		return
 	}
@@ -129,7 +151,6 @@ func (d sealedDelivery) destroy() {
 }
 
 func (c *deliveryCache) retire() {
-	c.phase = deliveryRetired
 	clear(c.payload)
 	c.payload = nil
 	c.keys.destroy()

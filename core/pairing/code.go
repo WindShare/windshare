@@ -1,5 +1,5 @@
-// Package pairing defines credentials for online pickup, independent of lease
-// lifetime, sender policy and transport.
+// Package pairing defines credentials and authenticated capability delivery
+// for online pickup, independent of lease lifetime, sender policy and transport.
 package pairing
 
 import (
