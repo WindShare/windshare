@@ -48,15 +48,39 @@ func TestSTUNSamplesUseUDPEvidenceOnPreferredInterface(t *testing.T) {
 	if samples[0] != bound[2] {
 		t.Fatalf("expected first UDP source on preferred interface, got %v", samples)
 	}
+	mappedUDP := netip.AddrPortFrom(netip.AddrFrom16(udp.As16()), bound[2].Port())
+	if got := plan.stunSamples([]netip.AddrPort{bound[0], mappedUDP}); got != samples {
+		t.Fatalf("mapped socket lost its UDP route: got %v, want %v", got, samples)
+	}
+	checks := probeSTUN(t.Context(), testBinding{reachableIPv4: udp}, samples, ipv4STUNPool(t))
+	if len(checks) != 1 || checks[0].Local != udp.String() || checks[0].Status != Passed {
+		t.Fatalf("expected one result attributed to the sampled socket: %+v", checks)
+	}
+}
+
+func ipv4STUNPool(t *testing.T) icepolicy.ICEEndpointPool {
+	t.Helper()
 	pool, err := icepolicy.NewICEEndpointPool([]icepolicy.Endpoint{
 		{ID: "v4", Family: "ipv4", URL: "stun:203.0.113.1:3478", Enabled: true, Trust: "local"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	checks := probeSTUN(t.Context(), testBinding{reachableIPv4: udp}, samples, pool)
-	if len(checks) != 1 || checks[0].Local != udp.String() || checks[0].Status != Passed {
-		t.Fatalf("expected one result attributed to the sampled socket: %+v", checks)
+	return pool
+}
+
+func TestSTUNSamplesKeepMappedIPv4SeparateFromIPv6(t *testing.T) {
+	v4 := netip.MustParseAddrPort("192.0.2.2:1001")
+	mapped := netip.MustParseAddrPort("[::ffff:192.0.2.2]:1001")
+	v6 := netip.MustParseAddrPort("[2001:db8::2]:1002")
+	plan := socketPlan{}
+	samples := plan.stunSamples([]netip.AddrPort{mapped})
+	checks := probeSTUN(t.Context(), testBinding{reachableIPv4: v4.Addr()}, samples, ipv4STUNPool(t))
+	if len(checks) != 1 || checks[0].Status != Passed || checks[0].Local != v4.Addr().String() {
+		t.Errorf("mapped IPv4 should reach the IPv4 server: %+v", checks)
+	}
+	if got := plan.stunSamples([]netip.AddrPort{mapped, v6}); got != [2]netip.AddrPort{v4, v6} {
+		t.Errorf("expected independent IPv4 and IPv6 sockets, got %v", got)
 	}
 }
 
