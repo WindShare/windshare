@@ -264,13 +264,8 @@ func (s *activeShare) serve(ctx, resourceContext context.Context, request Reques
 			o.emit(Observation{RelayAvailability: &availability})
 		})
 	}
-	// Resolve routes once. A later pickup must see the same authority as
-	// the published link even if discovery or verification has changed.
 	ready := Ready{Capability: s.prepared.Capability(), SelectedRootSummary: s.prepared.SelectedRootSummary(), RelayEndpoint: endpoint, Registrations: registrations}
-	if d.PublishRoutes != nil {
-		ready.FrozenCandidates = d.PublishRoutes(&ready.Capability, registrations.Candidates)
-	}
-	if !d.Controller.publish(ready) {
+	if !d.Controller.publish(ready, d.Routes) {
 		return task.FailureNone, nil
 	}
 	s.ready = true

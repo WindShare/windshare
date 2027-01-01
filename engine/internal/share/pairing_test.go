@@ -34,7 +34,7 @@ func pairingController(t *testing.T, now func() time.Time) (*Controller, pairing
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.publish(Ready{Capability: capability})
+	c.publish(Ready{Capability: capability}, nil)
 	t.Cleanup(c.activity.stop)
 	slot, err := pairing.ParseSlot("001")
 	if err != nil {
@@ -54,7 +54,7 @@ func TestPairingRequiresPortablePublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.publish(Ready{Capability: capability})
+	c.publish(Ready{Capability: capability}, nil)
 	if _, err := c.BeginPairing(SinglePickup); !errors.Is(err, link.ErrMalformedLink) || c.activity.pairing != nil {
 		t.Fatal("oversized authority initiated a registration", err)
 	}

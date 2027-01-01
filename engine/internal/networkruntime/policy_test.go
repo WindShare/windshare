@@ -19,7 +19,6 @@ import (
 	"github.com/windshare/windshare/connectivity/icepolicy"
 	"github.com/windshare/windshare/connectivity/relayplan"
 	"github.com/windshare/windshare/core/diagnostics"
-	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/nodedirectory"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/internal/statefile"
@@ -159,10 +158,9 @@ func TestSkipFrontendProbesPreservesFrontendIdentityAndAliases(t *testing.T) {
 		if sel.Frontend != frontend.URL {
 			t.Fatalf("Plan(explicit=%q) Frontend = %q, want %q", explicit, sel.Frontend, frontend.URL)
 		}
-		var capLink link.Link
-		sel.PublishRelayHints(&capLink, []string{"https://cn1.example"})
-		if !slices.Equal(capLink.NodeAliases, []string{"cn1"}) {
-			t.Fatalf("Plan(explicit=%q) lost alias eligibility: aliases=%v relays=%v", explicit, capLink.NodeAliases, capLink.Relays)
+		hints := sel.PublishRelayHints([]string{"https://cn1.example"})
+		if !slices.Equal(hints.NodeAliases, []string{"cn1"}) {
+			t.Fatalf("Plan(explicit=%q) lost alias eligibility: aliases=%v relays=%v", explicit, hints.NodeAliases, hints.Relays)
 		}
 	}
 }

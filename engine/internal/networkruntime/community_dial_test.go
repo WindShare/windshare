@@ -19,7 +19,6 @@ import (
 	"github.com/windshare/windshare/connectivity/relayretry"
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/diagnostics"
-	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/internal/community"
 	"github.com/windshare/windshare/engine/relayconfig"
@@ -146,9 +145,8 @@ func TestColdCommunityCanPublishAlongsideUnreachableOfficialDirectory(t *testing
 		t.Fatalf("startup plan = %+v, %v", selection.Plan, err)
 	}
 	defer selection.ReleaseAuthorization()
-	var capability link.Link
-	selection.PublishRelayHints(&capability, []string{seed})
-	if len(capability.Relays) != 0 {
+	hints := selection.PublishRelayHints([]string{seed})
+	if len(hints.Relays) != 0 {
 		t.Fatal("unverified seed in link")
 	}
 	c, verified := selection.Discovery.Resolve(t.Context())
@@ -156,9 +154,9 @@ func TestColdCommunityCanPublishAlongsideUnreachableOfficialDirectory(t *testing
 	if !verified || c.URL != seed || relay == nil || relay.Registration.Authorization != nil || !relay.Registration.Community.Ready.Load() {
 		t.Fatalf("cold seed did not independently qualify as a relay: %+v", c)
 	}
-	selection.PublishRelayHints(&capability, []string{seed})
-	if len(capability.Relays) != 1 || capability.Relays[0] != seed {
-		t.Fatalf("community-only hints = %v", capability.Relays)
+	hints = selection.PublishRelayHints([]string{seed})
+	if len(hints.Relays) != 1 || hints.Relays[0] != seed {
+		t.Fatalf("community-only hints = %v", hints.Relays)
 	}
 }
 

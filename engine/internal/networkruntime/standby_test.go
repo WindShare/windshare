@@ -16,7 +16,6 @@ import (
 	"github.com/windshare/windshare/connectivity/relayplan"
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/diagnostics"
-	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/engine/internal/community"
 	"github.com/windshare/windshare/engine/relayprofile"
 )
@@ -129,8 +128,7 @@ func TestOfficialStartupUsesInFlightCommunityRefresh(t *testing.T) {
 				}
 			})
 			err = set.WaitReady(ctx)
-			var hints link.Link
-			sel.PublishRelayHints(&hints, set.FreezeRegistrations(nil).Candidates)
+			hints := sel.PublishRelayHints(set.FreezeRegistrations(nil).Candidates)
 			seed.unblock()
 			<-refreshed
 			if seed.pulls.Load() != 1 {
@@ -349,11 +347,10 @@ func TestLateCommunityVerificationDuringStartup(t *testing.T) {
 				return
 			}
 			frozen := set.FreezeRegistrations(nil)
-			var capability link.Link
-			sel.PublishRelayHints(&capability, frozen.Candidates)
+			hints := sel.PublishRelayHints(frozen.Candidates)
 			if err != nil || attempts.Load() != 1 || set.ReadyRelayURL() != g.second ||
-				!slices.Equal(frozen.Admitted, []string{g.second}) || !slices.Contains(capability.Relays, g.second) {
-				t.Fatalf("attempts=%d err=%v registrations=%+v hints=%v", attempts.Load(), err, frozen, capability.Relays)
+				!slices.Equal(frozen.Admitted, []string{g.second}) || !slices.Contains(hints.Relays, g.second) {
+				t.Fatalf("attempts=%d err=%v registrations=%+v hints=%v", attempts.Load(), err, frozen, hints.Relays)
 			}
 		})
 	}

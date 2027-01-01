@@ -13,7 +13,7 @@ import (
 func TestReadinessRetainsCapabilityOwnershipAcrossProviderAndCallerMutation(t *testing.T) {
 	controller := NewController()
 	original := Ready{Capability: link.Link{ReadSecret: []byte{1, 2}, PKHash: []byte{3, 4}, Relays: []string{"https://relay.example"}}}
-	controller.publish(original)
+	controller.publish(original, nil)
 	original.Capability.ReadSecret[0] = 5
 	original.Capability.PKHash[0] = 6
 	original.Capability.Relays[0] = "https://mutated.example"
@@ -46,7 +46,7 @@ func TestPublicationAndPreReadyCancellationSettleStartupOnce(t *testing.T) {
 	defer cancel()
 	go func() {
 		<-start
-		published <- controller.publish(Ready{})
+		published <- controller.publish(Ready{}, nil)
 	}()
 	go func() {
 		<-start

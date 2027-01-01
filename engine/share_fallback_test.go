@@ -245,7 +245,7 @@ func TestShareReadyAndSnapshotStayImmutableAfterRetiringUnverifiedCommunityRoute
 			return share.Run(ctx, share.Request{Source: source, Relays: selection.Relays}, share.Dependencies{
 				Control:          control,
 				Controller:       controller,
-				PublishRoutes:    selection.PublishRelayHints,
+				Routes:           &selection,
 				RevisionCapacity: app.revisions,
 				CatalogBudget:    app.catalog,
 				CacheBudget:      app.cache,

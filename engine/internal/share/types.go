@@ -106,12 +106,16 @@ type SleepInhibitor interface {
 	InhibitSleep(reason string) (release func(), err error)
 }
 
+type RoutePublisher interface {
+	PublishRelayHints(selected []string) networkconfig.PublishedRoutes
+}
+
 type Dependencies struct {
 	TURNProvider     turnsession.Provider
 	Clock            relayset.Clock
 	Control          task.Control
 	Controller       *Controller
-	PublishRoutes    func(*link.Link, []string) []networkconfig.Candidate
+	Routes           RoutePublisher
 	RevisionCapacity *content.HandlePool
 	CatalogBudget    *catalog.BudgetAccount
 	CacheBudget      *contentflow.ProcessCacheBudget

@@ -39,6 +39,14 @@ type Candidate struct {
 	ServerRetryAt time.Time
 }
 
+// PublishedRoutes owns the selected hints and the decision that produced
+// them. Route selection never needs access to the share's read secret.
+type PublishedRoutes struct {
+	Relays      []string
+	NodeAliases []string
+	Candidates  []Candidate
+}
+
 type Filter struct{ Endpoint, Reason string }
 type Decision struct {
 	DirectoryGeneration uint64

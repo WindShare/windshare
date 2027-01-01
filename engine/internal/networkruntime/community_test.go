@@ -27,7 +27,6 @@ import (
 	"github.com/windshare/windshare/connectivity/relayplan"
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/diagnostics"
-	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/nodedirectory"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/internal/community"
@@ -112,15 +111,14 @@ func TestCachedCommunityPlanWithoutDirectoryDoesNotLeakTicketsOrColdHints(t *tes
 	if selection.Plan.Network[0].Source != relayplan.Community || reg.Authorization != nil || reg.Community == nil || reg.Community.Origin != r.config.LinkHost {
 		t.Fatal(reg, selection.Plan)
 	}
-	capability := link.Link{}
-	selection.PublishRelayHints(&capability, []string{peer})
-	if len(capability.Relays) != 0 {
-		t.Fatal("unverified community hint", capability)
+	hints := selection.PublishRelayHints([]string{peer})
+	if len(hints.Relays) != 0 {
+		t.Fatal("unverified community hint", hints)
 	}
 	reg.Community.Ready.Store(true)
-	selection.PublishRelayHints(&capability, []string{peer})
-	if !slices.Equal(capability.Relays, []string{peer}) {
-		t.Fatal(capability)
+	hints = selection.PublishRelayHints([]string{peer})
+	if !slices.Equal(hints.Relays, []string{peer}) {
+		t.Fatal(hints)
 	}
 	if _, err := r.Plan(t.Context(), relayprofile.Plan(nil).WithoutCommunity(), ""); err == nil {
 		t.Fatal("opt-out included community candidate")

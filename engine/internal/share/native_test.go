@@ -208,7 +208,7 @@ func TestReadinessWaitCancellationDoesNotResolveOrCancelShare(t *testing.T) {
 	if _, err := controller.Ready(canceled); !errors.Is(err, context.Canceled) {
 		t.Fatalf("ready err=%v", err)
 	}
-	controller.publish(Ready{})
+	controller.publish(Ready{}, nil)
 	if _, err := controller.Ready(context.Background()); err != nil {
 		t.Fatalf("canceled wait poisoned retained readiness: %v", err)
 	}

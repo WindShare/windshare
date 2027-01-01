@@ -297,14 +297,12 @@ func TestPublicationKeepsPendingHintsAndOmitsRejectedRegistrations(t *testing.T)
 		Network:    []relayplan.Candidate{{URL: "failed-node", Alias: "one"}, {URL: "pending-node", Alias: "two"}},
 		Standby:    []relayplan.Candidate{{URL: "standby", Alias: "three"}, {URL: "dormant", Alias: "four"}},
 	}}
-	capability := link.Link{Relays: []string{"ready", "rejected", "pending", "failed-node", "pending-node"}}
-	selection.PublishRelayHints(&capability, []string{"ready", "pending", "pending-node", "standby"})
-	if !slices.Equal(capability.Relays, []string{"ready", "pending"}) || !slices.Equal(capability.NodeAliases, []string{"two", "three"}) {
-		t.Fatal(capability.Relays, capability.NodeAliases)
+	hints := selection.PublishRelayHints([]string{"ready", "pending", "pending-node", "standby"})
+	if !slices.Equal(hints.Relays, []string{"ready", "pending"}) || !slices.Equal(hints.NodeAliases, []string{"two", "three"}) {
+		t.Fatal(hints.Relays, hints.NodeAliases)
 	}
 	selection.useAliases = false
-	custom := link.Link{Relays: []string{"ready", "pending-node"}}
-	selection.PublishRelayHints(&custom, []string{"ready", "pending-node"})
+	custom := selection.PublishRelayHints([]string{"ready", "pending-node"})
 	if !slices.Contains(custom.Relays, "pending-node") || len(custom.NodeAliases) != 0 {
 		t.Fatal("custom frontend lost the explicit network endpoint", custom)
 	}

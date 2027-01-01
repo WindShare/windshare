@@ -15,7 +15,6 @@ import (
 	"github.com/windshare/windshare/connectivity/relayplan"
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/diagnostics"
-	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/engine/internal/community"
 	"github.com/windshare/windshare/engine/relayprofile"
 	"github.com/windshare/windshare/transport/relayv2"
@@ -197,10 +196,9 @@ func TestFirstShareRegistersReferredCommunityRelayDuringKnownRouteFailure(t *tes
 				t.Fatalf("first share: ready=%q err=%v registrations=%+v", set.ReadyRelayURL(), err, set.Registrations())
 			}
 			snapshot := set.FreezeRegistrations(nil)
-			var capability link.Link
-			sel.PublishRelayHints(&capability, snapshot.Candidates)
-			if !slices.Contains(capability.Relays, peer) || slices.Contains(capability.Relays, seed) || !slices.Equal(snapshot.Admitted, []string{peer}) {
-				t.Fatalf("published hints=%v, registrations=%+v", capability.Relays, snapshot)
+			hints := sel.PublishRelayHints(snapshot.Candidates)
+			if !slices.Contains(hints.Relays, peer) || slices.Contains(hints.Relays, seed) || !slices.Equal(snapshot.Admitted, []string{peer}) {
+				t.Fatalf("published hints=%v, registrations=%+v", hints.Relays, snapshot)
 			}
 			facts := r.health.Snapshot(r.generation(), r.now())
 			if len(facts) != 1 || facts[0].Identity != sel.Discovery.Resolved(peer).Candidate.Identity || !facts[0].Admitted {
@@ -283,13 +281,12 @@ func checkDiscoveryStandby(t *testing.T, own []relayprofile.Candidate) {
 		t.Fatal(err)
 	}
 	frozen := set.FreezeRegistrations(nil)
-	var capability link.Link
-	sel.PublishRelayHints(&capability, frozen.Candidates)
+	hints := sel.PublishRelayHints(frozen.Candidates)
 	winner := set.ReadyRelayURL()
 	// Other configured registrations may still be pending at publication.
-	if !slices.Contains(capability.Relays, winner) || slices.Contains(capability.Relays, *refused.Load()) ||
+	if !slices.Contains(hints.Relays, winner) || slices.Contains(hints.Relays, *refused.Load()) ||
 		!slices.Equal(frozen.Admitted, []string{winner}) {
-		t.Fatalf("winner=%s, hints=%v, frozen=%+v", winner, capability.Relays, frozen)
+		t.Fatalf("winner=%s, hints=%v, frozen=%+v", winner, hints.Relays, frozen)
 	}
 	facts := r.health.Snapshot(r.generation(), r.now())
 	if len(facts) != 1 || !facts[0].Admitted || !slices.ContainsFunc(peers, func(p relayplan.Candidate) bool {

@@ -50,11 +50,24 @@ func cloneReady(ready Ready) Ready {
 	return ready
 }
 
-func (c *Controller) publish(ready Ready) bool {
+func (c *Controller) publish(ready Ready, routes RoutePublisher) bool {
 	published := false
 	c.readyOnce.Do(func() {
 		published = true
+		// Provider hints predate registration. Only clone them for a
+		// standalone sender without a route selection policy.
+		if routes != nil {
+			ready.Capability.Relays, ready.Capability.NodeAliases = nil, nil
+		}
 		c.ready = cloneReady(ready)
+		if routes != nil {
+			// Take ownership once so later pickups and link queries see
+			// identical routes even if discovery or verification changes.
+			hints := routes.PublishRelayHints(ready.Registrations.Candidates)
+			c.ready.Capability.Relays = hints.Relays
+			c.ready.Capability.NodeAliases = hints.NodeAliases
+			c.ready.FrozenCandidates = hints.Candidates
+		}
 		close(c.readyDone)
 	})
 	return published

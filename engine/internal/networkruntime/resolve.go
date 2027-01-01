@@ -33,9 +33,8 @@ func (s Selection) registrationLookup() func(string) (relayplan.Candidate, bool)
 
 // PublishRelayHints retains pending registrations so a healthy relay can publish
 // immediately. An initial registration that has already ended cannot serve this share.
-func (selection Selection) PublishRelayHints(capability *link.Link, selected []string) []networkconfig.Candidate {
-	capability.Relays, capability.NodeAliases = nil, nil
-	var published []networkconfig.Candidate
+func (selection Selection) PublishRelayHints(selected []string) networkconfig.PublishedRoutes {
+	var published networkconfig.PublishedRoutes
 	network := selection.Discovery.AppendCandidates(selection.Plan.NetworkCandidates())
 	for _, group := range [][]relayplan.Candidate{selection.Plan.Configured, network} {
 		for _, candidate := range group {
@@ -45,11 +44,11 @@ func (selection Selection) PublishRelayHints(capability *link.Link, selected []s
 			if candidate.Source == relayplan.Community && !candidate.Verified && !selection.communityVerified(candidate.URL) {
 				continue
 			}
-			published = append(published, decisionCandidate(candidate))
+			published.Candidates = append(published.Candidates, decisionCandidate(candidate))
 			if candidate.Alias != "" && selection.useAliases {
-				capability.NodeAliases = append(capability.NodeAliases, candidate.Alias)
+				published.NodeAliases = append(published.NodeAliases, candidate.Alias)
 			} else {
-				capability.Relays = append(capability.Relays, candidate.URL)
+				published.Relays = append(published.Relays, candidate.URL)
 			}
 		}
 	}
