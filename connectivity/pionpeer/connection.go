@@ -360,6 +360,8 @@ func (c *Connection) candidatePairFacts(pair *pion.ICECandidatePair) PairFacts {
 // have not started so no pair can exist, and any assigned role establishes a
 // happens-before edge after the gatherer write even while async
 // ICEConnectionState notifications still report New.
+// Remove this workaround once pion/webrtc upgrades to v5 or a v4 release with
+// upstream PR #3732 ("Read the ICE gatherer under the transport lock").
 func SelectedCandidatePair(transport *pion.ICETransport) (*pion.ICECandidatePair, error) {
 	if transport == nil || transport.Role() == pion.ICERoleUnknown || transport.State() == pion.ICETransportStateClosed {
 		return nil, nil
@@ -368,8 +370,9 @@ func SelectedCandidatePair(transport *pion.ICETransport) (*pion.ICECandidatePair
 }
 
 // SelectedCandidatePairStats applies the same ICETransport.lock happens-before
-// guard as SelectedCandidatePair because upstream GetSelectedCandidatePairStats
-// also reads ICETransport.gatherer without acquiring ICETransport.lock.
+// guard (and PR #3732 removal condition) as SelectedCandidatePair because
+// upstream GetSelectedCandidatePairStats also reads ICETransport.gatherer
+// without acquiring ICETransport.lock.
 func SelectedCandidatePairStats(transport *pion.ICETransport) (pion.ICECandidatePairStats, bool) {
 	if transport == nil || transport.Role() == pion.ICERoleUnknown || transport.State() == pion.ICETransportStateClosed {
 		return pion.ICECandidatePairStats{}, false

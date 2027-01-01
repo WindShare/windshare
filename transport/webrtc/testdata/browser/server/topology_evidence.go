@@ -38,6 +38,8 @@ func (runtime *topologyRuntime) selectedPairEvidence(
 	// Role acquires upstream ICETransport.lock (RLock), synchronizing with
 	// ICETransport.StartContext's write to gatherer before GetSelectedCandidatePair
 	// reads gatherer without that lock.
+	// Remove this workaround once pion/webrtc upgrades to v5 or a v4 release with
+	// upstream PR #3732 ("Read the ICE gatherer under the transport lock").
 	if transport.Role() == pion.ICERoleUnknown || transport.State() == pion.ICETransportStateClosed {
 		return pionSelectedPairEvidence{}, fmt.Errorf("pion selected candidate pair is unavailable")
 	}
