@@ -292,12 +292,8 @@ func (c *Connection) deliverSupplementalMapping(mapping MappedEndpoint, candidat
 func (c *Connection) supplementalStopReason() (string, bool) {
 	state := c.ICEConnectionState()
 	switch state {
-	case pion.ICEConnectionStateNew:
-		// ICETransport has not started yet, so no pair can be selected and
-		// calling GetSelectedCandidatePair here races upstream ICETransport.StartContext.
-		return "", false
-	case pion.ICEConnectionStateChecking:
-		pair, err := c.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
+	case pion.ICEConnectionStateNew, pion.ICEConnectionStateChecking:
+		pair, err := SelectedCandidatePair(c.iceTransport())
 		if err != nil {
 			return supplementalStopReasonTransportError, true
 		}

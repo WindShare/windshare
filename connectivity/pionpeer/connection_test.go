@@ -3,7 +3,9 @@ package pionpeer
 import (
 	"net"
 	"net/netip"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -589,3 +591,89 @@ type localAddrPacketConn struct {
 }
 
 func (c localAddrPacketConn) LocalAddr() net.Addr { return c.local }
+
+func TestSelectedPairSafeDuringRemoteDescriptionStart(t *testing.T) {
+	if pair, err := SelectedCandidatePair(nil); err != nil || pair != nil {
+		t.Fatalf("nil transport pair = (%v, %v), want (nil, nil)", pair, err)
+	}
+	if _, ok := SelectedCandidatePairStats(nil); ok {
+		t.Fatal("nil transport reported selected pair stats")
+	}
+	var zero Connection
+	if _, ok := zero.SelectedPair(); ok {
+		t.Fatal("zero Connection reported selected pair")
+	}
+
+	var offerSettings pion.SettingEngine
+	offerSettings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
+	offerer, err := pion.NewAPI(pion.WithSettingEngine(offerSettings)).NewPeerConnection(pion.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer offerer.Close()
+	if _, err := offerer.CreateDataChannel("race-probe", nil); err != nil {
+		t.Fatal(err)
+	}
+	offer, err := offerer.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authority := socketauthority.New(socketauthority.Config{})
+	defer authority.Close()
+	lease := testLease(t, authority, 9, "127.0.0.1")
+	syntheticPair := &pion.ICECandidatePair{
+		Local:  &pion.ICECandidate{Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeHost, Address: "127.0.0.1", Port: lease.Endpoints()[0].Port()},
+		Remote: &pion.ICECandidate{Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeHost, Address: "127.0.0.1", Port: 54321},
+	}
+
+	for range 4 {
+		conn, err := NewPeerConnection(pion.Configuration{}, AttemptConfig{
+			ProtocolSessionID:   lease.SessionID(),
+			NetworkGenerationID: lease.GenerationID(),
+			PeerPathID:          lease.PathID(),
+			SocketLease:         lease,
+			Observe:             func(Event) {},
+			allowLoopback:       true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stop := make(chan struct{})
+		var readers sync.WaitGroup
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_, _ = conn.SelectedPair()
+					_, _ = conn.supplementalStopReason()
+					conn.observeSelectedPair(syntheticPair)
+					runtime.Gosched()
+				}
+			}
+		}()
+		if err := conn.SetRemoteDescription(offer); err != nil {
+			close(stop)
+			readers.Wait()
+			_ = conn.Close()
+			t.Fatal(err)
+		}
+		// Let Pion's async ops worker run ICETransport.StartContext while readers poll.
+		deadline := time.Now().Add(time.Second)
+		for conn.SCTP().Transport().ICETransport().Role() == pion.ICERoleUnknown && time.Now().Before(deadline) {
+			runtime.Gosched()
+		}
+		close(stop)
+		readers.Wait()
+		_ = conn.Close()
+		if _, ok := conn.SelectedPair(); ok {
+			t.Fatal("closed Connection reported selected pair")
+		}
+		if _, ok := SelectedCandidatePairStats(conn.iceTransport()); ok {
+			t.Fatal("closed Connection reported selected pair stats")
+		}
+	}
+}

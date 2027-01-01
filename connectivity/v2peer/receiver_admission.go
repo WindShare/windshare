@@ -7,6 +7,7 @@ import (
 
 	pion "github.com/pion/webrtc/v4"
 
+	"github.com/windshare/windshare/connectivity/pionpeer"
 	"github.com/windshare/windshare/connectivity/v2signal"
 	"github.com/windshare/windshare/core/session/protocolsession"
 
@@ -40,7 +41,7 @@ func selectedPeerRoute(peer ReceiverPeerConnection, purpose v2signal.ConnectionP
 	if transport == nil {
 		return 0, ErrNegotiation
 	}
-	pair, err := transport.GetSelectedCandidatePair()
+	pair, err := pionpeer.SelectedCandidatePair(transport)
 	if err != nil || pair == nil || pair.Local == nil || pair.Remote == nil {
 		return 0, errors.Join(ErrNegotiation, err)
 	}

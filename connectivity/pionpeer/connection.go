@@ -352,14 +352,50 @@ func (c *Connection) candidatePairFacts(pair *pion.ICECandidatePair) PairFacts {
 	return facts
 }
 
+// SelectedCandidatePair reads the selected pair without racing upstream
+// pion/webrtc ICETransport.StartContext. StartContext assigns both gatherer
+// and role under ICETransport.lock before unlocking to begin connectivity
+// checks, while GetSelectedCandidatePair reads gatherer without that lock.
+// Reading Role acquires ICETransport.lock (RLock): ICERoleUnknown means checks
+// have not started so no pair can exist, and any assigned role establishes a
+// happens-before edge after the gatherer write even while async
+// ICEConnectionState notifications still report New.
+func SelectedCandidatePair(transport *pion.ICETransport) (*pion.ICECandidatePair, error) {
+	if transport == nil || transport.Role() == pion.ICERoleUnknown || transport.State() == pion.ICETransportStateClosed {
+		return nil, nil
+	}
+	return transport.GetSelectedCandidatePair()
+}
+
+// SelectedCandidatePairStats applies the same ICETransport.lock happens-before
+// guard as SelectedCandidatePair because upstream GetSelectedCandidatePairStats
+// also reads ICETransport.gatherer without acquiring ICETransport.lock.
+func SelectedCandidatePairStats(transport *pion.ICETransport) (pion.ICECandidatePairStats, bool) {
+	if transport == nil || transport.Role() == pion.ICERoleUnknown || transport.State() == pion.ICETransportStateClosed {
+		return pion.ICECandidatePairStats{}, false
+	}
+	return transport.GetSelectedCandidatePairStats()
+}
+
+func (c *Connection) iceTransport() *pion.ICETransport {
+	if c == nil || c.PeerConnection == nil {
+		return nil
+	}
+	sctp := c.SCTP()
+	if sctp == nil || sctp.Transport() == nil {
+		return nil
+	}
+	return sctp.Transport().ICETransport()
+}
+
 func (c *Connection) SelectedPair() (PairFacts, bool) {
-	transport := c.SCTP().Transport().ICETransport()
-	pair, err := transport.GetSelectedCandidatePair()
-	if err != nil || pair == nil {
+	transport := c.iceTransport()
+	pair, err := SelectedCandidatePair(transport)
+	if err != nil || pair == nil || pair.Local == nil || pair.Remote == nil {
 		return PairFacts{}, false
 	}
 	facts := c.candidatePairFacts(pair)
-	if stats, ok := transport.GetSelectedCandidatePairStats(); ok {
+	if stats, ok := SelectedCandidatePairStats(transport); ok {
 		facts.RoundTripTime = time.Duration(stats.CurrentRoundTripTime * float64(time.Second))
 	}
 	return facts, true

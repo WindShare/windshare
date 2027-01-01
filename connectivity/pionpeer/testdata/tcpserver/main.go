@@ -13,6 +13,8 @@ import (
 
 	"github.com/pion/ice/v4"
 	pion "github.com/pion/webrtc/v4"
+
+	"github.com/windshare/windshare/connectivity/pionpeer"
 )
 
 const operationLimit = 10 * time.Second
@@ -168,7 +170,7 @@ func main() {
 			http.NotFound(w, r)
 			return
 		}
-		pair, err := current.pc.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
+		pair, err := pionpeer.SelectedCandidatePair(current.pc.SCTP().Transport().ICETransport())
 		if err != nil || pair == nil {
 			http.Error(w, "no selected pair", 409)
 			return

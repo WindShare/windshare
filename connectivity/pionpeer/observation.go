@@ -139,7 +139,7 @@ func (c *Connection) observeSelectedPair(pair *pion.ICECandidatePair) {
 		return
 	}
 	facts := c.candidatePairFacts(pair)
-	if stats, ok := c.SCTP().Transport().ICETransport().GetSelectedCandidatePairStats(); ok && stats.CurrentRoundTripTime > 0 {
+	if stats, ok := SelectedCandidatePairStats(c.iceTransport()); ok && stats.CurrentRoundTripTime > 0 {
 		// Pion delivers changes asynchronously. A newer selection may already
 		// own the stats, so match Pion's pair ID before attributing its RTT.
 		if _, matches := (pion.StatsReport{stats.ID: stats}).GetICECandidatePairStats(pair); matches {

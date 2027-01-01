@@ -3,8 +3,15 @@ package v2peer
 import (
 	"context"
 	"errors"
+	"runtime"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/pion/ice/v4"
+	pion "github.com/pion/webrtc/v4"
+
+	"github.com/windshare/windshare/connectivity/v2signal"
 	"github.com/windshare/windshare/core/session/protocolsession"
 
 	"github.com/windshare/windshare/core/session"
@@ -160,5 +167,64 @@ func assertAcceptedInstallationFailureOutcome(t *testing.T, harness *receiverHar
 	_ = harness.attempt.Close()
 	if harness.peer.closeCalls.Load() != 1 || harness.channel.closeCalls.Load() != 1 {
 		t.Fatal("idempotent Close repeated authenticated installation teardown")
+	}
+}
+
+func TestSelectedPeerRouteSafeDuringRemoteDescriptionStart(t *testing.T) {
+	var settings pion.SettingEngine
+	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
+	api := pion.NewAPI(pion.WithSettingEngine(settings))
+	offerer, err := api.NewPeerConnection(pion.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer offerer.Close()
+	if _, err := offerer.CreateDataChannel("route-race", nil); err != nil {
+		t.Fatal(err)
+	}
+	offer, err := offerer.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for range 4 {
+		peer, err := api.NewPeerConnection(pion.Configuration{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stop := make(chan struct{})
+		var readers sync.WaitGroup
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					if _, routeErr := selectedPeerRoute(peer, v2signal.InitialConnectivity); !errors.Is(routeErr, ErrNegotiation) {
+						t.Errorf("unselected peer route err = %v, want ErrNegotiation", routeErr)
+						return
+					}
+					runtime.Gosched()
+				}
+			}
+		}()
+		if err := peer.SetRemoteDescription(offer); err != nil {
+			close(stop)
+			readers.Wait()
+			_ = peer.Close()
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(time.Second)
+		for peer.SCTP().Transport().ICETransport().Role() == pion.ICERoleUnknown && time.Now().Before(deadline) {
+			runtime.Gosched()
+		}
+		close(stop)
+		readers.Wait()
+		_ = peer.Close()
+		if _, routeErr := selectedPeerRoute(peer, v2signal.InitialConnectivity); !errors.Is(routeErr, ErrNegotiation) {
+			t.Fatalf("closed peer route err = %v, want ErrNegotiation", routeErr)
+		}
 	}
 }

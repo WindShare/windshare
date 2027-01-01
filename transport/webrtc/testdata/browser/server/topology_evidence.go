@@ -34,7 +34,14 @@ func (runtime *topologyRuntime) selectedPairEvidence(
 		peer.SCTP().Transport().ICETransport() == nil {
 		return pionSelectedPairEvidence{}, fmt.Errorf("pion ICE transport is unavailable")
 	}
-	pair, err := peer.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
+	transport := peer.SCTP().Transport().ICETransport()
+	// Role acquires upstream ICETransport.lock (RLock), synchronizing with
+	// ICETransport.StartContext's write to gatherer before GetSelectedCandidatePair
+	// reads gatherer without that lock.
+	if transport.Role() == pion.ICERoleUnknown || transport.State() == pion.ICETransportStateClosed {
+		return pionSelectedPairEvidence{}, fmt.Errorf("pion selected candidate pair is unavailable")
+	}
+	pair, err := transport.GetSelectedCandidatePair()
 	if err != nil {
 		return pionSelectedPairEvidence{}, fmt.Errorf("read Pion selected candidate pair: %w", err)
 	}
