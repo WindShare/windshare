@@ -4,6 +4,7 @@ envelope-sample.json
 pairing.json
 path-policy.json
 receiver-recovery.json
+spake2-rfc9382.json
 turn-control.json
 v2-content-payloads.json
 v2-descriptor-object.json

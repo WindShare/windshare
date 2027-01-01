@@ -25,7 +25,7 @@ Invoke-Step 'verify account authority vectors' {
     go test -count=1 ./core/serviceauthority
 }
 Invoke-Step 'verify protocol-contract vectors' {
-    go test -count=1 ./core/internal/protocolcontract
+    go test -count=1 ./core/internal/protocolcontract ./core/pairing/internal/spake2
 }
 Invoke-Step 'verify peer-signaling vectors' {
     go test -count=1 ./connectivity/v2signal

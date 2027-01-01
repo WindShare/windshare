@@ -63,6 +63,36 @@ test('production curve boundary works with the active browser capabilities', asy
   })
 })
 
+test('native WebCrypto confirms the RFC 9382 transcripts in both directions', async ({ page }) => {
+  const { cases } = loadVectorFile(new URL('../../../core/testvectors/spake2-rfc9382.json', import.meta.url))
+  const hex = (value: unknown) => [...Buffer.from(String(value), 'hex')]
+  const inputs = cases.map(v => ({
+    identityA: String(v.identityA), identityB: String(v.identityB),
+    pA: hex(v.pA), pB: hex(v.pB), sharedPoint: hex(v.sharedPoint), w: hex(v.w),
+  }))
+  await page.goto(BROWSER_CONTRACT_HOST_PATH)
+  const actual = await page.evaluate(async vectors => {
+    const transcriptPath = '/src/pairing/spake2/transcript.ts'
+    const confirmationPath = '/src/pairing/spake2/confirmation.ts'
+    const { Transcript } = await import(transcriptPath) as typeof import('../../src/pairing/spake2/transcript')
+    const { initiate, respond } = await import(confirmationPath) as typeof import('../../src/pairing/spake2/confirmation')
+    const encoder = new TextEncoder()
+    const aad = new Uint8Array()
+    return Promise.all(vectors.map(async v => {
+      const transcript = () => new Transcript(
+        { identity: encoder.encode(v.identityA), publicPoint: Uint8Array.from(v.pA) },
+        { identity: encoder.encode(v.identityB), publicPoint: Uint8Array.from(v.pB) },
+        Uint8Array.from(v.sharedPoint), Uint8Array.from(v.w),
+      )
+      const { cA, pending } = await initiate(transcript(), aad)
+      const { cB, key } = await respond(transcript(), aad, cA)
+      const peer = await pending.confirm(cB)
+      return { cA: [...cA], cB: [...cB], keyA: [...peer.takeBytes()], keyB: [...key.takeBytes()] }
+    }))
+  }, inputs)
+  expect(actual).toEqual(cases.map(v => ({ cA: hex(v.cA), cB: hex(v.cB), keyA: hex(v.ke), keyB: hex(v.ke) })))
+})
+
 test('Go portable capabilities preserve relay routing and open the signed descriptor after handoff', async ({ page }) => {
   const identity = loadVectorFile(new URL('../../../core/testvectors/v2-identity.json', import.meta.url)).cases[0]!
   const deliveries = identity.links as { portableB64: string; dialEndpoints: string[] }[]
