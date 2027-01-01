@@ -5,15 +5,15 @@ import { ProtocolViolationError } from './error'
 import { validateCanonicalEncoding, MAXIMUM_CBOR_DEPTH, MAXIMUM_CBOR_ARRAY_ITEMS, MAXIMUM_CBOR_MAP_FIELDS } from './cbor-canonical'
 export { MAXIMUM_CBOR_DEPTH, MAXIMUM_CBOR_ARRAY_ITEMS, MAXIMUM_CBOR_MAP_FIELDS } from './cbor-canonical'
 
-const STRICT_DECODE_OPTIONS: DecodeOptions = Object.freeze({
+const STRICT_DECODE_OPTIONS = Object.freeze<DecodeOptions>({
   allowBigInt: true,
   allowIndefinite: false,
   allowInfinity: false,
   allowNaN: false,
   allowUndefined: false,
   rejectDuplicateMapKeys: true,
+  rejectInvalidUtf8: true,
   strict: true,
-  strictUtf8: true,
   useMaps: true,
 })
 
