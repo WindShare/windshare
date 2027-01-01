@@ -1,10 +1,10 @@
 import sodium from 'libsodium-wrappers-sumo'
+import { HASH_BYTES } from './spake2/suite'
 
 // Part of the v1 pairing profile. The service cannot tune the cost per attempt.
 const SCRYPT_N = 2 ** 15
 const SCRYPT_R = 8
 const SCRYPT_P = 1
-const HASH_BYTES = 32
 
 // Imported only by the dedicated worker. Use libsodium for both the memory-hard
 // step and the subgroup reduction so secret scalars never pass through JS BigInt.

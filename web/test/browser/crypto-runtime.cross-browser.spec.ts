@@ -63,38 +63,6 @@ test('production curve boundary works with the active browser capabilities', asy
   })
 })
 
-test('pickup derivation can be cancelled and retried with a private, fixed-width scalar', async ({ page }) => {
-  const { cases } = loadVectorFile(new URL('../../../core/testvectors/pairing-derive.json', import.meta.url))
-  const vector = cases.find(v => v.name === 'leading-zero-scalar')!
-  await page.goto(BROWSER_CONTRACT_HOST_PATH)
-  const result = await page.evaluate(async ({ service, digits }) => {
-    const codePath = '/src/pairing/code.ts'
-    const contextPath = '/src/pairing/context.ts'
-    const derivePath = '/src/pairing/derive.ts'
-    const { PairingCode } = await import(codePath) as typeof import('../../src/pairing/code')
-    const { pairingContext } = await import(contextPath) as typeof import('../../src/pairing/context')
-    const { deriveW } = await import(derivePath) as typeof import('../../src/pairing/derive')
-    const code = new PairingCode(digits)
-    const ctx = await pairingContext(service, code.slot())
-    const controller = new AbortController()
-    const cancelled = deriveW(ctx, code, controller.signal)
-    controller.abort()
-    const aborted = await cancelled.then(() => false, error => error === controller.signal.reason)
-
-    const w = await deriveW(ctx, code, new AbortController().signal)
-    const json = JSON.stringify(w)
-    w.transcriptBytes().fill(0)
-    const bytes = [...w.transcriptBytes()]
-    w.destroy()
-    let destroyed = false
-    try { w.transcriptBytes() } catch { destroyed = true }
-    return { aborted, json, bytes, destroyed }
-  }, { service: String(vector.service), digits: String(vector.code) })
-  expect(result).toEqual({
-    aborted: true, json: '{}', bytes: [...Buffer.from(String(vector.wBigEndian), 'hex')], destroyed: true,
-  })
-})
-
 test('SPAKE2 peer points match the Go acceptance contract', async ({ page }) => {
   const { cases } = loadVectorFile(new URL('../../../core/testvectors/spake2-points.json', import.meta.url))
   const inputs = cases.map(v => [...Buffer.from(String(v.pointHex), 'hex')])

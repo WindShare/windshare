@@ -1,0 +1,67 @@
+import { ed25519 } from '@noble/curves/ed25519.js'
+import { expect, test } from '@playwright/test'
+
+import { PairingCode } from '../../src/pairing/code'
+import { pairingContext, RECEIVER_IDENTITY, SENDER_IDENTITY } from '../../src/pairing/context'
+import { respond } from '../../src/pairing/spake2/confirmation'
+import { Transcript } from '../../src/pairing/spake2/transcript'
+import { loadVectorFile } from '../vectors'
+import { BROWSER_CONTRACT_HOST_PATH } from './contract-host'
+
+test('a fresh pickup worker after cancellation authenticates an independent sender', async ({ page }) => {
+  const { cases } = loadVectorFile(new URL('../../../core/testvectors/pairing-derive.json', import.meta.url))
+  const vector = cases.find(v => v.name === 'leading-zero-scalar')!
+  const service = String(vector.service)
+  const digits = String(vector.code)
+  // Only the Playwright host sees this test sender and the known scalar.
+  // The browser samples its own ephemeral scalar with production randomness.
+  const w = BigInt('0x' + String(vector.wBigEndian))
+  const y = 0x304n
+  const { Point } = ed25519
+  const m = Point.fromHex('d048032c6ea0b6d697ddc2e86bda85a33adac920f1bf18e1b0c6d166a5cecdaf')
+  const n = Point.fromHex('d3bfb518f44f3430f29d0c92af503865a1ed3281dc69b35dd868ba85f886c4ab')
+  const pB = Point.BASE.multiply(y).add(n.multiply(w)).toBytes()
+
+  await page.goto(BROWSER_CONTRACT_HOST_PATH)
+  const attempt = await page.evaluateHandle(async ({ service, digits, peer }) => {
+    const codePath = '/src/pairing/code.ts'
+    const contextPath = '/src/pairing/context.ts'
+    const receiverPath = '/src/pairing/receiver.ts'
+    const { PairingCode } = await import(codePath) as typeof import('../../src/pairing/code')
+    const { pairingContext } = await import(contextPath) as typeof import('../../src/pairing/context')
+    const { startReceiver } = await import(receiverPath) as typeof import('../../src/pairing/receiver')
+    const code = new PairingCode(digits)
+    const ctx = await pairingContext(service, code.slot())
+    const controller = new AbortController()
+    const cancelled = startReceiver(ctx, code, controller.signal)
+    controller.abort()
+    const aborted = await cancelled.then(() => false, error => error === controller.signal.reason)
+
+    const { pA, receiver } = await startReceiver(ctx, code, new AbortController().signal)
+    const { cA, pending } = await receiver.initiate(Uint8Array.from(peer))
+    return { aborted, pA, cA, pending }
+  }, { service, digits, peer: [...pB] })
+  const { aborted, point, proof } = await attempt.evaluate(({ aborted, pA, cA }) =>
+    ({ aborted, point: [...pA], proof: [...cA] }))
+  expect(aborted).toBe(true)
+
+  const pA = Uint8Array.from(point)
+  const shared = Point.fromBytes(pA).subtract(m.multiply(w)).multiply(8n * y).toBytes()
+  const encoder = new TextEncoder()
+  const transcript = new Transcript(
+    { identity: encoder.encode(RECEIVER_IDENTITY), publicPoint: pA },
+    { identity: encoder.encode(SENDER_IDENTITY), publicPoint: pB },
+    shared, Buffer.from(String(vector.wBigEndian), 'hex'),
+  )
+  const ctx = await pairingContext(service, new PairingCode(digits).slot())
+  const { cB, key } = await respond(transcript, ctx.confirmationAAD, Uint8Array.from(proof))
+  const result = await attempt.evaluate(async ({ pending }, proof) => {
+    const key = await pending.confirm(Uint8Array.from(proof))
+    const json = JSON.stringify(key)
+    const bytes = [...key.takeBytes()]
+    let consumed = false
+    try { key.takeBytes() } catch { consumed = true }
+    return { json, bytes, consumed }
+  }, [...cB])
+  expect(result).toEqual({ json: '{}', bytes: [...key.takeBytes()], consumed: true })
+})

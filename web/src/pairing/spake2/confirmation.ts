@@ -1,34 +1,14 @@
 import { concatBytes, copyBytes } from '../../crypto/bytes'
 import { type CryptoRuntime, defaultCryptoRuntime } from '../../crypto/webcrypto'
+import { SharedKey } from './shared-key'
+import { HASH_BYTES, KEY_BYTES } from './suite'
 import type { Transcript } from './transcript'
 
 const HASH = 'SHA-256'
-const HASH_BYTES = 32
-const KEY_BYTES = HASH_BYTES / 2
 const CONFIRMATION_LABEL = new TextEncoder().encode('ConfirmationKeys')
 const FIRST_HKDF_BLOCK = Uint8Array.of(1)
 // RFC 9382 §3.2 expresses the bound in bits.
 const MAX_AAD_BYTES = (2 ** 16 - 128) / 8
-
-class SharedKey {
-  #ke: Uint8Array<ArrayBuffer> | undefined
-
-  constructor(ke: Uint8Array<ArrayBuffer>) {
-    this.#ke = ke
-  }
-
-  takeBytes(): Uint8Array<ArrayBuffer> {
-    const ke = this.#ke
-    this.#ke = undefined
-    if (!ke) throw new Error('SPAKE2 shared key already consumed')
-    return ke
-  }
-
-  destroy(): void {
-    this.#ke?.fill(0)
-    this.#ke = undefined
-  }
-}
 
 export type { SharedKey }
 

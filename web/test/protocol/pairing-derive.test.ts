@@ -2,8 +2,8 @@ import { describe, expect, it } from 'vitest'
 
 import { PairingCode } from '../../src/pairing/code'
 import { pairingContext } from '../../src/pairing/context'
-import { deriveW } from '../../src/pairing/derive'
 import { deriveScalar } from '../../src/pairing/password'
+import { startReceiver } from '../../src/pairing/receiver'
 import { loadVectorFile, type VectorCase } from '../vectors'
 
 interface DerivationVector extends VectorCase {
@@ -29,8 +29,8 @@ describe('pairing password scalar', () => {
     const other = new PairingCode('043 000 000')
     const ctx = await pairingContext('https://example.org', code.slot())
     const controller = new AbortController()
-    await expect(deriveW(ctx, other, controller.signal)).rejects.toThrow(TypeError)
+    await expect(startReceiver(ctx, other, controller.signal)).rejects.toThrow(TypeError)
     controller.abort()
-    await expect(deriveW(ctx, code, controller.signal)).rejects.toBe(controller.signal.reason)
+    await expect(startReceiver(ctx, code, controller.signal)).rejects.toBe(controller.signal.reason)
   })
 })

@@ -1,6 +1,6 @@
+import { SCALAR_BYTES } from './suite'
+
 const LENGTH_BYTES = 8
-// Both edwards25519 and the RFC's P-256 fixtures encode w in 32 bytes.
-const SCALAR_BYTES = 32
 
 export interface Party {
   readonly identity: Uint8Array
