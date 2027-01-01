@@ -8,7 +8,7 @@ const HARNESS_TIMEOUT_MS = 15_000
 
 export interface FrameObservation {
   readonly target: number
-  readonly outcome: 'presented' | 'failed' | 'timeout'
+  readonly outcome: 'presented' | 'rejected-before-load' | 'failed' | 'timeout'
   readonly keyframeSeconds: number
   readonly decodeSeconds: number
   readonly mediaTime: number | null
@@ -55,31 +55,26 @@ export async function presentSegments(
       video.preload = 'auto'
       video.hidden = true
       let lastMediaTime: number | undefined
-      const decoder = {
-        get currentTime() { return video.currentTime },
-        set currentTime(value: number) { video.currentTime = value },
-        get duration() { return video.duration },
-        get seeking() { return video.seeking },
-        get readyState() { return video.readyState },
-        HAVE_METADATA: video.HAVE_METADATA,
-        HAVE_CURRENT_DATA: video.HAVE_CURRENT_DATA,
-        addEventListener: video.addEventListener.bind(video),
-        removeEventListener: video.removeEventListener.bind(video),
-        cancelVideoFrameCallback: video.cancelVideoFrameCallback.bind(video),
-        requestVideoFrameCallback: (callback: VideoFrameRequestCallback) =>
-          video.requestVideoFrameCallback((now, metadata) => {
-            lastMediaTime = metadata.mediaTime
-            callback(now, metadata)
-          }),
-      } as Parameters<typeof presentationModule.observeVideoFrame>[0]
-      const outcome = await new Promise<'presented' | 'failed' | 'timeout'>((resolve) => {
+      // Preserve missing APIs so the observer sees exactly the native decoder's capabilities.
+      const request = video.requestVideoFrameCallback
+      if (typeof request === 'function') {
+        video.requestVideoFrameCallback = callback => request.call(video, (now, metadata) => {
+          lastMediaTime = metadata.mediaTime
+          callback(now, metadata)
+        })
+      }
+      const outcome = await new Promise<FrameObservation['outcome']>((resolve) => {
         let close = () => {}
         const timer = setTimeout(() => { close(); resolve('timeout') }, timeoutMs)
         close = presentationModule.observeVideoFrame(
-          decoder,
+          video,
           segment.decodeSeconds,
           () => { clearTimeout(timer); resolve('presented') },
-          () => { clearTimeout(timer); resolve('failed') },
+          () => {
+            clearTimeout(timer)
+            // A decode error or the observer's deadline cannot prove rejection of a missing API.
+            resolve(video.hasAttribute('src') ? 'failed' : 'rejected-before-load')
+          },
         )
         document.body.append(video)
         video.src = url
