@@ -1,0 +1,92 @@
+{
+  "version": 1,
+  "kind": "spake2-points",
+  "description": "WindShare v1 edwards25519 peer points, compressed hex. M and N from RFC 9382 section 6. Mixed-order cases add the corresponding torsion point to the base point using @noble/curves.",
+  "cases": [
+    {
+      "name": "base",
+      "pointHex": "5866666666666666666666666666666666666666666666666666666666666666",
+      "accepted": true
+    },
+    {
+      "name": "negative-base",
+      "pointHex": "58666666666666666666666666666666666666666666666666666666666666e6",
+      "accepted": true
+    },
+    {
+      "name": "rfc9382-M",
+      "pointHex": "d048032c6ea0b6d697ddc2e86bda85a33adac920f1bf18e1b0c6d166a5cecdaf",
+      "accepted": true
+    },
+    {
+      "name": "rfc9382-N",
+      "pointHex": "d3bfb518f44f3430f29d0c92af503865a1ed3281dc69b35dd868ba85f886c4ab",
+      "accepted": true
+    },
+    {
+      "name": "empty",
+      "pointHex": "",
+      "accepted": false
+    },
+    {
+      "name": "short",
+      "pointHex": "58666666666666666666666666666666666666666666666666666666666666",
+      "accepted": false
+    },
+    {
+      "name": "long",
+      "pointHex": "586666666666666666666666666666666666666666666666666666666666666600",
+      "accepted": false
+    },
+    {
+      "name": "off-curve",
+      "pointHex": "0200000000000000000000000000000000000000000000000000000000000000",
+      "accepted": false
+    },
+    {
+      "name": "unreduced-y",
+      "pointHex": "f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "accepted": false
+    },
+    {
+      "name": "negative-zero",
+      "pointHex": "0100000000000000000000000000000000000000000000000000000000000080",
+      "accepted": false
+    },
+    {
+      "name": "identity",
+      "pointHex": "0100000000000000000000000000000000000000000000000000000000000000",
+      "accepted": false
+    },
+    {
+      "name": "order-2",
+      "pointHex": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "accepted": false
+    },
+    {
+      "name": "order-4",
+      "pointHex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "accepted": false
+    },
+    {
+      "name": "order-8",
+      "pointHex": "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+      "accepted": false
+    },
+    {
+      "name": "mixed-order-2L",
+      "pointHex": "9599999999999999999999999999999999999999999999999999999999999999",
+      "accepted": false
+    },
+    {
+      "name": "mixed-order-4L",
+      "pointHex": "5252cc0a7f208133b620acbd4537eba2a4123bf0a8c2e4f980c3b31bb69765ea",
+      "accepted": false
+    },
+    {
+      "name": "mixed-order-8L",
+      "pointHex": "da99e28ba529cdde35a25fba9059e78ecaee239f99755b9b1aa4f65df00803e2",
+      "accepted": false
+    }
+  ]
+}

@@ -42,7 +42,7 @@ flowchart LR
 
 ### 协议与授权
 
-- **SPAKE2。** 接收端为 A，发送端为 B。采用 [RFC 9382 §6](https://www.rfc-editor.org/rfc/rfc9382.html#section-6) 的 edwards25519、SHA-256、HKDF、HMAC 及标准 $M, N$ 常量。Go 使用 `filippo.io/edwards25519`。Web 曲线后端按需加载，选型须满足 [§7](https://www.rfc-editor.org/rfc/rfc9382.html#section-7) 的点校验和恒时要求，尤其要审查 [Noble 对非基点秘密标量乘法的限制](https://github.com/paulmillr/noble-curves#constant-timeness)。
+- **SPAKE2。** 接收端为 A，发送端为 B。采用 [RFC 9382 §6](https://www.rfc-editor.org/rfc/rfc9382.html#section-6) 的 edwards25519、SHA-256、HKDF、HMAC 及标准 $M, N$ 常量。双方的 $p_A, p_B$ 仅接受 32 字节规范编码的素数阶非单位元，拒绝小阶、混合阶和曲线外的点。Go 使用 `filippo.io/edwards25519`，Web 按需加载 [libsodium](https://doc.libsodium.org/advanced/point-arithmetic#point-validation) 校验公开点。计算共享点仍须按 [§3.3](https://www.rfc-editor.org/rfc/rfc9382.html#section-3.3) 乘余因子，并独立审查 [§7](https://www.rfc-editor.org/rfc/rfc9382.html#section-7) 的恒时要求。
 - **配对上下文。** 令 `D = windshare/pairing/v1`，A、B 身份依次为 `D/receiver`、`D/sender`。对 `D/用途 || 0x00 || 三位槽位 || 规范化服务基址` 取 SHA-256（文本用 ASCII），用途 `w` 和 `confirmation` 分别对应派生盐和密钥确认 AAD。模式、账号和租约不进入上下文，不能用上下文证明会话连续性。
 - **密码标量。** [RFC 9382 §3.2](https://www.rfc-editor.org/rfc/rfc9382.html#section-3.2) 的应用参数固定为 `seed = scrypt(六位 ASCII 秘密, wSalt, N=32768, r=8, p=1, dkLen=32)`。将 `SHA-512(seed)` 按小端整数对 edwards25519 素数子群阶取模得到 `w`，拒绝零值。仅写入 Transcript 时转为 32 字节大端。发送端每次开码只派生一次，禁止远端请求触发重复派生。浏览器仅在提交后启动可取消的 Worker。
 - **服务基址。** HTTPS 与 WSS 统一为 HTTPS 基址，保留挂载路径，去掉默认端口和末尾斜杠。仅本机回环允许 HTTP/WS。拒绝用户信息、查询参数、片段和有歧义的路径。双方用同一基址认证，连接时才分别追加 `/sender`、`/join` 并使用 WebSocket。
@@ -92,7 +92,7 @@ flowchart LR
 浏览器通过 `acceptCapability` 在内存中接管授权。链接和短码共用校验、重试、脱敏和释放机制。每次 JOIN 使用独立副本，避免 [Gateway 清零密钥](../../../web/src/application/browser-share/gateway.ts#L487) 后无法重试。配对载荷不能触发 URL 导航、外跳或诊断开关。桌面端与 CLI 共用 `engine/internal/pairing` 客户端。
 
 1. **准备接管。** 用户提交后，浏览器检查运行环境、加载接收运行时并预留本次打开意图。已有操作阻止切换时就地提示，不发起认证。取消、改输或新导航使旧意图失效。
-2. **认证并提交。** 接收端用公开槽位路由，按 [RFC 9382 §3.1](https://www.rfc-editor.org/rfc/rfc9382.html#section-3.1) 交换 `WSP1(pA)`、`WSP2(pB)`。发出 `WSP3(cA)` 前复查打开意图与接管条件，避免已取消的请求消费一次码。发送端验证 `cA` 后按第 3 节提交授权，以 `WSP4` 一并发送 `cB` 和授权密文。
+2. **认证并提交。** 接收端用公开槽位路由，按 [RFC 9382 §3.3](https://www.rfc-editor.org/rfc/rfc9382.html#section-3.3) 交换 `WSP1(pA)`、`WSP2(pB)`。发出 `WSP3(cA)` 前复查打开意图与接管条件，避免已取消的请求消费一次码。发送端验证 `cA` 后按第 3 节提交授权，以 `WSP4` 一并发送 `cB` 和授权密文。
 3. **接管与确认。** 接收端先验证 `cB`，再解密、校验授权并复查当前意图。仅在成功接管、可独立重试后发送受会话保护的 `WSP5`。意图失效或拒绝接管时不确认。重复交付幂等确认，不重复打开。
 4. **打开分享。** 接管后立即 JOIN，与限时发送 `WSP5` 并行，回执失败不影响打开。浏览器走 [BrowserReceiverGateway](../../../web/src/application/browser-share/gateway.ts)，桌面端用 [OpenReceiveSession](../../../host/desktop/receive.go#L165) 浏览，下载与 CLI 复用 `ReceiveTask`。首次 JOIN 超时后，三端保留内存授权供原地重试，无需重新输码。发送端收到确认才更新取件状态。
 
@@ -167,7 +167,9 @@ flowchart LR
 | 1.2.1 密钥确认（已完成） | [Go](../../../core/pairing/internal/spake2/) 和 [Web](../../../web/src/pairing/spake2/) 用 [RFC 9382 附录 B 四组向量](../../../core/testvectors/spake2-rfc9382.json) 验证 TT、派生和双向确认。验证对端后才交出 `Ke` |
 | 1.2.2a 配对上下文（已完成） | [Go](../../../core/pairing/context.go) 和 [Web](../../../web/src/pairing/context.ts) 共用[角色身份、派生盐与密钥确认 AAD 向量](../../../core/testvectors/pairing.json) |
 | 1.2.2b-1 密码标量（已完成） | [Go](../../../core/pairing/derive.go) 和 [Web](../../../web/src/pairing/derive.ts) 通过[独立派生向量](../../../core/testvectors/pairing-derive.json)，覆盖前导零、服务基址规范化和字节序 |
-| 1.2.2b-2 核心协议与凭据边界 | 实现 edwards25519 点校验和密钥交换，确定授权加密和恢复消息格式，实现五帧状态机。交换向量经独立实现交叉验证和密码学审查后固化到 `core/testvectors/`。定义配对专用票据与设备凭据绑定规则 |
+| 1.2.2b-2 对端公开点（已完成） | [Go](../../../core/pairing/internal/spake2/point.go) 和 [Web](../../../web/src/pairing/spake2/point.ts) 共用[点校验向量](../../../core/testvectors/spake2-points.json)，覆盖标准常量、编码边界和子群约束 |
+| 1.2.2b-3 密钥交换 | 在秘密运算前校验对端点。Web 复用本次派生的 Worker，避免重复加载曲线后端。完成恒时审查及独立实现交叉验证后固化交换向量 |
+| 1.2.2c 授权交付与凭据边界 | 确定授权加密和恢复消息格式，实现五帧状态机。定义配对专用票据与设备凭据绑定规则 |
 | 2. 单分片配对服务 | `relay-rust/crates/relay-pairing/` 共享租约、配额和限流逻辑。官方 Worker、自建 Cloudflare 与原生适配器共用恢复、满载拒绝和异常回收用例 |
 | 3. 引擎与 CLI | `engine/internal/share/` 统一生命周期裁决，保持 `shareActivity.mu → task.mu` 锁序。接入按需签发配对票据、续期和连接复用。CLI 跑通两种模式、多机并发与首次 JOIN 超时重试 |
 | 4. Web 与桌面端 | 接入首页、带路径前缀的 `/p`、内置浏览器外跳、授权接管及结束访问。经 `host/desktop/` 接入桌面发码和取件，补齐中英文状态 |

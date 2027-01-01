@@ -95,6 +95,25 @@ test('pickup derivation can be cancelled and retried with a private, fixed-width
   })
 })
 
+test('SPAKE2 peer points match the Go acceptance contract', async ({ page }) => {
+  const { cases } = loadVectorFile(new URL('../../../core/testvectors/spake2-points.json', import.meta.url))
+  const inputs = cases.map(v => [...Buffer.from(String(v.pointHex), 'hex')])
+  await page.goto(BROWSER_CONTRACT_HOST_PATH)
+  const actual = await page.evaluate(async frames => {
+    const path = '/src/pairing/spake2/point.ts'
+    const { PeerPoint } = await import(path) as typeof import('../../src/pairing/spake2/point')
+    return Promise.all(frames.map(async frame => {
+      try {
+        return [...(await PeerPoint.decode(Uint8Array.from(frame))).bytes()]
+      } catch (error) {
+        if (error instanceof TypeError) return null
+        throw error
+      }
+    }))
+  }, inputs)
+  expect(actual).toEqual(cases.map((v, i) => v.accepted ? inputs[i] : null))
+})
+
 test('native WebCrypto confirms the RFC 9382 transcripts in both directions', async ({ page }) => {
   const { cases } = loadVectorFile(new URL('../../../core/testvectors/spake2-rfc9382.json', import.meta.url))
   const hex = (value: unknown) => [...Buffer.from(String(value), 'hex')]

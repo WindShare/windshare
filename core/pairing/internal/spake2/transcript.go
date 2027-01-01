@@ -1,5 +1,5 @@
-// Package spake2 implements the curve-independent SHA-256 key confirmation
-// step of RFC 9382. The pairing protocol owns point validation and role choice.
+// Package spake2 implements edwards25519 peer point validation and the
+// curve-independent SHA-256 key confirmation step of RFC 9382.
 package spake2
 
 import (
