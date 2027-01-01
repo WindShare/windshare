@@ -74,13 +74,13 @@ func (current *ShareTask) terminalSnapshot() ShareSnapshot {
 func (current *ShareTask) controllerSnapshot() ShareSnapshot {
 	var snapshot ShareSnapshot
 	status, hasStatus := current.controller.RelayStatus()
-	_, err, settled := current.controller.Startup()
+	value, err, settled := current.controller.Startup()
 	switch {
 	case settled && err != nil:
 		snapshot.Startup = ShareStartupFailed
 		snapshot.StartupError = err
 	case settled:
-		ready, projectionErr := current.Ready(context.Background())
+		ready, projectionErr := current.projectReady(value)
 		if projectionErr != nil {
 			snapshot.Startup = ShareStartupFailed
 			snapshot.StartupError = projectionErr

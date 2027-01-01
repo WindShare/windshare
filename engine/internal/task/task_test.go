@@ -22,6 +22,47 @@ func testConfig(run func(context.Context, Control) Completion[int]) Config[int] 
 	}
 }
 
+func TestRunningDecisionRejectsStopParentCancellationAndCompletion(t *testing.T) {
+	for _, end := range []string{"stop", "parent", "finish"} {
+		t.Run(end, func(t *testing.T) {
+			parent, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			entered := make(chan Control, 1)
+			finish := make(chan struct{})
+			current, err := Start(parent, testConfig(func(ctx context.Context, c Control) Completion[int] {
+				entered <- c
+				select {
+				case <-finish:
+				case <-ctx.Done():
+				}
+				return Completion[int]{Outcome: OutcomeSuccess}
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			control := <-entered
+			var count int
+			decide := func() { count++ }
+			if !control.WhileRunning(decide) || count != 1 {
+				t.Fatal("running task refused a decision")
+			}
+			switch end {
+			case "stop":
+				current.Stop(ShareStopped)
+			case "parent":
+				cancel()
+			case "finish":
+				close(finish)
+				<-current.Done()
+			}
+			if control.WhileRunning(decide) || count != 1 {
+				t.Fatal("task accepted a late decision")
+			}
+			<-current.Done()
+		})
+	}
+}
+
 func TestWaitAndObservationDetachmentDoNotCancelExecution(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})

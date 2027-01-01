@@ -110,6 +110,7 @@ func (engine *Engine) StartShare(ctx context.Context, request ShareRequest) (*Sh
 	}
 	dependencies := share.Dependencies{
 		Controller: controller, RevisionCapacity: engine.revisions,
+		PublishRoutes: selection.PublishRelayHints,
 		CatalogBudget: engine.catalog, CacheBudget: engine.cache, Connectivity: engine.connectivity,
 		Prepare: injected.Prepare, PollNetwork: pollNetwork,
 		Attempts: admissions.Control, Clock: engine.config.Clock,
@@ -166,12 +167,16 @@ func (current *ShareTask) Ready(ctx context.Context) (ShareReady, error) {
 	if err != nil {
 		return ShareReady{}, err
 	}
+	return current.projectReady(value)
+}
+
+func (current *ShareTask) projectReady(value share.Ready) (ShareReady, error) {
 	origin, err := relayOriginFromEndpoint(value.RelayEndpoint)
 	if err != nil {
 		return ShareReady{}, err
 	}
 	decision := current.selection.Decision
-	decision.Candidates = current.selection.PublishRelayHints(&value.Capability, value.Registrations.Candidates)
+	decision.Candidates = value.FrozenCandidates
 	decision.Filters = slices.Clone(decision.Filters)
 	return ShareReady{Capability: value.Capability, SelectedRootSummary: value.SelectedRootSummary, RelayOrigin: origin,
 		FrozenCandidates: slices.Clone(decision.Candidates), InitialAdmissions: slices.Clone(value.Registrations.Admitted),

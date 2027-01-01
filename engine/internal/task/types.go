@@ -161,6 +161,9 @@ type Control struct {
 	// Runner-initiated stops compete with caller cancellation and shutdown
 	// for the same first accepted reason.
 	Stop func(StopReason)
+	// WhileRunning serializes a local decision with Stop and completion.
+	// The callback must not block or call back into the task.
+	WhileRunning func(decide func()) bool
 }
 
 // NotifyStateChanged follows publication of queryable workflow state. It is

@@ -43,6 +43,7 @@ func cloneReady(ready Ready) Ready {
 	// Ready remains queryable after publication. Neither the preparation
 	// provider nor a consumer may mutate the retained capability authority.
 	ready.Capability = ready.Capability.Clone()
+	ready.FrozenCandidates = slices.Clone(ready.FrozenCandidates)
 	ready.Registrations.Candidates = slices.Clone(ready.Registrations.Candidates)
 	ready.Registrations.Admitted = slices.Clone(ready.Registrations.Admitted)
 	ready.Registrations.Rejected = slices.Clone(ready.Registrations.Rejected)

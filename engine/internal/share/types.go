@@ -27,6 +27,7 @@ import (
 	"github.com/windshare/windshare/engine/internal/community"
 	"github.com/windshare/windshare/engine/internal/nativeconnectivity"
 	"github.com/windshare/windshare/engine/internal/task"
+	"github.com/windshare/windshare/engine/networkconfig"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
 )
@@ -52,6 +53,7 @@ type Ready struct {
 	SelectedRootSummary liveshare.SelectedRootSummary
 	RelayEndpoint       v2.RelayEndpoint
 	Registrations       relayset.SenderRegistrations
+	FrozenCandidates    []networkconfig.Candidate
 }
 
 type Result struct {
@@ -109,6 +111,7 @@ type Dependencies struct {
 	Clock            relayset.Clock
 	Control          task.Control
 	Controller       *Controller
+	PublishRoutes    func(*link.Link, []string) []networkconfig.Candidate
 	RevisionCapacity *content.HandlePool
 	CatalogBudget    *catalog.BudgetAccount
 	CacheBudget      *contentflow.ProcessCacheBudget

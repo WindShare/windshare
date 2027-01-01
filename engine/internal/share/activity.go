@@ -36,6 +36,7 @@ type shareActivity struct {
 	waiting     bool
 	stopped     bool
 	wake        chan struct{}
+	pairing     *pairingState
 }
 
 func (a *shareActivity) publish(ctx context.Context, d Dependencies, request Request, frozen []string) <-chan struct{} {
@@ -54,6 +55,7 @@ func (a *shareActivity) publish(ctx context.Context, d Dependencies, request Req
 func (a *shareActivity) stop() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.pairing.retire(PairingClosed)
 	a.stopped = true
 	a.setDemand, a.attribution, a.changed = nil, nil, nil
 	a.ctx, a.control = nil, task.Control{}
@@ -84,9 +86,30 @@ func (a *shareActivity) nextCheck() (time.Duration, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	elapsed, ok := a.checkLocked()
+	if !ok {
+		return 0, false
+	}
+	delay := a.nextIdleCheckLocked(elapsed)
+	if s := a.pairing; s != nil && s.live() {
+		now := a.control.Now().Round(0)
+		before := s.status
+		s.advance(now)
+		if before != s.status {
+			a.control.NotifyStateChanged()
+		}
+		if deadline := s.deadline(); !deadline.IsZero() {
+			if wait := deadline.Sub(now); delay == 0 || wait < delay {
+				delay = wait
+			}
+		}
+	}
+	return delay, true
+}
+
+func (a *shareActivity) nextIdleCheckLocked(elapsed time.Duration) time.Duration {
 	a.waiting = a.inFlight > 0
-	if !ok || a.waiting {
-		return 0, ok
+	if a.waiting {
+		return 0
 	}
 	var delay time.Duration
 	if a.status.Timeout > 0 {
@@ -103,7 +126,7 @@ func (a *shareActivity) nextCheck() (time.Duration, bool) {
 		}
 	}
 	a.waiting = delay == 0
-	return delay, true
+	return delay
 }
 
 func (a *shareActivity) allowRecovery() bool {
@@ -152,6 +175,7 @@ func (a *shareActivity) expireLocked(elapsed time.Duration) bool {
 		return false
 	}
 	a.stopped = true
+	a.pairing.retire(PairingClosed)
 	a.traceLocked("expired")
 	a.control.Stop(task.ShareIdleExpired)
 	return true

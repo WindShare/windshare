@@ -73,6 +73,16 @@ func Start[T any](parent context.Context, config Config[T]) (*Task[T], error) {
 	control := Control{
 		ID: config.ID, Now: config.Now, Random: config.Random, Emit: current.emit, Diagnostics: config.Diagnostics,
 		StateChanged: current.notifyChanged, Stop: current.Stop,
+		WhileRunning: func(decide func()) bool {
+			current.mu.Lock()
+			defer current.mu.Unlock()
+			// The parent cancellation callback may still be waiting to run.
+			if current.state != Running || current.completing || parent.Err() != nil {
+				return false
+			}
+			decide()
+			return true
+		},
 		CleanupContext: func() (context.Context, context.CancelFunc) {
 			// Cleanup keeps caller values for tracing but cannot inherit a deadline
 			// or cancellation that caused the task to stop.
