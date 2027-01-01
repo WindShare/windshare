@@ -1,12 +1,12 @@
-//! Single-shard decisions after host admission.
+//! Single-shard decisions after service admission.
 //!
 //! Socket IDs are unique for the lifetime of the shard.
 //! Time is absolute, including across sleep.
 //! Hosts serialize commands per socket and enqueue close obligations in order.
 mod attempt;
 use crate::{
-    AttemptId, Control, JoinCommand, JoinEvent, Lease, Mode, Refusal, Rejection, Reply, Response,
-    Route, SLOT_COUNT, SenderEvent, Slot, Token,
+    AttemptId, Control, Error, JoinCommand, JoinEvent, Lease, Mode, Quotas, Refusal, Rejection,
+    Reply, Response, Route, SLOT_COUNT, SenderEvent, Slot, SourceBucket, Token, admission::Owner,
 };
 use alloc::collections::BTreeMap;
 use attempt::Attempts;
@@ -20,25 +20,20 @@ const SINGLE_WINDOW: Duration = Duration::from_secs(120);
 const TTL_SECONDS: NonZeroU16 = NonZeroU16::new(45).unwrap();
 const TTL: Duration = Duration::from_secs(TTL_SECONDS.get() as u64);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Socket(pub u64);
-
-/// Assigned by the admission layer. Anonymous senders share a namespace
-/// and must still prove possession of the original random lease token.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Principal(pub u64);
 
 pub struct Sender {
     socket: Socket,
-    principal: Principal,
+    pub owner: Owner,
     latest: u32,
 }
 
 impl Sender {
-    pub fn new(socket: Socket, principal: Principal) -> Self {
+    pub fn new(socket: Socket, owner: Owner) -> Self {
         Self {
             socket,
-            principal,
+            owner,
             latest: 0,
         }
     }
@@ -46,20 +41,19 @@ impl Sender {
 
 pub struct Receiver {
     socket: Socket,
+    source: SourceBucket,
     route: Option<Route>,
 }
 
 impl Receiver {
-    pub fn new(socket: Socket) -> Self {
+    pub fn new(socket: Socket, source: SourceBucket) -> Self {
         Self {
             socket,
+            source,
             route: None,
         }
     }
 }
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct OutOfOrder;
 
 #[must_use]
 pub struct Forward<'a> {
@@ -101,7 +95,7 @@ impl Lifetime {
 
 struct Record {
     lease: Lease,
-    principal: Principal,
+    charge: Owner,
     expires: Duration,
     binding: Binding,
     attempts: Attempts,
@@ -156,16 +150,16 @@ impl Record {
 
 pub struct Shard<C> {
     slots: BTreeMap<Slot, Record>,
-    reusable_limit: u16,
-    close: C,
+    quotas: Quotas,
+    pub close: C,
 }
 
 impl<C: FnMut(Socket)> Shard<C> {
     /// A reservation counts against its mode's quota but stays invisible to /join.
-    pub fn new(reusable_limit: u16, close: C) -> Self {
+    pub fn new(quotas: Quotas, close: C) -> Self {
         Self {
             slots: BTreeMap::new(),
-            reusable_limit,
+            quotas,
             close,
         }
     }
@@ -189,11 +183,23 @@ impl<C: FnMut(Socket)> Shard<C> {
         issue: impl FnOnce() -> (Slot, Token),
     ) -> Reply {
         self.reap(now);
-        if mode == Mode::Reusable
-            && self.slots.values().filter(|r| r.reusable()).count()
-                >= usize::from(self.reusable_limit)
+        if self.slots.len() == usize::from(SLOT_COUNT)
+            || (mode == Mode::Reusable
+                && self.slots.values().filter(|r| r.reusable()).count()
+                    >= usize::from(self.quotas.reusable))
         {
             return Reply::Rejected(Rejection::Full);
+        }
+        // The live table is bounded to 1,000 entries and already swept on
+        // registration. Derive occupancy here so no teardown path can leak it.
+        if self
+            .slots
+            .values()
+            .filter(|r| r.charge == sender.owner)
+            .count()
+            >= self.quotas.limit(sender.owner)
+        {
+            return Reply::Rejected(Rejection::Throttled);
         }
         // Always starting at zero or at the previous slot makes recent
         // registrations predictable. Probe at most once around the shard.
@@ -209,7 +215,7 @@ impl<C: FnMut(Socket)> Shard<C> {
             slot,
             Record {
                 lease,
-                principal: sender.principal,
+                charge: sender.owner,
                 expires: now.saturating_add(RESERVATION),
                 binding: Binding::Reserved(sender.socket, mode),
                 attempts: Attempts::default(),
@@ -229,13 +235,17 @@ impl<C: FnMut(Socket)> Shard<C> {
         now: Duration,
         sender: &mut Sender,
         request: NonZeroU32,
-        control: Control,
+        control: Result<Control, Rejection>,
         issue: impl FnOnce() -> (Slot, Token),
-    ) -> Result<Reply, OutOfOrder> {
+    ) -> Result<Reply, Error> {
         if request.get() <= sender.latest {
-            return Err(OutOfOrder);
+            return Err(Error::OutOfOrder);
         }
         sender.latest = request.get();
+        let control = match control {
+            Ok(control) => control,
+            Err(reason) => return Ok(Reply::Rejected(reason)),
+        };
         let lease = match control {
             Control::Register(mode) => return Ok(self.reserve(now, sender, mode, issue)),
             Control::Activate(lease)
@@ -247,7 +257,7 @@ impl<C: FnMut(Socket)> Shard<C> {
         let Some(record) = self
             .slots
             .get_mut(&lease.slot)
-            .filter(|r| r.lease == lease && r.principal == sender.principal && now < r.expires)
+            .filter(|r| r.lease == lease && r.charge.matches(sender.owner) && now < r.expires)
         else {
             return Ok(lost);
         };
@@ -312,6 +322,7 @@ impl<C: FnMut(Socket)> Shard<C> {
         receiver: &mut Receiver,
         command: JoinCommand<'a>,
         issue: impl FnOnce() -> AttemptId,
+        available: impl FnOnce(Socket) -> bool,
     ) -> Result<Forward<'a>, Refusal> {
         let slot = match command {
             JoinCommand::Join(slot, _) | JoinCommand::Rejoin(slot, _)
@@ -335,7 +346,9 @@ impl<C: FnMut(Socket)> Shard<C> {
             return Err(Refusal::Unavailable);
         }
         record.attempts.reap(now, &mut self.close);
-        let (attempt, event) = record.attempts.receive(now, receiver, command, issue)?;
+        let (attempt, event) = record
+            .attempts
+            .receive(now, receiver, command, issue, || available(sender))?;
         let route = Route {
             lease: record.lease,
             attempt,
@@ -357,18 +370,19 @@ impl<C: FnMut(Socket)> Shard<C> {
         sender: &Sender,
         route: Route,
         response: Response<'a>,
-    ) -> Result<Outcome<'a>, OutOfOrder> {
+        available: impl FnOnce(Socket) -> bool,
+    ) -> Result<Outcome<'a>, Error> {
         let record = self
             .slots
             .get_mut(&route.lease.slot)
             .filter(|r| {
                 r.lease == route.lease && now < r.expires && r.active() == Some(sender.socket)
             })
-            .ok_or(OutOfOrder)?;
+            .ok_or(Error::OutOfOrder)?;
         record.attempts.reap(now, &mut self.close);
         record
             .attempts
-            .respond(route.attempt, response, &mut self.close)
+            .respond(now, route.attempt, response, &mut self.close, available)
     }
 
     #[expect(
@@ -388,7 +402,7 @@ impl<C: FnMut(Socket)> Shard<C> {
         let sender = record.active()?;
         record
             .attempts
-            .depart(route.attempt, receiver.socket)
+            .depart(now, route.attempt, receiver.socket)
             .then_some(Forward {
                 sender,
                 route,

@@ -6,6 +6,9 @@ license.workspace = true
 publish.workspace = true
 description = "Transport-independent WindShare pickup routing and lease protocol"
 
+[dependencies]
+windshare-relay-access = { path = "../relay-access" }
+
 [dev-dependencies]
 hex = "0.4.3"
 serde_json = "1.0"

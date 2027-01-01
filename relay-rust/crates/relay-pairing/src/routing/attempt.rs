@@ -1,7 +1,8 @@
 use super::{
-    AttemptId, Duration, JoinCommand, JoinEvent, OutOfOrder, Outcome, Receiver, Refusal, Response,
-    SenderEvent, Socket,
+    AttemptId, Duration, Error, JoinCommand, JoinEvent, Outcome, Receiver, Refusal, Response,
+    SenderEvent, Socket, SourceBucket,
 };
+use crate::rate::Interruptions;
 use alloc::vec::Vec;
 
 const MAX_ATTEMPTS: usize = 2;
@@ -24,6 +25,7 @@ enum Phase {
 
 struct Attempt {
     id: AttemptId,
+    source: SourceBucket,
     peer: Option<Socket>,
     deadline: Duration,
     phase: Phase,
@@ -42,19 +44,25 @@ impl Attempt {
 }
 
 #[derive(Default)]
-pub(super) struct Attempts(Vec<Attempt>);
+pub(super) struct Attempts {
+    active: Vec<Attempt>,
+    interruptions: Interruptions,
+}
 
 impl Attempts {
     pub(super) fn close_all(&mut self, close: &mut impl FnMut(Socket)) {
-        for mut attempt in self.0.drain(..) {
+        for mut attempt in self.active.drain(..) {
             attempt.detach(close);
         }
     }
 
     pub(super) fn reap(&mut self, now: Duration, close: &mut impl FnMut(Socket)) {
-        self.0.retain_mut(|a| {
+        self.active.retain_mut(|a| {
             if now < a.deadline {
                 return true;
+            }
+            if a.phase == Phase::Answered {
+                self.interruptions.record(a.deadline, a.source);
             }
             a.detach(close);
             false
@@ -62,15 +70,15 @@ impl Attempts {
     }
 
     pub(super) fn suspend(&mut self, close: &mut impl FnMut(Socket)) {
-        self.0.retain_mut(|a| {
+        self.active.retain_mut(|a| {
             a.detach(close);
             a.submitted()
         });
     }
 
-    pub(super) fn depart(&mut self, id: AttemptId, socket: Socket) -> bool {
+    pub(super) fn depart(&mut self, now: Duration, id: AttemptId, socket: Socket) -> bool {
         let Some(i) = self
-            .0
+            .active
             .iter()
             .position(|a| a.id == id && a.peer == Some(socket))
         else {
@@ -78,11 +86,15 @@ impl Attempts {
         };
         // After WSP3, a queued sender commit may still win. Never translate
         // receiver disconnect into cancellation of that delivery.
-        if self.0[i].submitted() {
-            self.0[i].peer = None;
+        if self.active[i].submitted() {
+            self.active[i].peer = None;
             return false;
         }
-        self.0.swap_remove(i);
+        let attempt = self.active.swap_remove(i);
+        if attempt.phase == Phase::Answered {
+            self.interruptions
+                .record(now.min(attempt.deadline), attempt.source);
+        }
         true
     }
 
@@ -92,19 +104,24 @@ impl Attempts {
         receiver: &Receiver,
         command: JoinCommand<'a>,
         issue: impl FnOnce() -> AttemptId,
+        available: impl FnOnce() -> bool,
     ) -> Result<(AttemptId, SenderEvent<'a>), Refusal> {
         let peer = Some(receiver.socket);
         match command {
             JoinCommand::Join(_, point) => {
-                if self.0.len() >= MAX_ATTEMPTS {
+                if self.interruptions.cooling(now, receiver.source) {
+                    return Err(Refusal::RateLimited);
+                }
+                if self.active.len() >= MAX_ATTEMPTS || !available() {
                     return Err(Refusal::Busy);
                 }
                 let id = issue();
-                if self.0.iter().any(|a| a.id == id) {
+                if self.active.iter().any(|a| a.id == id) {
                     return Err(Refusal::Busy);
                 }
-                self.0.push(Attempt {
+                self.active.push(Attempt {
                     id,
+                    source: receiver.source,
                     peer,
                     deadline: now.saturating_add(HANDSHAKE),
                     phase: Phase::Incoming,
@@ -113,11 +130,11 @@ impl Attempts {
             }
             JoinCommand::Rejoin(_, id) => {
                 let a = self
-                    .0
+                    .active
                     .iter_mut()
                     .find(|a| a.id == id && a.submitted())
                     .ok_or(Refusal::Unavailable)?;
-                if a.peer.is_some() {
+                if a.peer.is_some() || !available() {
                     return Err(Refusal::Busy);
                 }
                 a.peer = peer;
@@ -127,13 +144,12 @@ impl Attempts {
             _ => {
                 let id = receiver.route.ok_or(Refusal::Unavailable)?.attempt;
                 let a = self
-                    .0
+                    .active
                     .iter_mut()
                     .find(|a| a.id == id && a.peer == peer)
                     .ok_or(Refusal::Unavailable)?;
                 let (next, event) = match (a.phase, command) {
                     (Phase::Answered, JoinCommand::Prove(tag)) => {
-                        a.deadline = a.deadline.saturating_add(RECEIPT);
                         (Phase::Submitted, SenderEvent::Proof(tag))
                     }
                     (Phase::ProofSent, JoinCommand::Recover(request)) => {
@@ -144,6 +160,12 @@ impl Attempts {
                     }
                     _ => return Err(Refusal::Unavailable),
                 };
+                if !available() {
+                    return Err(Refusal::Busy);
+                }
+                if next == Phase::Submitted {
+                    a.deadline = a.deadline.saturating_add(RECEIPT);
+                }
                 a.phase = next;
                 Ok((id, event))
             }
@@ -152,26 +174,42 @@ impl Attempts {
 
     pub(super) fn respond<'a>(
         &mut self,
+        now: Duration,
         id: AttemptId,
         response: Response<'a>,
         close: &mut impl FnMut(Socket),
-    ) -> Result<Outcome<'a>, OutOfOrder> {
-        let i = self.0.iter().position(|a| a.id == id).ok_or(OutOfOrder)?;
-        let a = &mut self.0[i];
+        available: impl FnOnce(Socket) -> bool,
+    ) -> Result<Outcome<'a>, Error> {
+        let i = self
+            .active
+            .iter()
+            .position(|a| a.id == id)
+            .ok_or(Error::OutOfOrder)?;
+        let a = &mut self.active[i];
         match response {
             Response::Refuse(reason) => {
-                let peer = self.0.swap_remove(i).peer;
+                if let Some(peer) = a.peer
+                    && !available(peer)
+                {
+                    return Err(Error::Backpressure(peer));
+                }
+                // A submitted exchange that ends before delivery is observable.
+                // Busy senders, lost acknowledgements and recovery are exempt.
+                if a.phase == Phase::Submitted && reason == Refusal::Unavailable {
+                    self.interruptions.record(now, a.source);
+                }
+                let peer = self.active.swap_remove(i).peer;
                 return Ok(peer.map_or(Outcome::Finished, |socket| {
                     Outcome::Send(socket, JoinEvent::Refused(reason))
                 }));
             }
             Response::Finish if a.phase == Phase::ReceiptSent => {
-                self.0.swap_remove(i).detach(close);
+                self.active.swap_remove(i).detach(close);
                 return Ok(Outcome::Finished);
             }
             _ => {}
         }
-        let peer = a.peer.ok_or(OutOfOrder)?;
+        let peer = a.peer.ok_or(Error::OutOfOrder)?;
         let (next, event) = match (a.phase, response) {
             (Phase::Incoming, Response::Answer(point)) => {
                 (Phase::Answered, JoinEvent::Answered(id, point))
@@ -182,8 +220,11 @@ impl Attempts {
             (Phase::RequestingProof, Response::SupplyProof(tag)) => {
                 (Phase::ProofSent, JoinEvent::RecoveryProof(tag))
             }
-            _ => return Err(OutOfOrder),
+            _ => return Err(Error::OutOfOrder),
         };
+        if !available(peer) {
+            return Err(Error::Backpressure(peer));
+        }
         a.phase = next;
         Ok(Outcome::Send(peer, event))
     }

@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 const START: Duration = Duration::ZERO;
-const OWNER: Principal = Principal(1);
+const OWNER: Owner = Owner::Device([1; 16]);
 const LIVE: Reply = Reply::Live {
     ttl_seconds: TTL_SECONDS,
 };
@@ -14,11 +14,18 @@ const TAG: &[u8; 32] = &[2; 32];
 const PAYLOAD: Delivery = Delivery(&[3; 80]);
 const REQUEST: Recovery = Recovery(&[4; 36]);
 
+fn quotas() -> Quotas {
+    Quotas {
+        reusable: 1,
+        ..Quotas::default()
+    }
+}
+
 fn sender(id: u64) -> Sender {
     Sender::new(Socket(id), OWNER)
 }
 fn receiver(id: u64) -> Receiver {
-    Receiver::new(Socket(id))
+    Receiver::new(Socket(id), SourceBucket::V4(core::net::Ipv4Addr::LOCALHOST))
 }
 fn number(n: u32) -> NonZeroU32 {
     NonZeroU32::new(n).unwrap()
@@ -34,7 +41,7 @@ fn apply<C: FnMut(Socket)>(
     let token = Token::new([u8::try_from(id % 255 + 1).unwrap(); 32]).unwrap();
     let start = Slot(u16::try_from(id % u32::from(SLOT_COUNT)).unwrap());
     shard
-        .control(now, s, number(id), c, || (start, token))
+        .control(now, s, number(id), Ok(c), || (start, token))
         .unwrap()
 }
 
@@ -58,27 +65,39 @@ fn join<C: FnMut(Socket)>(
     id: u8,
 ) -> Result<Route, Refusal> {
     let attempt = AttemptId::new([id; 16]).unwrap();
-    let f = shard.receive(START, r, JoinCommand::Join(lease.slot, POINT), || attempt)?;
+    let f = shard.receive(
+        START,
+        r,
+        JoinCommand::Join(lease.slot, POINT),
+        || attempt,
+        |_| true,
+    )?;
     assert_eq!(f.route, Route { lease, attempt });
     assert!(f.event == SenderEvent::Incoming(POINT));
     Ok(f.route)
 }
 
 fn submit<C: FnMut(Socket)>(shard: &mut Shard<C>, s: &Sender, r: &mut Receiver, route: Route) {
-    let answer = shard.respond(START, s, route, Response::Answer(POINT));
+    let answer = shard.respond(START, s, route, Response::Answer(POINT), |_| true);
     assert!(
         matches!(answer, Ok(Outcome::Send(peer, JoinEvent::Answered(id, _)))
         if peer == r.socket && id == route.attempt)
     );
     let f = shard
-        .receive(START, r, JoinCommand::Prove(TAG), || unreachable!())
+        .receive(
+            START,
+            r,
+            JoinCommand::Prove(TAG),
+            || unreachable!(),
+            |_| true,
+        )
         .unwrap();
     assert!(f.sender == s.socket && f.route == route && f.event == SenderEvent::Proof(TAG));
 }
 
 #[test]
 fn reserved_slots_are_invisible_and_replays_cannot_extend_them() {
-    let mut shard = Shard::new(1, |_| {});
+    let mut shard = Shard::new(quotas(), |_| {});
     let mut s = sender(1);
     let lease = reserve(&mut shard, &mut s, Mode::Reusable);
     assert_eq!(
@@ -90,10 +109,10 @@ fn reserved_slots_are_invisible_and_replays_cannot_extend_them() {
             START,
             &mut s,
             number(1),
-            Control::Register(Mode::Reusable),
+            Ok(Control::Register(Mode::Reusable)),
             || unreachable!()
         ),
-        Err(OutOfOrder)
+        Err(Error::OutOfOrder)
     );
     assert_eq!(
         apply(&mut shard, &mut s, START, Control::Register(Mode::Reusable)),
@@ -122,7 +141,7 @@ fn reserved_slots_are_invisible_and_replays_cannot_extend_them() {
 
 #[test]
 fn renewal_and_resume_cannot_turn_a_single_pickup_into_a_reusable_one() {
-    let mut shard = Shard::new(1, |_| {});
+    let mut shard = Shard::new(quotas(), |_| {});
     let mut s = sender(1);
     let mut next = sender(2);
     let single = reserve(&mut shard, &mut s, Mode::Single);
@@ -180,7 +199,14 @@ fn renewal_and_resume_cannot_turn_a_single_pickup_into_a_reusable_one() {
 
 #[test]
 fn full_shard_reuses_only_free_slots_and_fences_previous_owner() {
-    let mut shard = Shard::new(0, |_| {});
+    let mut shard = Shard::new(
+        Quotas {
+            reusable: 0,
+            per_device: SLOT_COUNT,
+            ..Quotas::default()
+        },
+        |_| {},
+    );
     let mut s = sender(1);
     let first = activate(&mut shard, &mut s);
     for _ in 1..SLOT_COUNT {
@@ -209,12 +235,12 @@ fn full_shard_reuses_only_free_slots_and_fences_previous_owner() {
 
 #[test]
 fn resume_fences_old_sockets_and_preserves_independent_leases() {
-    let mut shard = Shard::new(1, |_| {});
+    let mut shard = Shard::new(quotas(), |_| {});
     let mut old = sender(1);
     let mut fresh = sender(2);
     let a = activate(&mut shard, &mut old);
     let b = activate(&mut shard, &mut old);
-    let mut stranger = Sender::new(Socket(3), Principal(2));
+    let mut stranger = Sender::new(Socket(3), Owner::Device([2; 16]));
     let resume = Control::Resume(a, number(2));
     assert_eq!(apply(&mut shard, &mut stranger, START, resume), LOST);
     assert_eq!(
@@ -262,7 +288,7 @@ fn resume_fences_old_sockets_and_preserves_independent_leases() {
 #[test]
 fn only_the_committed_attempt_can_request_recovery() {
     let closed = RefCell::new(Vec::new());
-    let mut shard = Shard::new(1, |socket| closed.borrow_mut().push(socket));
+    let mut shard = Shard::new(quotas(), |socket| closed.borrow_mut().push(socket));
     let mut old = sender(1);
     let lease = activate(&mut shard, &mut old);
     let mut r = receiver(10);
@@ -275,18 +301,24 @@ fn only_the_committed_attempt_can_request_recovery() {
     );
     assert!(
         shard
-            .respond(START, &old, route, Response::Deliver(PAYLOAD))
+            .respond(START, &old, route, Response::Deliver(PAYLOAD), |_| true)
             .is_err()
     );
     submit(&mut shard, &old, &mut r, route);
     assert!(
         shard
-            .receive(START, &mut r, JoinCommand::Prove(TAG), || unreachable!())
+            .receive(
+                START,
+                &mut r,
+                JoinCommand::Prove(TAG),
+                || unreachable!(),
+                |_| true
+            )
             .is_err()
     );
     assert!(
         shard
-            .respond(START, &old, route, Response::Answer(POINT))
+            .respond(START, &old, route, Response::Answer(POINT), |_| true)
             .is_err()
     );
     let mut new = sender(2);
@@ -302,33 +334,45 @@ fn only_the_committed_attempt_can_request_recovery() {
     assert_eq!(*closed.borrow(), [Socket(10), Socket(11)]);
     assert!(
         shard
-            .respond(START, &old, route, Response::Deliver(PAYLOAD))
+            .respond(START, &old, route, Response::Deliver(PAYLOAD), |_| true)
             .is_err()
     );
     let mut peer = receiver(12);
     let rejoin = |id| JoinCommand::Rejoin(lease.slot, id);
     assert!(
         shard
-            .receive(START, &mut peer, rejoin(early.attempt), || unreachable!())
+            .receive(
+                START,
+                &mut peer,
+                rejoin(early.attempt),
+                || unreachable!(),
+                |_| true
+            )
             .is_err()
     );
     let f = shard
-        .receive(START, &mut peer, rejoin(route.attempt), || unreachable!())
+        .receive(
+            START,
+            &mut peer,
+            rejoin(route.attempt),
+            || unreachable!(),
+            |_| true,
+        )
         .unwrap();
     assert!(f.route == route && f.sender == new.socket && f.event == SenderEvent::Reconnecting);
     assert!(shard.disconnect_receiver(START, r).is_none());
     assert!(
         shard
-            .respond(START, &new, route, Response::Deliver(PAYLOAD))
+            .respond(START, &new, route, Response::Deliver(PAYLOAD), |_| true)
             .is_err()
     );
     assert!(matches!(
-        shard.respond(START, &new, route, Response::SupplyProof(TAG)),
+        shard.respond(START, &new, route, Response::SupplyProof(TAG), |_| true),
         Ok(Outcome::Send(Socket(12), JoinEvent::RecoveryProof(_)))
     ));
     assert!(
         shard
-            .respond(START, &new, route, Response::Deliver(PAYLOAD))
+            .respond(START, &new, route, Response::Deliver(PAYLOAD), |_| true)
             .is_err()
     );
     let request = shard
@@ -337,6 +381,7 @@ fn only_the_committed_attempt_can_request_recovery() {
             &mut peer,
             JoinCommand::Recover(REQUEST),
             || unreachable!(),
+            |_| true,
         )
         .unwrap();
     assert!(request.event == SenderEvent::Request(REQUEST));
@@ -346,35 +391,45 @@ fn only_the_committed_attempt_can_request_recovery() {
                 START,
                 &mut peer,
                 JoinCommand::Recover(REQUEST),
-                || unreachable!()
+                || unreachable!(),
+                |_| true
             )
             .is_err()
     );
     assert!(matches!(
-        shard.respond(START, &new, route, Response::Deliver(PAYLOAD)),
+        shard.respond(START, &new, route, Response::Deliver(PAYLOAD), |_| true),
         Ok(Outcome::Send(Socket(12), JoinEvent::Delivered(_)))
     ));
-    assert!(shard.respond(START, &new, route, Response::Finish).is_err());
+    assert!(
+        shard
+            .respond(START, &new, route, Response::Finish, |_| true)
+            .is_err()
+    );
     let ack = shard
         .receive(
             START,
             &mut peer,
             JoinCommand::Acknowledge(TAG),
             || unreachable!(),
+            |_| true,
         )
         .unwrap();
     assert!(ack.event == SenderEvent::Receipt(TAG));
     assert!(matches!(
-        shard.respond(START, &new, route, Response::Finish),
+        shard.respond(START, &new, route, Response::Finish, |_| true),
         Ok(Outcome::Finished)
     ));
-    assert!(shard.respond(START, &new, route, Response::Finish).is_err());
+    assert!(
+        shard
+            .respond(START, &new, route, Response::Finish, |_| true)
+            .is_err()
+    );
     assert_eq!(closed.borrow().last(), Some(&Socket(12)));
 }
 
 #[test]
 fn disconnect_before_proof_cancels_once_and_receipt_loss_never_restarts_authentication() {
-    let mut shard = Shard::new(1, |_| {});
+    let mut shard = Shard::new(quotas(), |_| {});
     let mut s = sender(1);
     let lease = activate(&mut shard, &mut s);
     let mut r = receiver(10);
@@ -384,14 +439,14 @@ fn disconnect_before_proof_cancels_once_and_receipt_loss_never_restarts_authenti
     assert!(gone.route == early && gone.event == SenderEvent::Departed);
     assert!(
         shard
-            .respond(START, &s, early, Response::Answer(POINT))
+            .respond(START, &s, early, Response::Answer(POINT), |_| true)
             .is_err()
     );
     let mut r = receiver(11);
     let route = join(&mut shard, &mut r, lease, 2).unwrap();
     submit(&mut shard, &s, &mut r, route);
     assert!(matches!(
-        shard.respond(START, &s, route, Response::Deliver(PAYLOAD)),
+        shard.respond(START, &s, route, Response::Deliver(PAYLOAD), |_| true),
         Ok(Outcome::Send(_, JoinEvent::Delivered(_)))
     ));
     assert!(shard.disconnect_receiver(START, r).is_none());
@@ -399,16 +454,22 @@ fn disconnect_before_proof_cancels_once_and_receipt_loss_never_restarts_authenti
     let rejoin = JoinCommand::Rejoin(lease.slot, route.attempt);
     assert!(
         shard
-            .receive(START, &mut retry, rejoin, || unreachable!())
+            .receive(START, &mut retry, rejoin, || unreachable!(), |_| true)
             .is_ok()
     );
     assert!(
         shard
-            .receive(START, &mut receiver(13), rejoin, || unreachable!())
+            .receive(
+                START,
+                &mut receiver(13),
+                rejoin,
+                || unreachable!(),
+                |_| true
+            )
             .is_err()
     );
     assert!(matches!(
-        shard.respond(START, &s, route, Response::SupplyProof(TAG)),
+        shard.respond(START, &s, route, Response::SupplyProof(TAG), |_| true),
         Ok(Outcome::Send(_, JoinEvent::RecoveryProof(_)))
     ));
     assert!(
@@ -417,13 +478,14 @@ fn disconnect_before_proof_cancels_once_and_receipt_loss_never_restarts_authenti
                 START,
                 &mut retry,
                 JoinCommand::Acknowledge(TAG),
-                || unreachable!()
+                || unreachable!(),
+                |_| true
             )
             .is_ok()
     );
     assert!(shard.disconnect_receiver(START, retry).is_none());
     assert!(matches!(
-        shard.respond(START, &s, route, Response::Finish),
+        shard.respond(START, &s, route, Response::Finish, |_| true),
         Ok(Outcome::Finished)
     ));
 }
@@ -431,18 +493,24 @@ fn disconnect_before_proof_cancels_once_and_receipt_loss_never_restarts_authenti
 #[test]
 fn timeouts_and_refusals_free_capacity_without_a_timer() {
     let closed = RefCell::new(Vec::new());
-    let mut shard = Shard::new(1, |socket| closed.borrow_mut().push(socket));
+    let mut shard = Shard::new(quotas(), |socket| closed.borrow_mut().push(socket));
     let mut s = sender(1);
     let lease = activate(&mut shard, &mut s);
     let a = join(&mut shard, &mut receiver(10), lease, 1).unwrap();
     let b = join(&mut shard, &mut receiver(11), lease, 2).unwrap();
     assert!(matches!(
-        shard.respond(START, &s, a, Response::Refuse(Refusal::Busy)),
+        shard.respond(START, &s, a, Response::Refuse(Refusal::Busy), |_| true),
         Ok(Outcome::Send(Socket(10), JoinEvent::Refused(Refusal::Busy)))
     ));
     assert!(
         shard
-            .respond(Duration::from_secs(15), &s, b, Response::Answer(POINT))
+            .respond(
+                Duration::from_secs(15),
+                &s,
+                b,
+                Response::Answer(POINT),
+                |_| true
+            )
             .is_err()
     );
     assert_eq!(*closed.borrow(), [Socket(11)]);
@@ -452,7 +520,8 @@ fn timeouts_and_refusals_free_capacity_without_a_timer() {
                 TTL,
                 &mut receiver(12),
                 JoinCommand::Join(lease.slot, POINT),
-                || unreachable!()
+                || unreachable!(),
+                |_| true
             )
             .is_err()
     );

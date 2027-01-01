@@ -1,4 +1,4 @@
-//! One binary message per frame. Hosts supply time, socket identities, admission,
+//! One binary message per frame. Hosts supply time, socket identities, verified grants,
 //! fresh random tokens and attempt IDs. Neither the service nor its hibernation
 //! records need to retain any of the forwarded WSP bodies.
 
@@ -6,9 +6,20 @@
 
 extern crate alloc;
 
+mod admission;
 mod decode;
 mod encode;
-pub mod routing;
+mod rate;
+mod routing;
+mod service;
+mod traffic;
+
+pub use admission::{Anonymous, Grant, Policy, Quotas};
+pub use rate::Denial;
+pub use routing::Socket;
+pub use service::Service;
+pub use traffic::{Event, Frame};
+pub use windshare_relay_access::source::SourceBucket;
 
 use core::{
     fmt,
@@ -30,6 +41,18 @@ const MAX_DELIVERY: usize = DELIVERY_OVERHEAD + MAX_PORTABLE_BYTES;
 pub const MAX_SENDER_COMMAND: usize = HEADER_BYTES + ROUTE_BYTES + MAX_DELIVERY;
 pub const MAX_JOIN_COMMAND: usize = HEADER_BYTES + RECOVERY_BYTES;
 pub const SLOT_COUNT: u16 = 1000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Connection(Denial),
+    Forbidden,
+    DuplicateSocket,
+    UnknownSocket,
+    Closing,
+    WrongRole,
+    OutOfOrder,
+    Backpressure(Socket),
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InvalidFrame;
