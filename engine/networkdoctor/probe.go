@@ -105,7 +105,9 @@ func skippedSockets(reason Reason) []Check {
 // Stay on that interface even if a VPN offers a more attractive UDP route.
 func (p socketPlan) stunSamples(endpoints []netip.AddrPort) [2]netip.AddrPort {
 	var locals [2]netip.AddrPort
-	for i, local := range endpoints {
+	for i, endpoint := range endpoints {
+		// Route evidence and ICE use native IPv4 even when the socket reports a mapped address.
+		local := netip.AddrPortFrom(endpoint.Addr().Unmap(), endpoint.Port())
 		slot := 0
 		if local.Addr().Is6() {
 			slot = 1
