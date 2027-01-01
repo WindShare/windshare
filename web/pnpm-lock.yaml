@@ -12,8 +12,8 @@ importers:
         specifier: 2.4.0
         version: 2.4.0
       cborg:
-        specifier: 6.2.1
-        version: 6.2.1
+        specifier: 7.0.2
+        version: 7.0.2
       mp4box:
         specifier: 2.4.1
         version: 2.4.1
@@ -542,8 +542,8 @@ packages:
   caniuse-lite@1.0.30001820:
     resolution: {integrity: sha512-gfWD6MxqVCqAOwmODfZf7DchWvlrA+SRdNX7ceLfg3xRqe5ssjjpF7EgslC/0tiLiNTajdaNN/q8c/5u/7Gz8w==}
 
-  cborg@6.2.1:
-    resolution: {integrity: sha512-DwiF3Jd5RW6kJuTQMzQb/sdZD03utp15EcQNOMTvE/ZYCdDPzETsGOY5lj8imKxbsEuYvOzcMSiKLiT4C2/2Lw==}
+  cborg@7.0.2:
+    resolution: {integrity: sha512-DGaniEi0WBXo7taw+OMuSTYKeXTOSQ9a0L1q6TXgqjc8XGMmYai0o2bKnpQCI2/XYTyCAh3jk36JYAEfurr31A==}
     hasBin: true
 
   chai@6.2.2:
@@ -1639,7 +1639,7 @@ snapshots:
 
   caniuse-lite@1.0.30001820: {}
 
-  cborg@6.2.1: {}
+  cborg@7.0.2: {}
 
   chai@6.2.2: {}
 
