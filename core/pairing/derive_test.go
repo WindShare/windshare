@@ -2,13 +2,14 @@ package pairing
 
 import (
 	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"sync"
+	"slices"
 	"testing"
 
+	"filippo.io/edwards25519"
+
 	"github.com/windshare/windshare/core/internal/testvec"
+	"github.com/windshare/windshare/core/pairing/internal/spake2"
 )
 
 func TestDeriveW(t *testing.T) {
@@ -33,40 +34,29 @@ func TestDeriveW(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			w, err := deriveW(ctx, code)
+			password, err := derivePassword(ctx, code)
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer w.destroy()
-			for range 2 {
-				encoded := w.transcriptBytes()
-				if hex.EncodeToString(encoded) != v.WBigEndian {
-					t.Fatal("unexpected transcript scalar")
-				}
-				clear(encoded)
-			}
-			if b, err := json.Marshal(w); err != nil || string(b) != "{}" {
-				t.Fatal("password scalar serialized")
-			}
-			if fmt.Sprintf("%#v", w) != "[pairing scalar]" || fmt.Sprint(&w) != "[pairing scalar]" {
-				t.Fatal("password scalar not redacted")
-			}
-			checkConcurrentDestruction(t, w, v.WBigEndian)
-		})
-	}
-}
+			defer password.Destroy()
 
-func checkConcurrentDestruction(t *testing.T, w passwordScalar, expected string) {
-	t.Helper()
-	var wg sync.WaitGroup
-	wg.Go(w.destroy)
-	encoded := w.transcriptBytes()
-	wg.Wait()
-	if encoded != nil && hex.EncodeToString(encoded) != expected {
-		t.Fatal("partial scalar escaped during destruction")
-	}
-	if w.transcriptBytes() != nil {
-		t.Fatal("scalar copy survived destruction")
+			// Use the independently derived scalar as the peer. This
+			// exercises the binding without exposing w on the handle.
+			encoded, err := hex.DecodeString(v.WBigEndian)
+			if err != nil {
+				t.Fatal(err)
+			}
+			slices.Reverse(encoded)
+			w, err := edwards25519.NewScalar().SetCanonicalBytes(encoded)
+			if err != nil {
+				t.Fatal(err)
+			}
+			peer := spake2.NewPassword(w, spake2.Binding{
+				IdentityA: ReceiverIdentity, IdentityB: SenderIdentity, AAD: ctx.confirmationAAD,
+			})
+			defer peer.Destroy()
+			checkPairing(t, password, peer, true)
+		})
 	}
 }
 
@@ -86,7 +76,7 @@ func TestDeriveWRejectsUnboundCode(t *testing.T) {
 		{ctx, Code{slot: ctx.Slot()}},
 		{ctx, other},
 	} {
-		if w, err := deriveW(tc.ctx, tc.code); !errors.Is(err, ErrInvalidCode) || w.transcriptBytes() != nil {
+		if w, err := derivePassword(tc.ctx, tc.code); !errors.Is(err, ErrInvalidCode) || w != (spake2.Password{}) {
 			t.Fatal("accepted missing or mismatched credentials")
 		}
 	}

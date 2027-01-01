@@ -4,6 +4,7 @@ import (
 	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 )
 
@@ -26,75 +27,94 @@ func (k *SharedKey) Destroy()          { clear(k.take()) }
 type Pending struct{ singleUse[unconfirmed] }
 
 type unconfirmed struct {
-	expectedB []byte
-	ke        []byte
+	expected         []byte
+	ke               []byte
+	sharedIsIdentity int
 }
 
-// Initiate consumes A's transcript. Only the outbound proof can be sent
+// Response holds only the proofs and tentative key while B waits for cA.
+// Keeping the transcript instead would retain w for the network round trip.
+type Response struct{ singleUse[response] }
+
+type response struct {
+	unconfirmed
+	cB []byte
+}
+
+// initiate consumes A's transcript. Only the outbound proof can be sent
 // before B authenticates the same transcript and associated data.
-func (t *Transcript) Initiate(aad []byte) (cA []byte, pending *Pending, err error) {
-	tt := t.take()
-	defer clear(tt)
-	ke, kc, err := derive(tt, aad)
+func (t *transcript) initiate(aad []byte) (cA []byte, pending *Pending, err error) {
+	cA, cB, ke, err := t.confirmations(aad)
 	if err != nil {
 		return nil, nil, err
 	}
-	defer clear(kc)
-	state := unconfirmed{
-		expectedB: proof(kc[keyBytes:], tt),
-		ke:        ke,
-	}
-	return proof(kc[:keyBytes], tt), &Pending{protect(state)}, nil
+	state := unconfirmed{expected: cB, ke: ke, sharedIsIdentity: t.sharedIsIdentity}
+	return cA, &Pending{protect(state)}, nil
 }
 
 // Confirm consumes the attempt even on failure. A new attempt needs fresh
 // group elements, never another guess against this transcript.
 func (p *Pending) Confirm(cB []byte) (*SharedKey, error) {
-	state := p.take()
-	defer clear(state.expectedB)
-	if len(cB) != sha256.Size || !hmac.Equal(state.expectedB, cB) {
+	return p.take().verify(cB)
+}
+
+func (state unconfirmed) verify(incoming []byte) (*SharedKey, error) {
+	defer clear(state.expected)
+	matches := subtle.ConstantTimeCompare(state.expected, incoming)
+	if len(incoming) != sha256.Size || matches&^state.sharedIsIdentity != 1 {
 		clear(state.ke)
 		return nil, ErrConfirmation
 	}
 	return &SharedKey{protect(state.ke)}, nil
 }
 
-func (p *Pending) Destroy() {
-	state := p.take()
+func (p *Pending) Destroy() { p.take().destroy() }
+
+func (state unconfirmed) destroy() {
 	clear(state.ke)
-	clear(state.expectedB)
+	clear(state.expected)
 }
 
-// Respond consumes B's transcript. Withhold both cB and Ke until cA
-// verifies, so the sender cannot accidentally authorize an unverified peer.
-func (t *Transcript) Respond(aad, cA []byte) (cB []byte, key *SharedKey, err error) {
-	tt := t.take()
-	defer clear(tt)
-	ke, kc, err := derive(tt, aad)
+func (t *transcript) prepareResponse(aad []byte) (*Response, error) {
+	cA, cB, ke, err := t.confirmations(aad)
 	if err != nil {
+		return nil, err
+	}
+	state := unconfirmed{expected: cA, ke: ke, sharedIsIdentity: t.sharedIsIdentity}
+	return &Response{protect(response{unconfirmed: state, cB: cB})}, nil
+}
+
+// Only successful verification releases either cB or Ke to the sender.
+func (r *Response) Confirm(cA []byte) (cB []byte, key *SharedKey, err error) {
+	state := r.take()
+	key, err = state.verify(cA)
+	if err != nil {
+		clear(state.cB)
 		return nil, nil, err
 	}
-	defer clear(kc)
-	expected := proof(kc[:keyBytes], tt)
-	defer clear(expected)
-	if !hmac.Equal(expected, cA) {
-		clear(ke)
-		return nil, nil, ErrConfirmation
-	}
-	return proof(kc[keyBytes:], tt), &SharedKey{protect(ke)}, nil
+	return state.cB, key, nil
 }
 
-func derive(tt, aad []byte) (ke, kc []byte, err error) {
+func (r *Response) Destroy() {
+	state := r.take()
+	state.destroy()
+	clear(state.cB)
+}
+
+func (t *transcript) confirmations(aad []byte) (cA, cB, ke []byte, err error) {
+	tt := t.take()
+	defer clear(tt)
 	if len(tt) == 0 || len(aad) > maxAADBytes {
-		return nil, nil, ErrTranscript
+		return nil, nil, nil, ErrTranscript
 	}
 	digest := sha256.Sum256(tt)
 	defer clear(digest[:])
-	kc, err = confirmationKeys(digest[keyBytes:], aad)
+	kc, err := confirmationKeys(digest[keyBytes:], aad)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return append([]byte(nil), digest[:keyBytes]...), kc, nil
+	defer clear(kc)
+	return proof(kc[:keyBytes], tt), proof(kc[keyBytes:], tt), append([]byte(nil), digest[:keyBytes]...), nil
 }
 
 func confirmationKeys(ka, aad []byte) ([]byte, error) {

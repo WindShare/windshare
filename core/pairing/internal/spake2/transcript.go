@@ -1,5 +1,5 @@
-// Package spake2 implements edwards25519 peer point validation and the
-// curve-independent SHA-256 key confirmation step of RFC 9382.
+// Package spake2 implements RFC 9382 edwards25519 key exchange and
+// SHA-256 key confirmation for online pickup.
 package spake2
 
 import (
@@ -15,16 +15,19 @@ const (
 
 var ErrTranscript = errors.New("spake2: invalid transcript")
 
-type Party struct {
+type party struct {
 	Identity    []byte
 	PublicPoint []byte
 }
 
-type Transcript struct{ singleUse[[]byte] }
+type transcript struct {
+	singleUse[[]byte]
+	sharedIsIdentity int
+}
 
-// NewTranscript takes already validated, encoded points. Only w is a
+// newTranscript takes already validated, encoded points. Only w is a
 // big-endian scalar, even for groups with little-endian point encodings.
-func NewTranscript(a, b Party, sharedPoint, wBigEndian []byte) (*Transcript, error) {
+func newTranscript(a, b party, sharedPoint, wBigEndian []byte) (*transcript, error) {
 	pointBytes := len(sharedPoint)
 	if pointBytes == 0 || len(a.PublicPoint) != pointBytes || len(b.PublicPoint) != pointBytes || len(wBigEndian) != scalarBytes {
 		return nil, ErrTranscript
@@ -40,7 +43,7 @@ func NewTranscript(a, b Party, sharedPoint, wBigEndian []byte) (*Transcript, err
 		tt = binary.LittleEndian.AppendUint64(tt, uint64(len(field)))
 		tt = append(tt, field...)
 	}
-	return &Transcript{protect(tt)}, nil
+	return &transcript{singleUse: protect(tt)}, nil
 }
 
-func (t *Transcript) Destroy() { clear(t.take()) }
+func (t *transcript) Destroy() { clear(t.take()) }

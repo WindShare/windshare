@@ -8,11 +8,11 @@ import (
 
 func TestTranscriptEncodesOwnedOctets(t *testing.T) {
 	point := bytes.Repeat([]byte{0xa5}, 32)
-	a := Party{Identity: make([]byte, 256), PublicPoint: point}
-	b := Party{PublicPoint: point}
+	a := party{Identity: make([]byte, 256), PublicPoint: point}
+	b := party{PublicPoint: point}
 	w := make([]byte, scalarBytes)
 	w[len(w)-1] = 1
-	tt, err := NewTranscript(a, b, point, w)
+	tt, err := newTranscript(a, b, point, w)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,17 +28,17 @@ func TestTranscriptEncodesOwnedOctets(t *testing.T) {
 
 func TestTranscriptRejectsInvalidWidths(t *testing.T) {
 	point := make([]byte, 32)
-	party := Party{PublicPoint: point}
+	participant := party{PublicPoint: point}
 	for _, n := range []int{0, 31, 33} {
 		wrong := make([]byte, n)
-		if _, err := NewTranscript(party, party, point, wrong); !errors.Is(err, ErrTranscript) {
+		if _, err := newTranscript(participant, participant, point, wrong); !errors.Is(err, ErrTranscript) {
 			t.Fatal("accepted incorrect scalar width")
 		}
-		if _, err := NewTranscript(party, party, wrong, point); !errors.Is(err, ErrTranscript) {
+		if _, err := newTranscript(participant, participant, wrong, point); !errors.Is(err, ErrTranscript) {
 			t.Fatal("accepted inconsistent point widths")
 		}
 	}
-	if _, err := NewTranscript(Party{}, Party{}, nil, point); !errors.Is(err, ErrTranscript) {
+	if _, err := newTranscript(party{}, party{}, nil, point); !errors.Is(err, ErrTranscript) {
 		t.Fatal("accepted missing points")
 	}
 }
@@ -46,19 +46,19 @@ func TestTranscriptRejectsInvalidWidths(t *testing.T) {
 func TestAADLimit(t *testing.T) {
 	v := firstVector(t)
 	aad := make([]byte, 8176)
-	proof, pending, err := v.transcript(t).Initiate(aad)
+	proof, pending, err := v.transcript(t).initiate(aad)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pending.Destroy()
-	if _, _, err := v.transcript(t).Respond(aad, proof); err != nil {
+	if _, _, err := v.transcript(t).respond(aad, proof); err != nil {
 		t.Fatal(err)
 	}
 	tooLong := append(aad, 0)
-	if _, _, err := v.transcript(t).Initiate(tooLong); !errors.Is(err, ErrTranscript) {
+	if _, _, err := v.transcript(t).initiate(tooLong); !errors.Is(err, ErrTranscript) {
 		t.Fatal("A accepted oversized AAD")
 	}
-	if _, _, err := v.transcript(t).Respond(tooLong, proof); !errors.Is(err, ErrTranscript) {
+	if _, _, err := v.transcript(t).respond(tooLong, proof); !errors.Is(err, ErrTranscript) {
 		t.Fatal("B accepted oversized AAD")
 	}
 }

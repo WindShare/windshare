@@ -40,16 +40,24 @@ func decode(t *testing.T, raw string) []byte {
 	return b
 }
 
-func (v vector) transcript(t *testing.T) *Transcript {
+func (v vector) transcript(t *testing.T) *transcript {
 	t.Helper()
-	tt, err := NewTranscript(
-		Party{[]byte(v.IdentityA), decode(t, v.PA)}, Party{[]byte(v.IdentityB), decode(t, v.PB)},
+	tt, err := newTranscript(
+		party{[]byte(v.IdentityA), decode(t, v.PA)}, party{[]byte(v.IdentityB), decode(t, v.PB)},
 		decode(t, v.SharedPoint), decode(t, v.W),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return tt
+}
+
+func (t *transcript) respond(aad, cA []byte) ([]byte, *SharedKey, error) {
+	response, err := t.prepareResponse(aad)
+	if err != nil {
+		return nil, nil, err
+	}
+	return response.Confirm(cA)
 }
 
 func TestRFC9382(t *testing.T) {
@@ -77,13 +85,13 @@ func TestRFC9382(t *testing.T) {
 	}
 }
 
-func checkExchange(t *testing.T, a, b *Transcript, aad []byte, wantA, wantB, wantKey string) {
+func checkExchange(t *testing.T, a, b *transcript, aad []byte, wantA, wantB, wantKey string) {
 	t.Helper()
-	cA, pending, err := a.Initiate(aad)
+	cA, pending, err := a.initiate(aad)
 	if err != nil || !bytes.Equal(cA, decode(t, wantA)) {
 		t.Fatal("unexpected cA")
 	}
-	cB, keyB, err := b.Respond(aad, cA)
+	cB, keyB, err := b.respond(aad, cA)
 	if err != nil || !bytes.Equal(cB, decode(t, wantB)) {
 		t.Fatal("unexpected cB")
 	}
@@ -99,7 +107,7 @@ func checkExchange(t *testing.T, a, b *Transcript, aad []byte, wantA, wantB, wan
 	if key, err := pending.Confirm(cB); !errors.Is(err, ErrConfirmation) || key != nil {
 		t.Fatal("repeated confirmation released a key")
 	}
-	if _, _, err := b.Respond(aad, cA); !errors.Is(err, ErrTranscript) {
+	if _, _, err := b.respond(aad, cA); !errors.Is(err, ErrTranscript) {
 		t.Fatal("reused B transcript")
 	}
 }
@@ -142,10 +150,10 @@ func TestRejectsInvalidConfirmations(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b := v.transcript(t), v.transcript(t)
-			if proof, key, err := b.Respond(tc.aad, tc.a); !errors.Is(err, ErrConfirmation) || proof != nil || key != nil {
+			if proof, key, err := b.respond(tc.aad, tc.a); !errors.Is(err, ErrConfirmation) || proof != nil || key != nil {
 				t.Fatal("B accepted invalid proof or released material")
 			}
-			_, pending, err := a.Initiate(tc.aad)
+			_, pending, err := a.initiate(tc.aad)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -163,14 +171,14 @@ func TestSecretsArePrivateAndDisposable(t *testing.T) {
 	tx := v.transcript(t)
 	raw := *tx.slot.Load()
 	assertPrivate(t, tx)
-	cA, p, err := tx.Initiate(nil)
+	cA, p, err := tx.initiate(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	assertPrivate(t, p)
 	state := p.slot.Load()
 	p.Destroy()
-	for _, b := range [][]byte{raw, state.ke, state.expectedB} {
+	for _, b := range [][]byte{raw, state.ke, state.expected} {
 		if !bytes.Equal(b, make([]byte, len(b))) {
 			t.Fatal("secret buffer survived disposal")
 		}
@@ -178,14 +186,14 @@ func TestSecretsArePrivateAndDisposable(t *testing.T) {
 	if key, err := p.Confirm(decode(t, v.CB)); err == nil || key != nil {
 		t.Fatal("cancelled confirmation released a key")
 	}
-	_, key, err := v.transcript(t).Respond(nil, cA)
+	_, key, err := v.transcript(t).respond(nil, cA)
 	if err != nil {
 		t.Fatal(err)
 	}
 	assertPrivate(t, key)
 	tx = v.transcript(t)
 	tx.Destroy()
-	if _, _, err := tx.Initiate(nil); !errors.Is(err, ErrTranscript) {
+	if _, _, err := tx.initiate(nil); !errors.Is(err, ErrTranscript) {
 		t.Fatal("destroyed transcript accepted")
 	}
 }
@@ -193,10 +201,10 @@ func TestSecretsArePrivateAndDisposable(t *testing.T) {
 func TestConfirmationsBindIdentityBoundaries(t *testing.T) {
 	v := firstVector(t)
 	v.IdentityA, v.IdentityB = "serverc", "lient"
-	if _, _, err := v.transcript(t).Respond(nil, decode(t, v.CA)); !errors.Is(err, ErrConfirmation) {
+	if _, _, err := v.transcript(t).respond(nil, decode(t, v.CA)); !errors.Is(err, ErrConfirmation) {
 		t.Fatal("B accepted a proof from a different transcript")
 	}
-	_, pending, err := v.transcript(t).Initiate(nil)
+	_, pending, err := v.transcript(t).initiate(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,11 +230,11 @@ func TestCopiesShareOneConfirmation(t *testing.T) {
 	v := firstVector(t)
 	tx := v.transcript(t)
 	alias := *tx
-	_, pending, err := tx.Initiate(nil)
+	_, pending, err := tx.initiate(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := alias.Initiate(nil); !errors.Is(err, ErrTranscript) {
+	if _, _, err := alias.initiate(nil); !errors.Is(err, ErrTranscript) {
 		t.Fatal("reused transcript through a copy")
 	}
 	cB := decode(t, v.CB)
@@ -258,7 +266,7 @@ func TestCopiesShareOneConfirmation(t *testing.T) {
 }
 
 func TestZeroValuesFailClosed(t *testing.T) {
-	if _, _, err := new(Transcript).Initiate(nil); !errors.Is(err, ErrTranscript) {
+	if _, _, err := new(transcript).initiate(nil); !errors.Is(err, ErrTranscript) {
 		t.Fatal("empty transcript accepted")
 	}
 	if key, err := new(Pending).Confirm(nil); key != nil || !errors.Is(err, ErrConfirmation) {
