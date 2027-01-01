@@ -160,6 +160,53 @@ async fn assert_refused(writer: &mut Writer, expected: ErrorFrame) {
 }
 
 #[tokio::test]
+async fn resume_intent_survives_disconnect_before_credential() {
+    use connection::observation::{Decision, Operation};
+    let fixture = Fixture::new();
+    let at = resume_now(&fixture);
+    let share = fixture.identity().share;
+    let capacity = unit_capacity(at);
+    with_role_actor(Runtime::default(), &fixture, at, vec![], async |harness| {
+        let (_lease, _writer, _) = harness
+            .connect(&capacity, 1, share, CapacityTier::Standard, at)
+            .await;
+        harness.send(1, fixture.bytes("resumeInitB64")).await;
+        let pending = harness.release(1).await;
+        assert_eq!(pending.operation, Some(Operation::Resume));
+        assert_eq!(pending.decision, Decision::Pending);
+        assert_eq!(harness.node.metrics.lifecycle().owner_resumed.get(), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn misrouted_join_counts_the_same_not_found_as_the_release_receipt() {
+    use connection::observation::{Decision, Operation};
+    let fixture = Fixture::new();
+    let at = fixture.now(false);
+    let share = fixture.identity().share;
+    let capacity = unit_capacity(at);
+    with_role_actor(Runtime::default(), &fixture, at, vec![], async |harness| {
+        let (_lease, mut writer, _) = harness
+            .connect(&capacity, 2, share, CapacityTier::Standard, at)
+            .await;
+        let mut join = fixture.bytes("joinB64");
+        let offset = join
+            .windows(share.as_bytes().len())
+            .position(|window| window == share.as_bytes())
+            .unwrap();
+        join[offset] ^= 1;
+        harness.send(2, join).await;
+        assert_refused(&mut writer, ErrorFrame::NotFound).await;
+        let miss = harness.release(2).await;
+        assert_eq!(miss.operation, Some(Operation::Join));
+        assert_eq!(miss.decision, Decision::Refused(ErrorFrame::NotFound));
+        assert_eq!(harness.node.metrics.lifecycle().join_not_found.get(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn owner_resume_counts_after_confirmation_not_challenge_or_fresh_publish() {
     let fixture = Fixture::new();
     let at = fixture.now(false);

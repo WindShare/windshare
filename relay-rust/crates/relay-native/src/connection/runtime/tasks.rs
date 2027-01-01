@@ -1,9 +1,8 @@
 use super::{Closure, PeerClose, Report, Trigger};
+use crate::connection::observation::Fault;
 use anyhow::{Result, anyhow};
 use tokio::task::JoinError;
-use tokio_tungstenite::tungstenite::{
-    Error, error::ProtocolError, protocol::frame::coding::CloseCode,
-};
+use tokio_tungstenite::tungstenite::{Error, protocol::frame::coding::CloseCode};
 
 pub(super) enum ReaderExit {
     Close(Option<CloseCode>),
@@ -52,24 +51,12 @@ pub(super) fn observe(
 fn failed(
     error: anyhow::Error,
     trigger: Trigger,
-    detail: &mut Option<&'static str>,
+    detail: &mut Option<Fault>,
 ) -> (Closure, Trigger, Result<()>) {
     // Mailbox sends can fail in either task without a socket fault.
     let Some(ws) = error.downcast_ref::<Error>() else {
         return (Closure::Abort, Trigger::ActorUnavailable, Err(error));
     };
-    *detail = Some(match ws {
-        Error::Io(error) => match error.kind() {
-            std::io::ErrorKind::ConnectionReset => "connection_reset",
-            std::io::ErrorKind::BrokenPipe => "broken_pipe",
-            std::io::ErrorKind::TimedOut => "timed_out",
-            _ => "io",
-        },
-        Error::Protocol(ProtocolError::ResetWithoutClosingHandshake) => "missing_close_handshake",
-        Error::Protocol(_) => "protocol",
-        Error::ConnectionClosed | Error::AlreadyClosed => "closed",
-        Error::Capacity(_) => "capacity",
-        _ => "websocket",
-    });
+    *detail = Some(Fault::from(ws));
     (Closure::Abort, trigger, Err(error))
 }

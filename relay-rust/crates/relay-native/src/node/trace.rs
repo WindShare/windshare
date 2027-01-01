@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use windshare_relay_core::{
     error_frame::ErrorFrame,
     identifiers::ShareId,
-    ingress::FrameKind,
     lifecycle::{self, ConnectionRef, ObservedEvent, Phase},
     observation::{Observation, Observer, RelayDecision},
     sessions::{Decision, EndReason, RetirementReason, SessionKey},
@@ -29,13 +28,19 @@ impl NodeTrace {
     }
 
     pub fn closed(&mut self, connection: ConnectionRef) -> Protocol {
-        self.connections.remove(&connection).unwrap_or_default()
+        let info = self.connections.remove(&connection).unwrap_or_default();
+        // Several internal refusals share a wire result. Count the same
+        // decision the release receipt reports, once per JOIN.
+        if info.operation == Some(Operation::Join)
+            && info.decision == Outcome::Refused(ErrorFrame::NotFound)
+        {
+            self.metrics.lifecycle().join_not_found.increment();
+        }
+        info
     }
 
-    pub fn request(&mut self, connection: ConnectionRef, kind: FrameKind) {
-        if let Some(operation) = Operation::from_frame(kind)
-            && let Some(info) = self.connections.get_mut(&connection)
-        {
+    pub fn request(&mut self, connection: ConnectionRef, operation: Operation) {
+        if let Some(info) = self.connections.get_mut(&connection) {
             info.operation.get_or_insert(operation);
         }
     }
@@ -67,11 +72,6 @@ impl NodeTrace {
             _ => {}
         }
         let totals = self.metrics.lifecycle();
-        if matches!(value.event, ObservedEvent::CheckJoin | ObservedEvent::Join)
-            && value.decision == lifecycle::Decision::Refused(lifecycle::Refusal::NotFound)
-        {
-            totals.join_not_found.increment();
-        }
         if value.decision == lifecycle::Decision::Detached {
             totals.owner_detached.increment();
         }
@@ -81,9 +81,6 @@ impl NodeTrace {
         else {
             return;
         };
-        if value.event == ObservedEvent::BeginResume {
-            info.operation = Some(Operation::Resume);
-        }
         match value.decision {
             lifecycle::Decision::Registered => {
                 // An admitted challenge or a pending ownership write can still fail.

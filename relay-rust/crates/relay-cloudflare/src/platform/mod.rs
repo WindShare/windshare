@@ -22,7 +22,7 @@ use serde_json::json;
 use std::cell::{Cell, RefCell};
 use storage::{IMAGE, api};
 use windshare_relay_core::{
-    ingress::{Control, FrameKind},
+    ingress::{self, Control, FrameKind},
     share::Input,
 };
 use worker::{
@@ -304,7 +304,7 @@ impl DurableObject for ShareRelayObject {
                 let control = if bytes.len() > config::MAX_CONTROL_BYTES {
                     Control::Ready(Input::Unsupported(connection))
                 } else {
-                    Control::inspect(connection, &bytes)
+                    ingress::inspect(connection, &bytes).control
                 };
                 match control {
                     Control::Ready(input) => {

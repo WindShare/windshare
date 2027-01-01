@@ -6,7 +6,9 @@ use crate::{
     heartbeat::ConnectionProbe,
     join::JOIN_MAGIC,
     lifecycle::ConnectionRef,
-    registration::{REGISTER_INIT_MAGIC, REGISTER_PROOF_MAGIC, RESUME_CREDENTIAL_MAGIC},
+    registration::{
+        REGISTER_INIT_MAGIC, REGISTER_PROOF_MAGIC, RESUME_CREDENTIAL_MAGIC, RegisterInit,
+    },
     sessions::{OpaqueHeader, SessionAdmitted},
     share::Input,
     stop::{STOP_INIT_MAGIC, STOP_PROOF_MAGIC},
@@ -60,18 +62,45 @@ pub enum Control<'a> {
     Ready(Input<'a>),
 }
 
-impl<'a> Control<'a> {
-    pub fn inspect(connection: ConnectionRef, frame: &'a [u8]) -> Self {
-        match FrameKind::classify(frame) {
-            FrameKind::Opaque | FrameKind::Unsupported => {
-                Self::Ready(Input::Unsupported(connection))
-            }
-            FrameKind::RegisterInit => RegistrationRequest::from_frame(connection, frame).map_or(
-                Self::Ready(Input::Control { connection, frame }),
-                Self::Authorize,
-            ),
-            _ => Self::Ready(Input::Control { connection, frame }),
+/// Intent precedes access policy, role admission and proof of ownership.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Operation {
+    Register,
+    Resume,
+    Join,
+    Stop,
+}
+
+pub struct Inspection<'a> {
+    pub kind: FrameKind,
+    pub operation: Option<Operation>,
+    pub control: Control<'a>,
+}
+
+pub fn inspect(connection: ConnectionRef, frame: &[u8]) -> Inspection<'_> {
+    let kind = FrameKind::classify(frame);
+    let ready = Control::Ready(Input::Control { connection, frame });
+    let (operation, control) = match kind {
+        FrameKind::Opaque | FrameKind::Unsupported => {
+            (None, Control::Ready(Input::Unsupported(connection)))
         }
+        // Both modes share a header. Keep the mode even if the peer never
+        // supplies the next credential or host policy refuses this frame.
+        FrameKind::RegisterInit => match RegisterInit::decode(frame) {
+            Ok(init) => RegistrationRequest::from_init(connection, init)
+                .map_or((Some(Operation::Resume), ready), |request| {
+                    (Some(Operation::Register), Control::Authorize(request))
+                }),
+            Err(_) => (None, ready),
+        },
+        FrameKind::Join => (Some(Operation::Join), ready),
+        FrameKind::StopInit => (Some(Operation::Stop), ready),
+        _ => (None, ready),
+    };
+    Inspection {
+        kind,
+        operation,
+        control,
     }
 }
 

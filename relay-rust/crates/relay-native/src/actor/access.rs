@@ -313,7 +313,6 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
         now: UnixMillis,
     ) -> Result<()> {
         let error = reason.error_frame();
-        self.relay.observer_mut().refused(connection, error);
         tracing::warn!(
             event = "share_control_access_refused",
             share = ?self.identity.share,
@@ -323,12 +322,6 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
             reason = reason.as_str(),
             ?error
         );
-        if let Some(port) = self.ports.remove(&connection)
-            && port.control(error.encode().to_vec()).is_ok()
-        {
-            port.finish();
-        }
-        let step = self.relay.handle(Input::Disconnected(connection), now);
-        self.outputs(step)
+        self.refuse_control(connection, error, now)
     }
 }

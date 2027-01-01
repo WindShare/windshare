@@ -1,8 +1,12 @@
-use super::{Operation, Protocol, ProtocolClose, counters::Incident};
+use super::{Decision, Fault, Protocol, ProtocolClose, counters::Incident};
 use crate::{connection::Closure, node::Metrics};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-use windshare_relay_core::lifecycle::ConnectionRef;
+use windshare_relay_core::{
+    handshake::ConnectionRole,
+    lifecycle::ConnectionRef,
+    sessions::{EndReason, RetirementReason},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(in crate::connection) enum Trigger {
@@ -62,8 +66,8 @@ pub struct Report {
     metrics: Metrics,
     end: End,
     pub(in crate::connection) peer_close: PeerClose,
-    pub(in crate::connection) read_error: Option<&'static str>,
-    pub(in crate::connection) write_error: Option<&'static str>,
+    pub(in crate::connection) read_error: Option<Fault>,
+    pub(in crate::connection) write_error: Option<Fault>,
     pub(in crate::connection) writer_drained: bool,
     pub(in crate::connection) cleanup: Cleanup,
     pub(in crate::connection) protocol: Option<Protocol>,
@@ -108,7 +112,7 @@ impl Report {
             ))
     }
 
-    fn account(&self) -> Option<Incident> {
+    fn account(&self) {
         let totals = self.metrics.lifecycle();
         totals.ended.increment();
         if self.read_error.is_some() {
@@ -120,36 +124,69 @@ impl Report {
         if self.cleanup == Cleanup::DeadlineExpired {
             totals.drain_expired.increment();
         }
-        // Count all evidence but emit at most one detail, prioritizing impact.
-        let info = self.protocol.as_ref();
+    }
+
+    fn quiet_disconnect(&self, info: &Protocol) -> bool {
+        if info.close.is_some() || !self.read_error.is_some_and(Fault::is_disconnect) {
+            return false;
+        }
+        match (&info.decision, info.role) {
+            // Upgrade probes and one-shot STOP clients deliberately skip the
+            // close handshake. Never excuse a failed or incomplete reply.
+            (Decision::Pending, None) => info.operation.is_none(),
+            (Decision::Stopped, None) => self.writer_drained,
+            // A receiver cancelling its read can yield EOF without a Close.
+            // Keep the raw count, but EOF alone cannot prove a transfer failed.
+            (Decision::Active, Some(ConnectionRole::Receiver)) => {
+                self.read_error == Some(Fault::MissingClose)
+                    && info.retirement
+                        == Some(RetirementReason::Ended(EndReason::ReceiverDisconnected))
+            }
+            _ => false,
+        }
+    }
+
+    fn incident(&self) -> Option<Incident> {
         match self.end {
             End::BeforeTasks(Trigger::SetupFailed | Trigger::ActorUnavailable)
             | End::Running
             | End::Closing(Trigger::TaskFailed | Trigger::ActorUnavailable, _) => {
-                Some(Incident::Internal)
+                return Some(Incident::Internal);
             }
-            End::Closing(..) if info.is_none() => Some(Incident::Internal),
-            // Count every affected session, including ordinary page exits.
-            // An expected departure alone does not warrant a warning.
-            _ if !self.routine_departure() && info.is_some_and(|p| p.active_disconnected != 0) => {
-                Some(Incident::Session)
-            }
-            _ if self.cleanup == Cleanup::DeadlineExpired => Some(Incident::Drain),
-            _ if self.write_error.is_some() => Some(Incident::Write),
-            _ if self.read_error.is_some() => Some(Incident::Read),
-            _ if info.and_then(|p| p.close) == Some(ProtocolClose::Silent) => {
-                Some(Incident::Silent)
-            }
-            _ => None,
+            End::BeforeTasks(_) => return None,
+            End::Closing(..) => {}
         }
+        let Some(info) = &self.protocol else {
+            return Some(Incident::Internal);
+        };
+        let interrupted = info.active_disconnected != 0 && !self.routine_departure();
+        if interrupted && info.role == Some(ConnectionRole::Sender) {
+            return Some(Incident::SenderLoss);
+        }
+        if self.cleanup == Cleanup::DeadlineExpired {
+            return Some(Incident::Drain);
+        }
+        if self.write_error.is_some() {
+            return Some(Incident::Write);
+        }
+        if info.close == Some(ProtocolClose::Silent) {
+            return Some(Incident::Silent);
+        }
+        if self.quiet_disconnect(info) {
+            return None;
+        }
+        if interrupted {
+            return Some(Incident::ReceiverLoss);
+        }
+        self.read_error.map(|_| Incident::Read)
     }
 }
 
 impl Drop for Report {
     fn drop(&mut self) {
-        let warn = self
-            .account()
-            .is_some_and(|incident| self.metrics.lifecycle().permit(incident));
+        self.account();
+        let incident = self.incident();
+        let warn = incident.is_some_and(|cause| self.metrics.lifecycle().permit(cause));
         if !warn && !tracing::enabled!(tracing::Level::DEBUG) {
             return;
         }
@@ -169,10 +206,11 @@ impl Drop for Report {
             ($level:expr) => {
                 tracing::event!($level,
                     event = "connection_ended",
+                    incident = incident.map(tracing::field::debug),
                     connection_id = self.connection.id.get(),
                     generation = self.connection.generation.get(),
                     duration_ms = self.started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
-                    operation = info.and_then(|p| p.operation).map(Operation::label),
+                    operation = info.and_then(Protocol::operation),
                     admitted_role = info.map(Protocol::role),
                     outcome = info.map(|p| p.decision.label()),
                     retirement = info.and_then(|p| p.retirement).map(tracing::field::debug),
@@ -184,8 +222,8 @@ impl Drop for Report {
                     peer_close_seen = !matches!(self.peer_close, PeerClose::Unseen),
                     peer_close_code = code,
                     writer_drained = self.writer_drained,
-                    read_error = self.read_error,
-                    write_error = self.write_error,
+                    read_error = self.read_error.map(Fault::label),
+                    write_error = self.write_error.map(Fault::label),
                     cleanup = mode.map(|_| tracing::field::debug(self.cleanup)),
                     release_confirmed = info.is_some(),
                 )
@@ -198,3 +236,7 @@ impl Drop for Report {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "report_tests.rs"]
+mod tests;

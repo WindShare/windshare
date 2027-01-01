@@ -32,11 +32,12 @@ pub struct Counters {
     samples: Samples,
 }
 
-// Per-node, per-cause budgets keep a burst of failed reads from hiding
-// interrupted sessions. Neither peer identities nor error strings become keys.
-#[derive(Clone, Copy)]
+// One sender can strand many receivers. Neither unrelated transfers nor
+// receiver churn should exhaust the budget for that failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Incident {
-    Session,
+    SenderLoss,
+    ReceiverLoss,
     Drain,
     Read,
     Write,

@@ -1,45 +1,18 @@
 //! Bounded metadata only. No payloads, close text, credentials or share identifiers.
 mod counters;
+mod fault;
 mod report;
 pub use counters::Counters;
+pub(in crate::connection) use fault::Fault;
 pub use report::Report;
 pub(in crate::connection) use report::{Cleanup, PeerClose, Trigger};
+pub use windshare_relay_core::ingress::Operation;
 
 use windshare_relay_core::{
     error_frame::ErrorFrame,
     handshake::{CloseReason, ConnectionRole},
-    ingress::FrameKind,
     sessions::RetirementReason,
 };
-
-/// The first operation describes intent, even if the role gate never ran.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Operation {
-    Register,
-    Resume,
-    Join,
-    Stop,
-}
-
-impl Operation {
-    pub fn from_frame(kind: FrameKind) -> Option<Self> {
-        match kind {
-            FrameKind::RegisterInit => Some(Self::Register),
-            FrameKind::Join => Some(Self::Join),
-            FrameKind::StopInit => Some(Self::Stop),
-            _ => None,
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Register => "register",
-            Self::Resume => "resume",
-            Self::Join => "join",
-            Self::Stop => "stop",
-        }
-    }
-}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub enum Decision {
@@ -104,6 +77,15 @@ pub struct Protocol {
 }
 
 impl Protocol {
+    fn operation(&self) -> Option<&'static str> {
+        self.operation.map(|op| match op {
+            Operation::Register => "register",
+            Operation::Resume => "resume",
+            Operation::Join => "join",
+            Operation::Stop => "stop",
+        })
+    }
+
     fn role(&self) -> &'static str {
         match self.role {
             Some(ConnectionRole::Sender) => "sender",

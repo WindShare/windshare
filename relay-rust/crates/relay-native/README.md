@@ -16,11 +16,16 @@ through a service account use that account's allowance and receive a key scoped 
 also stops its active shares on this node. One host
 owns each database. Configuration changes preserve its endpoint identity and retained STOP
 receipts. JSON readiness goes to stdout and traces go to stderr.
-`node_load_summary` includes process-lifetime connection counters. A disconnected
-active relay session can be an ordinary page exit or continue over another path.
-Use `connection_ended` for sampled anomalies or set `RUST_LOG=debug` for all
-upgraded connections. Correlate by node, generation and connection ID.
-`writer_drained` describes local writes only.
+
+`node_load_summary` counts transport errors even on routine exits. Active
+sessions can end on a page exit or a switch to another path. JOIN misses
+include all JOIN decisions mapped to `NotFound`. Sender loss affecting active
+sessions has a separate WARN budget from receiver disconnects.
+
+For every upgraded connection's `connection_ended` event, set
+`RUST_LOG=info,windshare_relay_native::connection::observation::report=debug`.
+Global DEBUG can log peer close text through dependencies. Correlate by node,
+generation and connection ID. `writer_drained` describes local writes only.
 
 ## Configuration
 
