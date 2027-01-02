@@ -2,7 +2,6 @@ use super::{Endpoint, Session};
 use crate::{config::SOCKET_TIMEOUT, node::access};
 use anyhow::{Result, anyhow, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
-use std::time::Duration;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     time::{Instant, timeout},
@@ -14,27 +13,9 @@ use tokio_tungstenite::{
         protocol::{Role, WebSocketConfig},
     },
 };
-use windshare_relay_pairing::{MAX_JOIN_COMMAND, MAX_SENDER_COMMAND};
+use windshare_relay_pairing::{InputBudget, MAX_JOIN_COMMAND, MAX_SENDER_COMMAND};
 
 const READ_BUFFER: usize = 1024;
-const COMMANDS_PER_SEC: u32 = 128;
-const BYTES_PER_SEC: u32 = 256 << 10;
-const BURST: Duration = Duration::from_secs(1);
-
-// Charge even stale commands and WebSocket controls, which consume no
-// routing budget. The reader never stages another command behind this one.
-struct Input(Instant);
-
-impl Input {
-    fn admit(&mut self, bytes: usize) -> bool {
-        let now = Instant::now();
-        let cost = (BURST / COMMANDS_PER_SEC).max(
-            (BURST / BYTES_PER_SEC) * u32::try_from(bytes).expect("bounded WebSocket message"),
-        );
-        self.0 = self.0.max(now) + cost;
-        self.0 <= now + BURST
-    }
-}
 
 impl Session {
     pub(crate) async fn run(
@@ -58,7 +39,8 @@ impl Session {
                 .await;
         let mut changes = access.changes();
         self.check_access(access)?;
-        let mut input = Input(Instant::now());
+        let started = Instant::now();
+        let mut input = InputBudget::default();
         loop {
             tokio::select! {
                 biased;
@@ -80,7 +62,7 @@ impl Session {
                     let Some(message) = message else { return Ok(()) };
                     // Do not propagate parser diagnostics containing peer-controlled data.
                     let message = message.map_err(|_| anyhow!("pairing read failed"))?;
-                    ensure!(input.admit(message.len()), "pairing input rate exceeded");
+                    ensure!(input.admit(started.elapsed(), message.len()), "pairing input rate exceeded");
                     match message {
                         Message::Binary(data) => self.command(&data, access)?,
                         Message::Ping(_) => timeout(SOCKET_TIMEOUT, ws.flush()).await?

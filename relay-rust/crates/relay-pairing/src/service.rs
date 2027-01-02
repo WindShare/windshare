@@ -335,6 +335,19 @@ impl Service {
         }
     }
 
+    /// Earliest absolute deadline for `reap`. Hosts retaining source history
+    /// independently also schedule the expiry of their own durable rows.
+    pub fn deadline(&self) -> Option<Duration> {
+        self.peers
+            .values()
+            .filter_map(|peer| match peer.lifetime {
+                Lifetime::Until(deadline) => Some(deadline),
+                Lifetime::Attempt | Lifetime::Closing => None,
+            })
+            .chain(self.shard.deadline())
+            .min()
+    }
+
     pub fn reap(&mut self, now: Duration) {
         self.shard.reap(now);
         for (&socket, peer) in &mut self.peers {

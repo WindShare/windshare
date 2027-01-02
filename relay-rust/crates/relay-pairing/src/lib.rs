@@ -7,6 +7,7 @@
 extern crate alloc;
 
 mod admission;
+mod command;
 mod decode;
 mod dirty;
 mod encode;
@@ -18,6 +19,7 @@ mod service;
 mod traffic;
 
 pub use admission::{Anonymous, Grant, Policy, Quotas};
+pub use command::{Command, InputBudget, PrepareError};
 pub use rate::Denial;
 pub use routing::Socket;
 pub use service::Service;

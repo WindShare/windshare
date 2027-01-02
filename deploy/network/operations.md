@@ -117,6 +117,18 @@ receiver and a known current tier qualify. A route can recur across samples.
 Direct transfers and other relays are invisible here. Prior counts cannot predict
 avoided refusals or eviction errors. Analysis never triggers eviction.
 
+### Pickup Worker
+
+From [pairing-worker](../../relay-rust/crates/pairing-worker), run `npm ci` and
+`npm test`. Deploy independently with `npx wrangler deploy`. Set
+`TRUSTED_PROXY_IPS` using `npx wrangler secret put TRUSTED_PROXY_IPS` with the
+same comma-separated ingress IPv4 and IPv6 addresses as the authority before
+enabling mainland traffic. The more specific `api.ourworld.top/v1/pairing/*`
+route and the mainland [Caddy](authority.Caddyfile.template) or
+[Nginx](nginx-authority.conf.template) upstream `pairing.windshare.cc` must
+reach the same Worker. Verify a one-time pickup across the two ingress paths.
+Anonymous senders need no signing secrets and cannot issue reusable codes.
+
 ### Donations Worker
 
 For the independent donations Worker, provision `donate.ourworld.top` as a SaaS custom

@@ -114,6 +114,33 @@ fn disconnect(node: &mut Node, now: Duration, socket: Socket) {
 }
 
 #[test]
+fn deadline_follows_pending_activation_attempts_detached_leases_and_idle_connections() {
+    let mut s = opened(Grant::Anonymous);
+    assert_eq!(s.deadline(), Some(seconds(15)));
+    let lease = fixture_lease(1);
+    control(&mut s, START, SENDER, 1, SINGLE, Reply::Reserved(lease));
+    assert_eq!(s.deadline(), Some(seconds(30)));
+    control(
+        &mut s,
+        seconds(1),
+        SENDER,
+        2,
+        Control::Activate(lease),
+        LIVE,
+    );
+    assert_eq!(s.deadline(), Some(seconds(46)));
+    start(&mut s, seconds(2), RECEIVER, SHOP, fixture_route(lease, 1));
+    assert_eq!(s.deadline(), Some(seconds(17)));
+    s.reap(seconds(17));
+    assert_eq!(s.drain_closed().collect::<Vec<_>>(), [RECEIVER]);
+    disconnect(&mut s, seconds(17), RECEIVER);
+    disconnect(&mut s, seconds(20), SENDER);
+    assert_eq!(s.deadline(), Some(seconds(46)));
+    s.reap(seconds(46));
+    assert_eq!(s.deadline(), None);
+}
+
+#[test]
 fn anonymous_charge_survives_detach_and_roaming_but_not_release_or_expiry() {
     let mut service = opened(Grant::Anonymous);
     control(&mut service, START, SENDER, 1, REUSABLE, FORBIDDEN);

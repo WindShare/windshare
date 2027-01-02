@@ -67,6 +67,10 @@ pub(super) enum Departure {
 }
 
 impl Attempts {
+    pub(super) fn deadline(&self) -> Option<Duration> {
+        self.active.iter().map(|attempt| attempt.deadline).min()
+    }
+
     #[cfg(any(test, feature = "hibernation"))]
     pub(super) fn expire_history(&mut self, now: Duration) {
         self.interruptions.expire(now);

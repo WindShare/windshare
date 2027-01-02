@@ -180,6 +180,18 @@ pub struct Shard {
 }
 
 impl Shard {
+    pub fn deadline(&self) -> Option<Duration> {
+        self.slots
+            .values()
+            .map(|record| {
+                record
+                    .attempts
+                    .deadline()
+                    .map_or(record.expires, |at| at.min(record.expires))
+            })
+            .min()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }

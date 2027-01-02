@@ -24,7 +24,7 @@ pub enum RecoveryError {
 }
 
 /// Only aggregate counts are safe to emit in a host recovery trace.
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Serialize)]
 pub struct Report {
     pub restored_sockets: usize,
     pub rejected_sockets: usize,
@@ -53,7 +53,7 @@ pub struct Checkpoint {
     pub attachments: Vec<(Socket, Vec<u8>)>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum LimitKey {
     Sender(SourceBucket),
     Receiver(SourceBucket),

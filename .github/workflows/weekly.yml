@@ -178,7 +178,7 @@ jobs:
           path: web/test-results/network-routes/
 
   cloudflare-managed-turn:
-    name: Managed TURN Worker browser route (Linux)
+    name: Cloudflare pickup and managed TURN (Linux)
     if: *weekly-run
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -210,6 +210,11 @@ jobs:
       - name: Install pinned Worker runtime dependencies
         working-directory: relay-rust/crates/relay-cloudflare
         run: npm ci
+      - name: Verify pickup Worker routing, cold recovery and transaction rollback
+        working-directory: relay-rust/crates/pairing-worker
+        run: |
+          npm ci
+          npm test
       - name: Install Chromium runtime
         uses: ./.github/actions/setup-browser
         with:

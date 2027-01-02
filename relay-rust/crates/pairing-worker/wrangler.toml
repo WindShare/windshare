@@ -1,0 +1,56 @@
+name = "windshare-pairing"
+main = "entry.mjs"
+workers_dev = false
+preview_urls = false
+compatibility_date = "2026-10-17"
+
+[build]
+command = "worker-build --release --locked"
+
+[[routes]]
+pattern = "api.ourworld.top/v1/pairing/*"
+zone_name = "windshare.cc"
+
+[[routes]]
+pattern = "pairing.windshare.cc"
+custom_domain = true
+
+[vars]
+ALLOWED_ORIGINS = "https://ws.ourworld.top,https://windshare.cc"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PairingObject"]
+
+[[durable_objects.bindings]]
+name = "PAIRING"
+class_name = "PairingObject"
+
+[[ratelimits]]
+name = "PAIRING_BURSTS"
+namespace_id = "735103"
+simple = { limit = 60, period = 10 }
+
+[observability]
+enabled = true
+
+[observability.logs]
+invocation_logs = false
+
+[previews.vars]
+ALLOWED_ORIGINS = "https://ws.ourworld.top,https://windshare.cc,http://127.0.0.1:5173"
+
+[[previews.durable_objects.bindings]]
+name = "PAIRING"
+class_name = "PairingObject"
+
+[[previews.ratelimits]]
+name = "PAIRING_BURSTS"
+namespace_id = "735104"
+simple = { limit = 60, period = 10 }
+
+[previews.observability]
+enabled = true
+
+[previews.observability.logs]
+invocation_logs = false

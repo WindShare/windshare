@@ -56,6 +56,46 @@ pub fn normalize_ip_header(raw: Option<&str>) -> Option<String> {
     Some(bucket_ip(ip))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceError {
+    InvalidPeer,
+    InvalidProxy,
+    InvalidClient,
+}
+
+/// Resolve the original client behind an explicitly trusted TLS ingress.
+///
+/// # Errors
+/// Invalid configuration or missing client identity on a trusted hop.
+pub fn proxy_source(
+    peer: &str,
+    forwarded: Option<&str>,
+    trusted: &str,
+) -> Result<SourceBucket, SourceError> {
+    let peer = peer
+        .parse::<IpAddr>()
+        .map_err(|_| SourceError::InvalidPeer)?
+        .to_canonical();
+    // Compare exact peers before folding IPv6. A neighbor in the same /64
+    // must never inherit the proxy's authority to name another client.
+    let mut proxy = false;
+    for entry in trusted.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        proxy |= entry
+            .parse::<IpAddr>()
+            .map_err(|_| SourceError::InvalidProxy)?
+            .to_canonical()
+            == peer;
+    }
+    let client = if proxy {
+        forwarded
+            .and_then(|ip| ip.parse().ok())
+            .ok_or(SourceError::InvalidClient)?
+    } else {
+        peer
+    };
+    Ok(SourceBucket::from_ip(client))
+}
+
 /// Computes RFC 2104 HMAC-SHA256 over concatenated message parts for an arbitrary-length key.
 pub fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let mut block = [0_u8; HMAC_BLOCK_BYTES];
