@@ -12,6 +12,10 @@ const HANDSHAKE: Duration = Duration::from_secs(15);
 const RECEIPT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
+#[cfg_attr(
+    any(test, feature = "hibernation"),
+    derive(serde::Deserialize, serde::Serialize)
+)]
 enum Phase {
     Incoming,
     Answered,
@@ -23,6 +27,10 @@ enum Phase {
     Recovering,
 }
 
+#[cfg_attr(
+    any(test, feature = "hibernation"),
+    derive(serde::Deserialize, serde::Serialize)
+)]
 struct Attempt {
     id: AttemptId,
     source: SourceBucket,
@@ -44,19 +52,61 @@ impl Attempt {
 }
 
 #[derive(Default)]
+#[cfg_attr(
+    any(test, feature = "hibernation"),
+    derive(serde::Deserialize, serde::Serialize)
+)]
 pub(super) struct Attempts {
     active: Vec<Attempt>,
     interruptions: Interruptions,
 }
 
+pub(super) enum Departure {
+    CancelHandshake,
+    AwaitRecovery,
+}
+
 impl Attempts {
+    #[cfg(any(test, feature = "hibernation"))]
+    pub(super) fn expire_history(&mut self, now: Duration) {
+        self.interruptions.expire(now);
+    }
+
+    #[cfg(any(test, feature = "hibernation"))]
+    pub(super) fn is_empty(&self) -> bool {
+        self.active.is_empty() && self.interruptions.is_empty()
+    }
+
+    #[cfg(any(test, feature = "hibernation"))]
+    pub(super) fn valid(&self, now: Duration, attached: bool) -> bool {
+        self.active.len() <= MAX_ATTEMPTS
+            && self.interruptions.valid(now)
+            && self.active.iter().enumerate().all(|(index, a)| {
+                let window = if a.submitted() {
+                    HANDSHAKE + RECEIPT
+                } else {
+                    HANDSHAKE
+                };
+                a.deadline <= now.saturating_add(window)
+                    && (a.submitted() || a.peer.is_some())
+                    && (attached || a.peer.is_none())
+                    && !self.active[..index].iter().any(|other| other.id == a.id)
+            })
+    }
+
+    #[cfg(any(test, feature = "hibernation"))]
+    pub(super) fn receivers(&self) -> impl Iterator<Item = (Socket, AttemptId)> + '_ {
+        self.active.iter().filter_map(|a| Some((a.peer?, a.id)))
+    }
+
     pub(super) fn close_all(&mut self, close: &mut Vec<Socket>) {
         for mut attempt in self.active.drain(..) {
             attempt.detach(close);
         }
     }
 
-    pub(super) fn reap(&mut self, now: Duration, close: &mut Vec<Socket>) {
+    pub(super) fn reap(&mut self, now: Duration, close: &mut Vec<Socket>) -> bool {
+        let before = self.active.len();
         self.active.retain_mut(|a| {
             if now < a.deadline {
                 return true;
@@ -67,6 +117,7 @@ impl Attempts {
             a.detach(close);
             false
         });
+        before != self.active.len()
     }
 
     pub(super) fn suspend(&mut self, close: &mut Vec<Socket>) {
@@ -76,26 +127,28 @@ impl Attempts {
         });
     }
 
-    pub(super) fn depart(&mut self, now: Duration, id: AttemptId, socket: Socket) -> bool {
-        let Some(i) = self
+    pub(super) fn depart(
+        &mut self,
+        now: Duration,
+        id: AttemptId,
+        socket: Socket,
+    ) -> Option<Departure> {
+        let i = self
             .active
             .iter()
-            .position(|a| a.id == id && a.peer == Some(socket))
-        else {
-            return false;
-        };
+            .position(|a| a.id == id && a.peer == Some(socket))?;
         // After WSP3, a queued sender commit may still win. Never translate
         // receiver disconnect into cancellation of that delivery.
         if self.active[i].submitted() {
             self.active[i].peer = None;
-            return false;
+            return Some(Departure::AwaitRecovery);
         }
         let attempt = self.active.swap_remove(i);
         if attempt.phase == Phase::Answered {
             self.interruptions
                 .record(now.min(attempt.deadline), attempt.source);
         }
-        true
+        Some(Departure::CancelHandshake)
     }
 
     pub(super) fn receive<'a>(

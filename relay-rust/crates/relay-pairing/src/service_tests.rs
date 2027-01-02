@@ -1,4 +1,6 @@
 use super::*;
+#[path = "hibernation_tests.rs"]
+mod hibernation;
 use crate::{
     Anonymous, Control, Delivery, Lease, Mode, Refusal, Rejection, Reply, Route, SenderEvent,
 };
@@ -36,16 +38,17 @@ fn account(id: u8) -> Grant {
     }
 }
 
+fn quotas() -> Quotas {
+    Quotas {
+        anonymous_per_source: 1,
+        per_account: 1,
+        per_device: 1,
+        reusable: 2,
+    }
+}
+
 fn node(policy: Policy) -> Node {
-    Service::new(
-        policy,
-        Quotas {
-            anonymous_per_source: 1,
-            per_account: 1,
-            per_device: 1,
-            reusable: 2,
-        },
-    )
+    Service::new(policy, quotas())
 }
 
 fn opened(grant: Grant) -> Node {

@@ -153,7 +153,7 @@ flowchart LR
 
 ### 连接、容量与隔离
 
-- **连接。** 按配对服务和准入身份复用发送端 WebSocket，最后一份租约与在途交付结束后释放。断线逐码恢复，单码失败不影响其他租约。请求时同步检查过期，定时任务只负责回收。Cloudflare 使用 [WebSocket 休眠](https://developers.cloudflare.com/durable-objects/best-practices/websockets/)，仅持久化有界租约记录，不保存配对载荷。
+- **连接。** 按配对服务和准入身份复用发送端 WebSocket，最后一份租约与在途交付结束后释放。断线逐码恢复，单码失败不影响其他租约。请求时同步检查过期，定时任务只负责回收。Cloudflare 使用 [WebSocket 休眠](https://developers.cloudflare.com/durable-objects/best-practices/websockets/)，按槽位保存租约和尝试路由，唤醒时核对存活连接的附件。来源限流记录按窗口过期，不保存配对载荷。
 - **容量。** 官方先用单个 DO，按 IP 限制匿名占位，按账号限制登录用户占位。实测单分片不足再扩容，已有租约按槽位回原分片恢复，分片满载不跨片溢出。
 - **隔离。** 配对注册、握手、连接、排队、帧大小和转发量独立限额。原生端在[共享 HTTP 入口](../../../relay-rust/crates/relay-native/src/registry.rs#L339)为正式中转保留准入容量。自建默认无需额外进程、端口或调参。
 - **观测。** 以操作 ID、代次和尝试 ID 关联注册、恢复、认证、提交、确认与退出。记录耗时、失败类别、槽位占用、超限率、未确认率、恢复率及成本。日志排除短码、授权、原始协议消息、密钥及租约凭据。

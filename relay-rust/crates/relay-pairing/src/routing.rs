@@ -4,12 +4,15 @@
 //! Time is absolute, including across sleep.
 //! Hosts serialize commands per socket and enqueue close obligations in order.
 mod attempt;
+#[cfg(any(test, feature = "hibernation"))]
+mod recovery;
 use crate::{
     AttemptId, Control, Error, JoinCommand, JoinEvent, Lease, Mode, Quotas, Refusal, Rejection,
     Reply, Response, Route, SLOT_COUNT, SenderEvent, Slot, SourceBucket, Token, admission::Owner,
+    dirty::Dirty,
 };
 use alloc::{collections::BTreeMap, vec::Vec};
-use attempt::Attempts;
+use attempt::{Attempts, Departure};
 use core::{
     num::{NonZeroU16, NonZeroU32},
     time::Duration,
@@ -21,6 +24,10 @@ const TTL_SECONDS: NonZeroU16 = NonZeroU16::new(45).unwrap();
 const TTL: Duration = Duration::from_secs(TTL_SECONDS.get() as u64);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[cfg_attr(
+    any(test, feature = "hibernation"),
+    derive(serde::Deserialize, serde::Serialize)
+)]
 pub struct Socket(pub u64);
 
 pub struct Sender {
@@ -68,6 +75,10 @@ pub enum Outcome<'a> {
     Finished,
 }
 
+#[cfg_attr(
+    any(test, feature = "hibernation"),
+    derive(serde::Deserialize, serde::Serialize)
+)]
 enum Binding {
     Reserved(Socket, Mode),
     Active {
@@ -79,6 +90,10 @@ enum Binding {
 
 // The service cannot observe authentication. It can still stop a client
 // renewing a single-use reservation indefinitely outside the reusable quota.
+#[cfg_attr(
+    any(test, feature = "hibernation"),
+    derive(serde::Deserialize, serde::Serialize)
+)]
 enum Lifetime {
     SingleUntil(Duration),
     Reusable,
@@ -102,6 +117,15 @@ struct Record {
 }
 
 impl Record {
+    fn detach(&mut self, closed: &mut Vec<Socket>) -> bool {
+        let Binding::Active { sender, .. } = &mut self.binding else {
+            return false;
+        };
+        *sender = None;
+        self.attempts.suspend(closed);
+        true
+    }
+
     fn owner(&self) -> Option<Socket> {
         match self.binding {
             Binding::Reserved(socket, _) => Some(socket),
@@ -150,6 +174,7 @@ impl Record {
 
 pub struct Shard {
     slots: BTreeMap<Slot, Record>,
+    changed: Dirty<Slot>,
     quotas: Quotas,
     pub closed: Vec<Socket>,
 }
@@ -163,18 +188,22 @@ impl Shard {
     pub fn new(quotas: Quotas) -> Self {
         Self {
             slots: BTreeMap::new(),
+            changed: Dirty::default(),
             quotas,
             closed: Vec::new(),
         }
     }
 
     pub fn reap(&mut self, now: Duration) {
-        self.slots.retain(|_, record| {
+        self.slots.retain(|&slot, record| {
             if now >= record.expires {
+                self.changed.mark(slot);
                 record.attempts.close_all(&mut self.closed);
                 return false;
             }
-            record.attempts.reap(now, &mut self.closed);
+            if record.attempts.reap(now, &mut self.closed) {
+                self.changed.mark(slot);
+            }
             true
         });
     }
@@ -215,6 +244,7 @@ impl Shard {
             return Reply::Rejected(Rejection::Full);
         };
         let lease = Lease { slot, token };
+        self.changed.mark(slot);
         self.slots.insert(
             slot,
             Record {
@@ -280,6 +310,7 @@ impl Shard {
             Control::Renew(_) if record.active() == Some(socket) => {}
             Control::Release(_) if record.owner() == Some(socket) => {
                 record.attempts.close_all(&mut self.closed);
+                self.changed.mark(lease.slot);
                 self.slots.remove(&lease.slot);
                 return Ok(Reply::Released);
             }
@@ -296,6 +327,7 @@ impl Shard {
             }
             _ => return Ok(lost),
         }
+        self.changed.mark(lease.slot);
         Ok(record.extend(now))
     }
 
@@ -304,16 +336,12 @@ impl Shard {
         reason = "consume the socket to fence late callbacks"
     )]
     pub fn disconnect_sender(&mut self, sender: Sender) {
-        self.slots.retain(|_, record| {
+        self.slots.retain(|&slot, record| {
             if record.owner() != Some(sender.socket) {
                 return true;
             }
-            let Binding::Active { sender, .. } = &mut record.binding else {
-                return false;
-            };
-            *sender = None;
-            record.attempts.suspend(&mut self.closed);
-            true
+            self.changed.mark(slot);
+            record.detach(&mut self.closed)
         });
     }
 
@@ -349,7 +377,9 @@ impl Shard {
         {
             return Err(Refusal::Unavailable);
         }
-        record.attempts.reap(now, &mut self.closed);
+        if record.attempts.reap(now, &mut self.closed) {
+            self.changed.mark(slot);
+        }
         let (attempt, event) = record
             .attempts
             .receive(now, receiver, command, issue, || available(sender))?;
@@ -357,6 +387,7 @@ impl Shard {
             lease: record.lease,
             attempt,
         };
+        self.changed.mark(slot);
         receiver.route = Some(route);
         Ok(Forward {
             sender,
@@ -383,10 +414,15 @@ impl Shard {
                 r.lease == route.lease && now < r.expires && r.active() == Some(sender.socket)
             })
             .ok_or(Error::OutOfOrder)?;
-        record.attempts.reap(now, &mut self.closed);
-        record
-            .attempts
-            .respond(now, route.attempt, response, &mut self.closed, available)
+        let expired = record.attempts.reap(now, &mut self.closed);
+        let result =
+            record
+                .attempts
+                .respond(now, route.attempt, response, &mut self.closed, available);
+        if expired || result.is_ok() {
+            self.changed.mark(route.lease.slot);
+        }
+        result
     }
 
     #[expect(
@@ -398,20 +434,30 @@ impl Shard {
         now: Duration,
         receiver: Receiver,
     ) -> Option<Forward<'static>> {
-        let route = receiver.route?;
+        self.depart(now, receiver.route?, receiver.socket)
+    }
+
+    pub(crate) fn depart(
+        &mut self,
+        now: Duration,
+        route: Route,
+        socket: Socket,
+    ) -> Option<Forward<'static>> {
         let record = self
             .slots
             .get_mut(&route.lease.slot)
             .filter(|r| r.lease == route.lease && now < r.expires)?;
         let sender = record.active()?;
-        record
-            .attempts
-            .depart(now, route.attempt, receiver.socket)
-            .then_some(Forward {
+        let departure = record.attempts.depart(now, route.attempt, socket)?;
+        self.changed.mark(route.lease.slot);
+        match departure {
+            Departure::AwaitRecovery => None,
+            Departure::CancelHandshake => Some(Forward {
                 sender,
                 route,
                 event: SenderEvent::Departed,
-            })
+            }),
+        }
     }
 }
 

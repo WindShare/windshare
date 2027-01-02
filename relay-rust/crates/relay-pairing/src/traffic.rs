@@ -70,6 +70,11 @@ pub struct Traffic {
 }
 
 impl Traffic {
+    #[cfg(any(test, feature = "hibernation"))]
+    pub(crate) fn pending(&self) -> bool {
+        self.global.pending != 0
+    }
+
     // Probe on a copy before committing a transition. Only a successfully
     // queued message consumes bandwidth, and completion refunds only space.
     fn preview(&self, now: Duration, socket: Socket, bytes: usize) -> Option<(Budget, Writer)> {

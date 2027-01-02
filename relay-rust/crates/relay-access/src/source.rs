@@ -14,7 +14,9 @@ const HMAC_BLOCK_BYTES: usize = 64;
 /// IPv4-mapped IPv6 addresses are unwrapped to IPv4 so they never collapse into `::/64`.
 /// Native IPv6 addresses are folded to their `/64` network prefix so rotating host bits
 /// within a residential allocation shares one rate-limit bucket.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Deserialize, serde::Serialize,
+)]
 pub enum SourceBucket {
     V4(Ipv4Addr),
     V6Prefix([u16; 4]),

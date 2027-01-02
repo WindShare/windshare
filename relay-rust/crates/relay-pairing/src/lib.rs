@@ -8,7 +8,10 @@ extern crate alloc;
 
 mod admission;
 mod decode;
+mod dirty;
 mod encode;
+#[cfg(any(test, feature = "hibernation"))]
+pub mod hibernation;
 mod rate;
 mod routing;
 mod service;
@@ -58,6 +61,11 @@ pub enum Error {
 pub struct InvalidFrame;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[cfg_attr(
+    any(test, feature = "hibernation"),
+    derive(serde::Deserialize, serde::Serialize),
+    serde(try_from = "u16")
+)]
 pub struct Slot(u16);
 
 impl Slot {
@@ -91,6 +99,11 @@ pub struct Lease {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    any(test, feature = "hibernation"),
+    derive(serde::Deserialize, serde::Serialize),
+    serde(try_from = "[u8; ATTEMPT_BYTES]")
+)]
 pub struct AttemptId([u8; ATTEMPT_BYTES]);
 
 impl AttemptId {
@@ -106,6 +119,10 @@ pub struct Route {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    any(test, feature = "hibernation"),
+    derive(serde::Deserialize, serde::Serialize)
+)]
 pub enum Mode {
     Single,
     Reusable,

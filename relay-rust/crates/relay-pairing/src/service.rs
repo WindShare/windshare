@@ -1,7 +1,11 @@
+#[cfg(any(test, feature = "hibernation"))]
+mod recovery;
+
 use crate::{
     ATTEMPT_BYTES, AttemptId, Error, Event, Frame, Grant, HEADER_BYTES, JoinCommand, JoinEvent,
     Policy, Quotas, RECOVERY_BYTES, ROUTE_BYTES, Reply, Response, SLOT_BYTES, SenderCommand, Slot,
     Socket, SourceBucket, TAG_BYTES, TOKEN_BYTES, Token,
+    dirty::Dirty,
     rate::{Joins, Pool, Registrations},
     routing::{Outcome, Receiver, Sender, Shard},
     traffic::Traffic,
@@ -57,6 +61,7 @@ pub struct Service {
     registrations: Pool<Registrations>,
     joins: Pool<Joins>,
     peers: BTreeMap<Socket, Peer>,
+    changed: Dirty<Socket>,
     shard: Shard,
     traffic: Traffic,
 }
@@ -78,6 +83,7 @@ impl Service {
             registrations: Pool::senders(),
             joins: Pool::receivers(),
             peers: BTreeMap::new(),
+            changed: Dirty::default(),
             shard: Shard::new(quotas),
             traffic: Traffic::default(),
         }
@@ -103,6 +109,7 @@ impl Service {
             .open(now, source)
             .map_err(Error::Connection)?;
         let sender = Sender::new(socket, owner);
+        self.changed.mark(socket);
         self.peers.insert(
             socket,
             Peer {
@@ -126,6 +133,7 @@ impl Service {
             return Err(Error::DuplicateSocket);
         }
         self.joins.open(now, source).map_err(Error::Connection)?;
+        self.changed.mark(socket);
         self.peers.insert(
             socket,
             Peer {
@@ -153,6 +161,7 @@ impl Service {
             return Err(Error::Forbidden);
         }
         *grant = fresh;
+        self.changed.mark(socket);
         Ok(())
     }
 
@@ -186,6 +195,8 @@ impl Service {
                     &mut self.registrations,
                 );
                 let reply = self.shard.control(now, sender, request, checked, issue)?;
+                // Even a denial consumes this connection's request number.
+                self.changed.mark(socket);
                 let status = if let Reply::Rejected(reason) = reply {
                     Err(reason)
                 } else {
@@ -246,7 +257,10 @@ impl Service {
         });
         match result {
             Ok(f) => {
-                peer.lifetime = Lifetime::Attempt;
+                if !matches!(peer.lifetime, Lifetime::Attempt) {
+                    self.changed.mark(socket);
+                    peer.lifetime = Lifetime::Attempt;
+                }
                 self.enqueue(
                     now,
                     f.sender,
@@ -297,6 +311,7 @@ impl Service {
             return Ok(None);
         };
         self.traffic.disconnect(socket);
+        self.changed.forget(&socket);
         match peer.endpoint {
             Endpoint::Sender { sender, .. } => {
                 self.registrations.close(now, peer.source);

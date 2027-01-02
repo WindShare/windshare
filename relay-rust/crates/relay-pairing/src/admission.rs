@@ -21,6 +21,10 @@ pub enum Policy {
 /// Issued by the host after verifying a pairing ticket or checking local
 /// device access. A relay ticket or a client-supplied ID is never a grant.
 #[derive(Clone, Copy)]
+#[cfg_attr(
+    any(test, feature = "hibernation"),
+    derive(serde::Deserialize, serde::Serialize)
+)]
 pub enum Grant {
     Anonymous,
     Account {
@@ -35,6 +39,10 @@ pub enum Grant {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
+#[cfg_attr(
+    any(test, feature = "hibernation"),
+    derive(serde::Deserialize, serde::Serialize)
+)]
 pub enum Owner {
     Anonymous(SourceBucket),
     Account(Issuer, AccountId),
@@ -50,37 +58,41 @@ impl Owner {
 }
 
 impl Policy {
+    fn accepts(self, owner: Owner) -> bool {
+        match owner {
+            Owner::Anonymous(_) => !matches!(
+                self,
+                Self::SelfHosted {
+                    anonymous: Anonymous::Denied
+                }
+            ),
+            Owner::Account(..) => matches!(self, Self::Official),
+            Owner::Device(_) => matches!(self, Self::SelfHosted { .. }),
+        }
+    }
+
     pub(crate) fn admit(
         self,
         now: Duration,
         source: SourceBucket,
         grant: Grant,
     ) -> Result<Owner, Rejection> {
-        match (self, grant) {
-            (
-                Self::SelfHosted {
-                    anonymous: Anonymous::Denied,
-                },
-                Grant::Anonymous,
-            ) => Err(Rejection::Forbidden),
-            (_, Grant::Anonymous) => Ok(Owner::Anonymous(source)),
-            (
-                Self::Official,
-                Grant::Account {
-                    issuer,
-                    account,
-                    valid_until,
-                },
-            ) if now < valid_until => Ok(Owner::Account(issuer, account)),
-            (
-                Self::SelfHosted { .. },
-                Grant::Device {
-                    principal,
-                    valid_until,
-                },
-            ) if now < valid_until => Ok(Owner::Device(principal)),
-            _ => Err(Rejection::Forbidden),
-        }
+        let owner = match grant {
+            Grant::Anonymous => Owner::Anonymous(source),
+            Grant::Account {
+                issuer,
+                account,
+                valid_until,
+            } if now < valid_until => Owner::Account(issuer, account),
+            Grant::Device {
+                principal,
+                valid_until,
+            } if now < valid_until => Owner::Device(principal),
+            _ => return Err(Rejection::Forbidden),
+        };
+        self.accepts(owner)
+            .then_some(owner)
+            .ok_or(Rejection::Forbidden)
     }
 
     pub(crate) fn authorize(
@@ -107,14 +119,17 @@ impl Policy {
         Ok(command)
     }
 
-    fn permits(self, owner: Owner, mode: Mode) -> bool {
-        !matches!((owner, mode), (Owner::Anonymous(_), Mode::Reusable))
-            || matches!(
+    pub(crate) fn permits(self, owner: Owner, mode: Mode) -> bool {
+        if matches!((owner, mode), (Owner::Anonymous(_), Mode::Reusable)) {
+            matches!(
                 self,
                 Self::SelfHosted {
                     anonymous: Anonymous::Both
                 }
             )
+        } else {
+            self.accepts(owner)
+        }
     }
 }
 
