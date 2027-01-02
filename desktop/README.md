@@ -33,13 +33,6 @@ node desktop/install/macos/dmg.mjs release dist/desktop dist/desktop unnotarized
 
 Use `notarized` per [release workflow](../docs/validation.md#release-workflow); set `WINDSHARE_DESKTOP_CHECKSUM_MANIFEST` to share one checksum manifest.
 
-### Switching to a DMG
-
-Quit the app and remove only the same-channel `install.sh` install before copying the DMG (`WindShare` and `WindShare Dev` coexist); avoid older user uninstallers, which can erase SuperShare activation.
-
-- If `~/Library/Application Support/windshare/<channel>` (or `/Library/...`) has a `receipt`, run `./uninstall.sh --user` or `sudo ./uninstall.sh --system` from a **current tarball of that channel**.
-- Otherwise move aside only the old app, its launcher (`~/.local/bin` or `/usr/local/bin`), and its channel directory; keep `windshare/desktop/`.
-
 ## Runtime boundaries
 
 - **Single-instance activation**: OS share entry points (Windows Explorer/Share Target, Linux Nautilus/Dolphin/Nemo/Thunar, macOS Dock/`open -a`/Finder Services) dispatch to one instance per channel via a logon-session Named Pipe (Windows) or `(uid, channel)` `flock` + peer-cred Unix socket (Linux/macOS).

@@ -25,7 +25,7 @@ Download `windshare-desktop-vX.Y.Z-windows-x64.exe` from GitHub Releases, verify
 
 ## macOS desktop (macOS 13+)
 
-If you installed the release app with `install.sh`, [follow the migration steps](../desktop/README.md#switching-to-a-dmg) before copying **WindShare**. **WindShare Dev** can stay installed. The two apps share preferences and have separate SuperShare activations.
+**WindShare** and **WindShare Dev** can coexist; they share preferences and have separate SuperShare activations.
 
 1. In **Apple menu → About This Mac**, check the chip or processor. Download `windshare-desktop-vX.Y.Z-darwin-arm64.dmg` for Apple Silicon or `windshare-desktop-vX.Y.Z-darwin-x64.dmg` for Intel from [GitHub Releases](https://github.com/WindShare/windshare/releases). The `-unnotarized.dmg` suffix marks builds without Apple notarization.
 2. Verify the image against `SHA256SUMS`, open it, drag **WindShare** to **Applications**, then eject the image. Launch WindShare from Applications.
