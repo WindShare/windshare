@@ -3,15 +3,18 @@ package iceconfig
 
 import (
 	"errors"
-	"math"
+	"net"
 	"slices"
+	"strconv"
+	"strings"
 
-	"github.com/pion/stun/v4"
+	"github.com/windshare/windshare/core/networkendpoint"
 )
 
 const (
 	MaximumURLs     = 8
 	MaximumURLBytes = 512
+	defaultSTUNPort = "3478"
 )
 
 var ErrConfiguration = errors.New("invalid ICE connection configuration")
@@ -33,16 +36,44 @@ func NewDirect(discovery []string) (Connection, error) {
 	}
 	servers := make([]STUNServer, len(discovery))
 	for i, raw := range discovery {
-		if len(raw) > MaximumURLBytes {
+		server, err := parseSTUNServer(raw)
+		if err != nil {
 			return Connection{}, ErrConfiguration
 		}
-		uri, err := stun.ParseURI(raw)
-		if err != nil || uri.Scheme != stun.SchemeTypeSTUN || uri.Port < 1 || uri.Port > math.MaxUint16 {
-			return Connection{}, ErrConfiguration
-		}
-		servers[i] = STUNServer{Host: uri.Host, Port: uint16(uri.Port)}
+		servers[i] = server
 	}
 	return Connection{discovery: servers}, nil
+}
+
+func parseSTUNServer(raw string) (STUNServer, error) {
+	if len(raw) > MaximumURLBytes || !strings.HasPrefix(raw, "stun:") {
+		return STUNServer{}, ErrConfiguration
+	}
+	authority := strings.TrimPrefix(raw, "stun:")
+	if authority == "" {
+		return STUNServer{}, ErrConfiguration
+	}
+	candidate := raw
+	if strings.HasPrefix(authority, "[") {
+		if strings.HasSuffix(authority, "]") {
+			candidate = raw + ":" + defaultSTUNPort
+		}
+	} else if !strings.ContainsRune(authority, ':') {
+		candidate = raw + ":" + defaultSTUNPort
+	}
+	normalized, err := networkendpoint.NormalizeSTUN(candidate)
+	if err != nil {
+		return STUNServer{}, ErrConfiguration
+	}
+	host, portText, err := net.SplitHostPort(strings.TrimPrefix(normalized, "stun:"))
+	if err != nil {
+		return STUNServer{}, ErrConfiguration
+	}
+	port, err := strconv.ParseUint(portText, 10, 16)
+	if err != nil || port == 0 {
+		return STUNServer{}, ErrConfiguration
+	}
+	return STUNServer{Host: host, Port: uint16(port)}, nil
 }
 
 func (c Connection) DiscoveryServers() []STUNServer { return slices.Clone(c.discovery) }
