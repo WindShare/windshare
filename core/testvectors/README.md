@@ -27,7 +27,7 @@ Web consumers run under `make web`; Rust consumers run under `make rust`.
 
 - `v2-*`: capability links, signed bootstrap descriptors, authenticated sessions,
   canonical content payloads and protocol semantics.
-- `pairing.json` covers pickup codes, service endpoints, SPAKE2 role identities,
+- `pairing.json` covers pickup codes, frontend discovery, service endpoints, SPAKE2 role identities,
   and the service/slot binding for the `w` salt and confirmation AAD (base64).
 - `pairing-wire.json` pins the four directions of the pairing service protocol
   (hex), including malformed frames. Browsers consume only the two `/join` directions.

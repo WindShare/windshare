@@ -7,7 +7,7 @@ export interface CapabilityRecipient {
   acceptCapability(capability: Suite02CapabilityLink): boolean
 }
 
-type ExchangeTransition = 'pickup-connected' | 'pickup-recovering'
+type ExchangeTransition = 'pickup-discovery' | 'pickup-connected' | 'pickup-recovering'
   | 'pickup-receipt-sent' | 'pickup-receipt-failed'
   | `pickup-${PairingFailure['reason']}`
 

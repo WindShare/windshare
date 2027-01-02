@@ -23,6 +23,23 @@ fn verify_envelope(bytes: &[u8], identity: &Identity) -> serde_json::Value {
 }
 
 #[test]
+fn pairing_hint_is_scoped_to_the_native_mount_outside_signed_relay_authority() {
+    let identity = Identity::generate().unwrap();
+    let node = Runtime::default();
+    node.identify(identity.clone()).unwrap();
+    for (mount, key) in [("", "/"), ("/Team", "/Team")] {
+        let endpoint = Endpoint::parse(&format!("wss://node.example{mount}/v2/ws")).unwrap();
+        let body = node.descriptor(&endpoint).unwrap();
+        let document: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            document["pairing"],
+            serde_json::json!({ (key): format!("{mount}/v2/pairing") })
+        );
+        assert!(verify_envelope(&body, &identity).get("pairing").is_none());
+    }
+}
+
+#[test]
 fn identify_installs_once_and_rejects_replacement() {
     let endpoint = Endpoint::parse("wss://node.example/v2/ws").unwrap();
     let first = Identity::generate().unwrap();

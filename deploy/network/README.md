@@ -3,6 +3,7 @@
 `release.json` is shared by Go and the browser build. The link host is
 `https://ws.ourworld.top`; frontend hosts never come from directory data.
 The production manifest pins two directory roots and the account authority.
+Both frontend bases use the pinned `pairing_url` regardless of the file relays.
 `cn1` and `us1` advertise relay and STUN. Verify with `go run ./cmd/network-sign verify`.
 
 The authority signs every new directory revision and renews it before expiry. For a new

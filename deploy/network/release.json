@@ -2,6 +2,7 @@
   "network": "windshare",
   "link_host": "https://ws.ourworld.top",
   "backup_entry": "https://windshare.cc",
+  "pairing_url": "https://api.ourworld.top/v1/pairing",
   "bootstrap_nodes": ["https://cn2.ourworld.top", "https://cn1.ourworld.top", "https://us1.windshare.cc", "https://eu1.windshare.cc"],
   "mirrors": [
     "https://ws.ourworld.top/.well-known/windshare-network",

@@ -78,13 +78,13 @@ type socket interface {
 
 const dialTimeout = 8 * time.Second
 
+func refuseRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
 func dial(ctx context.Context, service Service) (socket, error) {
 	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
 	opts := websocket.DialOptions{
-		HTTPClient: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		}},
+		HTTPClient: &http.Client{CheckRedirect: refuseRedirect},
 	}
 	if service.bearer != "" {
 		opts.HTTPHeader = http.Header{"Authorization": {"Bearer " + service.bearer}}

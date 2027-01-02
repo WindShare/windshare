@@ -18,7 +18,7 @@ import { FakeSocket } from '../transport/relay-receiver-fixture'
 import { deferred } from './receive-coordinator-fixture'
 
 const code = new PairingCode(String(vector.code))
-const service = String(vector.service)
+const pageURL = 'https://example.org/Team/p'
 const joinURL = 'wss://example.org/Team/v2/pairing/join'
 const attempt = new Uint8Array(16).fill(9)
 const slot = new TextEncoder().encode(code.slot())
@@ -81,7 +81,10 @@ function pickup(options: { initiate?: Promise<void>, confirm?: Promise<void>, re
       },
     },
   }))
-  const result = receivePickup(intent, service, code, { socketFactory: factory, start })
+  const result = receivePickup(intent, pageURL, code, {
+    socketFactory: factory, start,
+    fetch: async () => Response.json({ pairing: { '/Team': '/Team/v2/pairing' } }),
+  })
   async function next(expected: Uint8Array): Promise<FakeSocket> {
     const { value } = await commands.next()
     const [command, peer] = value as [Uint8Array, FakeSocket]
@@ -104,7 +107,7 @@ function pickup(options: { initiate?: Promise<void>, confirm?: Promise<void>, re
 }
 
 describe('browser pickup exchange', () => {
-  it('leaves the service untouched on worker failure and hides its raw diagnostics', async () => {
+  it('opens no socket on worker failure and hides its raw diagnostics', async () => {
     const flow = pickup()
     flow.start.mockRejectedValueOnce(new Error(code.digits()))
     expect(await flow.result).toEqual({ kind: 'unavailable' })
@@ -115,8 +118,9 @@ describe('browser pickup exchange', () => {
 
   it('sends no authentication if the receiver became busy during derivation', async () => {
     const flow = pickup()
-    flow.recipient.canAcceptCapability.mockReturnValue(false)
+    flow.recipient.canAcceptCapability.mockReturnValueOnce(true).mockReturnValue(false)
     expect(await flow.result).toEqual({ kind: 'blocked' })
+    expect(flow.start).toHaveBeenCalledOnce()
     expect(flow.peers.flatMap(peer => peer.sent)).toHaveLength(0)
     expect(vi.getTimerCount()).toBe(0)
   })

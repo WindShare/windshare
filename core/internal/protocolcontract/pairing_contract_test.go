@@ -10,7 +10,7 @@ import (
 
 func pairingCases(t *testing.T) []any {
 	t.Helper()
-	return []any{pairingCodes(t), pairingEndpoints(t), pairingContexts(t)}
+	return []any{pairingCodes(t), pairingEndpoints(t), pairingContexts(t), pickupRoutes(t)}
 }
 
 func pairingCodes(t *testing.T) any {

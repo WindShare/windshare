@@ -25,6 +25,7 @@ type releaseConfig struct {
 	Network               string   `json:"network"`
 	LinkHost              string   `json:"link_host"`
 	BackupEntry           string   `json:"backup_entry"`
+	PairingURL            string   `json:"pairing_url"`
 	BootstrapNodes        []string `json:"bootstrap_nodes"`
 	Mirrors               []string `json:"mirrors"`
 	NativeFallbackMirrors []string `json:"native_fallback_mirrors"`
@@ -75,7 +76,8 @@ func Parse(data []byte, configPath string) (*networkconfig.Config, error) {
 		return nil, err
 	}
 	result := &networkconfig.Config{CommunitySettingsPath: configPath, BootstrapNodes: source.BootstrapNodes, LinkHost: source.LinkHost, BackupEntry: source.BackupEntry, GlobalPairCoversMainland: source.GlobalPairCoversMainland,
-		Directory: networkdirectory.Config{Network: source.Network, Mirrors: source.Mirrors, FallbackMirrors: source.NativeFallbackMirrors}}
+		PairingURL: source.PairingURL,
+		Directory:  networkdirectory.Config{Network: source.Network, Mirrors: source.Mirrors, FallbackMirrors: source.NativeFallbackMirrors}}
 	if configPath != "" {
 		result.Directory.Cache = networkdirectory.NewFileCache(configPath, source.Network)
 	}

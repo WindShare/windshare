@@ -23,6 +23,7 @@ type Config struct {
 	Directory        networkdirectory.Config
 	LinkHost         string
 	BackupEntry      string
+	PairingURL       string
 	// SkipFrontendProbes disables background HEAD health checks on LinkHost
 	// and BackupEntry while preserving their identity for link formatting
 	// and alias eligibility.

@@ -41,6 +41,7 @@ func TestOfflineAuthorityAndImmutableDirectoryHistory(t *testing.T) {
 		Roots:                 roots,
 		Snapshot:              json.RawMessage("null"),
 		LinkHost:              "https://front.example",
+		PairingURL:            "https://api.example/v1/pairing",
 		Mirrors:               []string{"https://front.example/.well-known/windshare-network"},
 		NativeFallbackMirrors: []string{"https://release-asset.example/windshare-network.json"},
 		Authority:             authority,
@@ -86,6 +87,9 @@ func TestOfflineAuthorityAndImmutableDirectoryHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	var preserved bytes.Buffer
+	if updated.PairingURL != manifest.PairingURL {
+		t.Fatal("directory export dropped the release pairing service")
+	}
 	if err := json.Compact(&preserved, updated.Authority); err != nil || !bytes.Equal(preserved.Bytes(), authority) {
 		t.Fatalf("directory signing replaced account authority: %s, %v", updated.Authority, err)
 	}

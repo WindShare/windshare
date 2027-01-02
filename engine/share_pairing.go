@@ -3,13 +3,12 @@ package engine
 import (
 	"context"
 
+	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/pairing"
 	transport "github.com/windshare/windshare/engine/internal/pairing"
 	"github.com/windshare/windshare/engine/internal/share"
-	"github.com/windshare/windshare/engine/relayprofile"
 )
 
-type PairingService = transport.Service
 type PairingMode = share.PairingMode
 type PairingStatus = share.PairingStatus
 type PairingPhase = share.PairingPhase
@@ -40,19 +39,27 @@ var (
 	ErrPairingLost        = transport.ErrLost
 )
 
-func AnonymousPairingService(address string) (PairingService, error) {
-	return transport.Anonymous(address)
+// ResolvePickup resolves a receiver's frontend base without sender credentials.
+func (engine *Engine) ResolvePickup(ctx context.Context, frontend string) (networkendpoint.Pairing, error) {
+	route, err := engine.pickups.Directory.Route(frontend)
+	if err != nil {
+		return networkendpoint.Pairing{}, err
+	}
+	return engine.pickups.Directory.Resolve(ctx, route)
 }
 
-func NativePairingService(profile relayprofile.Candidate) (PairingService, error) {
-	return transport.Native(profile)
+// PickupURL is the bookmarkable address to show next to an active code.
+func (current *ShareTask) PickupURL() (string, error) {
+	route, err := current.pickups.Directory.Route(current.selection.Frontend)
+	return route.PageURL, err
 }
 
 // OpenPairing replaces the current code after local validation. The returned
 // generation identifies this offer even if another request races the caller.
 // Cancellation after activation does not stop the code or the share.
-func (current *ShareTask) OpenPairing(ctx context.Context, service PairingService, mode PairingMode) (uint64, error) {
-	return current.pickups.Open(ctx, current.controller, service, mode)
+func (current *ShareTask) OpenPairing(ctx context.Context, mode PairingMode) (uint64, error) {
+	source := transport.Source{Frontend: current.selection.Frontend, Relays: current.relayIntent}
+	return current.pickups.Open(ctx, current.controller, source, mode)
 }
 
 func (current *ShareTask) PairingStatus() PairingStatus {

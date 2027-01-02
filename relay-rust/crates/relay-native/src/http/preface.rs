@@ -2,7 +2,7 @@
 //! target. Bound all HTTP exchanges, then charge the right pool *before*
 //! waiting for the rest of the headers.
 use super::Ingress;
-use crate::config::{MAX_HTTP_REQUESTS, WEBSOCKET_PATH};
+use crate::config::MAX_HTTP_REQUESTS;
 use std::{
     io,
     pin::Pin,
@@ -16,7 +16,6 @@ use tokio::{
 
 const PAIRING_REQUESTS: usize = 16;
 pub(super) const HTTP_SOCKETS: usize = MAX_HTTP_REQUESTS + PAIRING_REQUESTS;
-const PREFIX: &str = "/v2/pairing/";
 
 pub(super) struct Gates {
     total: Arc<Semaphore>,
@@ -25,14 +24,11 @@ pub(super) struct Gates {
 }
 
 impl Gates {
-    pub(super) fn new(path: &str) -> Self {
-        let mount = path
-            .strip_suffix(WEBSOCKET_PATH)
-            .expect("validated relay mount");
+    pub(super) fn new(endpoint: &crate::Endpoint) -> Self {
         Self {
             total: Arc::new(Semaphore::new(HTTP_SOCKETS)),
             pairing: Arc::new(Semaphore::new(PAIRING_REQUESTS)),
-            prefix: format!("{mount}{PREFIX}"),
+            prefix: format!("{}/", endpoint.pairing_path()),
         }
     }
 }

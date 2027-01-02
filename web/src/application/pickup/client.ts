@@ -5,6 +5,7 @@ import { browserClock, PairingFailure, type PairingClock } from '../../transport
 import type { WebSocketFactory } from '../../transport/websocket'
 import { PICKUP_BLOCKED, type PickupIntent } from '../browser-share/pickup-handoff'
 import { acknowledge, receiveDelivery, type Delivery } from './delivery'
+import { resolvePickup } from './discovery'
 import { PickupLifetime } from './lifetime'
 
 export { pickupIntent } from '../browser-share/pickup-handoff'
@@ -23,6 +24,7 @@ export type PickupResult =
   | { kind: 'failed', reason: PairingFailure['reason'], proofSent: boolean }
 
 export interface PickupDependencies {
+  readonly fetch?: typeof fetch
   readonly socketFactory?: WebSocketFactory
   readonly clock?: PairingClock
   readonly start?: typeof startReceiver
@@ -43,7 +45,7 @@ function failure(intent: PickupIntent, phase: Phase, error: unknown): PickupResu
 }
 
 export async function receivePickup(
-  intent: PickupIntent, service: string, code: PairingCode, dependencies: PickupDependencies = {},
+  intent: PickupIntent, pageURL: string, code: PairingCode, dependencies: PickupDependencies = {},
 ): Promise<PickupResult> {
   if (intent.signal.aborted) return { kind: 'cancelled' }
   const lifetime = new PickupLifetime(
@@ -53,6 +55,10 @@ export async function receivePickup(
   let phase: Phase = 'preparation'
 
   async function exchange(): Promise<Delivery> {
+    const service = await resolvePickup(pageURL, lifetime, intent, dependencies.fetch)
+    lifetime.check()
+    if (!intent.checkAdmission()) throw new PairingFailure('unavailable')
+    lifetime.limit(PREPARATION_MS)
     const context = await pairingContext(service, code.slot())
     lifetime.check()
     // Derive locally first. A blocked worker or failed WASM load must never
@@ -84,7 +90,6 @@ export async function receivePickup(
 
   let accepted = false
   try {
-    lifetime.limit(PREPARATION_MS)
     const delivery = await lifetime.run(exchange)
     lifetime.check()
     accepted = intent.accept(delivery.opened)

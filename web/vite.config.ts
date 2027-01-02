@@ -14,6 +14,7 @@ const BUILD_REVISION_PATTERN = /^[0-9a-f]{7,64}$/
 const LOCAL_DEVELOPMENT_MODE = 'windshare-local'
 const LOCAL_RELAY_PROXY_TARGET = 'http://127.0.0.1:8484'
 const RELAY_WEBSOCKET_PATH = '/v2/ws'
+const PAIRING_WEBSOCKET_PREFIX = '/v2/pairing/'
 const RELAY_HEALTH_PATH = '/healthz'
 const RELAY_DISCOVERY_PATH_PATTERN = '^/\\.well-known/windshare$'
 const THIRD_PARTY_LICENSES_FILE = 'third-party-licenses.txt'
@@ -59,6 +60,10 @@ export default defineConfig(({ command, mode }) => {
             // independently debuggable process with its own lifecycle and logs.
             proxy: {
               [RELAY_WEBSOCKET_PATH]: {
+                target: LOCAL_RELAY_PROXY_TARGET,
+                ws: true,
+              },
+              [PAIRING_WEBSOCKET_PREFIX]: {
                 target: LOCAL_RELAY_PROXY_TARGET,
                 ws: true,
               },

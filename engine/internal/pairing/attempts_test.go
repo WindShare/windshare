@@ -26,7 +26,7 @@ func TestLeaseLossAfterCommitRemainsUnconfirmed(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		binding, err := pairing.NewContext(service.BaseURL(), code.Slot())
+		binding, err := pairing.NewContext(pool.Directory.network.Service, code.Slot())
 		if err != nil {
 			t.Fatal(err)
 		}

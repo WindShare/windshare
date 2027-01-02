@@ -282,9 +282,16 @@ impl Runtime {
         }
         let snapshot = self.descriptor_snapshot(timestamp, endpoint)?;
         let envelope = self.sign_envelope(endpoint, Purpose::Live, now, &snapshot)?;
+        // The frontend owns this routing hint. It is neither a signed relay
+        // permission nor part of the node's gossip record.
+        let frontend = match endpoint.mount() {
+            "" => "/",
+            mount => mount,
+        };
         let body = Bytes::from(serde_json::to_vec(&serde_json::json!({
             "version": envelope.version,
             "relay_url": endpoint.relay_url(),
+            "pairing": { (frontend): endpoint.pairing_path() },
             "descriptor": envelope.descriptor,
             "signature": envelope.signature,
         }))?);

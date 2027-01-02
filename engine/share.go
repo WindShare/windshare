@@ -59,9 +59,10 @@ type ShareReady struct {
 }
 type ShareTask struct {
 	*Task[ShareResult]
-	controller *share.Controller
-	pickups    *pairing.Pool
-	selection  networkruntime.Selection
+	controller  *share.Controller
+	pickups     *pairing.Pool
+	relayIntent relayprofile.Intent
+	selection   networkruntime.Selection
 }
 
 // Planning can bootstrap a network before a task exists. Overlap its activity
@@ -157,7 +158,7 @@ func (engine *Engine) StartShare(ctx context.Context, request ShareRequest) (*Sh
 		selection.ReleaseAuthorization()
 		return nil, err
 	}
-	return &ShareTask{Task: current, controller: controller, selection: selection, pickups: &engine.pickups}, nil
+	return &ShareTask{Task: current, controller: controller, selection: selection, pickups: &engine.pickups, relayIntent: request.RelayIntent}, nil
 }
 
 // Ready waits for the first relay registration and local session admission to

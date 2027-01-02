@@ -68,7 +68,9 @@ function receive(page: Page, service: string, digits: string) {
         return true
       },
     }, () => {}, () => {})
-    const result = await receivePickup(intent, service, code)
+    const result = await receivePickup(intent, 'https://example.org/Team/p', code, {
+      fetch: async () => Response.json({ pairing: { '/Team': '/Team/v2/pairing' } }),
+    })
     if (result.kind !== 'accepted') throw new Error(`Pickup failed: ${result.kind}`)
     return { aborted, shareId: capability.shareId, relays: capability.relays, aliases: capability.nodeAliases }
   }, { service, digits })

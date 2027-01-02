@@ -76,7 +76,7 @@ impl Ingress {
     ) -> Self {
         Self {
             discovery: None,
-            gates: preface::Gates::new(&endpoint.path),
+            gates: preface::Gates::new(&endpoint),
             pairing: pairing::Host::new(crate::node::CapacityDefaults::pairing_per_role(
                 capacity
                     .socket_limit()

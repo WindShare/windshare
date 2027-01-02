@@ -10,9 +10,15 @@ and approve the device code. Guests can use `wind relay add <url> --anonymous`.
 For headless HTTP deployments, the first start prints the owner access key.
 
 For short-code pickup, proxy `/v2/pairing/sender` and `/v2/pairing/join`
-as WebSockets under the same mount as `/v2/ws`. Both use the configured
-origins and trusted proxy. Senders use a local bearer key or the node's
-anonymous policy. Receivers need no credentials. Leases live in memory.
+as WebSockets under the same mount as `/v2/ws`. The origin's
+`/.well-known/windshare` maps frontend mounts to same-origin service paths.
+The node advertises its own mount by default. For a separate frontend at
+`/files/p`, include `"pairing":{"/files":"/node/v2/pairing"}` in that document.
+Use `"/"` for the root frontend. Missing entries disable pickup for that mount.
+
+Both sockets use the configured origins and trusted proxy. Senders use a
+locally authorized key or the node's anonymous policy. Receivers need no credentials.
+Leases live in memory.
 Pairing has separate connection and traffic limits and counts toward the
 node's monthly cap. Check `pairing_capacity` for available sockets per role.
 

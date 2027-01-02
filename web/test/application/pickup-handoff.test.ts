@@ -48,7 +48,7 @@ describe('browser pickup admission', () => {
     const loading = deferred<void>()
     const pending = deferred<Awaited<ReturnType<DocumentRuntime['loadPickup']>>>()
     const { owner } = documentWith({ loadPickup: () => { loading.resolve(); return pending.promise } })
-    const result = owner.submitPickup('https://example.org/pairing', new PairingCode('000 123 456'))
+    const result = owner.submitPickup(new PairingCode('000 123 456'))
     await loading.promise
     owner.cancelPickup()
     expect(await result).toEqual({ kind: 'cancelled' })
@@ -60,7 +60,6 @@ describe('browser pickup admission', () => {
   })
 
   it('keeps a busy receiver out of the pairing client and rechecks admission after loading', async () => {
-    const service = 'https://example.org/pairing'
     const code = new PairingCode('000 123 456')
     let busy = true
     const receivePickup = vi.fn()
@@ -69,10 +68,10 @@ describe('browser pickup admission', () => {
       return { ...await import('../../src/application/pickup/client'), receivePickup }
     })
     const { owner } = documentWith({ canAcceptCapability: () => !busy, loadPickup })
-    expect(await owner.submitPickup(service, code)).toEqual({ kind: 'blocked' })
+    expect(await owner.submitPickup(code)).toEqual({ kind: 'blocked' })
     expect(loadPickup).not.toHaveBeenCalled()
     busy = false
-    expect(await owner.submitPickup(service, code)).toEqual({ kind: 'blocked' })
+    expect(await owner.submitPickup(code)).toEqual({ kind: 'blocked' })
     expect(loadPickup).toHaveBeenCalledOnce()
     expect(receivePickup).not.toHaveBeenCalled()
     await owner.dispose()

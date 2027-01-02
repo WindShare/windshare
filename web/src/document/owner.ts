@@ -186,11 +186,11 @@ export class DocumentOwner {
     return 'accepted'
   }
 
-  async submitPickup(service: string, code: PairingCode): Promise<PickupResult> {
+  async submitPickup(code: PairingCode): Promise<PickupResult> {
     // Reserve synchronously so navigation or an edit during lazy loading wins.
     const prepared = await this.preparePickup()
     if (prepared.kind !== 'ready') return prepared
-    return prepared.client.receivePickup(prepared.intent, service, code)
+    return prepared.client.receivePickup(prepared.intent, this.#options.pageUrl, code)
   }
 
   async preparePickup(): Promise<PickupPreparation> {

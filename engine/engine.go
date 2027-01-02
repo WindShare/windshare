@@ -289,6 +289,7 @@ func New(config Config) (*Engine, error) {
 	}
 	config.RelaySetup.Diagnostics = engineDiagnostics
 	return &Engine{
+		pickups:      pairing.Pool{Directory: pairing.NewDirectory(config.Network)},
 		networkState: networkState,
 		network:      network,
 		diagnostics:  engineDiagnostics,

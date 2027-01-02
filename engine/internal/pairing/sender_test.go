@@ -203,7 +203,7 @@ func TestRejectedAndReplacedOffersAreIndependent(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = pool.Open(t.Context(), owner, Service{}, share.ReusablePickup); !errors.Is(err, ErrService) {
+		if _, err = pool.Open(t.Context(), owner, Source{}, share.ReusablePickup); !errors.Is(err, ErrService) {
 			t.Fatal(err)
 		}
 		before, err := owner.PairingCode(id)

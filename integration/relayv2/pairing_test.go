@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/coder/websocket"
@@ -30,11 +31,15 @@ func TestNativePickup(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), recoveryIntegrationTimeout)
 	defer cancel()
 	profile := relayprofile.Candidate{PublicURL: urls[0]}
-	native, err := engine.NativePairingService(profile)
+	relay, err := networkendpoint.NormalizeRelay(profile.PublicURL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	service, sockets := senderProxy(t, native)
+	base, err := networkendpoint.RelayHTTPBase(relay.DialURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frontend, sockets, requests := senderProxy(t, base)
 	application, err := engine.New(engine.Config{})
 	if err != nil {
 		t.Fatal(err)
@@ -45,6 +50,7 @@ func TestNativePickup(t *testing.T) {
 		t.Fatal(err)
 	}
 	sender, err := application.StartShare(ctx, engine.ShareRequest{
+		Frontend:    frontend,
 		RelayIntent: relayprofile.UseExplicit([]relayprofile.Candidate{profile}),
 		Source: liveshare.FileSourceFactoryFunc(func(ctx context.Context, source liveshare.FileSourceContext) (liveshare.FileSource, error) {
 			return osfs.NewSelectedFileSource(ctx, osfs.SelectedCatalogSourceConfig{
@@ -59,11 +65,27 @@ func TestNativePickup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(sockets) != 0 || sender.PairingStatus().Generation != 0 {
+	if len(sockets) != 0 || requests.Load() != 0 || sender.PairingStatus().Generation != 0 {
 		t.Fatal("ordinary share opened a pairing service")
 	}
 
-	generation, err := sender.OpenPairing(ctx, service, engine.SinglePickup)
+	// A frontend without a declaration must leave the published share live.
+	if _, err := sender.OpenPairing(ctx, engine.SinglePickup); !errors.Is(err, engine.ErrPairingService) ||
+		len(sockets) != 0 || requests.Load() != 1 || sender.State() != engine.TaskRunning {
+		t.Fatal("unsupported pickup affected ordinary sharing or dialed a fallback", err)
+	}
+	generation, err := sender.OpenPairing(ctx, engine.SinglePickup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page, err := sender.PickupURL(); err != nil || page != frontend+"/p" || requests.Load() != 2 {
+		t.Fatal("sender did not discover the published frontend", err)
+	}
+	service, err := application.ResolvePickup(ctx, ready.Frontend)
+	if err != nil || service.BaseURL != frontend+"/v2/pairing" {
+		t.Fatal("receiver discovery", err)
+	}
+	native, err := application.ResolvePickup(ctx, base.String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +94,7 @@ func TestNativePickup(t *testing.T) {
 		t.Fatal(err)
 	}
 	socket := nextSenderSocket(t, ctx, sockets)
-	binding, err := pairing.NewContext(service.BaseURL(), code.Slot())
+	binding, err := pairing.NewContext(service.BaseURL, code.Slot())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +147,7 @@ func TestNativePickup(t *testing.T) {
 	resumed.accept(t, ctx, opened, ready.Capability)
 	waitPickup(t, ctx, sender, func(s engine.PairingStatus) bool { return s.Phase == engine.PairingConfirmed && s.Confirmed == 1 })
 
-	reusable, err := sender.OpenPairing(ctx, native, engine.ReusablePickup)
+	reusable, err := sender.OpenPairing(ctx, engine.ReusablePickup)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +156,7 @@ func TestNativePickup(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		bound, err := pairing.NewContext(native.BaseURL(), digits.Slot())
+		bound, err := pairing.NewContext(service.BaseURL, digits.Slot())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -151,7 +173,7 @@ func TestNativePickup(t *testing.T) {
 		peer.accept(t, ctx, opened, ready.Capability)
 		waitPickup(t, ctx, sender, func(s engine.PairingStatus) bool { return s.Confirmed == i && s.Phase == engine.PairingActive })
 	}
-	replacement, err := sender.OpenPairing(ctx, native, engine.SinglePickup)
+	replacement, err := sender.OpenPairing(ctx, engine.SinglePickup)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,15 +197,18 @@ func TestNativePickup(t *testing.T) {
 
 // Only sender traffic passes through the fault injector. /join goes to the
 // same native shard directly and both peers authenticate the public mount.
-func senderProxy(t *testing.T, native engine.PairingService) (engine.PairingService, <-chan net.Conn) {
+func senderProxy(t *testing.T, endpoint *url.URL) (string, <-chan net.Conn, *atomic.Int32) {
 	t.Helper()
-	endpoint, err := url.Parse(native.BaseURL())
-	if err != nil {
-		t.Fatal(err)
-	}
-	endpoint.Path, endpoint.RawPath = "", ""
 	sockets := make(chan net.Conn, 4)
-	proxy := httptest.NewUnstartedServer(httputil.NewSingleHostReverseProxy(endpoint))
+	requests := new(atomic.Int32)
+	upstream := httputil.NewSingleHostReverseProxy(endpoint)
+	proxy := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/.well-known/windshare" && requests.Add(1) == 1 {
+			http.NotFound(w, r)
+			return
+		}
+		upstream.ServeHTTP(w, r)
+	}))
 	proxy.Config.ConnState = func(c net.Conn, state http.ConnState) {
 		if state == http.StateHijacked {
 			select {
@@ -195,11 +220,7 @@ func senderProxy(t *testing.T, native engine.PairingService) (engine.PairingServ
 	}
 	proxy.Start()
 	t.Cleanup(proxy.Close)
-	service, err := engine.AnonymousPairingService(proxy.URL + "/v2/pairing")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return service, sockets
+	return proxy.URL, sockets, requests
 }
 
 func nextSenderSocket(t *testing.T, ctx context.Context, sockets <-chan net.Conn) net.Conn {
@@ -236,12 +257,8 @@ type pickupPeer struct {
 	delivery pairing.DeliveryReceiver
 }
 
-func joinSocket(t *testing.T, ctx context.Context, service engine.PairingService) *pickupPeer {
+func joinSocket(t *testing.T, ctx context.Context, endpoint networkendpoint.Pairing) *pickupPeer {
 	t.Helper()
-	endpoint, err := networkendpoint.NormalizePairing(service.BaseURL())
-	if err != nil {
-		t.Fatal(err)
-	}
 	conn, _, err := websocket.Dial(ctx, endpoint.JoinURL, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -251,7 +268,7 @@ func joinSocket(t *testing.T, ctx context.Context, service engine.PairingService
 	return &pickupPeer{conn: conn}
 }
 
-func startPickup(t *testing.T, ctx context.Context, native engine.PairingService, binding pairing.Context, code pairing.Code) *pickupPeer {
+func startPickup(t *testing.T, ctx context.Context, native networkendpoint.Pairing, binding pairing.Context, code pairing.Code) *pickupPeer {
 	t.Helper()
 	point, receiver, err := pairing.StartReceiver(binding, code)
 	if err != nil {

@@ -254,6 +254,163 @@
       "identityA": "windshare/pairing/v1/receiver",
       "identityB": "windshare/pairing/v1/sender",
       "name": "contexts"
+    },
+    {
+      "examples": [
+        {
+          "frontend": "HTTPS://PRIMARY.example:443/",
+          "document": "{\"version\":1,\"pairing\":{\"/\":\"/v2/pairing\",\"/Team\":\"/edge/v2/pairing\",\"/team\":\"/other/v2/pairing\"}}",
+          "service": "https://api.example/v1/pairing",
+          "page": "https://primary.example/p",
+          "discovery": ""
+        },
+        {
+          "frontend": "https://backup.example",
+          "document": "",
+          "service": "https://api.example/v1/pairing",
+          "page": "https://backup.example/p",
+          "discovery": ""
+        },
+        {
+          "frontend": "https://primary.example/Team",
+          "document": "{\"version\":1,\"pairing\":{\"/\":\"/v2/pairing\",\"/Team\":\"/edge/v2/pairing\",\"/team\":\"/other/v2/pairing\"}}",
+          "service": "https://primary.example/edge/v2/pairing",
+          "page": "https://primary.example/Team/p",
+          "discovery": "https://primary.example/.well-known/windshare"
+        },
+        {
+          "frontend": "https://primary.example:8443",
+          "document": "{\"version\":1,\"pairing\":{\"/\":\"/v2/pairing\",\"/Team\":\"/edge/v2/pairing\",\"/team\":\"/other/v2/pairing\"}}",
+          "service": "https://primary.example:8443/v2/pairing",
+          "page": "https://primary.example:8443/p",
+          "discovery": "https://primary.example:8443/.well-known/windshare"
+        },
+        {
+          "frontend": "http://127.0.0.1:8383",
+          "document": "{\"version\":1,\"pairing\":{\"/\":\"/v2/pairing\",\"/Team\":\"/edge/v2/pairing\",\"/team\":\"/other/v2/pairing\"}}",
+          "service": "http://127.0.0.1:8383/v2/pairing",
+          "page": "http://127.0.0.1:8383/p",
+          "discovery": "http://127.0.0.1:8383/.well-known/windshare"
+        },
+        {
+          "frontend": "https://site.example/team/",
+          "document": "{\"version\":1,\"pairing\":{\"/\":\"/v2/pairing\",\"/Team\":\"/edge/v2/pairing\",\"/team\":\"/other/v2/pairing\"}}",
+          "service": "https://site.example/other/v2/pairing",
+          "page": "https://site.example/team/p",
+          "discovery": "https://site.example/.well-known/windshare"
+        },
+        {
+          "frontend": "https://site.example/other",
+          "document": "{\"version\":1,\"pairing\":{\"/\":\"/v2/pairing\",\"/Team\":\"/edge/v2/pairing\",\"/team\":\"/other/v2/pairing\"}}",
+          "service": "",
+          "page": "https://site.example/other/p",
+          "discovery": "https://site.example/.well-known/windshare"
+        },
+        {
+          "frontend": "https://site.example/取件%3bA",
+          "document": "{\"pairing\":{\"/%E5%8F%96%E4%BB%B6%3BA\":\"/team%3BA/v2/pairing\"}}",
+          "service": "https://site.example/team%3BA/v2/pairing",
+          "page": "https://site.example/%E5%8F%96%E4%BB%B6%3BA/p",
+          "discovery": "https://site.example/.well-known/windshare"
+        },
+        {
+          "frontend": "https://site.example",
+          "document": "{}",
+          "service": "",
+          "page": "https://site.example/p",
+          "discovery": "https://site.example/.well-known/windshare"
+        },
+        {
+          "frontend": "https://site.example",
+          "document": "{\"Pairing\":{\"/\":\"/pair\"}}",
+          "service": "",
+          "page": "https://site.example/p",
+          "discovery": "https://site.example/.well-known/windshare"
+        },
+        {
+          "frontend": "https://site.example",
+          "document": "{\"pairing\":{\"/\":1}}",
+          "service": "",
+          "page": "https://site.example/p",
+          "discovery": "https://site.example/.well-known/windshare"
+        },
+        {
+          "frontend": "https://site.example",
+          "document": "{\"pairing\":\"/v2/pairing\"}",
+          "service": "",
+          "page": "https://site.example/p",
+          "discovery": "https://site.example/.well-known/windshare"
+        },
+        {
+          "frontend": "https://site.example",
+          "document": "{\"pairing\":{\"/\":\"https://foreign.example/pair\"}}",
+          "service": "",
+          "page": "https://site.example/p",
+          "discovery": "https://site.example/.well-known/windshare"
+        },
+        {
+          "frontend": "https://site.example",
+          "document": "{\"pairing\":{\"/\":\"//foreign.example/pair\"}}",
+          "service": "",
+          "page": "https://site.example/p",
+          "discovery": "https://site.example/.well-known/windshare"
+        },
+        {
+          "frontend": "https://site.example",
+          "document": "{\"pairing\":{\"/\":\"pair\"}}",
+          "service": "",
+          "page": "https://site.example/p",
+          "discovery": "https://site.example/.well-known/windshare"
+        },
+        {
+          "frontend": "https://site.example",
+          "document": "{\"pairing\":{\"/\":\"/mount/../pair\"}}",
+          "service": "",
+          "page": "https://site.example/p",
+          "discovery": "https://site.example/.well-known/windshare"
+        },
+        {
+          "frontend": "https://site.example",
+          "document": "{\"pairing\":{\"/\":\"/%2fabc\"}}",
+          "service": "",
+          "page": "https://site.example/p",
+          "discovery": "https://site.example/.well-known/windshare"
+        },
+        {
+          "frontend": "https://site.example",
+          "document": "{\"pairing\":{\"/\":\"/pair?route=one\"}}",
+          "service": "",
+          "page": "https://site.example/p",
+          "discovery": "https://site.example/.well-known/windshare"
+        },
+        {
+          "frontend": "https://site.example",
+          "document": "{\"pairing\":{\"/\":\"/pair#x\"}}",
+          "service": "",
+          "page": "https://site.example/p",
+          "discovery": "https://site.example/.well-known/windshare"
+        },
+        {
+          "frontend": "https://site.example",
+          "document": "{\"pairing\":{\"/\":\"/%70air\"}}",
+          "service": "",
+          "page": "https://site.example/p",
+          "discovery": "https://site.example/.well-known/windshare"
+        }
+      ],
+      "name": "pickup-routes",
+      "network": {
+        "backup_entry": "https://backup.example",
+        "link_host": "https://primary.example",
+        "pairing_url": "https://api.example/v1/pairing"
+      },
+      "rejected": [
+        "http://site.example",
+        "wss://site.example",
+        "https://user@site.example",
+        "https://site.example/%2E%2E",
+        "https://site.example/a%2fb"
+      ]
     }
   ]
 }

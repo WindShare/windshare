@@ -13,8 +13,9 @@ import (
 
 // Open waits for activation. Only a validated target may replace an existing
 // offer, and failure never automatically registers another.
-func (p *Pool) Open(ctx context.Context, owner *share.Controller, target Service, mode share.PairingMode) (uint64, error) {
-	if ctx == nil || target.BaseURL() == "" {
+func (p *Pool) Open(ctx context.Context, owner *share.Controller, source Source, mode share.PairingMode) (uint64, error) {
+	route, err := p.Directory.Route(source.Frontend)
+	if ctx == nil || err != nil {
 		return 0, ErrService
 	}
 	if err := ctx.Err(); err != nil {
@@ -30,7 +31,19 @@ func (p *Pool) Open(ctx context.Context, owner *share.Controller, target Service
 	}
 	ready := make(chan error, 1)
 	err = offer.Start(func(lifetime context.Context, trace diagnostics.Sink) {
-		s := sender{pool: p, target: target, offer: offer, trace: trace, attempts: make(attempts)}
+		s := sender{pool: p, offer: offer, trace: trace, attempts: make(attempts)}
+		// Discovery belongs to this generation. A slow response must never
+		// replace a newer code or outlive the share that requested it.
+		endpoint, err := p.Directory.Resolve(lifetime, route)
+		if route.DiscoveryURL != "" {
+			s.log("discovery", err, 0)
+		}
+		if err != nil {
+			offer.RegistrationFailed()
+			ready <- err
+			return
+		}
+		s.target = source.bind(route, endpoint)
 		defer s.withdraw()
 		ttl, err := s.register(lifetime, kind)
 		if err != nil {
@@ -262,6 +275,8 @@ func (s *sender) log(operation string, err error, ttl time.Duration) {
 		result = "lost"
 	case errors.Is(err, ErrUnavailable):
 		result = "transport"
+	case errors.Is(err, ErrService):
+		result = "unsupported"
 	case errors.Is(err, context.Canceled), errors.Is(err, pairing.ErrInactive):
 		result = "cancelled"
 	case err != nil:

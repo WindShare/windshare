@@ -178,6 +178,16 @@ impl Endpoint {
         &self.relay_url
     }
 
+    pub(crate) fn mount(&self) -> &str {
+        self.path
+            .strip_suffix(WEBSOCKET_PATH)
+            .expect("validated relay mount")
+    }
+
+    pub(crate) fn pairing_path(&self) -> String {
+        format!("{}/v2/pairing", self.mount())
+    }
+
     pub fn as_str(&self) -> &str {
         &self.url
     }

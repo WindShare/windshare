@@ -18,6 +18,7 @@ import (
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/liveshare"
+	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/engine/internal/nativeconnectivity"
 	"github.com/windshare/windshare/engine/internal/share"
@@ -201,12 +202,9 @@ func (p *pipe) automatic(ttl uint16) {
 	}
 }
 
-func testPool(t *testing.T, pipes ...*pipe) (*Pool, Service) {
+func testPool(t *testing.T, pipes ...*pipe) (*Pool, Source) {
 	t.Helper()
-	service, err := Anonymous("https://test.example/pair")
-	if err != nil {
-		t.Fatal(err)
-	}
+	network := networkendpoint.PickupNetwork{Primary: "https://test.example", Service: "https://test.example/pair"}
 	connect := func(context.Context, Service) (socket, error) {
 		if len(pipes) == 0 {
 			t.Error("unexpected pairing dial")
@@ -216,5 +214,5 @@ func testPool(t *testing.T, pipes ...*pipe) (*Pool, Service) {
 		pipes = pipes[1:]
 		return next, nil
 	}
-	return &Pool{connect: connect}, service
+	return &Pool{connect: connect, Directory: Directory{network: network}}, Source{Frontend: network.Primary}
 }
