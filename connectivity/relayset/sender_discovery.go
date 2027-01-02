@@ -62,7 +62,7 @@ func (s *Sender) offerCommunityLocked(f *startupFallback, peers []relayplan.Cand
 	if foreground && len(f.active) < f.limit {
 		before := f.active
 		s.promoteLocked(f, urls, nil)
-		return f.notification(FallbackReasonDiscovery, before, urls)
+		return s.queueFallbacksLocked(f.notification(FallbackReasonDiscovery, before, urls))
 	}
 	// Let the planned dialable routes go first, ahead of sleeping backups.
 	i := len(f.queue)

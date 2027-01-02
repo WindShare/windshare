@@ -53,6 +53,8 @@ type Sender struct {
 	routes                map[string]routeRegistration
 	admissions            *NetworkAdmissions
 	startup               *startupFallback
+	fallbackQueue         []func()
+	deliveringFallbacks   bool
 	cancelDiscovery       context.CancelFunc
 	cancelRoute           map[string]context.CancelFunc
 	stopping              bool

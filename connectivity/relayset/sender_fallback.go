@@ -43,7 +43,12 @@ type SenderStartup struct {
 	DiscoverCommunity func(context.Context) (relayplan.Candidate, bool)
 	// One verified cache lookup when the initial routes cannot publish.
 	CommunityStandbys func(context.Context) []relayplan.Candidate
-	ObserveFallback   func(Fallback)
+	// ObserveFallback is called serially for each Sender, in the causal order
+	// of the transitions that produced the fallbacks, without holding the
+	// Sender lock. A fallback may be delivered by a goroutine other than the
+	// one that produced it. The observer must return quickly: it must not
+	// block or call back into SenderLifecycle.
+	ObserveFallback func(Fallback)
 }
 
 func NewPlannedSender(ctx context.Context, plan relayplan.Plan, dial SenderFactory, startup *SenderStartup) (*Sender, error) {
@@ -112,7 +117,7 @@ func (s *Sender) advanceWaveLocked(failed string, allowZoneSubstitute bool) func
 	if allowZoneSubstitute {
 		if replacement := s.zoneSubstituteLocked(f, failed); replacement != "" {
 			s.promoteLocked(f, []string{replacement}, []string{failed})
-			return f.notification(FallbackReasonZoneSubstitute, []string{failed}, []string{replacement})
+			return s.queueFallbacksLocked(f.notification(FallbackReasonZoneSubstitute, []string{failed}, []string{replacement}))
 		}
 	}
 	var notifications []func()
@@ -121,19 +126,76 @@ func (s *Sender) advanceWaveLocked(failed string, allowZoneSubstitute bool) func
 		if len(added) == 0 {
 			break
 		}
-		if notify := f.notification(reason, f.active, added); notify != nil {
-			notifications = append(notifications, notify)
-		}
+		notifications = append(notifications, f.notification(reason, f.active, added))
 		s.promoteLocked(f, added, retired)
 		failed = ""
 	}
-	if len(notifications) == 0 {
+	return s.queueFallbacksLocked(notifications...)
+}
+
+// Fallbacks are produced under s.mu but reported outside it. Queue them in
+// that order so a goroutine preempted before reporting its transition cannot
+// be overtaken by one reporting a later transition. The returned function,
+// if non-nil, must be called, and it must be called only after s.mu is
+// released. When it returns, the caller's own events may not have been
+// delivered yet because another active reporter may deliver them.
+func (s *Sender) queueFallbacksLocked(notifications ...func()) func() {
+	queued := false
+	for _, notify := range notifications {
+		if notify != nil {
+			s.fallbackQueue = append(s.fallbackQueue, notify)
+			queued = true
+		}
+	}
+	if !queued {
 		return nil
 	}
-	return func() {
-		for _, notify := range notifications {
-			notify()
+	return s.deliverFallbacks
+}
+
+// Only one caller reports at a time, in queue order. Others return at once:
+// the active reporter drains everything queued before it finishes.
+func (s *Sender) deliverFallbacks() {
+	s.mu.Lock()
+	if s.deliveringFallbacks {
+		s.mu.Unlock()
+		return
+	}
+	s.deliveringFallbacks = true
+	for {
+		batch := s.fallbackQueue
+		s.fallbackQueue = nil
+		if len(batch) == 0 {
+			s.deliveringFallbacks = false
+			s.mu.Unlock()
+			return
 		}
+		s.mu.Unlock()
+		s.notifyFallbacks(batch)
+		s.mu.Lock()
+	}
+}
+
+// Called without s.mu. An observer panic still propagates, but must not leave
+// delivery permanently blocked if the caller recovers from it.
+func (s *Sender) notifyFallbacks(batch []func()) {
+	delivered := 0
+	defer func() {
+		if delivered == len(batch) {
+			return
+		}
+		s.mu.Lock()
+		// Do not retry the panicking notification. Preserve notifications that
+		// have not run, ahead of any fallbacks queued during this batch.
+		if remaining := batch[delivered+1:]; len(remaining) > 0 {
+			s.fallbackQueue = append(remaining, s.fallbackQueue...)
+		}
+		s.deliveringFallbacks = false
+		s.mu.Unlock()
+	}()
+	for delivered < len(batch) {
+		batch[delivered]()
+		delivered++
 	}
 }
 

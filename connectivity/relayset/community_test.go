@@ -384,6 +384,110 @@ func TestCommunityAuthBypassRotatesAcrossFailedStandbys(t *testing.T) {
 	}
 }
 
+// A fallback produced by one registration transition must reach the observer
+// before fallbacks caused by later transitions, even when the goroutine that
+// produced it is preempted between releasing the Sender lock and notifying.
+func TestFallbackNotificationsKeepCausalOrderAcrossGoroutines(t *testing.T) {
+	plan := relayplan.Plan{
+		Network: []relayplan.Candidate{
+			{URL: "cn", Source: relayplan.Official, Zone: "cn"},
+			{URL: "global", Source: relayplan.Official, Zone: "global"},
+		},
+		Standby: []relayplan.Candidate{
+			{URL: "comm1", Source: relayplan.Community},
+			{URL: "comm2", Source: relayplan.Community},
+			{URL: "comm-ip", Source: relayplan.Community, IPLiteral: true},
+		},
+	}
+	pending := map[string]*waitingRegistration{
+		"cn":     {endpoint: newEndpoint(), ready: make(chan struct{}), observed: make(chan struct{})},
+		"global": {endpoint: newEndpoint(), ready: make(chan struct{}), observed: make(chan struct{})},
+		"comm1":  {endpoint: newEndpoint(), ready: make(chan struct{}), observed: make(chan struct{})},
+	}
+	fallbacks := make(chan Fallback, 4)
+	set, err := NewPlannedSender(t.Context(), plan, func(ctx context.Context, url string) (SenderEndpoint, error) {
+		switch url {
+		case "cn", "global", "comm1":
+			return pending[url], nil
+		case "comm2":
+			return nil, errors.New("community check failed")
+		case "comm-ip":
+			return newEndpoint(), nil
+		default:
+			return nil, fmt.Errorf("unexpected relay %s", url)
+		}
+	}, &SenderStartup{ObserveFallback: func(event Fallback) { fallbacks <- event }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupSet(t, set)
+	for _, url := range []string{"cn", "global"} {
+		waitValue(t, pending[url].observed)
+		pending[url].publish(RegistrationWaitingAuthorization)
+	}
+	waitValue(t, pending["comm1"].observed)
+	if event := waitValue(t, fallbacks); !slices.Equal(event.Next, []string{"comm1"}) {
+		t.Fatalf("first fallback = %+v, want next=comm1", event)
+	}
+	// This white-box test mimics the internal flow of setRegistration to
+	// perform comm1's retry transition while holding back its notification;
+	// update it if setRegistration is refactored. comm2's dial goroutine now
+	// fails and promotes comm-ip while the comm2 promotion is still waiting
+	// to be reported.
+	set.mu.Lock()
+	notify, _ := set.transitionRegistrationLocked("comm1", routeRegistration{state: RegistrationRetrying}, false)
+	set.mu.Unlock()
+	if notify == nil {
+		t.Fatal("comm1 retry did not advance the startup wave")
+	}
+	first := waitValue(t, fallbacks)
+	notify()
+	second := waitValue(t, fallbacks)
+	if !slices.Equal(first.Next, []string{"comm2"}) || !slices.Equal(second.Next, []string{"comm-ip"}) ||
+		!slices.Contains(second.Active, "comm2") {
+		t.Fatalf("fallbacks reached the observer out of causal order: %+v then %+v", first, second)
+	}
+	if err := set.WaitReady(t.Context()); err != nil || set.ReadyRelayURL() != "comm-ip" {
+		t.Fatal(err, set.ReadyRelayURL())
+	}
+}
+
+func TestFallbackDeliveryContinuesAfterObserverPanic(t *testing.T) {
+	set := &Sender{}
+	var delivered []string
+	sentinel := errors.New("observer panic")
+	queue := func(notifications ...func()) func() {
+		set.mu.Lock()
+		defer set.mu.Unlock()
+		return set.queueFallbacksLocked(notifications...)
+	}
+	record := func(name string) func() {
+		return func() { delivered = append(delivered, name) }
+	}
+	notify := queue(
+		func() {
+			// This event is queued after the current batch was taken, and its
+			// caller leaves delivery to the active reporter.
+			queue(record("queued during callback"))()
+			panic(sentinel)
+		},
+		record("remaining in batch"),
+	)
+	func() {
+		defer func() {
+			if got := recover(); got != sentinel {
+				t.Errorf("recovered %v, want original observer panic %v", got, sentinel)
+			}
+		}()
+		notify()
+	}()
+	queue(record("later"))()
+	want := []string{"remaining in batch", "queued during callback", "later"}
+	if !slices.Equal(delivered, want) {
+		t.Fatalf("delivered fallbacks = %v, want %v", delivered, want)
+	}
+}
+
 func TestNeedsUserAuthorizationPreservesOfficialRoutesAndRotatesCommunityStandbys(t *testing.T) {
 	plan := relayplan.Plan{
 		Network: []relayplan.Candidate{
