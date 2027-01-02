@@ -54,7 +54,7 @@ export async function buildDirectProductBinaries(binaries: DirectBinaryPaths): P
   if (failures.length !== 0) throw new AggregateError(failures, 'Direct product binary preparation failed')
 }
 
-async function buildNativeRelay(destination: string): Promise<void> {
+export async function buildNativeRelay(destination: string): Promise<void> {
   const output = await build('rustup', [
     'run', 'stable', 'cargo', 'build', '--locked', '-p', 'windshare-relay-native',
     '--bin', 'relay-native', '--message-format=json-render-diagnostics',

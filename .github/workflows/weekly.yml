@@ -222,6 +222,9 @@ jobs:
       - name: Verify Cloudflare Worker access and managed TURN contract
         working-directory: relay-rust/crates/relay-cloudflare
         run: npm run test:access
+      - name: Verify official pickup across both browser entries and a separate file relay
+        working-directory: relay-rust/crates/pairing-worker
+        run: node tests/browser.mjs
       - name: Run managed TURN Worker browser scenario
         working-directory: relay-rust/crates/relay-cloudflare
         run: node tests/managed-turn-browser.mjs

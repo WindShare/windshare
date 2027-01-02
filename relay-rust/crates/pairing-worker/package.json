@@ -6,6 +6,7 @@
   "scripts": {
     "build": "worker-build --release --locked",
     "test": "npm run build && node --test tests/*.test.mjs",
+    "test:browser": "npm run build && node tests/browser.mjs",
     "dev": "wrangler dev",
     "preview": "wrangler preview"
   },

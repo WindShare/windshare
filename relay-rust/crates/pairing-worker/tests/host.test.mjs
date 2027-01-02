@@ -3,31 +3,12 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { authority } from './tickets.mjs';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
-import { unstable_readConfig } from 'wrangler';
+import { config, localPairing } from './local-worker.mjs';
 
-const root = fileURLToPath(new URL('../../', import.meta.url));
-const config = unstable_readConfig({ config: root + 'pairing-worker/wrangler.toml' });
-const [burst] = config.ratelimits;
 const origin = config.vars.ALLOWED_ORIGINS.split(',')[0];
 
 function host(t, className = 'PairingObject', bindings = {}) {
-  const module = (path, type = 'ESModule') => ({ type, path: root + path });
-  const mf = new Miniflare(convertV4MiniflareOptions({
-    modulesRoot: root, compatibilityDate: config.compatibility_date,
-    compatibilityFlags: config.compatibility_flags,
-    modules: [
-      ...(className !== 'PairingObject' ? [module('pairing-worker/tests/host.mjs')] : []),
-      module('pairing-worker/entry.mjs'), module('pairing-worker/build/index.js'),
-      module('pairing-worker/build/index_bg.wasm', 'CompiledWasm'),
-      module('pairing-cloudflare/object.mjs'), module('pairing-cloudflare/storage.mjs'),
-    ],
-    bindings: { ...config.vars, ...bindings },
-    ratelimits: { PAIRING_BURSTS: { namespace_id: burst.namespace_id, simple: burst.simple } },
-    durableObjects: { PAIRING: { className, useSQLite: true } },
-  }));
-  t.after(() => mf.dispose());
+  const mf = localPairing(t, { className, bindings });
   return (path, headers) => mf.dispatchFetch('https://api.ourworld.top/v1/pairing/' + path, {
     headers: { Upgrade: 'websocket', ...headers },
   });

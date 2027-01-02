@@ -11,6 +11,12 @@ import { withRateLimitWindow } from '../../../tests/rate-limit-window.mjs';
 const crate = fileURLToPath(new URL('../', import.meta.url));
 export const DEFAULT_TEST_BUILD = 'build/test-release';
 
+export function buildTestAuthority() {
+  execFileSync('worker-build', ['--dev', '--out-dir', DEFAULT_TEST_BUILD, '--locked', '--features', 'test-release'],
+    { cwd: crate, stdio: 'inherit' });
+  return DEFAULT_TEST_BUILD;
+}
+
 export function resolveTestBuild() {
   return resolve(crate, process.env.AUTHORITY_TEST_BUILD || DEFAULT_TEST_BUILD);
 }

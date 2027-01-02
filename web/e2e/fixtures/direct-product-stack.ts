@@ -7,8 +7,9 @@ import { fileURLToPath } from 'node:url'
 
 import { readPickup, readSenderTrace, type Pickup } from './pickup/sender'
 import { RelayRequestProxy } from './relay-request-proxy'
-import { NativePickupProxy } from './pickup/native-proxy'
+import { DISCOVERY_PATH, NativePickupProxy } from './pickup/native-proxy'
 import { DirectProcess } from './direct-process'
+import { startNativeRelay } from './native-relay'
 import { preparedDirectBinaryPaths, type DirectBinaryPaths } from './direct-product-binaries'
 import {
   preparedProductFrontendDirectory,
@@ -21,7 +22,6 @@ import {
 const REPOSITORY_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const PROCESS_READINESS_TIMEOUT_MILLISECONDS = 20_000
 const PROCESS_STOP_TIMEOUT_MILLISECONDS = 5_000
-const RELAY_LISTENING_PATTERN = /^\{[^\r\n]*"event":"listening"[^\r\n]*\}$/mu
 // A stdout chunk boundary is not a line boundary. Never accept a partial credential.
 const BARE_LINK_PATTERN = /^Bare link: (.+)\r?\n/mu
 const SEPARATE_KEY_PATTERN = /^Key: (.+)\r?\n/mu
@@ -66,6 +66,9 @@ export interface DirectStackOptions {
 
 export class DirectProductStack {
   readonly pickup = new NativePickupProxy(() => this.#requireRelayUrl())
+  get pickupRoutes() {
+    return { relay: this.#requireRelayUrl(), pairing: this.baseURL + '/v2/pairing', discovery: this.baseURL + DISCOVERY_PATH }
+  }
   readonly #scenarioId: string
   readonly #observe: (event: DirectStackTrace) => void
   readonly #frontendMode: ProductFrontendMode
@@ -296,38 +299,16 @@ export class DirectProductStack {
   async #startRelay(): Promise<void> {
     const binaries = this.#requireBinaries()
     const stateDirectory = join(this.#requireRoot(), 'relay-state')
-    await mkdir(stateDirectory, { recursive: true })
     const operationId = `${this.#scenarioId}-relay`
-    const configuration = join(stateDirectory, 'node.json')
-    await writeFile(configuration, JSON.stringify({
-      listen: '127.0.0.1:0', database: join(stateDirectory, 'relay.sqlite'),
-      identity_file: join(stateDirectory, 'identity.json'),
-      origins: { kind: 'allowlist', origins: [this.baseURL] },
-      stun: { udp_addresses: ['127.0.0.1:0'], admin_address: '127.0.0.1:0' },
-      node: { services: { relay: true, stun: true }, relay_budget: null },
-    }))
-    const relay = this.#track(new DirectProcess(binaries.relay, ['--config', configuration], {
-      cwd: REPOSITORY_ROOT,
-      environment: localGoEnvironment(),
-      operationId,
-      disclosure: { stdout: 'private', stderr: 'safe' },
-    }))
     this.#trace(operationId, 'started')
-    let ready: RegExpMatchArray
     try {
-      ready = await relay.waitFor('stdout', RELAY_LISTENING_PATTERN, {
-        timeoutMilliseconds: PROCESS_READINESS_TIMEOUT_MILLISECONDS,
-      })
+      const { relay, origin } = await startNativeRelay(binaries.relay, stateDirectory, [this.baseURL], operationId)
+      this.#track(relay)
+      this.#relayUrl = origin
     } catch (error) {
       this.#trace(operationId, 'failed')
       throw error
     }
-    const readiness = JSON.parse(ready[0]) as { endpoint?: unknown }
-    if (typeof readiness.endpoint !== 'string') throw new Error('Native relay readiness omitted its endpoint')
-    // Clients take a base URL and append /v2/ws; native readiness reports the full endpoint.
-    const endpoint = new URL(readiness.endpoint)
-    if (endpoint.pathname !== '/v2/ws') throw new Error('Unexpected native test relay path')
-    this.#relayUrl = endpoint.origin
     this.#trace(operationId, 'ready')
   }
 

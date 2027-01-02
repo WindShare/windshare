@@ -45,6 +45,8 @@ Opt-in local commands (outside `make ci-full` so core gates need no `worker-buil
 
 - **Workflow tests**: `npm --prefix scripts/ci/workflows ci --ignore-scripts && node --test scripts/ci/workflows/*.test.mjs`
 - **Local Workers** (`relay-rust/crates/relay-cloudflare`, after `npm ci`): `npm run test:access`, `npm run test:managed-turn:browser`
+- **Official pickup** requires Chromium and `npm ci` in both Worker crates (`relay-cloudflare`, `pairing-worker`). In `pairing-worker`, run `npm run test:browser` for local Workers or append `-- --live --soak` for a disposable Cloudflare pairing Worker and a 30-minute wait. Both use local primary and backup pages, a temporary Authority account and a native relay.
+- **Deployed ingress** — `node scripts/deploy/network/verify-pairing.mjs` checks WebSocket upgrades at the release endpoint from both browser origins and a native sender without opening a code.
 - **Live deployment smoke** requires `wasm32-unknown-unknown`, `worker-build`, Playwright Chromium, `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. Run `node scripts/deploy/cloudflare/smoke.mjs` for CLI-to-browser pickup, credentials, managed TURN, mode upgrades and STOP receipts on disposable Workers.
 - **Pickup recovery** uses the same command with `--pickup-only` or `--pickup-soak` (30 minutes before first reusable pickup). Both use an isolated test entrypoint to reset and pause pairing, verify two independent downloads and compare ordinary links. Reported SQLite row changes exclude probe writes and do not estimate billing.
 

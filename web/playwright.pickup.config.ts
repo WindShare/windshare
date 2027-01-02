@@ -1,7 +1,6 @@
 import { defineConfig } from '@playwright/test'
 
-// An opt-in deployment owns the CLI, credentials, frontend and relay. Building a
-// local stack here could make a broken remote deployment appear to pass.
+// Keep real-time waits opt-in. The short run still has to outlive a lease.
 const PRINT_SHOP_DELAY_MS = 30 * 60_000
 const SCENARIO_BUDGET_MS = 120_000
 const hold = process.env.WINDSHARE_PICKUP_SOAK === 'true' ? PRINT_SHOP_DELAY_MS : 0

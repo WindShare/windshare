@@ -61,13 +61,16 @@ export function preparedProductFrontendDirectory(suiteDirectory: string): string
   return join(suiteDirectory, PREPARED_FRONTEND_DIRECTORY_NAME)
 }
 
-export async function buildProductFrontend(outputDirectory: string): Promise<void> {
+export async function buildProductFrontend(outputDirectory: string, releaseFile?: string): Promise<void> {
   await buildViteApp({
     root: WEB_ROOT,
     logLevel: 'error',
+    // Match the CLI's build-time overlay without allowing a runtime trust override.
+    resolve: { alias: releaseFile ? [{ find: /^(?:\.\.\/)+deploy\/network\/release\.json$/u, replacement: releaseFile }] : [] },
     build: {
       outDir: outputDirectory,
       emptyOutDir: true,
+      manifest: releaseFile !== undefined,
     },
   })
 }
@@ -81,9 +84,16 @@ export async function buildProductFrontend(outputDirectory: string): Promise<voi
 export async function serveBuiltProductFrontend(
   distDirectory: string, pickup?: NativePickupProxy,
 ): Promise<ProductFrontend> {
+  await access(join(distDirectory, INDEX_HTML_FILE))
+  return listenProductFrontend(distDirectory, pickup)
+}
+
+// Split deployments must reserve both entry origins before compiling the release.
+export async function listenProductFrontend(
+  distDirectory: string, pickup?: NativePickupProxy,
+): Promise<ProductFrontend> {
   const root = resolve(distDirectory)
   const indexPath = join(root, INDEX_HTML_FILE)
-  await access(indexPath)
 
   const server = createHttpServer((request, response) => {
     if (pickup && request.method === 'GET' && request.url === DISCOVERY_PATH) {

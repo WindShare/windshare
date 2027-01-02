@@ -28,7 +28,7 @@ test('ordinary home and link downloads skip pairing', async ({ page }) => {
   try {
     const bytes = randomBytes(FILE_BYTES)
     const share = await stack.share(await stack.createFile(FILE_NAME, bytes))
-    const traffic = observeTraffic(page)
+    const traffic = observeTraffic(page, stack.pickupRoutes)
     await installPortableRelayCapabilities(page)
     await openApplication(page, stack.baseURL)
     await page.getByRole('textbox').waitFor()
@@ -39,7 +39,7 @@ test('ordinary home and link downloads skip pairing', async ({ page }) => {
     await download(page, bytes)
     // Browser events alone would miss a CLI that eagerly discovers or registers.
     expect(stack.pickup.requests).toBe(0)
-    expect(traffic).toMatchObject({ discoveries: 0, pickups: 0, pairingWorkers: 0 })
+    expect(traffic).toMatchObject({ discoveries: 0, pickups: 0, pairingWorkers: 0, unexpected: 0 })
   } finally {
     await stack.dispose()
   }
@@ -51,7 +51,7 @@ test('one pickup survives a failed first JOIN and refuses a second tab', async (
   try {
     const bytes = randomBytes(FILE_BYTES)
     const share = await stack.share(await stack.createFile(FILE_NAME, bytes), { pickup: 'single', senderTrace: true })
-    const traffic = observeTraffic(page)
+    const traffic = observeTraffic(page, stack.pickupRoutes)
     await installPortableRelayCapabilities(page)
     await interruptFirstJoin(page)
     await openApplication(page, stack.baseURL)
@@ -59,16 +59,16 @@ test('one pickup survives a failed first JOIN and refuses a second tab', async (
     await download(page, bytes)
     await waitForSender(stack, share, 'confirmed')
     expect(await page.evaluate(() => performance.getEntriesByName('test:interrupted-join').length)).toBe(1)
-    expect(traffic).toMatchObject({ pickups: 1, discoveries: 1, pairingWorkers: 1 })
+    expect(traffic).toMatchObject({ pickups: 1, discoveries: 1, pairingWorkers: 1, unexpected: 0 })
     expect(traffic.relayConnections).toBeGreaterThan(1)
     requireCleanAddress(page, stack.baseURL + '/')
 
     const other = await context.newPage()
-    const replay = observeTraffic(other)
+    const replay = observeTraffic(other, stack.pickupRoutes)
     await openApplication(other, stack.baseURL)
     await submit(other, share)
     await expect.poll(() => replay.refusals).toBe(1)
-    expect(replay.relayConnections).toBe(0)
+    expect(replay).toMatchObject({ relayConnections: 0, unexpected: 0 })
   } finally {
     await stack.dispose()
   }
@@ -81,7 +81,7 @@ test('a bookmarked pickup can end access and reuse the same code after sender re
     const bytes = randomBytes(FILE_BYTES)
     const share = await stack.share(await stack.createFile(FILE_NAME, bytes), { pickup: 'reusable', senderTrace: true })
     if (share.pickupPage !== stack.baseURL + '/p') throw new Error('CLI published an unexpected pickup address')
-    const traffic = observeTraffic(page)
+    const traffic = observeTraffic(page, stack.pickupRoutes)
     await installPortableRelayCapabilities(page)
     await openApplication(page, share.pickupPage)
     await submit(page, share)
@@ -104,7 +104,7 @@ test('a bookmarked pickup can end access and reuse the same code after sender re
     await waitForSender(stack, share, 'confirmed', 2)
     await reloadApplication(page)
     await requireFreshEntry(page, share)
-    expect(traffic.pickups).toBe(2)
+    expect(traffic).toMatchObject({ pickups: 2, unexpected: 0 })
   } finally {
     await stack.dispose()
   }

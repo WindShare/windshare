@@ -1,25 +1,45 @@
 import type { Page } from '@playwright/test'
+import { canonicalPairingEndpoint } from '../../../src/network/contracts/pairing-endpoint'
+import { RELAY_WEBSOCKET_PATH } from '../../../src/network/contracts/relay-endpoint'
 import { parseJoinEvent } from '../../../src/pairing/wire'
-import { DISCOVERY_PATH, PICKUP_JOIN_PATH } from './native-proxy'
+import { DISCOVERY_PATH } from './native-proxy'
 
-const RELAY_PATH = '/v2/ws'
+export interface PickupRoutes {
+  readonly pairing: string
+  readonly relay: string
+  readonly discovery?: string
+  readonly clientAsset?: string
+}
 
-export function observeTraffic(page: Page, deployment?: URL) {
-  const traffic = { discoveries: 0, pickups: 0, refusals: 0, relayConnections: 0, pairingWorkers: 0, offsite: 0 }
+export function observeTraffic(page: Page, routes: PickupRoutes) {
+  const { joinURL } = canonicalPairingEndpoint(routes.pairing)
+  const relay = new URL(routes.relay + RELAY_WEBSOCKET_PATH)
+  relay.protocol = relay.protocol.replace('http', 'ws')
+  const traffic = {
+    discoveries: 0, pickups: 0, refusals: 0, relayConnections: 0, pairingWorkers: 0, clientLoads: 0, unexpected: 0,
+  }
   page.on('request', request => {
     const url = new URL(request.url())
+    if (url.pathname === routes.clientAsset) traffic.clientLoads++
+    if (url.href.startsWith(routes.pairing + '/') && request.resourceType() !== 'websocket') traffic.unexpected++
     if (url.pathname !== DISCOVERY_PATH) return
     traffic.discoveries++
-    if (deployment && url.origin !== deployment.origin) traffic.offsite++
+    if (url.href !== routes.discovery) traffic.unexpected++
   })
   page.on('worker', worker => {
     if (worker.url().includes('receiver-worker')) traffic.pairingWorkers++
   })
   page.on('websocket', socket => {
-    const { host, pathname: path } = new URL(socket.url())
-    if (deployment && host !== deployment.host) traffic.offsite++
-    if (path === RELAY_PATH) traffic.relayConnections++
-    if (path !== PICKUP_JOIN_PATH) return
+    const url = new URL(socket.url())
+    // A share route can add a query to the relay, never to a pairing join.
+    if (url.origin === relay.origin && url.pathname === relay.pathname) {
+      traffic.relayConnections++
+      return
+    }
+    if (url.href !== joinURL) {
+      traffic.unexpected++
+      return
+    }
     traffic.pickups++
     socket.on('framereceived', ({ payload }) => {
       if (!Buffer.isBuffer(payload)) return
@@ -28,6 +48,18 @@ export function observeTraffic(page: Page, deployment?: URL) {
     })
   })
   return traffic
+}
+
+// Simulate abandoning a real pickup once the sender has answered. The client
+// must never receive the answer or send its proof on this connection.
+export async function interruptPickup(page: Page, routes: PickupRoutes) {
+  const { joinURL } = canonicalPairingEndpoint(routes.pairing)
+  await page.routeWebSocket(joinURL, client => {
+    const server = client.connectToServer()
+    server.onMessage(async () => {
+      await Promise.all([server.close(), client.close()])
+    })
+  })
 }
 
 export async function interruptFirstJoin(page: Page) {
@@ -49,5 +81,5 @@ export async function interruptFirstJoin(page: Page) {
         super.send(data)
       }
     }
-  }, RELAY_PATH)
+  }, RELAY_WEBSOCKET_PATH)
 }
