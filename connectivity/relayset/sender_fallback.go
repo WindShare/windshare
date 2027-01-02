@@ -43,7 +43,12 @@ type SenderStartup struct {
 	DiscoverCommunity func(context.Context) (relayplan.Candidate, bool)
 	// One verified cache lookup when the initial routes cannot publish.
 	CommunityStandbys func(context.Context) []relayplan.Candidate
-	ObserveFallback   func(Fallback)
+	// ObserveFallback is called serially for each Sender, in the causal order
+	// of the transitions that produced the fallbacks, without holding the
+	// Sender lock. A fallback may be delivered by a goroutine other than the
+	// one that produced it. The observer must return quickly: it must not
+	// block or call back into SenderLifecycle.
+	ObserveFallback func(Fallback)
 }
 
 func NewPlannedSender(ctx context.Context, plan relayplan.Plan, dial SenderFactory, startup *SenderStartup) (*Sender, error) {
@@ -130,8 +135,10 @@ func (s *Sender) advanceWaveLocked(failed string, allowZoneSubstitute bool) func
 
 // Fallbacks are produced under s.mu but reported outside it. Queue them in
 // that order so a goroutine preempted before reporting its transition cannot
-// be overtaken by one reporting a later transition. The returned function
-// must be called after s.mu is released.
+// be overtaken by one reporting a later transition. The returned function,
+// if non-nil, must be called, and it must be called only after s.mu is
+// released. When it returns, the caller's own events may not have been
+// delivered yet because another active reporter may deliver them.
 func (s *Sender) queueFallbacksLocked(notifications ...func()) func() {
 	queued := false
 	for _, notify := range notifications {
@@ -164,10 +171,31 @@ func (s *Sender) deliverFallbacks() {
 			return
 		}
 		s.mu.Unlock()
-		for _, notify := range batch {
-			notify()
+		s.notifyFallbacks(batch)
+		s.mu.Lock()
+	}
+}
+
+// Called without s.mu. An observer panic still propagates, but must not leave
+// delivery permanently blocked if the caller recovers from it.
+func (s *Sender) notifyFallbacks(batch []func()) {
+	delivered := 0
+	defer func() {
+		if delivered == len(batch) {
+			return
 		}
 		s.mu.Lock()
+		// Do not retry the panicking notification. Preserve notifications that
+		// have not run, ahead of any fallbacks queued during this batch.
+		if remaining := batch[delivered+1:]; len(remaining) > 0 {
+			s.fallbackQueue = append(remaining, s.fallbackQueue...)
+		}
+		s.deliveringFallbacks = false
+		s.mu.Unlock()
+	}()
+	for delivered < len(batch) {
+		batch[delivered]()
+		delivered++
 	}
 }
 
