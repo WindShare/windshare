@@ -35,9 +35,9 @@ function workerOptions(consoleOrigin, relayOrigin, provider, port) {
   const shared = {
     compatibilityDate: '2026-10-17',
     compatibilityFlags: ['web_socket_auto_reply_to_close'],
-    modulesRoot: workerRoot,
+    modulesRoot: join(workerRoot, '..'),
   };
-  const module = (path, type = 'ESModule') => ({ type, path: workerRoot + path });
+  const module = (path, type = 'ESModule') => ({ type, path: join(workerRoot, path) });
   return convertV4MiniflareOptions({
     log: new Log(LogLevel.ERROR),
     ...(port === undefined ? {} : { port }),
@@ -47,6 +47,8 @@ function workerOptions(consoleOrigin, relayOrigin, provider, port) {
         name: 'relay',
         modules: [
           module('entry.mjs'),
+          module('../pairing-cloudflare/object.mjs'),
+          module('../pairing-cloudflare/storage.mjs'),
           module('build/index.js'),
           module('build/index_bg.wasm', 'CompiledWasm'),
         ],
@@ -59,6 +61,7 @@ function workerOptions(consoleOrigin, relayOrigin, provider, port) {
         },
         outboundService: provider,
         durableObjects: {
+          PAIRING: { className: 'PairingObject', useSQLite: true },
           SHARES: { className: 'ShareRelayObject', useSQLite: true },
           ACCESS: { className: 'AccessObject', useSQLite: true },
         },

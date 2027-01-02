@@ -77,7 +77,7 @@ export async function packageCloudflareBundle({ repositoryRoot, outDir, version,
     await assertRegularFile(join(srcScriptDir, file), `script:${file}`);
   }
   for (const file of BUNDLE_HOST_FILES) {
-    await assertRegularFile(join(srcHostDir, file), `host:${file}`);
+    await assertRegularFile(join(repositoryRoot, file), `host:${file}`);
   }
   for (const file of BUNDLE_WASM_REQUIRED_FILES) {
     await assertRegularFile(join(srcBuildDir, file), `wasm:${file}`);
@@ -101,7 +101,9 @@ export async function packageCloudflareBundle({ repositoryRoot, outDir, version,
       await copyFile(join(srcScriptDir, file), dstPath);
     }
     for (const file of BUNDLE_HOST_FILES) {
-      await copyFile(join(srcHostDir, file), join(dstHostDir, file));
+      const dstPath = join(stageRoot, file);
+      await mkdir(dirname(dstPath), { recursive: true });
+      await copyFile(join(repositoryRoot, file), dstPath);
     }
     await copyTreeRegularFiles(srcBuildDir, dstBuildDir, { excludeNames: new Set(['.gitignore']) });
     await copyTreeRegularFiles(srcWebDistDir, dstWebDistDir);

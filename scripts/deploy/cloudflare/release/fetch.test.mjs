@@ -293,7 +293,7 @@ test('fetchAndExtractReleaseBundle verifies SHA-256 and provenance attestation b
       await cp(join(repositoryRoot, SCRIPT_DIR_RELATIVE, file), dst);
     }
     for (const file of BUNDLE_HOST_FILES) {
-      await cp(join(repositoryRoot, HOST_DIR_RELATIVE, file), join(hostDst, file));
+      await cp(join(repositoryRoot, file), join(repoDir, file));
     }
     await writeFile(join(hostDst, 'build/index.js'), 'export default class {}\n', 'utf8');
     await writeFile(join(hostDst, 'build/index_bg.wasm'), Buffer.from([0x00, 0x61, 0x73, 0x6d]), 'binary');

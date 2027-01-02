@@ -56,7 +56,8 @@ export async function planAutomaticDeployment({ message, mode, inputs, turnEnabl
   }
 
   // Ownership errors must stop the run before any companion or secret can be changed.
-  const { state } = readDeployment(active.settings, inputs, endpoint);
+  const { state, pairingNamespaceId } = readDeployment(active.settings, inputs, endpoint);
+  if (!pairingNamespaceId) return { kind: 'publish', reason: 'missing_binding:PAIRING' };
   const drift = await routeDrift(() => verifyRoute(inputs, worker));
   if (drift) return { kind: 'publish', reason: drift };
   if (companion) {

@@ -16,6 +16,18 @@ new_sqlite_classes = ["ShareRelayObject"]
 tag = "v2-access"
 new_sqlite_classes = ["AccessObject"]
 
+[[migrations]]
+tag = "v3-pairing"
+new_sqlite_classes = ["PairingObject"]
+
+[[durable_objects.bindings]]
+name = "PAIRING"
+class_name = "PairingObject"
+
+[[previews.durable_objects.bindings]]
+name = "PAIRING"
+class_name = "PairingObject"
+
 [[durable_objects.bindings]]
 name = "ACCESS"
 class_name = "AccessObject"
@@ -43,8 +55,13 @@ enabled = true
 invocation_logs = true
 persist = true
 
-# Separate per-source buckets for enrollment, login, management, registration and TURN.
+# Each operation has its own source bucket, including pickup senders and joins.
 [[ratelimits]]
 name = "RELAY_BURSTS"
 namespace_id = "735101"
+simple = { limit = 120, period = 10 }
+
+[[previews.ratelimits]]
+name = "RELAY_BURSTS"
+namespace_id = "735105"
 simple = { limit = 120, period = 10 }

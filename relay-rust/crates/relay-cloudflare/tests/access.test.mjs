@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { Miniflare, Log, LogLevel, convertV4MiniflareOptions } from 'miniflare';
 import { unstable_readConfig } from 'wrangler';
 import { withRateLimitWindow } from '../../../tests/rate-limit-window.mjs';
+import { pairingContracts } from './pairing.mjs';
 
 const execFileAsync = promisify(execFile);
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -56,13 +57,14 @@ const claimant = () => {
 };
 function options(ownerPassword = password, consoleOrigin = origin, relayOrigin = 'https://127.0.0.1', faults = false, turn = undefined, windowBudgets) {
   const shared = { compatibilityDate: '2026-10-17',
-    compatibilityFlags: ['web_socket_auto_reply_to_close'], modulesRoot: root };
-  const module = (path, type = 'ESModule') => ({ type, path: root + path });
+    compatibilityFlags: ['web_socket_auto_reply_to_close'], modulesRoot: join(root, '..') };
+  const module = (path, type = 'ESModule') => ({ type, path: join(root, path) });
   return convertV4MiniflareOptions({ log: new Log(LogLevel.ERROR), workers: [
     { ...shared, name: 'relay',
       modules: withRateLimitWindow([
         ...(faults ? [module('tests/access-host.mjs')] : []),
         module('entry.mjs'), module('build/index.js'), module('build/index_bg.wasm', 'CompiledWasm'),
+        module('../pairing-cloudflare/object.mjs'), module('../pairing-cloudflare/storage.mjs'),
       ], windowBudgets),
       ratelimits: { RELAY_BURSTS: { namespace_id: relayBursts.namespace_id, simple: relayBursts.simple } },
       bindings: { OWNER_PASSWORD: ownerPassword, CONSOLE_ORIGIN: consoleOrigin, RELAY_URL: relayOrigin, FRONTEND_URL: relayOrigin,
@@ -70,11 +72,14 @@ function options(ownerPassword = password, consoleOrigin = origin, relayOrigin =
         ...(turn && faults ? { TURN_TEST_TIME: Date.UTC(2035, 0, 1, 12, 30) } : {}) },
       ...(turn ? { outboundService: turn } : {}),
       durableObjects: { SHARES: { className: 'ShareRelayObject', useSQLite: true },
+        PAIRING: { className: 'PairingObject', useSQLite: true },
         ACCESS: { className: 'AccessObject', useSQLite: true } } },
     { ...shared, name: 'console', modules: [module('console-entry.mjs')], bindings: { CONSOLE_ORIGIN: consoleOrigin },
       serviceBindings: { RELAY: 'relay' } },
   ] });
 }
+
+pairingContracts({ options, origin, password });
 
 test('console static assets and non-API routes bypass AccessObject and cache only hashed bundles', { timeout: 30_000 }, async t => {
   const mf = new Miniflare(options(password, origin, 'https://127.0.0.1', true));

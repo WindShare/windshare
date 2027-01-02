@@ -2320,10 +2320,13 @@ version = "0.1.0"
 dependencies = [
  "getrandom 0.4.3",
  "serde",
+ "serde-wasm-bindgen",
  "serde_bytes",
  "serde_json",
+ "wasm-bindgen",
  "windshare-relay-access",
  "windshare-relay-pairing",
+ "worker",
 ]
 
 [[package]]
@@ -2331,7 +2334,6 @@ name = "windshare-pairing-worker"
 version = "0.1.0"
 dependencies = [
  "base64",
- "serde-wasm-bindgen",
  "serde_json",
  "wasm-bindgen",
  "windshare-pairing-cloudflare",
@@ -2368,6 +2370,7 @@ dependencies = [
  "url",
  "wasm-bindgen",
  "wasm-streams",
+ "windshare-pairing-cloudflare",
  "windshare-relay-access",
  "windshare-relay-console",
  "windshare-relay-core",

@@ -2,7 +2,7 @@ import { appendFile } from 'node:fs/promises';
 import { FULL_DEPLOYMENT } from './configuration.mjs';
 
 const PUBLIC_FIELDS = new Set([
-  'kind', 'deploymentId', 'namespaceId', 'accessNamespaceId', 'revision', 'version', 'build', 'attempt', 'reason',
+  'kind', 'deploymentId', 'namespaceId', 'accessNamespaceId', 'pairingNamespaceId', 'revision', 'version', 'build', 'attempt', 'reason',
 ]);
 const ADDRESS_FIELDS = ['endpoint', 'consoleEndpoint', 'consoleUrl', 'frontendUrl'];
 
@@ -60,6 +60,7 @@ export function deploymentReport(result, { githubActions, mode, revision, versio
     data: {
       endpoint: result.state.endpoint, consoleUrl: result.state.consoleEndpoint, onboarding,
       deploymentId: result.state.deploymentId, namespaceId: result.namespaceId, accessNamespaceId: result.accessNamespaceId,
+      pairingNamespaceId: result.pairingNamespaceId,
       revision, mode, frontendUrl,
     },
   } : null;

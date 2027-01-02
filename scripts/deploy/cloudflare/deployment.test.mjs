@@ -6,7 +6,7 @@ import { turnKeyName } from './turn.mjs';
 import { deployRelay, readInputs, RELAY_BINDING, SECRET_BINDING, SHARE_BINDING, SHARE_CLASS, STATE_BINDING, ACCESS_BINDING, ACCESS_CLASS } from './deployment.mjs';
 
 const inputs = { accountId: 'a'.repeat(32), workerName: 'private-relay', route: { kind: 'workers-dev' }, ownerPassword: 'owner-password-test-value' };
-const namespaceId = 'b'.repeat(32), accessNamespaceId = 'c'.repeat(32);
+const namespaceId = 'b'.repeat(32), accessNamespaceId = 'c'.repeat(32), pairingNamespaceId = 'e'.repeat(32);
 function settingsFor(state, console = false) {
   return { bindings: [
     { name: STATE_BINDING, type: 'plain_text', text: JSON.stringify(state) },
@@ -16,6 +16,7 @@ function settingsFor(state, console = false) {
           { name: SECRET_BINDING, type: 'secret_text' },
           { name: SHARE_BINDING, type: 'durable_object_namespace', class_name: SHARE_CLASS, namespace_id: namespaceId },
           { name: ACCESS_BINDING, type: 'durable_object_namespace', class_name: ACCESS_CLASS, namespace_id: accessNamespaceId },
+          { name: 'PAIRING', type: 'durable_object_namespace', class_name: 'PairingObject', namespace_id: pairingNamespaceId },
         ]),
   ] };
 }
@@ -42,6 +43,7 @@ test('initial deployment establishes separate origins with one authoritative acc
   assert.equal(result.state.consoleEndpoint, 'https://private-relay-console.owner.workers.dev');
   assert.equal(result.namespaceId, namespaceId);
   assert.equal(result.accessNamespaceId, accessNamespaceId);
+  assert.equal(result.pairingNamespaceId, pairingNamespaceId);
   assert.equal(h.consoleRemote.bindings[1].service, inputs.workerName);
   for (const value of [result, h.plans, h.events, h.remote, h.consoleRemote]) assert.ok(!JSON.stringify(value).includes(inputs.ownerPassword));
 });
@@ -175,7 +177,23 @@ test('disabling TURN retries orphan cleanup after the secret is already absent',
   assert.equal((await h.plan(false)).kind, 'unchanged');
   assert.equal(h.plans.length, 1);
 });
-test('password rotation preserves deployment identity and both storage namespaces', async () => {
+test('adding pickup storage preserves deployment identity, share and access data', async () => {
+  const h = releaseHarness();
+  const before = await deployRelay(h.options);
+  h.remote.bindings.pop();
+  assert.deepEqual(await h.plan(), { kind: 'publish', reason: 'missing_binding:PAIRING' });
+  const after = await deployRelay(h.options);
+  assert.deepEqual(after.state, before.state);
+  assert.equal(after.namespaceId, before.namespaceId);
+  assert.equal(after.accessNamespaceId, before.accessNamespaceId);
+  assert.equal(after.pairingNamespaceId, pairingNamespaceId);
+  h.options.deploy = async () => { h.remote.bindings[4].namespace_id = 'f'.repeat(32); };
+  await assert.rejects(deployRelay(h.options), /namespace changed/);
+  h.options.deploy = async () => { h.remote.bindings.pop(); };
+  h.options.verificationDelaysMs = [];
+  await assert.rejects(deployRelay(h.options), /Missing PAIRING/);
+});
+test('password rotation preserves deployment identity and storage namespaces', async () => {
   const h = harness(), before = await deployRelay(h.options);
   h.options.inputs = { ...inputs, ownerPassword: 'rotated-owner-password' };
   const after = await deployRelay(h.options);
@@ -215,7 +233,9 @@ for (const [name, mutate] of [
   ['missing password', h => { h.remote.bindings.splice(1, 1); }],
   ['foreign share namespace', h => { h.remote.bindings[2].script_name = 'other'; }],
   ['foreign access namespace', h => { h.remote.bindings[3].script_name = 'other'; }],
-  ['missing access namespace', h => { h.remote.bindings.pop(); }],
+  ['missing access namespace', h => { h.remote.bindings.splice(3, 1); }],
+  ['foreign pairing namespace', h => { h.remote.bindings[4].script_name = 'other'; }],
+  ['alias of existing access storage', h => { h.remote.bindings[4].namespace_id = accessNamespaceId; }],
   ['unmanaged companion', h => { h.consoleRemote = { bindings: [] }; }],
   ['foreign companion relay service', h => { h.consoleRemote.bindings[1].service = 'other'; }],
   ['foreign companion relay environment', h => { h.consoleRemote.bindings[1].environment = 'staging'; }],

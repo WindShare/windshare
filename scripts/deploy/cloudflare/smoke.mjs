@@ -132,7 +132,12 @@ async function verifyHosting(deployment) {
   } else assert.equal(response.status, 404);
   assert.equal((await request('/v2/ws')).status, 400);
   assert.equal((await request('/api/credentials')).status, 404);
-  assert.equal((await (await request('/.well-known/windshare')).json()).console_url, deployment.consoleUrl);
+  const discovery = await (await request('/.well-known/windshare')).json();
+  assert.equal(discovery.console_url, deployment.consoleUrl);
+  const full = deployment.mode === FULL_DEPLOYMENT;
+  assert.deepEqual(discovery.pairing, full ? { '/': '/v2/pairing' } : undefined);
+  assert.equal((await request('/p')).status, full ? 200 : 404);
+  assert.equal((await request('/v2/pairing/join')).status, full ? 426 : 404);
   const consolePage = await fetch(deployment.consoleUrl, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS), redirect: 'error' });
   assert.equal(consolePage.status, 200);
   assert.match(consolePage.headers.get('Content-Security-Policy'), /frame-ancestors 'none'/);

@@ -31,8 +31,10 @@ function inventory(ctx) {
   return sockets;
 }
 
-export function pairingObject(Kernel) {
+export function pairingObject(createKernel, verifyDevice) {
   return class extends DurableObject {
+    refreshing = new Set();
+
     socket(id) {
       return this.ctx.getWebSockets(String(id)).find(ws => ws.readyState === WebSocket.OPEN);
     }
@@ -40,7 +42,7 @@ export function pairingObject(Kernel) {
     async wake(now) {
       this.store = new Store(this.ctx.storage);
       this.store.alarm = await this.ctx.storage.getAlarm();
-      this.kernel = new Kernel();
+      this.kernel = createKernel();
       const effects = this.kernel.restore(BigInt(now), this.store.inventory(now, inventory(this.ctx)));
       await this.store.commit(now, effects);
       this.publish(effects);
@@ -81,10 +83,27 @@ export function pairingObject(Kernel) {
       return new Response(null, { status: 101, webSocket: client });
     }
 
-    run(operation, ws, transition) {
+    async refresh(id, credential) {
+      if (this.refreshing.has(id)) return;
+      this.refreshing.add(id);
+      try {
+        const grant = await verifyDevice(this.env, credential);
+        trace('pairing_device_checked', { id, active: !!grant });
+        await this.run('refresh', this.socket(id), () =>
+          grant ? { Refresh: [id, grant] } : { Disconnect: id });
+      } catch {
+        // A temporary outage grants no extension. A later renewal may retry.
+        trace('pairing_device_check_failed', { id });
+      } finally {
+        this.refreshing.delete(id);
+      }
+    }
+
+    async run(operation, ws, transition) {
       // SQLite, the kernel and attachments form a single serialized event.
       // A failed commit invalidates all speculative in-memory changes.
-      return this.ctx.blockConcurrencyWhile(async () => {
+      let refresh;
+      const result = await this.ctx.blockConcurrencyWhile(async () => {
         try {
           if (!this.kernel) {
             await this.wake(Date.now());
@@ -97,6 +116,8 @@ export function pairingObject(Kernel) {
           const effects = this.kernel.apply(BigInt(now), input);
           await this.store.commit(now, effects);
           if (effects.upgrade?.Err) {
+            // Even a rejected upgrade may have reaped an expired sender.
+            this.publish(effects);
             trace('pairing_denied', { operation, status: effects.upgrade.Err });
             if (effects.upgrade.Err === 409) {
               return new Response('generation_mismatch', {
@@ -108,6 +129,7 @@ export function pairingObject(Kernel) {
           if (effects.generation) trace('pairing_generation_advanced', { id: effects.upgrade.Ok });
           const response = effects.upgrade ? this.accept(effects.upgrade.Ok) : undefined;
           this.publish(effects);
+          refresh = effects.refresh;
           return response;
         } catch {
           this.kernel?.free();
@@ -121,6 +143,9 @@ export function pairingObject(Kernel) {
           if (operation === 'open') return new Response('unavailable', { status: 503 });
         }
       });
+      // A slow authority must never serialize unrelated pickups behind it.
+      if (refresh) await this.refresh(...refresh);
+      return result;
     }
 
     fetch(request) {
@@ -137,7 +162,7 @@ export function pairingObject(Kernel) {
           return null;
         }
         // Bound the JS buffer before copying anything into Wasm memory.
-        const valid = message instanceof ArrayBuffer && message.byteLength <= Kernel.max_message;
+        const valid = message instanceof ArrayBuffer && message.byteLength <= this.kernel.max_message;
         return valid ? { Message: [id, new Uint8Array(message)] } : { Disconnect: id };
       });
     }

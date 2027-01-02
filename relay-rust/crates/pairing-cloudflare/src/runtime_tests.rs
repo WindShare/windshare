@@ -30,6 +30,64 @@ fn command(runtime: &mut Runtime, id: Socket, data: &[u8]) -> Effects {
 }
 
 #[test]
+fn a_late_device_check_cannot_revive_a_route_even_before_the_alarm() {
+    let policy = Policy::SelfHosted {
+        anonymous: windshare_relay_pairing::Anonymous::Denied,
+    };
+    let credential = [7; 16];
+    let admission = Admission::Device(SOURCE, DeviceGrant::issue(credential, Duration::ZERO));
+    let until = device::VALIDITY;
+    let before = until.checked_sub(Duration::from_secs(1)).unwrap();
+    let (mut live, _) = Runtime::restore(before, policy, &Inventory::default()).unwrap();
+    live.apply(before, open(SENDER, &admission)).unwrap();
+    let reserved = live
+        .apply(
+            before,
+            Input::Message(SENDER, ByteBuf::from([1, 1, 0, 0, 0, 1, 2])),
+        )
+        .unwrap();
+    let lease = &reserved.frames[0].1[6..];
+    let activate = [&[1, 2, 0, 0, 0, 2][..], lease].concat();
+    let active = live
+        .apply(before, Input::Message(SENDER, ByteBuf::from(activate)))
+        .unwrap();
+    assert_eq!(active.refresh, Some((SENDER, credential)));
+    assert_eq!(active.deadline, Some(millis(until)));
+    let mismatch = live
+        .apply(
+            before,
+            Input::Refresh(SENDER, DeviceGrant::issue([9; 16], before)),
+        )
+        .unwrap();
+    assert_eq!(mismatch.attachments.len(), 0);
+    assert_eq!(mismatch.deadline, active.deadline);
+    live.apply(before, open(RECEIVER, &Admission::Join(SOURCE)))
+        .unwrap();
+    let join = [&[1, 0x81][..], &lease[..3], &[7; 32]].concat();
+    let rejected = live
+        .apply(until, Input::Message(RECEIVER, ByteBuf::from(join)))
+        .unwrap();
+    assert!(rejected.closes.contains(&SENDER));
+    assert_eq!(rejected.frames.len(), 1);
+    assert_eq!(rejected.frames[0].0, RECEIVER);
+    assert_eq!(rejected.frames[0].1[1], 0xc4);
+    let late = live
+        .apply(
+            until,
+            Input::Refresh(SENDER, DeviceGrant::issue(credential, before)),
+        )
+        .unwrap();
+    assert_eq!(late.attachments.len(), 0);
+    assert!(live.service.device_grant(SENDER).is_none());
+    for denied in [Admission::Anonymous(SOURCE), admission] {
+        assert_eq!(
+            live.apply(until, open(Socket(3), &denied)).unwrap().upgrade,
+            Some(Err(403))
+        );
+    }
+}
+
+#[test]
 fn committed_reservation_wakes_with_its_original_clock_and_quota() {
     let mut live = sender();
     let refused = command(&mut live, SENDER, &[1, 1, 0, 0, 0, 1, 2]);

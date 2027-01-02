@@ -1,5 +1,19 @@
-import RustWorker from './build/index.js';
+import RustWorker, { PairingKernel } from './build/index.js';
+import { pairingObject } from '../pairing-cloudflare/object.mjs';
 export { ShareRelayObject, AccessObject } from './build/index.js';
+
+async function verifyDevice(env, credential) {
+  const access = env.ACCESS.getByName('authority');
+  const response = await access.fetch('https://access/internal/authorize-pairing', {
+    method: 'POST', body: JSON.stringify({ Renew: credential }),
+  });
+  if (response.status === 403) return null;
+  if (!response.ok) throw new Error('device check unavailable');
+  return response.json();
+}
+
+export const PairingObject = pairingObject(PairingKernel.restricted, verifyDevice);
+
 export default class RelayEntrypoint extends RustWorker {
   async fetch(request) {
     const url = new URL(request.url);

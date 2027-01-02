@@ -1,3 +1,4 @@
+import { connect, exchange } from '../../pairing-cloudflare/tests/client.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { authority } from './tickets.mjs';
@@ -30,33 +31,6 @@ function host(t, className = 'PairingObject', bindings = {}) {
   return (path, headers) => mf.dispatchFetch('https://api.ourworld.top/v1/pairing/' + path, {
     headers: { Upgrade: 'websocket', ...headers },
   });
-}
-
-async function connect(fetch, path, headers = {}) {
-  const response = await fetch(path, headers);
-  assert.equal(response.status, 101);
-  const ws = response.webSocket;
-  ws.accept();
-  return ws;
-}
-
-function read(ws) {
-  return new Promise((resolve, reject) => {
-    const message = event => { cleanup(); resolve(Buffer.from(event.data)); };
-    const close = () => { cleanup(); reject(new Error('closed before frame')); };
-    function cleanup() {
-      ws.removeEventListener('message', message);
-      ws.removeEventListener('close', close);
-    }
-    ws.addEventListener('message', message);
-    ws.addEventListener('close', close);
-  });
-}
-
-function exchange(ws, bytes, target = ws) {
-  const result = read(target);
-  ws.send(Uint8Array.from(bytes));
-  return result;
 }
 
 test('official pickup pins the network release authority', () => {

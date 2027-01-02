@@ -9,9 +9,10 @@ In **Node settings → Managed TURN**, pause issuance or adjust the deployment l
 To remove the binding and deployment-owned key, set `CLOUDFLARE_TURN_ENABLED=false` and redeploy.
 
 Fork the repository and run **Deploy private relay** in GitHub Actions.
-The default `full` mode hosts the receiver frontend and private relay together.
+The default `full` mode hosts the receiver frontend, private relay and pickup service together.
+Authorized devices can issue one-time or reusable codes. Recipients enter them on the homepage or at `/p` without signing in.
 A separate console origin handles owner sign-in, device approval and credentials.
-`relay-only` omits the receiver frontend but keeps the console.
+`relay-only` keeps the console and omits the frontend and pickup routes.
 
 `frontend` mode serves static assets and installer redirects without relay storage,
 an owner console, or TURN. It needs no owner password or Realtime permission. The official
@@ -103,10 +104,9 @@ new Worker name and unused routes for fresh `SHARES` and `ACCESS` namespaces.
 To reuse names, retire the old deployment first, including the `-console` Worker
 on workers.dev. Enroll devices again. Existing shares and keys do not carry over.
 
-For subsequent updates, keep the account, Worker name and both hostnames stable. Updates preserve the `SHARES` and
-`ACCESS` SQLite namespaces and unexpired STOP receipts. Failed uploads can be retried with the
-same settings. Unmanaged names or changed storage bindings fail explicitly instead of replacing
-another deployment.
+Keep the account, Worker name and both hostnames stable. Updates add `PAIRING` once and preserve
+existing SQLite namespaces, device credentials and unexpired STOP receipts. Retry failed uploads
+with the same settings. The deployer rejects foreign storage bindings.
 
 Changing `WINDSHARE_OWNER_PASSWORD` and redeploying signs administrators out while keeping
 client credentials valid. Revoke individual credentials in the console to block new shares.

@@ -47,11 +47,13 @@ export const BUNDLE_RUNTIME_SCRIPTS = Object.freeze([
 ]);
 
 export const BUNDLE_HOST_FILES = Object.freeze([
-  'wrangler.toml',
-  'package.json',
-  'package-lock.json',
-  'entry.mjs',
-  'console-entry.mjs',
+  `${HOST_DIR_RELATIVE}/wrangler.toml`,
+  BUNDLE_HOST_PACKAGE_JSON,
+  BUNDLE_HOST_LOCKFILE,
+  `${HOST_DIR_RELATIVE}/entry.mjs`,
+  `${HOST_DIR_RELATIVE}/console-entry.mjs`,
+  'relay-rust/crates/pairing-cloudflare/object.mjs',
+  'relay-rust/crates/pairing-cloudflare/storage.mjs',
 ]);
 
 export const BUNDLE_WASM_REQUIRED_FILES = Object.freeze([
@@ -147,7 +149,7 @@ export async function verifyPrebuiltArtifacts(bundleDir, mode = null) {
   const hostDir = join(bundleDir, HOST_DIR_RELATIVE);
   if (mode === null || mode !== FRONTEND_DEPLOYMENT) {
     for (const file of BUNDLE_HOST_FILES) {
-      await assertRegularFile(join(hostDir, file), `host:${file}`);
+      await assertRegularFile(join(bundleDir, file), `host:${file}`);
     }
     for (const file of BUNDLE_WASM_REQUIRED_FILES) {
       await assertRegularFile(join(hostDir, 'build', file), `wasm:${file}`);

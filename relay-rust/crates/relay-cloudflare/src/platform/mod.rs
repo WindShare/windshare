@@ -8,6 +8,7 @@ mod collection;
 mod edge;
 pub use access::AccessObject;
 mod io;
+mod pairing;
 mod recovery;
 mod registration;
 mod storage;

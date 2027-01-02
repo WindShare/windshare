@@ -2,6 +2,7 @@
 import { DurableObject } from "cloudflare:workers";
 import RustWorker, { ShareRelayObject as RustShareRelay } from "../build/index.js";
 export { AccessObject } from "../build/index.js";
+export { PairingObject } from "../entry.mjs";
 
 function authorized(request, env) {
   return !!env.PREVIEW_TEST_SECRET

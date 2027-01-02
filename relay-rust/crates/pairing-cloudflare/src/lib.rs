@@ -1,4 +1,8 @@
 //! Serialized transitions for the hibernating WebSocket host.
+mod device;
+#[cfg(target_arch = "wasm32")]
+pub mod platform;
+pub use device::DeviceGrant;
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;
@@ -20,6 +24,7 @@ pub use windshare_relay_pairing::{Grant, MAX_SENDER_COMMAND, Policy};
 #[derive(Serialize, Deserialize)]
 pub enum Admission {
     Anonymous(SourceBucket),
+    Device(SourceBucket, DeviceGrant),
     Account {
         source: SourceBucket,
         generation: Generation,
@@ -41,12 +46,14 @@ pub struct Inventory {
 pub enum Input {
     Open(Socket, String),
     Message(Socket, ByteBuf),
+    Refresh(Socket, DeviceGrant),
     Disconnect(Socket),
     Alarm,
 }
 
 #[derive(Default, Serialize)]
 pub struct Effects {
+    refresh: Option<(Socket, [u8; 16])>,
     generation: Option<ByteBuf>,
     leases: Vec<(u16, Option<ByteBuf>)>,
     limits: Vec<(String, u64, ByteBuf)>,
@@ -60,6 +67,7 @@ pub struct Effects {
 
 pub struct Runtime {
     service: Service,
+    next_reap: Option<Duration>,
     generation: Option<Generation>,
     inputs: BTreeMap<Socket, InputBudget>,
 }
@@ -115,6 +123,7 @@ impl Runtime {
         let mut runtime = Self {
             generation,
             service: restored.service,
+            next_reap: None,
             inputs: BTreeMap::new(),
         };
         runtime.service.retain_generation(generation);
@@ -134,18 +143,30 @@ impl Runtime {
     /// failed persistence or incomplete delivery of socket attachments.
     pub fn apply(&mut self, now: Duration, input: Input) -> Result<Effects, RecoveryError> {
         let mut effects = Effects::default();
+        // An alarm may arrive after a join or a pending authority response.
+        // Use the last checkpoint's deadline to avoid rescanning on every frame.
+        if self.next_reap.is_some_and(|at| now >= at) {
+            self.service.reap(now);
+            self.drain_closed(now, &mut effects);
+        }
         match input {
             Input::Open(socket, admission) => {
                 effects.upgrade = Some(self.open(now, socket, &admission, &mut effects));
             }
+            Input::Refresh(socket, grant) => self.refresh(now, socket, grant),
+            Input::Message(socket, _) | Input::Disconnect(socket)
+                if effects.closes.contains(&socket) => {}
             Input::Message(socket, bytes) => match self.command(now, socket, &bytes) {
-                Ok(Some(frame)) => self.stage(frame, &mut effects),
+                Ok(Some(frame)) => {
+                    effects.refresh = self.revalidation(now, &frame);
+                    self.stage(frame, &mut effects);
+                }
                 Ok(None) => {}
                 Err(Error::Backpressure(target)) => self.retire(now, target, &mut effects),
                 Err(_) => self.retire(now, socket, &mut effects),
             },
             Input::Disconnect(socket) => self.retire(now, socket, &mut effects),
-            Input::Alarm => self.service.reap(now),
+            Input::Alarm => {}
         }
         self.settle(now, effects)
     }
@@ -164,6 +185,9 @@ impl Runtime {
                     .open_sender(now, socket, source, Grant::Anonymous)
             }
             Admission::Join(source) => self.service.open_receiver(now, socket, source),
+            Admission::Device(source, grant) => {
+                self.service.open_sender(now, socket, source, grant.into())
+            }
             Admission::Account {
                 source,
                 generation,
@@ -252,7 +276,7 @@ impl Runtime {
         effects.closes.push(socket);
     }
 
-    fn settle(&mut self, now: Duration, mut effects: Effects) -> Result<Effects, RecoveryError> {
+    fn drain_closed(&mut self, now: Duration, effects: &mut Effects) {
         // Closing a sender can detach more receivers and generate new writes.
         loop {
             let pending: Vec<_> = self.service.drain_closed().collect();
@@ -260,9 +284,13 @@ impl Runtime {
                 break;
             }
             for socket in pending {
-                self.retire(now, socket, &mut effects);
+                self.retire(now, socket, effects);
             }
         }
+    }
+
+    fn settle(&mut self, now: Duration, mut effects: Effects) -> Result<Effects, RecoveryError> {
+        self.drain_closed(now, &mut effects);
         let checkpoint = self.service.checkpoint(now)?;
         effects.leases = checkpoint
             .leases
@@ -280,7 +308,8 @@ impl Runtime {
             .into_iter()
             .map(|(id, bytes)| (id, ByteBuf::from(bytes)))
             .collect();
-        effects.deadline = self.service.deadline().map(millis);
+        self.next_reap = self.service.deadline();
+        effects.deadline = self.next_reap.map(millis);
         Ok(effects)
     }
 }

@@ -29,6 +29,8 @@ on:
       - relay-rust/crates/relay-core/**
       - relay-rust/crates/relay-access/**
       - relay-rust/crates/relay-cloudflare/**
+      - relay-rust/crates/relay-pairing/**
+      - relay-rust/crates/pairing-cloudflare/**
       - '!relay-rust/**/tests/**'
       - '!relay-rust/**/*_tests.rs'
       - '!relay-rust/**/*.md'

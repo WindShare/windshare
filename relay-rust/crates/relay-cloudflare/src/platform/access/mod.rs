@@ -1,4 +1,6 @@
 mod handlers;
+mod pairing;
+pub(super) use pairing::DeviceCheck;
 mod route;
 mod sessions;
 mod storage;
@@ -136,6 +138,13 @@ impl AccessObject {
 
     async fn route(&self, mut req: Request) -> Result<Response> {
         let path = req.path();
+        if path == "/internal/authorize-pairing" && req.method() == Method::Post {
+            return Self::authorize_pairing(
+                &Database::new(&self.state),
+                req.json().await?,
+                io::now().0,
+            );
+        }
         if path == "/internal/authorize-turn" && req.method() == Method::Post {
             let digest = req.json().await?;
             // Avoid provisioning schema on uninitialized objects for TURN probes.

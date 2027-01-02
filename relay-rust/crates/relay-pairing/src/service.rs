@@ -40,6 +40,31 @@ struct Peer {
 }
 
 impl Peer {
+    fn device_grant(&self) -> Option<([u8; 16], Duration)> {
+        let Endpoint::Sender { grant, .. } = self.endpoint else {
+            return None;
+        };
+        match grant {
+            Grant::Device {
+                principal,
+                valid_until,
+            } => Some((principal, valid_until)),
+            _ => None,
+        }
+    }
+
+    fn reap_at(&self) -> Option<Duration> {
+        let Lifetime::Until(idle) = self.lifetime else {
+            return None;
+        };
+        // A renewal can extend the idle timer past the device's authority.
+        // Keep both clocks independent so revalidation never resets idleness.
+        Some(
+            self.device_grant()
+                .map_or(idle, |(_, until)| idle.min(until)),
+        )
+    }
+
     fn check(&self, now: Duration) -> Result<(), Error> {
         match self.lifetime {
             Lifetime::Attempt => Ok(()),
@@ -164,6 +189,11 @@ impl Service {
             },
         );
         Ok(())
+    }
+
+    /// Hosts schedule revalidation from the same grant that survives hibernation.
+    pub fn device_grant(&self, socket: Socket) -> Option<([u8; 16], Duration)> {
+        self.peers.get(&socket)?.device_grant()
     }
 
     /// # Errors
@@ -361,10 +391,7 @@ impl Service {
     pub fn deadline(&self) -> Option<Duration> {
         self.peers
             .values()
-            .filter_map(|peer| match peer.lifetime {
-                Lifetime::Until(deadline) => Some(deadline),
-                Lifetime::Attempt | Lifetime::Closing => None,
-            })
+            .filter_map(Peer::reap_at)
             .chain(self.shard.deadline())
             .min()
     }
@@ -372,9 +399,7 @@ impl Service {
     pub fn reap(&mut self, now: Duration) {
         self.shard.reap(now);
         for (&socket, peer) in &mut self.peers {
-            if let Lifetime::Until(deadline) = peer.lifetime
-                && now >= deadline
-            {
+            if peer.reap_at().is_some_and(|deadline| now >= deadline) {
                 peer.lifetime = Lifetime::Closing;
                 self.shard.closed.push(socket);
             }

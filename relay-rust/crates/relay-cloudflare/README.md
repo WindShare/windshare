@@ -5,6 +5,10 @@
 The shared `relay-access` crate owns credential and enrollment transitions; `relay-core`
 consumes one-operation registration grants without knowing about HTTP or accounts.
 
+On `full` deployments, `/v2/pairing` uses a separate SQLite `PairingObject`.
+Access checks the sender's device on connection and revalidates long-lived sockets
+before their five-minute grant expires. Receivers need no credentials.
+
 Fresh REGISTER supplies `Authorization: Bearer <access_key>`. The edge stores only its
 digest on the socket; admission checks current credential status for every fresh registration.
 Committed registrations retain principal and credential attribution. RESUME and signed STOP

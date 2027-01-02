@@ -1,7 +1,28 @@
 // Local-only fault injection. Production entrypoints never import this module.
 import { DurableObject } from 'cloudflare:workers';
 import { AccessObject as RustAccess, ShareRelayObject as RustShare } from '../build/index.js';
+import { PairingObject as Pickup } from '../entry.mjs';
 export { default } from '../entry.mjs';
+
+// Exercise eviction with real SQLite rows and socket attachments. The clock
+// is advanced by the test over the private binding, never by an edge request.
+export class PairingObject extends Pickup {
+  async fetch(request) {
+    if (new URL(request.url).pathname === '/__test/now') {
+      await this.lastMessage;
+      const { now } = await request.json();
+      Date.now = () => now;
+      this.kernel?.free();
+      this.kernel = undefined;
+      return new Response('ok');
+    }
+    return super.fetch(request);
+  }
+  webSocketMessage(...args) {
+    this.lastMessage = super.webSocketMessage(...args);
+    return this.lastMessage;
+  }
+}
 
 export class AccessObject extends DurableObject {
   constructor(ctx, env) {

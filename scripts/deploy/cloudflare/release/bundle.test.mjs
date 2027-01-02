@@ -53,7 +53,7 @@ async function createSyntheticRepo(baseDir) {
     await cp(join(repositoryRoot, SCRIPT_DIR_RELATIVE, file), dst);
   }
   for (const file of BUNDLE_HOST_FILES) {
-    await cp(join(repositoryRoot, HOST_DIR_RELATIVE, file), join(hostDst, file));
+    await cp(join(repositoryRoot, file), join(baseDir, file));
   }
   await writeFile(join(buildDst, '.gitignore'), '*\n', 'utf8');
   await writeFile(join(buildDst, 'index.js'), 'export default class {}\n', 'utf8');
@@ -89,7 +89,8 @@ test('a TURN preflight can hand publication back to the workflow before any writ
     const record = { name: 'WINDSHARE_DEPLOYMENT', type: 'plain_text', text: process.env.TEST_STATE };
     const relay = [record, { name: 'OWNER_PASSWORD', type: 'secret_text' },
       { name: 'SHARES', type: 'durable_object_namespace', class_name: 'ShareRelayObject', namespace_id: 'c'.repeat(32) },
-      { name: 'ACCESS', type: 'durable_object_namespace', class_name: 'AccessObject', namespace_id: 'd'.repeat(32) }];
+      { name: 'ACCESS', type: 'durable_object_namespace', class_name: 'AccessObject', namespace_id: 'd'.repeat(32) },
+      { name: 'PAIRING', type: 'durable_object_namespace', class_name: 'PairingObject', namespace_id: 'e'.repeat(32) }];
     const companion = [record, { name: 'RELAY', type: 'service', service: 'relay' }];
     const scenario = process.env.SCENARIO;
     if (scenario === 'healthy') relay.push({ name: 'TURN_KEY', type: 'secret_text' });
@@ -480,8 +481,9 @@ async function verifyBundleImportClosure({
         resolved !== '..' && !resolved.startsWith('../') && !posix.isAbsolute(resolved),
         `Bundle module ${current} escapes bundle root via ${specifier}.`,
       );
-      if (allowBuildImports && resolved.startsWith('build/')) {
-        const buildEntry = resolved.slice('build/'.length);
+      const buildPrefix = `${HOST_DIR_RELATIVE}/build/`;
+      if (allowBuildImports && resolved.startsWith(buildPrefix)) {
+        const buildEntry = resolved.slice(buildPrefix.length);
         assert(
           wasmRequired.has(buildEntry),
           `Relay module ${current} imports unverified Wasm build artifact ${resolved}.`,
@@ -525,8 +527,8 @@ test('Self-contained bundle file lists cover the full local import closure of de
   assert.deepEqual([...frontendVisited].sort(), bundledWorkerFiles);
 
   const relayVisited = await verifyBundleImportClosure({
-    baseDir: join(repositoryRoot, HOST_DIR_RELATIVE),
-    entrypoints: ['entry.mjs', 'console-entry.mjs'],
+    baseDir: repositoryRoot,
+    entrypoints: ['entry.mjs', 'console-entry.mjs'].map(file => `${HOST_DIR_RELATIVE}/${file}`),
     allowlist: BUNDLE_HOST_FILES,
     allowBuildImports: true,
   });

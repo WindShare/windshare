@@ -10,6 +10,11 @@ export const SHARE_BINDING = 'SHARES';
 export const SHARE_CLASS = 'ShareRelayObject';
 export const ACCESS_BINDING = 'ACCESS';
 export const ACCESS_CLASS = 'AccessObject';
+export const PAIRING_BINDING = 'PAIRING';
+export const PAIRING_CLASS = 'PairingObject';
+const OBJECTS = [
+  [SHARE_BINDING, SHARE_CLASS], [ACCESS_BINDING, ACCESS_CLASS], [PAIRING_BINDING, PAIRING_CLASS],
+];
 export const RELAY_BINDING = 'RELAY';
 const STATE_FORMAT = 'windshare-cloudflare-deployment-v3';
 // Namespace identity survives a code update. Only a fresh deployment can attest
@@ -91,12 +96,20 @@ export function readDeployment(settings, inputs, endpoint) {
     `Existing ${name} storage does not belong to this Worker.`);
     return item.namespace_id;
   };
-  return { state, namespaceId: namespace(SHARE_BINDING, SHARE_CLASS), accessNamespaceId: namespace(ACCESS_BINDING, ACCESS_CLASS) };
+  // A v2-access installation has no pairing namespace until its first
+  // additive migration. An existing binding must already belong to this Worker.
+  const pairingNamespaceId = settings.bindings.some(item => item.name === PAIRING_BINDING)
+    ? namespace(PAIRING_BINDING, PAIRING_CLASS) : null;
+  const namespaceId = namespace(SHARE_BINDING, SHARE_CLASS);
+  const accessNamespaceId = namespace(ACCESS_BINDING, ACCESS_CLASS);
+  const ids = [namespaceId, accessNamespaceId, pairingNamespaceId].filter(Boolean);
+  requireValue(new Set(ids).size === ids.length, 'Worker storage namespaces must be distinct.');
+  return { state, namespaceId, accessNamespaceId, pairingNamespaceId };
 }
 export function validateHostConfig(config) {
   requireValue(config.workers_dev === true && config.preview_urls === false && !config.route && !(config.routes?.length),
     'Source routing must remain generic; repository Secrets select the deployment route.');
-  for (const [name, className] of [[SHARE_BINDING, SHARE_CLASS], [ACCESS_BINDING, ACCESS_CLASS]]) {
+  for (const [name, className] of OBJECTS) {
     const items = config.durable_objects?.bindings?.filter(item => item.name === name) ?? [];
     requireValue(items.length === 1 && items[0].class_name === className && !items[0].script_name && !items[0].environment,
       `Source configuration must retain the local ${name} / ${className} binding.`);
@@ -106,7 +119,7 @@ export function validateHostConfig(config) {
       requireValue(!migration.deleted_classes?.includes(className) && !migration.new_classes?.includes(className) &&
         !migration.renamed_classes?.some(item => item.from === className || item.to === className) &&
         !migration.transferred_classes?.some(item => item.from === className || item.to === className),
-      'Automatic updates cannot delete, rename or transfer access or share storage.');
+      'Automatic updates cannot delete, rename or transfer storage.');
     }
     requireValue(creations === 1, `Keep the original SQLite ${className} creation migration.`);
   }
@@ -165,11 +178,15 @@ export async function deployRelay({
   const verification = { deploymentId: state.deploymentId, log, wait, delays: verificationDelaysMs };
   const confirmed = await confirmConverged(async () => {
     const current = readDeployment(await cloudflare.settings(), inputs, endpoint);
+    if (!current.pairingNamespaceId) {
+      throw new PropagationPendingError('Missing PAIRING after deployment.', 'missing_binding:PAIRING');
+    }
     requireValue(JSON.stringify(current.state) === JSON.stringify(state), 'Deployment record changed during upload.');
     if (retained) {
       requireValue(
-        current.namespaceId === retained.namespaceId && current.accessNamespaceId === retained.accessNamespaceId,
-        'Access or share namespace changed during deployment.',
+        current.namespaceId === retained.namespaceId && current.accessNamespaceId === retained.accessNamespaceId &&
+          (!retained.pairingNamespaceId || current.pairingNamespaceId === retained.pairingNamespaceId),
+        'Storage namespace changed during deployment.',
       );
     }
     return current;
@@ -179,6 +196,7 @@ export async function deployRelay({
     await publishCompanion({ consoleCloudflare, deployConsole }, plan, verification);
   }
   log('deployment_verified', { deploymentId: state.deploymentId, endpoint, consoleEndpoint,
-    namespaceId: confirmed.namespaceId, accessNamespaceId: confirmed.accessNamespaceId });
+    namespaceId: confirmed.namespaceId, accessNamespaceId: confirmed.accessNamespaceId,
+    pairingNamespaceId: confirmed.pairingNamespaceId });
   return { ...confirmed, kind: plan.kind };
 }

@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ACCESS_CLASS, SHARE_CLASS, STATE_BINDING, validateHostConfig } from './deployment.mjs';
+import { ACCESS_CLASS, SHARE_CLASS, PAIRING_CLASS, STATE_BINDING, validateHostConfig } from './deployment.mjs';
 
 const config = () => ({
   workers_dev: true, preview_urls: false,
-  durable_objects: { bindings: [{ name: 'SHARES', class_name: SHARE_CLASS }, {name:'ACCESS',class_name:ACCESS_CLASS}] },
-  migrations: [{ tag: 'v1', new_sqlite_classes: [SHARE_CLASS] },{tag:'v2-access',new_sqlite_classes:[ACCESS_CLASS]}],
+  durable_objects: { bindings: [
+    { name: 'SHARES', class_name: SHARE_CLASS }, { name: 'ACCESS', class_name: ACCESS_CLASS },
+    { name: 'PAIRING', class_name: PAIRING_CLASS },
+  ] },
+  migrations: [
+    { tag: 'v1', new_sqlite_classes: [SHARE_CLASS] }, { tag: 'v2-access', new_sqlite_classes: [ACCESS_CLASS] },
+    { tag: 'v3-pairing', new_sqlite_classes: [PAIRING_CLASS] },
+  ],
 });
 
 test('additive migrations retain existing share storage', () => {
@@ -17,6 +23,7 @@ test('additive migrations retain existing share storage', () => {
 test('destructive migrations are refused before upload, not merely detected afterwards', () => {
   for (const migration of [
     { tag: 'v2', deleted_classes: [SHARE_CLASS] },
+    { tag: 'v4', deleted_classes: [PAIRING_CLASS] },
     { tag: 'v2', new_classes: [SHARE_CLASS] },
     { tag: 'v2', renamed_classes: [{ from: SHARE_CLASS, to: 'Replacement' }] },
     { tag: 'v2', transferred_classes: [{ from: SHARE_CLASS, from_script: 'other', to: SHARE_CLASS }] },
@@ -36,6 +43,7 @@ test('source changes cannot replace deployment authority, routing or storage own
     host => { host.durable_objects.bindings[0].class_name = 'AnotherClass'; },
     host => { host.durable_objects.bindings[0].script_name = 'another-worker'; },
     host => { host.migrations = []; },
+    host => { host.migrations.pop(); },
     host => { host.migrations.push({ tag: 'v2', new_sqlite_classes: [SHARE_CLASS] }); },
     host => { host.vars = { [STATE_BINDING]: 'replacement' }; },
     host => { host.vars = { OWNER_PASSWORD: 'replacement' }; },

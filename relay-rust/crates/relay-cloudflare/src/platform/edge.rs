@@ -1,4 +1,4 @@
-use super::access;
+use super::{access, pairing};
 use crate::config::Route;
 use serde_json::json;
 use std::cell::RefCell;
@@ -114,19 +114,20 @@ impl Operation {
 async fn dispatch(req: Request, env: Env) -> Result<(Operation, Response)> {
     use Operation::{Metered, Unmetered};
     const UNKNOWN: Operation = Unmetered("unknown");
-    let origin = req.url()?.origin().ascii_serialization();
+    let url = req.url()?;
+    let origin = url.origin().ascii_serialization();
     let console = env
         .var("CONSOLE_ORIGIN")
         .ok()
         .map(|value| value.to_string());
-    if console.as_deref() == Some(origin.as_str()) && !req.path().starts_with("/internal/") {
-        let path = req.path();
+    let path = url.path();
+    if console.as_deref() == Some(origin.as_str()) && !path.starts_with("/internal/") {
         if !path.starts_with("/api/") {
             // Serve embedded console pages and hashed bundles directly from the
             // stateless edge Worker so static traffic and probes never wake the
             // singleton AccessObject Durable Object or open SQLite.
             let response = if req.method() == Method::Get {
-                console_asset(&path)?
+                console_asset(path)?
             } else {
                 Response::error("method not allowed", 405)?
             };
@@ -158,15 +159,19 @@ async fn dispatch(req: Request, env: Env) -> Result<(Operation, Response)> {
         }
         return Ok((operation, response));
     }
-    if req.path() == "/v2/turn/credentials" {
+    if path == "/v2/turn/credentials" {
         return Ok((Metered(TURN), super::turn::issue(&env, &req).await?));
     }
-    if req.method() == Method::Get && req.path() == "/.well-known/windshare" {
-        let mut response = Response::from_json(&json!({
+    if req.method() == Method::Get && path == "/.well-known/windshare" {
+        let mut document = json!({
             "version":1,"platform":"cloudflare","authority":null,"access":"restricted","managed_turn":env.secret("TURN_KEY").is_ok(),
-            "relay_url":env.var("RELAY_URL").map_or(origin,|value| value.to_string()),
+            "relay_url":env.var("RELAY_URL").map_or_else(|_| origin.clone(),|value| value.to_string()),
             "console_url":console,"frontend_url":env.var("FRONTEND_URL").ok().map(|value| value.to_string()),
-        }))?;
+        });
+        if pairing::enabled(&env, &origin) {
+            document["pairing"] = json!({"/":pairing::MOUNT});
+        }
+        let mut response = Response::from_json(&document)?;
         response.headers_mut().set(
             "Cache-Control",
             windshare_relay_console::NO_STORE_CACHE_CONTROL,
@@ -176,7 +181,10 @@ async fn dispatch(req: Request, env: Env) -> Result<(Operation, Response)> {
     if req.method() != Method::Get {
         return Ok((UNKNOWN, Response::error("GET required", 405)?));
     }
-    let Ok(route) = Route::parse(req.url()?.as_str()) else {
+    if path.starts_with(pairing::MOUNT) {
+        return pairing::dispatch(&env, &req, &url, &origin).await;
+    }
+    let Ok(route) = Route::parse(url.as_str()) else {
         return Ok((UNKNOWN, Response::error("invalid relay route", 400)?));
     };
     if !req
