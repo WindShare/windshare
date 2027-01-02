@@ -7,14 +7,9 @@ import type { RelayHeartbeatTrace } from './heartbeat'
 import type { ReceiveLedgerEvent } from '../../contracts/relay-delivery-observation'
 import { receiverCapacity } from './receiver/capacity'
 import { OpaqueRelayFrameChannel } from './receiver/channel'
-import {
-  RelayReceiverError, WEBSOCKET_OPEN, WEBSOCKET_CLOSING,
-  decodeRelayErrorIfPresent, relayErrorMessage, type WebSocketFactory, type WebSocketPort,
-} from './receiver/socket'
-export {
-  RelayReceiverError, RELAY_HEARTBEAT_CLOSE_CODE, RELAY_PROTOCOL_CLOSE_CODE,
-  type WebSocketFactory, type WebSocketPort,
-} from './receiver/socket'
+import { WEBSOCKET_OPEN, WEBSOCKET_CLOSING, type WebSocketFactory, type WebSocketPort } from '../websocket'
+import { RelayReceiverError, decodeRelayErrorIfPresent, relayErrorMessage } from './receiver/socket'
+export { RelayReceiverError, RELAY_HEARTBEAT_CLOSE_CODE, RELAY_PROTOCOL_CLOSE_CODE } from './receiver/socket'
 export { RELAY_CLOSE_TIMEOUT_MILLISECONDS } from './receiver/channel'
 export const RELAY_JOIN_TIMEOUT_MILLISECONDS = 30_000
 

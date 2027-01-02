@@ -15,6 +15,7 @@ function deferred<T>() {
 }
 function runtime(initialSurface: ReceiverSurfaceState = 'active'): DocumentRuntime {
   return { View: () => null, Downloads: () => null,
+    loadPickup: vi.fn(),
     canAcceptCapability: () => true, acceptCapability: vi.fn(() => true),
     surface: { subscribe: () => () => undefined, getSnapshot: () => initialSurface },
     openLocation: vi.fn(), refreshDownloads: vi.fn(async () => undefined), dispose: vi.fn(async () => undefined) }
@@ -809,6 +810,7 @@ describe('share recovery routing', () => {
           View: () => null,
           Downloads: () => null,
           surface: controller.presentation.surface,
+          loadPickup: vi.fn(),
           canAcceptCapability: () => controller.canAcceptCapability(),
           acceptCapability: capability => controller.acceptCapability(capability),
           openLocation: captured => controller.openLocation(captured),

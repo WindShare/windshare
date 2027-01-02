@@ -1,5 +1,5 @@
 import type { Suite02CapabilityKey } from '../../src/crypto/suite02-link'
-import type { WebSocketPort } from '../../src/transport/relay/receiver'
+import type { WebSocketPort } from '../../src/transport/websocket'
 import { decodeOpaqueRoute, encodeDescriptorDelivery, encodeSessionCredit } from '../../src/transport/relay/protocol'
 
 export const relaySessionId = Uint8Array.of(1, 0, 0, 0, 0, 0, 0, 1)

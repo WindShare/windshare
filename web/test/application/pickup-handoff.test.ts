@@ -6,6 +6,7 @@ import { concatBytes, encodeBase64Url } from '../../src/crypto/bytes'
 import { CryptoError } from '../../src/crypto/errors'
 import { parseSuite02CapabilityLink, type Suite02CapabilityLink } from '../../src/crypto/suite02-link'
 import { DocumentOwner, type DocumentRuntime } from '../../src/document/owner'
+import { PairingCode } from '../../src/pairing/code'
 import { deliveryHandoff } from '../../src/pairing/receipt'
 import { ReceiverController } from '../../src/ui/controller'
 import { expectedReceipt, portable, proofB, receiptKey, sealed } from '../protocol/pairing-fixtures'
@@ -26,6 +27,7 @@ function documentWith(runtime: Partial<DocumentRuntime> = {}) {
   const acceptDiagnostics = vi.fn()
   const loaded: DocumentRuntime = {
     View: () => null, Downloads: () => null,
+    loadPickup: () => import('../../src/application/pickup/client'),
     surface: { subscribe: () => () => undefined, getSnapshot: () => 'idle' },
     openLocation: vi.fn(), canAcceptCapability: () => true, acceptCapability: () => false,
     refreshDownloads: async () => undefined, dispose: async () => undefined,
@@ -42,6 +44,40 @@ async function prepare(owner: DocumentOwner): Promise<PickupIntent> {
 }
 
 describe('browser pickup admission', () => {
+  it('releases an edited submission while the pickup client is still loading', async () => {
+    const loading = deferred<void>()
+    const pending = deferred<Awaited<ReturnType<DocumentRuntime['loadPickup']>>>()
+    const { owner } = documentWith({ loadPickup: () => { loading.resolve(); return pending.promise } })
+    const result = owner.submitPickup('https://example.org/pairing', new PairingCode('000 123 456'))
+    await loading.promise
+    owner.cancelPickup()
+    expect(await result).toEqual({ kind: 'cancelled' })
+    const receivePickup = vi.fn()
+    pending.resolve({ ...await import('../../src/application/pickup/client'), receivePickup })
+    await pending.promise
+    expect(receivePickup).not.toHaveBeenCalled()
+    await owner.dispose()
+  })
+
+  it('keeps a busy receiver out of the pairing client and rechecks admission after loading', async () => {
+    const service = 'https://example.org/pairing'
+    const code = new PairingCode('000 123 456')
+    let busy = true
+    const receivePickup = vi.fn()
+    const loadPickup = vi.fn(async () => {
+      busy = true
+      return { ...await import('../../src/application/pickup/client'), receivePickup }
+    })
+    const { owner } = documentWith({ canAcceptCapability: () => !busy, loadPickup })
+    expect(await owner.submitPickup(service, code)).toEqual({ kind: 'blocked' })
+    expect(loadPickup).not.toHaveBeenCalled()
+    busy = false
+    expect(await owner.submitPickup(service, code)).toEqual({ kind: 'blocked' })
+    expect(loadPickup).toHaveBeenCalledOnce()
+    expect(receivePickup).not.toHaveBeenCalled()
+    await owner.dispose()
+  })
+
   it('does not start an exchange in a restricted browser or after a failed runtime load', async () => {
     const options = { pageUrl, load: vi.fn(async () => { throw new Error('offline') }), record: vi.fn(), acceptDiagnostics: vi.fn() }
     const restricted = new DocumentOwner({ ...options, inAppBrowser: { app: 'wechat', platform: 'android' } })
@@ -56,11 +92,13 @@ describe('browser pickup admission', () => {
   })
 
   it('gives a new location precedence while the runtime is loading and after authentication starts', async () => {
-    const { owner, loaded } = documentWith()
+    const opened = deferred<void>()
+    const { owner, loaded } = documentWith({ openLocation: vi.fn(() => opened.resolve()) })
     const preparing = owner.preparePickup()
     const location = { pageUrl, capabilityInput: link }
     owner.openLocation(location)
     expect(await preparing).toEqual({ kind: 'cancelled' })
+    await opened.promise
     expect(loaded.openLocation).toHaveBeenCalledExactlyOnceWith(location)
     const stale = await prepare(owner)
     const current = await prepare(owner)

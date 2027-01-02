@@ -3,6 +3,7 @@ import type { ChannelLivenessProbeOptions, ChannelState, Frame, FrameChannel } f
 import { capacityWaitFailure, type CapacityPressure } from '../../../contracts/capacity'
 import { CAPACITY_WAIT_MAGIC, decodeCapacityWait } from '../capacity-wait-codec'
 import { equalBytes } from '../../../crypto/bytes'
+import { WEBSOCKET_CLOSING, WEBSOCKET_CLOSED, type WebSocketPort } from '../../websocket'
 import { decodeOpaqueRoute, encodeOpaqueRoute } from '../protocol'
 import { decodeSettlementNotice } from '../delivery-settlement-codec'
 import type { RelayReceiveCapacity } from '../delivery-handshake-codec'
@@ -13,8 +14,8 @@ import { RelayReceiveBuffer } from './receive-buffer'
 import { RelayCapacityPressure } from './capacity-pressure'
 import {
   RelayReceiverError, RELAY_HEARTBEAT_CLOSE_CODE, RELAY_PROTOCOL_CLOSE_CODE,
-  WEBSOCKET_CLOSING, WEBSOCKET_CLOSED, awaitSocketClose, decodeRelayErrorIfPresent,
-  relayErrorMessage, waitForSendTurn, waitForBufferCapacity, waitForBufferDrain, type WebSocketPort,
+  awaitSocketClose, decodeRelayErrorIfPresent,
+  relayErrorMessage, waitForSendTurn, waitForBufferCapacity, waitForBufferDrain,
 } from './socket'
 
 export const RELAY_CLOSE_TIMEOUT_MILLISECONDS = 2_000

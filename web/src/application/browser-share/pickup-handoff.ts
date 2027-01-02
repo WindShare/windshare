@@ -1,20 +1,25 @@
 import type { Suite02CapabilityLink } from '../../crypto/suite02-link'
 import type { OpenedDelivery } from '../../pairing/receipt'
+import type { PairingFailure } from '../../transport/pairing/socket'
 
 export interface CapabilityRecipient {
   canAcceptCapability(): boolean
   acceptCapability(capability: Suite02CapabilityLink): boolean
 }
 
-export type PickupPreparation =
-  | { kind: 'restricted' | 'blocked' | 'cancelled' | 'unavailable' }
-  | { kind: 'ready'; intent: PickupIntent }
+type ExchangeTransition = 'pickup-connected' | 'pickup-recovering'
+  | 'pickup-receipt-sent' | 'pickup-receipt-failed'
+  | `pickup-${PairingFailure['reason']}`
 
-export type PickupTransition = 'pickup-ready' | 'pickup-blocked' | 'pickup-cancelled'
-  | 'pickup-unavailable' | 'pickup-proof-sent' | 'pickup-accepted' | 'pickup-rejected'
+export type PickupTransition = ExchangeTransition | 'pickup-ready' | 'pickup-blocked' | 'pickup-cancelled'
+  | 'pickup-proof-sent' | 'pickup-accepted' | 'pickup-rejected'
+
+export const PICKUP_BLOCKED = Symbol('pickup-blocked')
 
 export interface PickupIntent {
   readonly signal: AbortSignal
+  record(transition: ExchangeTransition): void
+  checkAdmission(): boolean
   sendProof(send: () => void): boolean
   accept(delivery: OpenedDelivery): boolean
   cancel(): void
@@ -28,21 +33,25 @@ export function pickupIntent(
   const { signal } = controller
   let phase: 'reserved' | 'sending' | 'proved' | 'finished' = 'reserved'
 
-  function cancel() {
+  function cancel(reason?: unknown) {
     if (phase === 'finished') return
     phase = 'finished'
     detach()
-    controller.abort()
+    controller.abort(reason)
+  }
+
+  function checkAdmission() {
+    if (phase !== 'reserved' || signal.aborted) return false
+    if (recipient.canAcceptCapability()) return !signal.aborted
+    cancel(PICKUP_BLOCKED)
+    record('pickup-blocked')
+    return false
   }
 
   return {
-    signal, cancel,
+    signal, cancel, record, checkAdmission,
     sendProof(send) {
-      if (phase !== 'reserved' || signal.aborted) return false
-      if (!recipient.canAcceptCapability()) {
-        cancel()
-        return false
-      }
+      if (!checkAdmission()) return false
       phase = 'sending'
       try {
         send()
@@ -51,7 +60,7 @@ export function pickupIntent(
         record('pickup-proof-sent')
         return true
       } catch (error) {
-        cancel()
+        cancel(error)
         throw error
       }
     },

@@ -1,32 +1,11 @@
 import { decodeRelayError, RELAY_ERROR, type RelayErrorFrame } from '../protocol'
+import { WEBSOCKET_CLOSED, WEBSOCKET_OPEN, type WebSocketPort } from '../../websocket'
 
-export const WEBSOCKET_OPEN = 1
-export const WEBSOCKET_CLOSING = 2
-export const WEBSOCKET_CLOSED = 3
 // Browser close() only accepts 1000 or application codes from 3000 to 4999.
 export const RELAY_HEARTBEAT_CLOSE_CODE = 4001
 export const RELAY_PROTOCOL_CLOSE_CODE = 4002
 const BUFFER_DRAIN_INTERVAL_MILLISECONDS = 8
 const MAXIMUM_BUFFERED_BYTES = 4 * 65_536
-
-export interface WebSocketPort {
-  binaryType: BinaryType
-  readonly readyState: number
-  readonly bufferedAmount: number
-  send(data: ArrayBufferView<ArrayBuffer>): void
-  close(code?: number, reason?: string): void
-  addEventListener<K extends keyof WebSocketEventMap>(
-    type: K,
-    listener: (event: WebSocketEventMap[K]) => void,
-    options?: AddEventListenerOptions,
-  ): void
-  removeEventListener<K extends keyof WebSocketEventMap>(
-    type: K,
-    listener: (event: WebSocketEventMap[K]) => void,
-  ): void
-}
-
-export type WebSocketFactory = (endpoint: string) => WebSocketPort
 
 export class RelayReceiverError extends Error {
   readonly relayError: RelayErrorFrame | undefined

@@ -40,6 +40,9 @@ export function createReceiverRuntime(
   controller.initialize({ capabilityInput: null, pageUrl })
   const isShareRoute = isShareRouteUrl(pageUrl)
   return {
+    // Pickup is a child of the loaded receiver. A sibling entry would split
+    // relay parsing into another request on every ordinary link open.
+    loadPickup: () => import('../application/pickup/client'),
     surface: controller.presentation.surface,
     canAcceptCapability: () => controller.canAcceptCapability(),
     acceptCapability: capability => controller.acceptCapability(capability),

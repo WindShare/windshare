@@ -1,5 +1,7 @@
 import type { ComponentType } from 'react'
-import type { CapabilityRecipient, PickupPreparation, PickupTransition } from '../application/browser-share/pickup-handoff'
+import type { CapabilityRecipient, PickupIntent, PickupTransition } from '../application/browser-share/pickup-handoff'
+import type { PickupInterruption, PickupResult } from '../application/pickup/client'
+import type { PairingCode } from '../pairing/code'
 import {
   classifyCapabilitySubmission,
   isShareRouteUrl,
@@ -27,7 +29,11 @@ export interface DocumentRuntimeViewProps {
   readonly onDownloadsOpenChange: (open: boolean) => void
 }
 
+type PickupClient = typeof import('../application/pickup/client')
+type PickupPreparation = PickupInterruption | { kind: 'ready', intent: PickupIntent, client: PickupClient }
+
 export interface DocumentRuntime extends CapabilityRecipient {
+  loadPickup(): Promise<PickupClient>
   readonly View: ComponentType<DocumentRuntimeViewProps>
   readonly Downloads: ComponentType<{
     readonly open: boolean
@@ -180,6 +186,13 @@ export class DocumentOwner {
     return 'accepted'
   }
 
+  async submitPickup(service: string, code: PairingCode): Promise<PickupResult> {
+    // Reserve synchronously so navigation or an edit during lazy loading wins.
+    const prepared = await this.preparePickup()
+    if (prepared.kind !== 'ready') return prepared
+    return prepared.client.receivePickup(prepared.intent, service, code)
+  }
+
   async preparePickup(): Promise<PickupPreparation> {
     if (this.#state.kind === 'disposed') return { kind: 'cancelled' }
     if (this.#options.inAppBrowser) return { kind: 'restricted' }
@@ -191,35 +204,44 @@ export class DocumentOwner {
     const controller = new AbortController()
     const operation = { id: ++this.#intentId }
     const record = (transition: PickupTransition) => this.#record(transition, operation)
-    controller.signal.addEventListener('abort', () => record('pickup-cancelled'), { once: true })
+    // Release the form immediately on cancellation even if an import stalls.
+    let cancelLoad!: () => void
+    const stopped = new Promise<null>(resolve => { cancelLoad = () => resolve(null) })
+    const cancelled = () => {
+      cancelLoad()
+      record('pickup-cancelled')
+    }
+    controller.signal.addEventListener('abort', cancelled, { once: true })
     this.#pickup = controller
     previous?.abort()
     if (controller.signal.aborted) return { kind: 'cancelled' }
     const detach = () => {
+      controller.signal.removeEventListener('abort', cancelled)
       if (this.#pickup === controller) this.#pickup = undefined
     }
     if (state.kind === 'unloaded' || state.kind === 'failed') this.#start(null, state.recoveryReason)
-    const runtimeLoad = this.#state.kind === 'loading' ? this.#state.work : undefined
-    try {
-      const [{ pickupIntent }] = await Promise.all([import('../application/browser-share/pickup-handoff'), runtimeLoad])
-      if (controller.signal.aborted) return { kind: 'cancelled' }
-      if (this.#state.kind === 'ready') {
-        const runtime = this.#state.runtime
-        if (runtime.canAcceptCapability()) {
-          const intent = pickupIntent(controller, runtime, detach, record)
-          record('pickup-ready')
-          return { kind: 'ready', intent }
-        }
-        detach()
-        record('pickup-blocked')
-        return { kind: 'blocked' }
-      }
-    } catch {
-      if (controller.signal.aborted) return { kind: 'cancelled' }
+    const loaded = await this.#loadPickup(controller.signal, stopped).catch(() => null)
+    if (controller.signal.aborted) return { kind: 'cancelled' }
+    if (!loaded || loaded === 'blocked') {
+      detach()
+      const kind = loaded ?? 'unavailable'
+      record(`pickup-${kind}`)
+      return { kind }
     }
-    detach()
-    record('pickup-unavailable')
-    return { kind: 'unavailable' }
+    const { runtime, client } = loaded
+    const intent = client.pickupIntent(controller, runtime, detach, record)
+    record('pickup-ready')
+    return { kind: 'ready', intent, client }
+  }
+
+  async #loadPickup(signal: AbortSignal, stopped: Promise<null>) {
+    if (this.#state.kind === 'loading') await Promise.race([this.#state.work, stopped])
+    if (signal.aborted || this.#state.kind !== 'ready') return null
+    const runtime = this.#state.runtime
+    if (!runtime.canAcceptCapability()) return 'blocked' as const
+    const client = await Promise.race([runtime.loadPickup(), stopped])
+    if (!client || signal.aborted) return null
+    return runtime.canAcceptCapability() ? { runtime, client } : 'blocked' as const
   }
 
   cancelPickup(): void {

@@ -28,13 +28,13 @@ const owner = new DocumentOwner({
   pageUrl: initial.pageUrl,
   inAppBrowser,
   supportsPickup: () => window.isSecureContext && window.crypto?.subtle !== undefined &&
-    typeof Worker === 'function' && typeof WebAssembly === 'object',
+    typeof Worker === 'function' && typeof WebAssembly === 'object' && typeof WebSocket === 'function',
   prepareHandoffUrl: shareUrl => syncHandoffLocation(window, shareUrl),
   load: () => import('./document/receiver-runtime').then(module => () =>
     module.createReceiverRuntime(window, diagnostics, initial.pageUrl)),
   acceptDiagnostics: location => intake.accept(location),
   record: event => {
-    performance.mark(`windshare:startup:${event.attempt}:${event.transition}`)
+    performance.mark(`windshare:startup:${event.attempt}:${event.transition}`, { detail: { intentId: event.intentId } })
     if (event.transition === 'handoff' && inAppBrowser !== null) {
       console.info({
         event: 'in_app_browser_handoff',
