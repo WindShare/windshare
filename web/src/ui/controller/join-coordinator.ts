@@ -1,8 +1,8 @@
-import { capabilityInputFingerprint } from '../../application/browser-share/capability-input'
-import type {
-  CapabilityInputLifecycle,
-  CapabilityJoinLease,
+import {
+  type CapabilityLifecycle,
+  ShareAccess,
 } from '../../application/browser-share/capability-lifecycle'
+import type { Suite02CapabilityLink } from '../../crypto/suite02-link'
 import { CapabilityNavigation } from '../../application/browser-share/capability-navigation'
 import type {
   BrowsePage,
@@ -13,6 +13,7 @@ import type { JoinedShareObservation } from '../../application/browser-share/joi
 import type { JoinTransition } from '../../application/receive/contracts'
 import type { ReceiveCoordinator } from '../../application/receive/coordinator'
 import { InitialJoinControl } from '../../receiver/initial-join'
+import { isTerminalRecoveryFailure } from '../../receiver/recovery-failure'
 import {
   idleReceiverSnapshot,
   joiningReceiverSnapshot,
@@ -27,8 +28,8 @@ import { joinFailure } from './failures'
 import type { BrowserNavigationCoordinator } from './navigation'
 
 export interface ShareJoinCoordinatorOptions {
-  readonly gateway: BrowserReceiverGateway
-  readonly capabilityLifecycle: CapabilityInputLifecycle
+  readonly gateway: Pick<BrowserReceiverGateway, 'join'>
+  readonly capabilityLifecycle: CapabilityLifecycle
   readonly receive: ReceiveCoordinator
   readonly browse: BrowserNavigationCoordinator
   readonly draftScope: SelectionDraftScope
@@ -57,6 +58,7 @@ export interface ShareJoinCoordinatorOptions {
 export class ShareJoinCoordinator {
   readonly #options: ShareJoinCoordinatorOptions
   readonly #capabilityNavigation: CapabilityNavigation
+  #comparing: ShareAccess | undefined
   #joinNavigation: AbortController | undefined
   #joinRecovery: InitialJoinControl | undefined
   #joinSessionId = 0
@@ -75,22 +77,59 @@ export class ShareJoinCoordinator {
   }
 
   open(input: string, pageUrl: string): Promise<void> {
-    const lease = this.#options.capabilityLifecycle.beginJoin(input, pageUrl)
-    return this.#capabilityNavigation.open(capabilityInputFingerprint(input, pageUrl), async () => {
+    const access = ShareAccess.fromInput(input, pageUrl)
+    this.#discardComparison()
+    this.#comparing = access
+    return this.#capabilityNavigation.open(access.fingerprint, async () => {
       if (this.#options.isDisposed()) return 'blocked'
       const reason = this.#options.receive.shareNavigationBlockedReason()
       if (reason !== null) {
         this.#options.publish({ ...this.#options.snapshot(), error: { kind: 'blocked', reason } })
         return 'blocked'
       }
-      return await this.#joinOwned(lease, pageUrl) ? 'joined' : 'failed'
+      this.#comparing = undefined
+      return await this.#joinOwned(access) ? 'joined' : 'failed'
     }).then(decision => {
       if (this.#options.isDisposed()) return
       this.#options.recordIntent(`share-navigation-${decision}`)
       if (decision === 'reused' && this.#options.snapshot().connection.kind === 'reconnecting') {
         this.#options.requestReconnect()
       }
-    }).finally(() => lease.release())
+    }).finally(() => {
+      if (this.#comparing === access) this.#discardComparison()
+    })
+  }
+
+  canAcceptCapability(): boolean {
+    return !this.#options.isDisposed() && this.#options.receive.shareNavigationBlockedReason() === null
+  }
+
+  acceptCapability(capability: Suite02CapabilityLink): boolean {
+    if (!this.canAcceptCapability()) return false
+    const access = ShareAccess.adopt(capability)
+    this.#replace(access)
+    // Publishing the joining stage can synchronously cancel or replace this visit.
+    return this.#options.capabilityLifecycle.owns(access)
+  }
+
+  retry(): void {
+    const access = this.#options.capabilityLifecycle.retryable
+    if (!access || !this.canAcceptCapability()) return
+    this.#options.recordIntent('retry-join')
+    this.#replace(access)
+  }
+
+  #replace(access: ShareAccess): void {
+    // A verified handoff must be owned before the receipt callback returns.
+    // Its transport, not the asynchronous URL comparison, deduplicates delivery.
+    this.#discardComparison()
+    this.#capabilityNavigation.reset(access.fingerprint)
+    void this.#joinOwned(access).catch(() => undefined)
+  }
+
+  #discardComparison(): void {
+    this.#comparing?.release()
+    this.#comparing = undefined
   }
 
   requestReconnect(): boolean {
@@ -109,10 +148,14 @@ export class ShareJoinCoordinator {
     const reason = new DOMException('Connection waiting cancelled', 'AbortError')
     this.#joinNavigation = undefined
     this.#joinRecovery = undefined
-    this.#capabilityNavigation.clear()
+    this.#discardComparison()
+    this.#options.capabilityLifecycle.discard()
+    this.#capabilityNavigation.reset(this.#options.capabilityLifecycle.committedIdentity)
     navigation.abort(reason)
     this.#options.browse.cancel(reason)
     if (this.#restoreSuspendedShare(null)) return
+    this.#options.capabilityLifecycle.clear()
+    this.#capabilityNavigation.reset()
     const previous = this.#options.currentJoinedShare()
     if (this.#options.snapshot().share === null && previous !== undefined) {
       this.#options.setJoinedShare(undefined)
@@ -133,7 +176,9 @@ export class ShareJoinCoordinator {
     if (this.#options.isDisposed()) return
     const snapshot = this.#options.snapshot()
     if (snapshot.share !== null || snapshot.phase !== 'failed') return
-    this.#capabilityNavigation.clear()
+    this.#discardComparison()
+    this.#options.capabilityLifecycle.clear()
+    this.#capabilityNavigation.reset()
     const previous = this.#options.currentJoinedShare()
     if (previous !== undefined) {
       this.#options.setJoinedShare(undefined)
@@ -150,7 +195,9 @@ export class ShareJoinCoordinator {
   async dispose(): Promise<void> {
     const suspended = this.#suspendedBrowse
     this.#suspendedBrowse = undefined
-    this.#capabilityNavigation.clear()
+    this.#discardComparison()
+    this.#options.capabilityLifecycle.clear()
+    this.#capabilityNavigation.reset()
     this.#joinNavigation?.abort(new DOMException('Receiver disposed', 'AbortError'))
     this.#joinNavigation = undefined
     this.#joinRecovery = undefined
@@ -172,10 +219,8 @@ export class ShareJoinCoordinator {
     this.#suspendedBrowse = Object.freeze({ joined, joinSessionId, share, draftMode: draft.mode })
   }
 
-  async #joinOwned(
-    lease: CapabilityJoinLease,
-    pageUrl: string,
-  ): Promise<boolean> {
+  async #joinOwned(access: ShareAccess): Promise<boolean> {
+    this.#options.capabilityLifecycle.stage(access)
     const navigation = new AbortController()
     const joinSessionId = ++this.#joinSessionId
     let candidate: JoinedBrowserShare | undefined
@@ -190,7 +235,6 @@ export class ShareJoinCoordinator {
         this.#options.browse.cancel(reason)
         this.#options.cancelPendingReplacement()
         this.#suspendCurrentShare()
-        lease.activate()
         this.#options.receive.suspendForNewShare()
         this.#options.publish(joiningReceiverSnapshot(this.#options.snapshot(), joinSessionId))
         return this.#options.previews.close()
@@ -200,15 +244,14 @@ export class ShareJoinCoordinator {
       navigation.signal.throwIfAborted()
       const recovery = new InitialJoinControl()
       this.#joinRecovery = recovery
-      const joined = await lease.handoff(ownedInput =>
-        this.#options.gateway.join(ownedInput, pageUrl, navigation.signal, {
-          control: recovery,
-          onStopped: stop => { void this.#options.receive.observeStoppedShare(stop) },
-          onState: ({ join, publicShareId }) => {
-            if (this.#joinRecovery !== recovery || !this.#joinReplacementIsCurrent(navigation)) return
-            this.#options.publish({ ...this.#options.snapshot(), joinSessionId, publicShareId, connection: { kind: 'idle', join } })
-          },
-        }))
+      const joined = await this.#options.gateway.join(access.copyForJoin, navigation.signal, {
+        control: recovery,
+        onStopped: stop => { void this.#options.receive.observeStoppedShare(stop) },
+        onState: ({ join, publicShareId }) => {
+          if (this.#joinRecovery !== recovery || !this.#joinReplacementIsCurrent(navigation)) return
+          this.#options.publish({ ...this.#options.snapshot(), joinSessionId, publicShareId, connection: { kind: 'idle', join } })
+        },
+      })
       candidate = joined
       if (!this.#joinReplacementIsCurrent(navigation)) {
         this.#traceJoin('stale_replacement', joinSessionId)
@@ -216,6 +259,7 @@ export class ShareJoinCoordinator {
       }
       const previous = this.#suspendedBrowse?.joined
       this.#suspendedBrowse = undefined
+      this.#options.capabilityLifecycle.commit(access)
       this.#options.setJoinedShare(joined)
       this.#options.draftScope.reset()
       this.#joinRecovery = undefined
@@ -228,10 +272,10 @@ export class ShareJoinCoordinator {
       await this.#openInitialBrowsePage(joined)
       return this.#joinReplacementIsCurrent(navigation)
     } catch (error) {
-      this.#options.transition(() => this.#handleJoinFailure(error, lease, navigation, joinSessionId))
+      this.#options.transition(() => this.#handleJoinFailure(error, access, navigation, joinSessionId))
       return false
     } finally {
-      this.#finishJoinAttempt(navigation, lease, candidate, joinedReplacementInstalled)
+      this.#finishJoinAttempt(navigation, candidate, joinedReplacementInstalled)
     }
   }
 
@@ -249,7 +293,6 @@ export class ShareJoinCoordinator {
 
   #finishJoinAttempt(
     navigation: AbortController,
-    lease: CapabilityJoinLease,
     candidate: JoinedBrowserShare | undefined,
     installed: boolean,
   ): void {
@@ -257,7 +300,6 @@ export class ShareJoinCoordinator {
       this.#joinNavigation = undefined
       this.#joinRecovery = undefined
     }
-    lease.release()
     if (candidate !== undefined && !installed) void candidate.close().catch(() => undefined)
   }
 
@@ -267,7 +309,7 @@ export class ShareJoinCoordinator {
 
   #handleJoinFailure(
     error: unknown,
-    lease: CapabilityJoinLease,
+    access: ShareAccess,
     navigation: AbortController,
     joinSessionId: number,
   ): void {
@@ -276,12 +318,18 @@ export class ShareJoinCoordinator {
     }
     this.#joinNavigation = undefined
     this.#joinRecovery = undefined
-    this.#reportJoinFailure(lease.diagnosticError(error))
+    this.#reportJoinFailure(access.redactor.value(error))
     this.#traceJoin('failed', joinSessionId)
-    const cause = joinFailure(error, lease.publicError(error))
+    const lifecycle = this.#options.capabilityLifecycle
+    const cause = joinFailure(error, lifecycle.publicError(error, access))
+    lifecycle.fail(access, cause.kind === 'open' && !isTerminalRecoveryFailure(error) ? 'retry' : 'discard')
     const attempted = this.#options.snapshot()
     const attemptedShareId = attempted.joinSessionId === joinSessionId ? attempted.publicShareId : null
-    if (this.#restoreSuspendedShare({ kind: 'share-switch-failed', cause, attemptedShareId })) return
+    if (this.#restoreSuspendedShare({ kind: 'share-switch-failed', cause, attemptedShareId })) {
+      this.#capabilityNavigation.restore(lifecycle.committedIdentity)
+      return
+    }
+    this.#capabilityNavigation.restore(undefined)
     this.#fail(cause)
   }
 

@@ -1,4 +1,5 @@
 import { BrowserReceiverGateway } from '../../src/application/browser-share/gateway'
+import { capabilityFromInput } from '../../src/application/browser-share/capability-input'
 import { BrowserOfferChannelFactory } from '../../src/connectivity/peer-offer'
 import { SessionSignalingRoute } from '../../src/connectivity/session-signaling'
 import { createTaskId } from '../../src/transfer/selection'
@@ -95,7 +96,7 @@ async function runTransfer(
 
   try {
     const gateway = createGateway(input, bridge, relayCut, peerRelease, peerHarness)
-    joined = await gateway.join(input.key, window.location.href)
+    joined = await gateway.join(() => capabilityFromInput(input.key, window.location.href))
     const selection = joined.selection.snapshot()
     const shape = await joined.inspectSelection(selection, new AbortController().signal)
     if (shape.kind !== 'single-file') {

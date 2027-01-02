@@ -52,6 +52,8 @@ export function ReceiverHeading({ controller, actions, onOpenDetails }: {
         breadcrumbs={breadcrumbs}
         onRetrySave={attemptId => { controller.retrySave(attemptId) }}
       />
+      {typeof snapshot.error === 'object' && snapshot.error.kind === 'share-switch-failed' && controller.canRetryJoin &&
+        <button type="button" className="quiet-action" onClick={() => controller.retryJoin()}>{t.retryNow}</button>}
       <DiagnosticsEntry label={t.exportDiagnostics} />
     </div>}
     {snapshot.connection.kind === 'reconnecting' && <ConnectionRecovery activity={snapshot.connection.activity} retry={() => controller.requestReconnect()} />}

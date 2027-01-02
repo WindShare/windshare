@@ -1,3 +1,6 @@
+import { concatBytes, encodeBase64Url } from '../../crypto/bytes'
+import { cloneSuite02Capability, type Suite02CapabilityLink } from '../../crypto/suite02-link'
+import { capabilityFingerprint, capabilityFromInput } from './capability-input'
 import {
   capabilityRedactionValuesFromInput,
   createCapabilityRedactor,
@@ -14,115 +17,134 @@ export interface CapabilityLifecycleOptions {
   readonly diagnosticFormatter?: DiagnosticFormatter
 }
 
-/**
- * A join lease owns the separate-key string until the gateway receives it.
- * Keeping handoff and release here prevents controller branches from retaining
- * another copy while an asynchronous gateway failure is being formatted.
- */
-export interface CapabilityJoinLease {
-  readonly activate: () => void
-  readonly handoff: <T>(operation: (input: string) => T) => T
-  readonly publicError: (error: unknown) => string
-  readonly diagnosticError: (error: unknown) => unknown
-  readonly release: () => void
+type Authority =
+  | { kind: 'parsing' }
+  | { kind: 'ready'; capability: Suite02CapabilityLink }
+  | { kind: 'invalid'; error: unknown }
+  | { kind: 'released' }
+
+/** The fingerprint and every JOIN share a single parse, including its failure. */
+export class ShareAccess {
+  readonly fingerprint: Promise<string | undefined>
+  readonly redactor: CapabilityRedactor
+  readonly #parsed: Promise<void>
+  #authority: Authority
+
+  private constructor(redactor: CapabilityRedactor, source: Suite02CapabilityLink | Promise<Suite02CapabilityLink>) {
+    this.redactor = redactor
+    if (source instanceof Promise) {
+      this.#authority = { kind: 'parsing' }
+      this.#parsed = source.then(capability => {
+        if (this.#authority.kind === 'released') capability.readSecret.fill(0)
+        else this.#authority = { kind: 'ready', capability }
+      }, (error: unknown) => {
+        if (this.#authority.kind !== 'released') this.#authority = { kind: 'invalid', error }
+      })
+      this.fingerprint = this.#parsed.then(() =>
+        this.#authority.kind === 'ready' ? capabilityFingerprint(this.#authority.capability) : undefined)
+    } else {
+      this.#authority = { kind: 'ready', capability: source }
+      this.#parsed = Promise.resolve()
+      this.fingerprint = capabilityFingerprint(source)
+    }
+  }
+
+  static fromInput(input: string, pageUrl: string): ShareAccess {
+    const redactor = createCapabilityRedactor(capabilityRedactionValuesFromInput(input, pageUrl))
+    return new ShareAccess(redactor, capabilityFromInput(input, pageUrl))
+  }
+
+  /** Takes ownership of a verified delivery without turning it into a navigation. */
+  static adopt(capability: Suite02CapabilityLink): ShareAccess {
+    const key = concatBytes([Uint8Array.of(capability.suite), capability.readSecret, capability.pkHash])
+    try {
+      return new ShareAccess(createCapabilityRedactor({
+        fragment: encodeBase64Url(key),
+        separateKey: encodeBase64Url(capability.readSecret),
+      }), capability)
+    } finally {
+      key.fill(0)
+    }
+  }
+
+  get canRetry(): boolean { return this.#authority.kind === 'ready' }
+
+  readonly copyForJoin = async (): Promise<Suite02CapabilityLink> => {
+    await this.#parsed
+    const authority = this.#authority
+    if (authority.kind === 'invalid') throw authority.error
+    if (authority.kind !== 'ready') throw new Error('Share access has ended')
+    return cloneSuite02Capability(authority.capability)
+  }
+
+  releaseAuthority(): void {
+    if (this.#authority.kind === 'ready') this.#authority.capability.readSecret.fill(0)
+    this.#authority = { kind: 'released' }
+  }
+
+  release(): void {
+    this.releaseAuthority()
+    this.redactor.clear()
+  }
 }
 
-/**
- * Owns capability redactors, join leases, and error publication for a
- * receiver instance. The controller delegates this boundary so navigation and
- * transfer orchestration cannot accidentally reintroduce secret retention.
- */
-export class CapabilityInputLifecycle {
+/** A replacement can roll back. Keep the committed share's redactor until its session is retired. */
+export class CapabilityLifecycle {
   readonly #diagnosticFormatter: DiagnosticFormatter
-  #redactor: CapabilityRedactor | undefined
+  #committed: ShareAccess | undefined
+  #candidate: { phase: 'joining' | 'retry'; access: ShareAccess } | undefined
 
   constructor(options: CapabilityLifecycleOptions = {}) {
     this.#diagnosticFormatter = options.diagnosticFormatter ?? formatPublicError
   }
 
-  beginJoin(input: string, pageUrl: string): CapabilityJoinLease {
-    const redactor = createCapabilityRedactor(
-      capabilityRedactionValuesFromInput(input, pageUrl),
-    )
-    return new OwnedCapabilityJoinLease(
-      input,
-      redactor,
-      (next) => this.#replace(next),
-      (error) => this.#format(error, redactor),
-    )
+  get committedIdentity(): Promise<string | undefined> | undefined {
+    return this.#committed?.fingerprint
   }
 
-  publicError(error: unknown): string {
-    return this.#format(error, this.#redactor)
+  get retryable(): ShareAccess | undefined {
+    return this.#candidate?.phase === 'retry' ? this.#candidate.access : undefined
   }
 
-  diagnosticError(error: unknown): unknown {
-    return this.#redactor === undefined ? formatDiagnosticValue(error) : this.#redactor.value(error)
+  stage(access: ShareAccess): void {
+    if (this.#candidate?.access !== access) this.discard()
+    this.#candidate = { phase: 'joining', access }
+  }
+
+  owns(access: ShareAccess): boolean {
+    return this.#candidate?.access === access || this.#committed === access
+  }
+
+  fail(access: ShareAccess, disposition: 'retry' | 'discard'): void {
+    if (this.#candidate?.access !== access) return
+    if (disposition === 'retry' && access.canRetry) this.#candidate.phase = 'retry'
+    else this.discard()
+  }
+
+  commit(access: ShareAccess): void {
+    if (this.#candidate?.access !== access) throw new Error('Share access is no longer current')
+    // BrowserSessionFactory already owns the reconnect key.
+    access.releaseAuthority()
+    this.#committed?.release()
+    this.#committed = access
+    this.#candidate = undefined
+  }
+
+  discard(): void {
+    this.#candidate?.access.release()
+    this.#candidate = undefined
   }
 
   clear(): void {
-    this.#redactor?.clear()
-    this.#redactor = undefined
+    this.discard()
+    this.#committed?.release()
+    this.#committed = undefined
   }
 
-  #format(error: unknown, redactor: CapabilityRedactor | undefined): string {
+  publicError(error: unknown, access = this.#committed): string {
+    const redactor = access?.redactor
     const formatted = this.#diagnosticFormatter(error, redactor)
     return redactor?.redactText(formatted) ?? formatted
-  }
-
-  #replace(next: CapabilityRedactor | undefined): void {
-    if (this.#redactor === next) return
-    this.#redactor?.clear()
-    this.#redactor = next
-  }
-}
-
-class OwnedCapabilityJoinLease implements CapabilityJoinLease {
-  #input: string | undefined
-  readonly #redactor: CapabilityRedactor
-  readonly #activateOwner: (redactor: CapabilityRedactor) => void
-  readonly #formatError: (error: unknown) => string
-  #activated = false
-
-  constructor(
-    input: string,
-    redactor: CapabilityRedactor,
-    activateOwner: (redactor: CapabilityRedactor) => void,
-    formatError: (error: unknown) => string,
-  ) {
-    this.#input = input
-    this.#redactor = redactor
-    this.#activateOwner = activateOwner
-    this.#formatError = formatError
-  }
-
-  activate(): void {
-    if (this.#activated) return
-    if (this.#input === undefined) throw new Error('Capability join lease was already released')
-    this.#activated = true
-    this.#activateOwner(this.#redactor)
-  }
-
-  handoff<T>(operation: (input: string) => T): T {
-    const input = this.#input
-    if (input === undefined) throw new Error('Capability input was already handed off')
-    // Clear the lease before invoking user code. A rejected gateway promise then
-    // cannot retain a second owner in this lifecycle object.
-    this.#input = undefined
-    return operation(input)
-  }
-
-  publicError(error: unknown): string {
-    return this.#formatError(error)
-  }
-
-  diagnosticError(error: unknown): unknown {
-    return this.#redactor.value(error)
-  }
-
-  release(): void {
-    this.#input = undefined
-    if (!this.#activated) this.#redactor.clear()
   }
 }
 

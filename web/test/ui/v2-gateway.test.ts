@@ -12,16 +12,15 @@ const captured = vi.hoisted(() => ({
   dialCalls: 0,
 }))
 
-vi.mock('../../src/crypto/suite02-link', () => ({
-  decodeSuite02CapabilityKey: vi.fn(),
-  parseSuite02CapabilityLink: vi.fn(async () => ({
-    shareId: 'share',
-    pkHash: new Uint8Array(32),
-    readSecret: new Uint8Array(32),
-    relays: ['http://relay.test'],
-    nodeAliases: [],
-  })),
-}))
+const copyForJoin = async () => ({
+  suite: 2 as const,
+  shareId: 'share',
+  shareIdRaw: new Uint8Array(12),
+  pkHash: new Uint8Array(32),
+  readSecret: new Uint8Array(32),
+  relays: ['http://relay.test'],
+  nodeAliases: [],
+})
 
 vi.mock('../../src/crypto/bytes', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/crypto/bytes')>()
@@ -150,6 +149,26 @@ describe('v2 browser gateway connectivity injection', () => {
     } as unknown as ShareDescriptor)
   })
 
+  it('erases a cancelled join key even while session setup is still waiting', async () => {
+    const capability = await copyForJoin()
+    capability.readSecret.fill(7)
+    const controller = new AbortController()
+    let resume!: () => void
+    const started = new Promise<void>(resolve => {
+      captured.onConnect = () => new Promise<void>(finish => {
+        resume = finish
+        resolve()
+      })
+    })
+    const gateway = new BrowserReceiverGateway({ policy: 'relay-only' })
+    const joining = gateway.join(async () => capability, controller.signal)
+    await started
+    controller.abort()
+    expect(capability.readSecret.some(Boolean)).toBe(false)
+    resume()
+    await expect(joining).rejects.toThrow()
+  })
+
   it('forwards lazy protocol and connectivity traces through every generation boundary', async () => {
     const offersFactory = () => ({ offer: vi.fn() }) as never
     const nativePeerUsable = () => true
@@ -176,8 +195,7 @@ describe('v2 browser gateway connectivity injection', () => {
 
     const onState = vi.fn()
     const joined = await gateway.join(
-      'https://receiver.test/s/share#key',
-      'https://receiver.test/s/share',
+      copyForJoin,
       undefined,
       { onState },
     )
@@ -215,7 +233,7 @@ describe('v2 browser gateway connectivity injection', () => {
     const network = new BuiltinNetwork(undefined, { directory: { cache, fetch, now: () => seed.notBefore } })
     const gateway = new BrowserReceiverGateway({ network })
     try {
-      const joined = await gateway.join('https://receiver.test/s/share#key', 'https://receiver.test/s/share')
+      const joined = await gateway.join(copyForJoin)
       expect(load).toHaveBeenCalledOnce()
       expect(fetch).not.toHaveBeenCalled()
       const peer = captured.supervisorOptions.at(-1)?.peerRecovery as PeerRecoveryDependencies
@@ -250,7 +268,7 @@ describe('v2 browser gateway connectivity injection', () => {
     captured.onConnect = () => updated
     try {
       const gateway = new BrowserReceiverGateway({ network })
-      const joined = await gateway.join('https://receiver.test/s/share#key', 'https://receiver.test/s/share')
+      const joined = await gateway.join(copyForJoin)
       const peer = captured.supervisorOptions.at(-1)?.peerRecovery as PeerRecoveryDependencies
       const planner = new PeerProfilePlanner(peer.endpoints)
       expect(fresh.nodes.flatMap(node => node.stun.map(target => target.url))).toContain(planner.select(1, 1, 0).urls[0])
@@ -263,7 +281,7 @@ describe('v2 browser gateway connectivity injection', () => {
     const network = { resolve: resolveLinkRelays, iceEndpoints: vi.fn(defaultICEEndpointPool) }
     for (const options of [{ policy: 'relay-only' as const }, { peerRecovery: { endpoints: defaultICEEndpointPool() } }]) {
       const gateway = new BrowserReceiverGateway({ network, ...options })
-      const joined = await gateway.join('https://receiver.test/s/share#key', 'https://receiver.test/s/share')
+      const joined = await gateway.join(copyForJoin)
       await joined.close()
     }
     expect(network.iceEndpoints).not.toHaveBeenCalled()
@@ -281,8 +299,7 @@ describe('v2 browser gateway connectivity injection', () => {
     })
 
     const joined = await gateway.join(
-      'https://receiver.test/s/share#key',
-      'https://receiver.test/s/share',
+      copyForJoin,
     )
 
     expect(createCatalogStore).toHaveBeenCalledOnce()
@@ -339,8 +356,7 @@ describe('v2 browser gateway connectivity injection', () => {
     })
 
     const joined = await racingGateway.join(
-      'https://receiver.test/s/share#key',
-      'https://receiver.test/s/share',
+      copyForJoin,
     )
     expect(createCatalogStore).toHaveBeenCalledOnce()
     const seeded = customStore.loadDirectory(syntheticRootId)
@@ -366,8 +382,7 @@ describe('v2 browser gateway connectivity injection', () => {
     })
 
     const failure: unknown = await constrainedGateway.join(
-      'https://receiver.test/s/share#key',
-      'https://receiver.test/s/share',
+      copyForJoin,
     ).catch((cause: unknown) => cause)
 
     expect(captured.dialCalls).toBe(1)

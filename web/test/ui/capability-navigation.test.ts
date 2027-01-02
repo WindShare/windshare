@@ -66,7 +66,7 @@ describe('capability navigation ownership', () => {
     const join = vi.fn(async (): Promise<CapabilityJoinOutcome> => 'joined')
     await navigation.open(identity.promise, join)
     const queued = navigation.open(Promise.resolve('same'), join)
-    navigation.clear()
+    navigation.reset()
     identity.resolve('same')
     expect(await queued).toBe('superseded')
     expect(await navigation.open(Promise.resolve('same'), join)).toBe('opened')

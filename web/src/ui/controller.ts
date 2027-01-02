@@ -1,8 +1,9 @@
 import { blockedAdmission } from '../application/receive/admission'
 import { SelectionPolicy } from '../catalog/selection'
-import { BrowserReceiverGateway, type BrowsePage, type JoinedBrowserShare } from '../application/browser-share/gateway'
+import type { BrowserReceiverGateway, BrowsePage, JoinedBrowserShare } from '../application/browser-share/gateway'
 import { JoinedShareObservation } from '../application/browser-share/joined-observation'
-import { CapabilityInputLifecycle } from '../application/browser-share/capability-lifecycle'
+import { CapabilityLifecycle } from '../application/browser-share/capability-lifecycle'
+import type { Suite02CapabilityLink } from '../crypto/suite02-link'
 import type {
   ReceiveAction,
   RetainedTaskSnapshot,
@@ -55,7 +56,7 @@ export type { ReceiverTraceEvent } from '../application/receive/contracts'
 export class ReceiverController {
   readonly presentation: ReceiverProjections
   readonly #receive: ReceiveCoordinator
-  readonly #capabilityLifecycle: CapabilityInputLifecycle
+  readonly #capabilityLifecycle: CapabilityLifecycle
   readonly #capabilityIntake: ReceiverControllerOptions['capabilityIntake']
   readonly #preferences: ReceiverControllerOptions['preferences']
   readonly #listeners = new Set<() => void>()
@@ -75,12 +76,12 @@ export class ReceiverController {
   #disposed = false
 
   constructor(
-    gateway: BrowserReceiverGateway,
+    gateway: Pick<BrowserReceiverGateway, 'join'>,
     options: ReceiverControllerOptions = {},
   ) {
     this.#preferences = options.preferences
     this.#experienceTrace = new ReceiverExperienceObservability(options.trace)
-    this.#capabilityLifecycle = new CapabilityInputLifecycle(options)
+    this.#capabilityLifecycle = new CapabilityLifecycle(options)
     this.#capabilityIntake = options.capabilityIntake
     this.#receive = new ReceiveCoordinator({
       windowPort: (options.windowPort ?? globalThis) as ReceiveCoordinatorOptions['windowPort'],
@@ -203,6 +204,16 @@ export class ReceiverController {
     }
     if (captured.capabilityInput !== null) this.#joins.open(captured.capabilityInput, captured.pageUrl).catch(() => undefined)
   }
+
+  canAcceptCapability(): boolean { return this.#joins.canAcceptCapability() }
+
+  acceptCapability(capability: Suite02CapabilityLink): boolean {
+    return this.#joins.acceptCapability(capability)
+  }
+
+  get canRetryJoin(): boolean { return this.#capabilityLifecycle.retryable !== undefined }
+
+  retryJoin(): void { this.#joins.retry() }
 
   requestReconnect(): void {
     if (this.#disposed) return
@@ -504,7 +515,6 @@ export class ReceiverController {
     this.#disposed = true
     this.#saveRetryScope = null
     const closingJoins = this.#joins.dispose()
-    this.#capabilityLifecycle.clear()
     this.#operationTransitions.cancelPendingReplacement()
     this.#browse.cancel(new DOMException('Receiver disposed', 'AbortError'))
     this.#joinedObservation.close()

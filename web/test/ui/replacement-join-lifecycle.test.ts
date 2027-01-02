@@ -31,6 +31,14 @@ const PAGE_URL = 'https://windshare.example/'
 
 function shareId(link: string): string { return new URL(link).pathname.slice('/s/'.length) }
 
+type CopyForJoin = Parameters<BrowserReceiverGateway['join']>[0]
+
+async function joinedId(copy: CopyForJoin) {
+  const capability = await copy()
+  capability.readSecret.fill(0)
+  return capability.shareId
+}
+
 async function makeShareLink(seed: number): Promise<string> {
   const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(seed), new Uint8Array(16).fill(seed))
   return `${PAGE_URL}s/${key.shareId}?r=relay.invalid#${key.encoded}`
@@ -228,11 +236,12 @@ describe('ReceiverController replacement join lifecycle', () => {
     let joinCStarted!: () => void
     const enteredC = new Promise<void>(resolve => { joinCStarted = resolve })
     const gateway = {
-      join: vi.fn<BrowserReceiverGateway['join']>(async (input, _pageUrl, _signal, options) => {
-        if (input === linkA) return shareA.share
-        options?.onState?.({ publicShareId: shareId(input), join: { kind: 'connecting', mode: 'initial' } })
-        if (input === linkB) return await pendingB.promise
-        if (input === linkC) {
+      join: vi.fn<BrowserReceiverGateway['join']>(async (copy, _signal, options) => {
+        const input = await joinedId(copy)
+        if (input === shareId(linkA)) return shareA.share
+        options?.onState?.({ publicShareId: input, join: { kind: 'connecting', mode: 'initial' } })
+        if (input === shareId(linkB)) return await pendingB.promise
+        if (input === shareId(linkC)) {
           joinCStarted()
           return await pendingC.promise
         }
@@ -323,8 +332,9 @@ describe('ReceiverController replacement join lifecycle', () => {
     const linkB = await makeShareLink(32)
     const photoShare = makeSinglePhotoShare(31)
     const gateway = {
-      join: async (input: string) => {
-        if (input === linkA) return photoShare.share
+      join: async (copy: CopyForJoin) => {
+        const input = await joinedId(copy)
+        if (input === shareId(linkA)) return photoShare.share
         throw new Error('sender offline')
       },
     } as unknown as BrowserReceiverGateway
@@ -359,8 +369,9 @@ describe('ReceiverController replacement join lifecycle', () => {
     let joinBStarted!: () => void
     const enteredB = new Promise<void>(resolve => { joinBStarted = resolve })
     const gateway = {
-      join: vi.fn<BrowserReceiverGateway['join']>(async (input, _pageUrl, signal, options) => {
-        if (input === linkA) return shareA.share
+      join: vi.fn<BrowserReceiverGateway['join']>(async (copy, signal, options) => {
+        const input = await joinedId(copy)
+        if (input === shareId(linkA)) return shareA.share
         options?.onState?.({ publicShareId: shareId(linkB), join: { kind: 'paused', reason: 'unreachable' } })
         joinBSignal = signal
         joinBStarted()
@@ -493,9 +504,10 @@ describe('ReceiverController replacement join lifecycle', () => {
     } as unknown as JoinedBrowserShare
     const joinedInputs: string[] = []
     const gateway = {
-      join: vi.fn(async (input: string, _pageUrl: string, signal?: AbortSignal) => {
+      join: vi.fn(async (copy: CopyForJoin, signal?: AbortSignal) => {
+        const input = await joinedId(copy)
         joinedInputs.push(input)
-        if (input === linkA) return photoShare
+        if (input === shareId(linkA)) return photoShare
         return await new Promise<JoinedBrowserShare>((_resolve, reject) => {
           signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
         })
@@ -515,7 +527,7 @@ describe('ReceiverController replacement join lifecycle', () => {
     controller.openLocation({ capabilityInput: linkB, pageUrl: PAGE_URL })
     const joiningB = await waitForController(controller, s => s.phase === 'joining')
     expect(joiningB.preview.state).toBe('idle')
-    expect(joinedInputs).toEqual([linkA])
+    expect(joinedInputs).toEqual([shareId(linkA)])
 
     // Cancelling during pending preview close restores share A and prevents stale dial B.
     controller.cancelJoin()
@@ -525,17 +537,17 @@ describe('ReceiverController replacement join lifecycle', () => {
     )
     closeGates[0]!.resolve(undefined)
     await turn()
-    expect(joinedInputs).toEqual([linkA])
+    expect(joinedInputs).toEqual([shareId(linkA)])
     expect(closeGates).toHaveLength(2)
 
     // A non-cancelled replacement join C also enters joining immediately, then dials after close settles.
     controller.openLocation({ capabilityInput: linkC, pageUrl: PAGE_URL })
     const joiningC = await waitForController(controller, s => s.phase === 'joining')
     expect(joiningC.preview.state).toBe('idle')
-    expect(joinedInputs).toEqual([linkA])
+    expect(joinedInputs).toEqual([shareId(linkA)])
 
     closeGates[1]!.resolve(undefined)
-    await vi.waitFor(() => expect(joinedInputs).toEqual([linkA, linkC]))
+    await vi.waitFor(() => expect(joinedInputs).toEqual([shareId(linkA), shareId(linkC)]))
 
     await controller.dispose()
   })
@@ -550,10 +562,10 @@ describe('ReceiverController joining stage session identity and recovery', () =>
     const linkB = await makeShareLink(62)
     const pendingJoins: ReturnType<typeof deferred<JoinedBrowserShare>>[] = []
     const gateway = {
-      join: vi.fn((_input, _pageUrl, _signal, recovery) => {
+      join: vi.fn<BrowserReceiverGateway['join']>(async (copy, _signal, recovery) => {
         const gate = deferred<JoinedBrowserShare>()
         pendingJoins.push(gate)
-        recovery?.onState?.({ publicShareId: shareId(_input), join: { kind: 'connecting', mode: 'initial' } })
+        recovery?.onState?.({ publicShareId: await joinedId(copy), join: { kind: 'connecting', mode: 'initial' } })
         return gate.promise
       }),
     } as unknown as BrowserReceiverGateway
@@ -644,8 +656,8 @@ describe('ReceiverController joining stage session identity and recovery', () =>
       close: async () => undefined,
     } as unknown as JoinedBrowserShare
     const gateway = {
-      join: vi.fn((_input, _pageUrl, _signal, recovery) => {
-        recovery?.onState?.({ publicShareId: shareId(_input), join: { kind: 'connecting', mode: 'initial' } })
+      join: vi.fn<BrowserReceiverGateway['join']>(async (copy, _signal, recovery) => {
+        recovery?.onState?.({ publicShareId: await joinedId(copy), join: { kind: 'connecting', mode: 'initial' } })
         return joinGate.promise
       }),
     } as unknown as BrowserReceiverGateway
@@ -694,14 +706,15 @@ describe('ReceiverController joining stage session identity and recovery', () =>
     const committedShare = makeMultiPageShare(72).share
     let joinCalls = 0
     const gateway = {
-      join: async (input: string) => {
+      join: async (copy: CopyForJoin) => {
+        const input = await joinedId(copy)
         joinCalls += 1
-        if (input === linkA && failInitialJoin) {
+        if (input === shareId(linkA) && failInitialJoin) {
           throw new RelayReceiverError('denied', {
             relayError: { code: RELAY_ERROR.accessDenied, retryAfterMilliseconds: 0 },
           })
         }
-        if (input === linkB) throw new Error('replacement failed')
+        if (input === shareId(linkB)) throw new Error('replacement failed')
         return committedShare
       },
     } as unknown as BrowserReceiverGateway
@@ -764,7 +777,8 @@ describe('ReceiverController viewStage and surface projections', () => {
     let firstJoinGate: ReturnType<typeof deferred<JoinedBrowserShare>> | undefined
     let firstJoinState: ((state: { kind: 'waiting'; mode: 'initial'; reason: 'unreachable'; delayMilliseconds: number; nextAttemptAt: number; cooldownUntil: number }) => void) | undefined
     const gateway = {
-      join: vi.fn<BrowserReceiverGateway['join']>((input, _pageUrl, _signal, options) => {
+      join: vi.fn<BrowserReceiverGateway['join']>(async (copy, _signal, options) => {
+        const input = await joinedId(copy)
         attempt += 1
         if (attempt === 1) {
           firstJoinGate = deferred<JoinedBrowserShare>()
@@ -773,7 +787,7 @@ describe('ReceiverController viewStage and surface projections', () => {
           options?.onState?.({ publicShareId, join: { kind: 'connecting', mode: 'initial' } })
           return firstJoinGate.promise
         }
-        if (input === linkA) return Promise.resolve(shareA)
+        if (input === shareId(linkA)) return Promise.resolve(shareA)
         return Promise.reject(new Error('replacement unavailable'))
       }),
     } as unknown as BrowserReceiverGateway

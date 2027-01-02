@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import { decodeSuite02CapabilityKey, encodeSuite02CapabilityKey } from '../../src/crypto/suite02-link'
-import { capabilityFromInput, capabilityInputFingerprint } from '../../src/application/browser-share/capability-input'
+import { capabilityFromInput } from '../../src/application/browser-share/capability-input'
+import { ShareAccess } from '../../src/application/browser-share/capability-lifecycle'
+
+async function capabilityInputFingerprint(input: string, pageUrl: string) {
+  const access = ShareAccess.fromInput(input, pageUrl)
+  try { return await access.fingerprint } finally { access.release() }
+}
 
 describe('capability input identity', () => {
   it('recognizes a complete link and its separate key as the same capability', async () => {

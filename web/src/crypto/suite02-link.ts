@@ -233,6 +233,15 @@ export async function parseSuite02CapabilityLink(
     throw new CryptoError('malformed-link', 'Suite-02 capability URL is incomplete')
   }
   const capability = await decodeSuite02CapabilityKey(url.hash.slice(1), runtime)
+  try {
+    return validateLinkRoute(url, capability)
+  } catch (error) {
+    capability.readSecret.fill(0)
+    throw error
+  }
+}
+
+function validateLinkRoute(url: URL, capability: Suite02CapabilityKey): Suite02CapabilityLink {
   let path = url.pathname
   while (path.endsWith('/')) path = path.slice(0, -1)
   const lastSlash = path.lastIndexOf('/')

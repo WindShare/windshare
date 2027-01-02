@@ -13,11 +13,13 @@ import './initial-join.css'
 export function InitialJoinFailureCard({
   failure,
   publicShareId,
+  onRetry,
   onEnterAnotherLink,
   isShareRoute = true,
 }: {
   readonly failure: ReceiverFailure
   readonly publicShareId: string | null
+  readonly onRetry: (() => void) | undefined
   readonly onEnterAnotherLink: () => void
   readonly isShareRoute?: boolean
 }) {
@@ -39,12 +41,13 @@ export function InitialJoinFailureCard({
         </div>}
       </FailureNotice>
     </div>}
-    actions={model.canTryAnotherLink ? (
-      <button type="button" className="primary-action" onClick={onEnterAnotherLink}>
+    actions={model.canTryAnotherLink ? <>
+      {onRetry && <button type="button" className="primary-action" onClick={onRetry}>{t.retryNow}</button>}
+      <button type="button" className={onRetry ? 'focused-secondary-action' : 'primary-action'} onClick={onEnterAnotherLink}>
         <AppIcon name="link" />
         <span>{t.enterAnotherLink}</span>
       </button>
-    ) : undefined}
+    </> : undefined}
     footer={<>
       {model.showBackHome && <>
         <a className="focused-footer-link" href="/">

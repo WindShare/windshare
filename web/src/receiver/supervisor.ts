@@ -702,6 +702,9 @@ export class ReceiverReconnectSupervisor implements ContentGenerationProvider {
     this.#generationListeners.clear()
     this.content.close()
     this.pathActivity.close()
+    // The browser can suspend teardown at the first await. Revoke redial
+    // authority in the same turn as the lifetime signal.
+    if (!this.#failed) this.#factory.close()
     await Promise.allSettled([
       this.connectivity.close(),
       this.#current.close(),
@@ -709,7 +712,6 @@ export class ReceiverReconnectSupervisor implements ContentGenerationProvider {
       ...this.#retiring.values(),
       ...(this.#reconcileTask === undefined ? [] : [this.#reconcileTask]),
     ])
-    this.#factory.close()
   }
 }
 

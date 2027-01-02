@@ -41,6 +41,8 @@ export function createReceiverRuntime(
   const isShareRoute = isShareRouteUrl(pageUrl)
   return {
     surface: controller.presentation.surface,
+    canAcceptCapability: () => controller.canAcceptCapability(),
+    acceptCapability: capability => controller.acceptCapability(capability),
     openLocation: captured => controller.openLocation(captured),
     refreshDownloads: () => controller.refreshDownloads(),
     View: function ReceiverSurface(props) {
@@ -50,8 +52,8 @@ export function createReceiverRuntime(
       return <ReceiverDownloads controller={controller} {...props} />
     },
     dispose: async () => {
-      network.close()
-      await controller.dispose()
+      const closing = controller.dispose()
+      try { network.close() } finally { await closing }
     },
   }
 }

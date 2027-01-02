@@ -1,4 +1,5 @@
 import type { ComponentType } from 'react'
+import type { CapabilityRecipient, PickupPreparation, PickupTransition } from '../application/browser-share/pickup-handoff'
 import {
   classifyCapabilitySubmission,
   isShareRouteUrl,
@@ -26,7 +27,7 @@ export interface DocumentRuntimeViewProps {
   readonly onDownloadsOpenChange: (open: boolean) => void
 }
 
-export interface DocumentRuntime {
+export interface DocumentRuntime extends CapabilityRecipient {
   readonly View: ComponentType<DocumentRuntimeViewProps>
   readonly Downloads: ComponentType<{
     readonly open: boolean
@@ -79,6 +80,7 @@ export interface DocumentSnapshot {
 export interface DocumentOwnerOptions {
   readonly pageUrl: string
   readonly inAppBrowser?: InAppBrowser | null
+  readonly supportsPickup?: () => boolean
   readonly prepareHandoffUrl?: (shareUrl: string) => boolean
   readonly buildBareKeyHandoffUrl?: BareKeyHandoffUrlBuilder
   readonly load: () => Promise<() => DocumentRuntime>
@@ -86,7 +88,7 @@ export interface DocumentOwnerOptions {
   readonly record: (event: Readonly<{
     attempt: number
     intentId: number | null
-    transition: 'handoff' | 'handoff-rejected' | 'handoff-failed' | 'loading' | 'ready' | 'failed' | 'disposed'
+    transition: 'handoff' | 'handoff-rejected' | 'handoff-failed' | 'loading' | 'ready' | 'failed' | 'disposed' | PickupTransition
     handoffResolution?: ShareHandoffResolutionKind
     handoffRejection?: ShareHandoffRejectionReason
     handoffFailure?: ShareHandoffFailureReason
@@ -122,6 +124,7 @@ export class DocumentOwner {
   #attempt = 0
   #intentId = 0
   #pendingHandoffId: number | null = null
+  #pickup: AbortController | undefined
   #downloadsOpen = false
   #snapshot: DocumentSnapshot
 
@@ -147,6 +150,7 @@ export class DocumentOwner {
 
   openLocation(location: CapturedLocation): void {
     if (this.#state.kind === 'disposed') return
+    this.cancelPickup()
     const inAppBrowser = this.#options.inAppBrowser ?? null
     if (inAppBrowser !== null) {
       this.#openInAppLocation(inAppBrowser, location)
@@ -157,6 +161,7 @@ export class DocumentOwner {
 
   submitKey(input: string): KeySubmissionOutcome | Promise<KeySubmissionOutcome> {
     if (this.#state.kind === 'disposed') return 'ignored'
+    this.cancelPickup()
     const trimmed = input.trim()
     if (trimmed.length === 0) return 'invalid'
     // Interactive form submissions share one strict Suite-02 syntax gate across normal and
@@ -173,6 +178,54 @@ export class DocumentOwner {
       : classified.bareKeyInput
     this.#openNormalLocation({ capabilityInput, pageUrl: this.#options.pageUrl })
     return 'accepted'
+  }
+
+  async preparePickup(): Promise<PickupPreparation> {
+    if (this.#state.kind === 'disposed') return { kind: 'cancelled' }
+    if (this.#options.inAppBrowser) return { kind: 'restricted' }
+    if (this.#options.supportsPickup?.() === false) return { kind: 'unavailable' }
+    const state = this.#state
+    if ((state.kind === 'loading' || state.kind === 'failed') && state.intent) return { kind: 'blocked' }
+
+    const previous = this.#pickup
+    const controller = new AbortController()
+    const operation = { id: ++this.#intentId }
+    const record = (transition: PickupTransition) => this.#record(transition, operation)
+    controller.signal.addEventListener('abort', () => record('pickup-cancelled'), { once: true })
+    this.#pickup = controller
+    previous?.abort()
+    if (controller.signal.aborted) return { kind: 'cancelled' }
+    const detach = () => {
+      if (this.#pickup === controller) this.#pickup = undefined
+    }
+    if (state.kind === 'unloaded' || state.kind === 'failed') this.#start(null, state.recoveryReason)
+    const runtimeLoad = this.#state.kind === 'loading' ? this.#state.work : undefined
+    try {
+      const [{ pickupIntent }] = await Promise.all([import('../application/browser-share/pickup-handoff'), runtimeLoad])
+      if (controller.signal.aborted) return { kind: 'cancelled' }
+      if (this.#state.kind === 'ready') {
+        const runtime = this.#state.runtime
+        if (runtime.canAcceptCapability()) {
+          const intent = pickupIntent(controller, runtime, detach, record)
+          record('pickup-ready')
+          return { kind: 'ready', intent }
+        }
+        detach()
+        record('pickup-blocked')
+        return { kind: 'blocked' }
+      }
+    } catch {
+      if (controller.signal.aborted) return { kind: 'cancelled' }
+    }
+    detach()
+    record('pickup-unavailable')
+    return { kind: 'unavailable' }
+  }
+
+  cancelPickup(): void {
+    const previous = this.#pickup
+    this.#pickup = undefined
+    previous?.abort()
   }
 
   #openNormalLocation(location: CapturedLocation): void {
@@ -202,6 +255,7 @@ export class DocumentOwner {
   }
 
   cancelOpening(): void {
+    this.cancelPickup()
     if (this.#state.kind !== 'loading' && this.#state.kind !== 'failed') return
     if (this.#state.intent === null) return
     if (this.#downloadsOpen) {
@@ -216,11 +270,25 @@ export class DocumentOwner {
     this.#publish()
   }
 
+  async endAccess(): Promise<void> {
+    const previous = this.#state
+    if (previous.kind === 'disposed') return
+    this.#pendingHandoffId = null
+    this.#state = { kind: 'unloaded', recoveryReason: 'enter-another' }
+    this.#downloadsOpen = false
+    this.cancelPickup()
+    if (previous.kind === 'ready') previous.stop()
+    const closing = previous.kind === 'ready' ? previous.runtime.dispose() : undefined
+    this.#publish()
+    await closing
+  }
+
   async dispose(): Promise<void> {
     const previous = this.#state
     if (previous.kind === 'disposed') return
     this.#pendingHandoffId = null
     this.#state = { kind: 'disposed' }
+    this.cancelPickup()
     this.#listeners.clear()
     this.#record('disposed', null)
     if (previous.kind === 'ready') {
@@ -386,7 +454,7 @@ export class DocumentOwner {
 
   #record(
     transition: Parameters<DocumentOwnerOptions['record']>[0]['transition'],
-    intent: OpenIntent | null,
+    intent: Pick<OpenIntent, 'id'> | null,
     details?: Readonly<{
       readonly error?: unknown
       readonly handoffResolution?: ShareHandoffResolutionKind

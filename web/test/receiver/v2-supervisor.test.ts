@@ -419,7 +419,9 @@ describe('v2 receiver reconnect supervisor', () => {
     const relay = new TrackedRelay(1)
     const { factory, supervisor } = supervisorFixture(session, relay)
 
-    await supervisor.close()
+    const closing = supervisor.close()
+    expect(factory.closeCalls).toBe(1)
+    await closing
     session.detach(1)
     await flushReconciliation()
 

@@ -998,11 +998,13 @@ describe('controller and preview save retry lifecycle', () => {
     // Ending the share clears the stale save-retry banner automatically.
     const endedCase = await createController()
     endedCase.controller.chooseArtifact('fsa:tree')
+    expect(endedCase.controller.canAcceptCapability()).toBe(false)
     endedCase.setNow(4)
     await vi.waitFor(() => {
       const error = endedCase.controller.getSnapshot().error
       expect(typeof error === 'object' && error?.kind === 'save-retry').toBe(true)
     })
+    expect(endedCase.controller.canAcceptCapability()).toBe(true)
     endedCase.emitConnection({ kind: 'ended', reason: 'sender-stopped' })
     expect(endedCase.controller.getSnapshot().error).toBeNull()
     await endedCase.controller.dispose()

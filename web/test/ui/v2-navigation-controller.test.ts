@@ -498,25 +498,24 @@ describe('v2 receiver capability lifecycle', () => {
 
   it('redacts bare capability keys from nested gateway failures before publishing UI state', async () => {
     const key = 'actual-separate-key-for-this-invocation'
-    const gatewayInputs: string[] = []
+    const join = vi.fn(async () => {
+      throw new AggregateError(
+        [new Error(`nested capability ${key}`)],
+        `gateway rejected ${key}`,
+      )
+    })
     const gateway = {
-      join: async (input: string) => {
-        gatewayInputs.push(input)
-        throw new AggregateError(
-          [new Error(`nested capability ${input}`)],
-          `gateway rejected ${input}`,
-        )
-      },
+      join,
     } as unknown as BrowserReceiverGateway
     const controller = new ReceiverController(gateway)
     controller.initialize({ capabilityInput: null, pageUrl: 'https://receiver.invalid/s/share' })
 
     controller.openLocation({ capabilityInput: key, pageUrl: 'https://receiver.invalid/s/share' })
-    expect(gatewayInputs).toEqual([])
+    expect(join).not.toHaveBeenCalled()
     await turns()
 
     const failure = controller.getSnapshot()
-    expect(gatewayInputs).toEqual([key])
+    expect(join).toHaveBeenCalledOnce()
     expect(failure.phase).toBe('failed')
     expect(failure.error).toEqual({
       kind: 'open',

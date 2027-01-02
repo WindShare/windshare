@@ -32,9 +32,14 @@ export class CapabilityNavigation {
     })
   }
 
-  clear(): void {
+  reset(committed?: Promise<string | undefined>): void {
     this.#sequence += 1
-    this.#current = undefined
+    this.restore(committed)
+  }
+
+  // A failed replacement may settle while the next input is being compared.
+  restore(committed: Promise<string | undefined> | undefined): void {
+    this.#current = committed === undefined ? undefined : { fingerprint: committed }
   }
 
   async #start(next: Navigation, join: () => Promise<CapabilityJoinOutcome>): Promise<CapabilityNavigationDecision> {

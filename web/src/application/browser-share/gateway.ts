@@ -23,7 +23,6 @@ import type {
   ContentLaneDetachmentObservation,
 } from '../../connectivity/receiver-policy'
 import type { Suite02CapabilityLink } from '../../crypto/suite02-link'
-import { capabilityFromInput } from './capability-input'
 import { encodeBase64Url } from '../../crypto/bytes'
 import { BrowserSessionFactory } from '../../receiver/session-factory'
 import { joinBrowserRelays } from '../../receiver/browser-join'
@@ -388,9 +387,16 @@ export class BrowserReceiverGateway {
     this.#onContentLaneDetached = options.onContentLaneDetached
   }
 
-  async join(input: string, pageUrl: string, signal?: AbortSignal, recovery: BrowserJoinOptions = {}): Promise<JoinedBrowserShare> {
+  async join(
+    copyForJoin: () => Promise<Suite02CapabilityLink>,
+    signal?: AbortSignal,
+    recovery: BrowserJoinOptions = {},
+  ): Promise<JoinedBrowserShare> {
     signal?.throwIfAborted()
-    const capability = await capabilityFromInput(input, pageUrl)
+    const capability = await copyForJoin()
+    // A document can be frozen before a cancelled handshake settles.
+    const eraseJoinKey = () => { capability.readSecret.fill(0) }
+    signal?.addEventListener('abort', eraseJoinKey, { once: true })
     let relay: RelayReceiverConnection | undefined
     let session: ReceiverSessionRuntime | undefined
     let catalog: CatalogClient | undefined
@@ -474,6 +480,7 @@ export class BrowserReceiverGateway {
         senderKeyHash: capability.pkHash,
       })
     } catch (error) {
+      eraseJoinKey()
       await cleanupFailedJoin({
         catalog,
         store,
@@ -484,7 +491,8 @@ export class BrowserReceiverGateway {
       })
       throw error
     } finally {
-      capability.readSecret.fill(0)
+      signal?.removeEventListener('abort', eraseJoinKey)
+      eraseJoinKey()
     }
   }
 
@@ -537,12 +545,12 @@ async function cleanupFailedJoin(resources: {
     // The join failure remains the actionable cause; all other resources are
     // still closed below so a failed storage close cannot interrupt cleanup.
   }
+  if (resources.supervisor === undefined) resources.sessionFactory?.close()
   await Promise.allSettled([
     ...(resources.supervisor === undefined ? [] : [resources.supervisor.close()]),
     ...(resources.supervisor !== undefined || resources.session === undefined ? [] : [resources.session.close()]),
     ...(resources.supervisor !== undefined || resources.relay === undefined ? [] : [resources.relay.close()]),
   ])
-  if (resources.supervisor === undefined) resources.sessionFactory?.close()
 }
 
 function gatewayConnectivityOptions(

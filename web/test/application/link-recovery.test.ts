@@ -9,7 +9,7 @@ import { RelayCandidates } from '../../src/receiver/relay-selection/candidates'
 import { BrowserSessionFactory } from '../../src/receiver/session-factory'
 import { descriptor } from '../receiver/v2-supervisor-fixture'
 import { resolveLinkRelays } from '../../src/application/network/resolve'
-import { encodeSuite02CapabilityKey } from '../../src/crypto/suite02-link'
+import { encodeSuite02CapabilityKey, parseSuite02CapabilityLink } from '../../src/crypto/suite02-link'
 import { confirmedShareEnd } from '../../src/receiver/recovery-failure'
 import { checkpointDecision, deriveRecoveryScope } from '../../src/transfer/recovery-scope'
 import { RELAY_ERROR } from '../../src/transport/relay/protocol'
@@ -67,7 +67,7 @@ describe('capability-bound checkpoint recovery', () => {
     async function stop(hints: string) {
       const page = 'https://web.example/' + key.shareId + '?' + hints
       const onStopped = vi.fn<(stop: StoppedShare) => void>()
-      await expect(gateway.join(page + '#' + key.encoded, page, undefined, { onStopped })).rejects.toThrow()
+      await expect(gateway.join(() => parseSuite02CapabilityLink(page + '#' + key.encoded), undefined, { onStopped })).rejects.toThrow()
       expect(onStopped).toHaveBeenCalledOnce()
       const current = onStopped.mock.calls[0]![0].scope
       return (original: typeof direct) => checkpointDecision('all-relays-stopped', { current, original }).action
@@ -127,7 +127,7 @@ describe('capability-bound checkpoint recovery', () => {
       relayError: { code: RELAY_ERROR.stopped, retryAfterMilliseconds: 0 },
     }))
     const gateway = new BrowserReceiverGateway({ policy: 'relay-only' })
-    const failure = await gateway.join(page + '#' + key.encoded, page, undefined, { onStopped }).catch((error: unknown) => error)
+    const failure = await gateway.join(() => parseSuite02CapabilityLink(page + '#' + key.encoded), undefined, { onStopped }).catch((error: unknown) => error)
     expect(confirmedShareEnd(failure)).toBe('all-relays-stopped')
     expect(dial).toHaveBeenCalledTimes(2)
     expect(onStopped).toHaveBeenCalledExactlyOnceWith({
@@ -137,7 +137,7 @@ describe('capability-bound checkpoint recovery', () => {
     dial.mockRejectedValueOnce(new relay.RelayReceiverError('denied', {
       relayError: { code: RELAY_ERROR.accessDenied, retryAfterMilliseconds: 0 },
     }))
-    await expect(gateway.join(page + '#' + key.encoded, page, undefined, { onStopped })).rejects.toThrow()
+    await expect(gateway.join(() => parseSuite02CapabilityLink(page + '#' + key.encoded), undefined, { onStopped })).rejects.toThrow()
     expect(onStopped).toHaveBeenCalledTimes(1)
   })
 })

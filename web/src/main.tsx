@@ -27,6 +27,8 @@ const intake = new BrowserCapabilityIntake(() => diagnostics.runtime.enableFromL
 const owner = new DocumentOwner({
   pageUrl: initial.pageUrl,
   inAppBrowser,
+  supportsPickup: () => window.isSecureContext && window.crypto?.subtle !== undefined &&
+    typeof Worker === 'function' && typeof WebAssembly === 'object',
   prepareHandoffUrl: shareUrl => syncHandoffLocation(window, shareUrl),
   load: () => import('./document/receiver-runtime').then(module => () =>
     module.createReceiverRuntime(window, diagnostics, initial.pageUrl)),
@@ -68,7 +70,10 @@ const stopLocation = inAppBrowser === null
   : observeExternalHandoffLocation(window, location => owner.openLocation(location))
 owner.openLocation(initial)
 window.addEventListener('pagehide', event => {
-  if (event.persisted) return
+  if (event.persisted) {
+    owner.cancelPickup()
+    return
+  }
   stopLocation()
   void owner.dispose().catch(() => undefined).finally(() => diagnostics.dispose())
 })

@@ -44,6 +44,7 @@ function ReceiverJoinFailureStage({
   return <InitialJoinFailureCard
     failure={error}
     publicShareId={publicShareId}
+    onRetry={controller.canRetryJoin ? () => controller.retryJoin() : undefined}
     onEnterAnotherLink={() => controller.dismissJoinFailure()}
     isShareRoute={isShareRoute}
   />

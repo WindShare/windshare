@@ -396,9 +396,11 @@ describe('receive state sync invariants', () => {
     // from null -> 'downloading' -> null, which must not emit duplicate-payload task trace entries.
     controller.chooseArtifact('portable:file')
     await vi.waitFor(() => expect(controller.getSnapshot().output.lifecycle?.kind).toBe('downloading'))
+    expect(controller.canAcceptCapability()).toBe(false)
     jobGate.resolve(makeJobResult('completed', fileA.expectedSize))
     await vi.waitFor(() => expect(controller.getSnapshot().output.lifecycle?.kind).toBe('download-started'))
     await vi.waitFor(() => expect(controller.getSnapshot().activeReceiveOperationId).toBeNull())
+    expect(controller.canAcceptCapability()).toBe(true)
 
     expect(composeSpy).toHaveBeenCalledTimes(controllerPublishes + 1)
     const historyEventsAfter = events.filter(

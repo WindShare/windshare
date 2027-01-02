@@ -15,6 +15,7 @@ function deferred<T>() {
 }
 function runtime(initialSurface: ReceiverSurfaceState = 'active'): DocumentRuntime {
   return { View: () => null, Downloads: () => null,
+    canAcceptCapability: () => true, acceptCapability: vi.fn(() => true),
     surface: { subscribe: () => () => undefined, getSnapshot: () => initialSurface },
     openLocation: vi.fn(), refreshDownloads: vi.fn(async () => undefined), dispose: vi.fn(async () => undefined) }
 }
@@ -783,7 +784,7 @@ describe('share recovery routing', () => {
     for (const scenario of scenarios) {
       const load = deferred<() => DocumentRuntime>()
       const gateway = {
-        join: vi.fn((_input, _pageUrl, signal?: AbortSignal) => new Promise((_resolve, reject) => {
+        join: vi.fn((_copy, signal?: AbortSignal) => new Promise((_resolve, reject) => {
           signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
         })),
       } as unknown as BrowserReceiverGateway
@@ -808,6 +809,8 @@ describe('share recovery routing', () => {
           View: () => null,
           Downloads: () => null,
           surface: controller.presentation.surface,
+          canAcceptCapability: () => controller.canAcceptCapability(),
+          acceptCapability: capability => controller.acceptCapability(capability),
           openLocation: captured => controller.openLocation(captured),
           refreshDownloads: () => controller.refreshDownloads(),
           dispose: () => controller.dispose(),
