@@ -16,6 +16,13 @@ type TicketSource interface {
 
 var errTicketChanged = errors.New("pairing: replace authenticated connection")
 
+func (s *sender) signedOut() <-chan struct{} {
+	if s.tickets == nil {
+		return nil
+	}
+	return s.tickets.Done()
+}
+
 func presentation(ctx context.Context, tickets TicketSource, rejected string) (string, error) {
 	bearer, err := tickets.Ticket(ctx, rejected)
 	switch {

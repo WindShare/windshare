@@ -15,6 +15,7 @@ import (
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/pairing/wire"
 	"github.com/windshare/windshare/engine/relayprofile"
+	"github.com/windshare/windshare/internal/httpretry"
 )
 
 const nativeMount = "/v2/pairing"
@@ -80,6 +81,16 @@ type socket interface {
 
 const dialTimeout = 8 * time.Second
 
+// A shared dial must expose neither the HTTP request nor the response body.
+// Registration only needs ErrBusy, while a lease owner can use the cooldown.
+type busyUpgrade struct {
+	status     int
+	retryAfter time.Duration
+}
+
+func (*busyUpgrade) Error() string { return ErrBusy.Error() }
+func (*busyUpgrade) Unwrap() error { return ErrBusy }
+
 func refuseRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 func dial(ctx context.Context, service Service) (socket, error) {
@@ -102,7 +113,7 @@ func dial(ctx context.Context, service Service) (socket, error) {
 			case http.StatusForbidden, http.StatusUnauthorized:
 				return nil, ErrDenied
 			case http.StatusTooManyRequests, http.StatusServiceUnavailable:
-				return nil, ErrBusy
+				return nil, &busyUpgrade{status: response.StatusCode, retryAfter: httpretry.UpgradeDelay(response, time.Now())}
 			}
 		}
 		// Transport errors can quote headers, addresses or close reasons.

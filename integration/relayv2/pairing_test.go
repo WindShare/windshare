@@ -201,10 +201,17 @@ func senderProxy(t *testing.T, endpoint *url.URL) (string, <-chan net.Conn, *ato
 	t.Helper()
 	sockets := make(chan net.Conn, 4)
 	requests := new(atomic.Int32)
+	var upgrades atomic.Int32
 	upstream := httputil.NewSingleHostReverseProxy(endpoint)
 	proxy := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/.well-known/windshare" && requests.Add(1) == 1 {
 			http.NotFound(w, r)
+			return
+		}
+		// Losing the first reconnect must preserve the consumed code and
+		// its committed delivery until the original receiver returns.
+		if r.URL.Path == "/v2/pairing/sender" && upgrades.Add(1) == 2 {
+			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		upstream.ServeHTTP(w, r)

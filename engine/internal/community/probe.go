@@ -17,8 +17,8 @@ import (
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/serviceauthority"
+	"github.com/windshare/windshare/internal/httpretry"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
-	"github.com/windshare/windshare/transport/relayv2"
 )
 
 func (p *Pool) verify(ctx context.Context, scope Scope, d serviceauthority.GossipDescriptor) (hostObservation, error) {
@@ -129,7 +129,7 @@ func (p *Pool) verifyRelayOrigin(ctx context.Context, live serviceauthority.Desc
 	if err != nil {
 		if resp != nil {
 			now := p.now()
-			if delay := relayv2.UpgradeRetryAfter(resp, now); delay > 0 && proxyroute.OnlyFailure(err) == nil {
+			if delay := httpretry.UpgradeDelay(resp, now); delay > 0 && proxyroute.OnlyFailure(err) == nil {
 				p.deadlines.Extend(live.RelayEndpoint, now, now.Add(delay))
 				return &relayretry.Deferred{Until: p.deadlines.Until(live.RelayEndpoint, now)}
 			}

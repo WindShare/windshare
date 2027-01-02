@@ -5,7 +5,7 @@ export const keyInput = {
   pickupTitle: 'Enter your 9-digit code',
   pickup: 'Pick up files',
   checkingCode: 'Checking code…',
-  invalidCode: 'Check the 9 digits. The code may have expired or already been used.',
+  invalidCode: 'Check the code and try again. It may have expired, or the sender may be offline.',
   pickupUnavailable: 'Pickup is unavailable here. Ask the sender for a share link.',
   pickupBlocked: 'Finish the current download or save action first.',
   pickupBusy: 'Pickup is busy. Try again shortly.',

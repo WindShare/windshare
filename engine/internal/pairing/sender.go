@@ -201,13 +201,7 @@ func (s *sender) serve(ctx context.Context, ttl time.Duration) {
 			return
 		}
 		s.log("interrupted", err, 0)
-		if !errors.Is(err, ErrUnavailable) && !errors.Is(err, errTicketChanged) {
-			s.local.Lost()
-			return
-		}
-		s.local.Suspend()
-		s.disconnect()
-		ttl, err = s.reconnect(ctx)
+		ttl, err = s.reconnect(ctx, err)
 		if err != nil {
 			s.local.Lost()
 			return
@@ -218,11 +212,8 @@ func (s *sender) serve(ctx context.Context, ttl time.Duration) {
 func (s *sender) pump(ctx context.Context, ttl time.Duration) error {
 	renew := time.NewTimer(renewAfter(ttl))
 	defer renew.Stop()
-	var signedOut <-chan struct{}
+	signedOut := s.signedOut()
 	var checked <-chan error
-	if s.tickets != nil {
-		signedOut = s.tickets.Done()
-	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -252,7 +243,7 @@ func (s *sender) pump(ctx context.Context, ttl time.Duration) error {
 			}
 		case event, ok := <-s.inbox:
 			if !ok {
-				return ErrBusy
+				return errInboxOverflow
 			}
 			err := s.conn.write(ctx, func() ([]byte, error) {
 				return s.attempts.respond(s.local, event)
@@ -282,28 +273,6 @@ func (s *sender) renew(ctx context.Context, timer *time.Timer) error {
 // Leave a third of each grant for transport recovery.
 func renewAfter(ttl time.Duration) time.Duration {
 	return ttl - ttl/3
-}
-
-const (
-	initialRetry = 250 * time.Millisecond
-	maxRetry     = 3 * time.Second
-)
-
-func (s *sender) reconnect(ctx context.Context) (time.Duration, error) {
-	for delay := initialRetry; ctx.Err() == nil; delay = min(2*delay, maxRetry) {
-		ttl, err := s.resume(ctx)
-		s.log("resume", err, ttl)
-		if !errors.Is(err, ErrUnavailable) {
-			return ttl, err
-		}
-		s.disconnect()
-		select {
-		case <-ctx.Done():
-			return 0, ctx.Err()
-		case <-time.After(delay):
-		}
-	}
-	return 0, ctx.Err()
 }
 
 func (s *sender) resume(ctx context.Context) (time.Duration, error) {
@@ -346,6 +315,8 @@ func (s *sender) log(operation string, err error, ttl time.Duration) {
 	switch {
 	case errors.Is(err, errTicketChanged):
 		result = "ticket_changed"
+	case errors.Is(err, errInboxOverflow):
+		result = "inbox_overflow"
 	case errors.Is(err, ErrBusy):
 		result = "busy"
 	case errors.Is(err, ErrDenied):
@@ -361,11 +332,16 @@ func (s *sender) log(operation string, err error, ttl time.Duration) {
 	case err != nil:
 		result = "failed"
 	}
-	s.trace.Emit(diagnostics.New("pairing_transport", diagnostics.Fields{
+	fields := diagnostics.Fields{
 		"generation":   diagnostics.Uint(s.offer.Generation()),
 		"operation":    diagnostics.Text(operation),
 		"result":       diagnostics.Text(result),
 		"resume_epoch": diagnostics.Uint(uint64(s.epoch)),
 		"ttl_ms":       diagnostics.Millis(ttl),
-	}))
+	}
+	if busy, ok := errors.AsType[*busyUpgrade](err); ok {
+		fields["http_status"] = diagnostics.Int(int64(busy.status))
+		fields["retry_after_ms"] = diagnostics.Millis(busy.retryAfter)
+	}
+	s.trace.Emit(diagnostics.New("pairing_transport", fields))
 }

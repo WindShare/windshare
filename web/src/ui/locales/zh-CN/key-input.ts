@@ -7,7 +7,7 @@ export const keyInput: typeof English = {
   pickupTitle: '输入九位取件码',
   pickup: '取件',
   checkingCode: '正在验证取件码…',
-  invalidCode: '请核对九位数字，取件码可能已过期或已使用。',
+  invalidCode: '取件码可能已失效，或发送端暂时离线。请核对后重试。',
   pickupUnavailable: '当前无法使用取件码，请向发送方索取分享链接。',
   pickupBlocked: '请先完成当前下载或保存操作。',
   pickupBusy: '取件服务繁忙，请稍后重试。',

@@ -13,7 +13,6 @@ const RECEIPT_MS = 3_000
 // A closed peer can still occupy its route at the relay. Leave room for
 // sender reconnects without exhausting the service's recovery rate limit.
 const REJOIN_DELAYS_MS = [200, 500, 1_000, 2_000, 4_000, 4_000, 4_000] as const
-const SENDER_RESUME_GRACE_MS = 4_000
 
 interface Submitted {
   lifetime: PickupLifetime
@@ -32,14 +31,6 @@ function interrupted(error: unknown) {
   return error instanceof PairingFailure && (error.reason === 'network' || error.reason === 'timeout')
 }
 
-function retryRejoin(error: unknown, waited: number) {
-  if (interrupted(error)) return true
-  if (!(error instanceof PairingFailure)) return false
-  // During a sender lease resume the relay has no active sender and responds
-  // Unavailable. This exception applies only to an existing submitted route.
-  return error.reason === 'busy' || (error.reason === 'unavailable' && waited < SENDER_RESUME_GRACE_MS)
-}
-
 export async function receiveDelivery(submitted: Submitted, socket: JoinSocket): Promise<Delivery> {
   let payload: Uint8Array
   try {
@@ -53,18 +44,32 @@ export async function receiveDelivery(submitted: Submitted, socket: JoinSocket):
   return { socket, opened: await submitted.delivery.open(payload) }
 }
 
-async function recover({ lifetime, intent, context, attempt, delivery }: Submitted): Promise<Delivery> {
+async function rejoin({ lifetime, context, attempt }: Submitted) {
+  const socket = await lifetime.connect(context.endpoint)
+  socket.send({ kind: 'rejoin', slot: context.slot, attempt })
+  try {
+    const { proof } = await socket.read('recoveryProof', RESPONSE_MS)
+    return { socket, proof }
+  } catch (error) {
+    // A sender observing Retry-After has no route yet. Only a rejoin of the
+    // submitted attempt may wait for it within the original delivery budget.
+    if (error instanceof PairingFailure && error.reason === 'unavailable') return null
+    throw error
+  }
+}
+
+async function recover(submitted: Submitted): Promise<Delivery> {
+  const { lifetime, intent, delivery } = submitted
   let verified: { proof: Uint8Array, recovery: DeliveryRecovery } | undefined
-  const started = lifetime.now()
   for (const delay of REJOIN_DELAYS_MS) {
     lifetime.check()
     lifetime.disconnect()
     intent.record('pickup-recovering')
     await lifetime.pause(delay)
     try {
-      const socket = await lifetime.connect(context.endpoint)
-      socket.send({ kind: 'rejoin', slot: context.slot, attempt })
-      const { proof } = await socket.read('recoveryProof', RESPONSE_MS)
+      const route = await rejoin(submitted)
+      if (!route) continue
+      const { socket, proof } = route
       // beginRecovery consumes the worker. A later reconnect must preserve
       // the verified proof and advance the original request counter.
       verified ??= { proof, recovery: await delivery.beginRecovery(proof) }
@@ -79,7 +84,8 @@ async function recover({ lifetime, intent, context, attempt, delivery }: Submitt
       const { payload } = await socket.read('delivered', RESPONSE_MS)
       return { socket, opened: await verified.recovery.open(payload) }
     } catch (error) {
-      if (!retryRejoin(error, lifetime.now() - started)) throw error
+      if (error instanceof PairingFailure && error.reason === 'busy') continue
+      if (!interrupted(error)) throw error
     }
   }
   throw new PairingFailure('network')

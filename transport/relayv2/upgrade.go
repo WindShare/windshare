@@ -4,13 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/windshare/windshare/core/networkendpoint"
+	"github.com/windshare/windshare/internal/httpretry"
 )
 
 const (
@@ -113,7 +111,7 @@ func dialFailure(address string, response *http.Response, err error) error {
 		return failure
 	}
 	failure.StatusCode = response.StatusCode
-	failure.RetryAfter = UpgradeRetryAfter(response, time.Now())
+	failure.RetryAfter = httpretry.UpgradeDelay(response, time.Now())
 	// Only a direct 404 can diagnose the supplied address, and retiring the
 	// candidate requires a plausible base hint. A 404 during an outage may recover.
 	if response.StatusCode == http.StatusNotFound &&
@@ -123,29 +121,4 @@ func dialFailure(address string, response *http.Response, err error) error {
 		}
 	}
 	return failure
-}
-
-// UpgradeRetryAfter applies the same HTTP policy to registration and Origin
-// probes. A capacity refusal without an explicit deadline can still offer an
-// owner reserve, and protocol refusals after upgrade are share-specific.
-func UpgradeRetryAfter(response *http.Response, now time.Time) time.Duration {
-	if response.StatusCode != http.StatusTooManyRequests && response.StatusCode != http.StatusServiceUnavailable {
-		return 0
-	}
-	return parseRetryAfter(response.Header.Get("Retry-After"), now)
-}
-
-func parseRetryAfter(header string, now time.Time) time.Duration {
-	value := strings.TrimSpace(header)
-	if value != "" && strings.Trim(value, "0123456789") == "" {
-		// ParseUint saturates on range overflow. Clamp before converting seconds
-		// to nanoseconds so a large valid delay cannot become an immediate retry.
-		seconds, _ := strconv.ParseUint(value, 10, 64)
-		return time.Duration(min(seconds, uint64(math.MaxInt64/int64(time.Second)))) * time.Second
-	}
-	date, err := http.ParseTime(value)
-	if err != nil {
-		return 0
-	}
-	return max(0, date.Sub(now))
 }

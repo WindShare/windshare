@@ -2,6 +2,7 @@ package pairing
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -132,6 +133,8 @@ func (c *connection) read() {
 // A lease's queue is bounded independently of caller speed. Never block the
 // reader on a departed offer or silently skip an authentication transition.
 const inboxLimit = 16
+
+var errInboxOverflow = errors.New("pairing: lease inbox overflow")
 
 func (c *connection) bind(lease wire.Lease) (<-chan wire.RoutedEvent, error) {
 	c.mu.Lock()

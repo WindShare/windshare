@@ -2,6 +2,7 @@ package pairing
 
 import (
 	"bytes"
+	"net/http"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -52,6 +53,7 @@ func startReceiver(t *testing.T, service string, code pairing.Code) ([]byte, pai
 }
 
 func TestReusablePickupAfterHalfHourAway(t *testing.T) {
+	busy := refusedUpgrade(t, http.StatusServiceUnavailable, "")
 	synctest.Test(t, func(t *testing.T) {
 		const travel = 30 * time.Minute
 		const grantSeconds = 45
@@ -59,6 +61,7 @@ func TestReusablePickupAfterHalfHourAway(t *testing.T) {
 		first.automatic(grantSeconds)
 		resumed.automatic(grantSeconds)
 		pool, service := testPool(t, first, resumed)
+		interruptReconnect(pool, busy)
 		login := &pickupLogin{done: make(chan struct{}), ticket: func(string) (string, error) {
 			return "account-ticket", nil
 		}}
@@ -78,6 +81,10 @@ func TestReusablePickupAfterHalfHourAway(t *testing.T) {
 		time.Sleep(travel / 2)
 		synctest.Wait()
 		first.incoming <- nil
+		synctest.Wait()
+		if len(resumed.recorded()) != 0 {
+			t.Fatal("busy upgrade retried without backoff")
+		}
 		time.Sleep(travel / 2)
 		synctest.Wait()
 		if current, err := owner.PairingCode(generation); err != nil || current != code {

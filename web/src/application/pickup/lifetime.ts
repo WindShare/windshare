@@ -27,8 +27,6 @@ export class PickupLifetime {
 
   get signal() { return this.#controller.signal }
 
-  now() { return this.#clock.now() }
-
   limit(milliseconds: number) {
     this.signal.throwIfAborted()
     this.#clear?.()

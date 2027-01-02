@@ -183,6 +183,8 @@ describe('browser pickup exchange', () => {
     const first = await flow.submitted()
     first.close()
     const suspended = await flow.resumed()
+    // The original sender can still be waiting out an upgrade cooldown.
+    await vi.advanceTimersByTimeAsync(4_000)
     suspended.message(Uint8Array.of(1, 0xc4, 1))
     const busy = await flow.resumed()
     busy.message(Uint8Array.of(1, 0xc4, 2))
