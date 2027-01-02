@@ -512,17 +512,23 @@ fn oversized_validation_tailors_failure_code_and_message_to_command_kind() {
 #[test]
 fn pickup_normalizes_only_complete_codes_and_keeps_them_out_of_logs() {
     use crate::{
-        PickupCode, PickupEntry, ReceiveConnectivity, ReceiveOpenInput,
+        PickupCode, PickupEntry, PickupInputKind, ReceiveConnectivity, ReceiveOpenInput,
         supershare::tests::test_controller,
     };
+    for text in ["0", "042 193-60", "0421936059"] {
+        assert_eq!(PickupCode::input_kind(text), PickupInputKind::WrongLength);
+        assert!(PickupCode::from_input(text).is_none());
+    }
     for text in [
-        "04219360",
-        "0421936059",
+        "",
+        "—",
+        "https://example.com/042193605",
         "link 042193605",
         "０42193605",
         "042/193/605",
         "042193605!",
     ] {
+        assert_eq!(PickupCode::input_kind(text), PickupInputKind::Other);
         assert!(PickupCode::from_input(text).is_none());
     }
     let (controller, receiver) = test_controller();

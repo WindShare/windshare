@@ -4,8 +4,11 @@ use crate::{
     model::Action,
 };
 use gpui::{Context, Div, div, prelude::*, px};
-use windshare_host::{Model, PickupEntry};
+use windshare_host::{Model, PickupEntry, PickupInputKind};
 use windshare_ui::{ButtonStyle, Icon, Theme, Tone, row};
+
+// Both localized actions share a target so typing never moves Paste.
+const OPEN_ACTION_MIN_WIDTH: f32 = 152.;
 
 impl Desktop {
     pub(super) fn receive_link_action_row(
@@ -34,10 +37,11 @@ impl Desktop {
                 el.child(
                     Self::button(
                         "open-link",
-                        locale.text(if self.receive_ui.has_pickup_code {
-                            Text::PickUp
-                        } else {
-                            Text::OpenShare
+                        locale.text(match self.receive_ui.pickup_kind {
+                            PickupInputKind::Other => Text::OpenShare,
+                            PickupInputKind::WrongLength | PickupInputKind::Complete => {
+                                Text::PickUp
+                            }
                         }),
                         Icon::Arrow,
                         ButtonStyle::Tinted(Tone::Lavender),
@@ -45,7 +49,11 @@ impl Desktop {
                         cx,
                     )
                     .large()
-                    .disabled(submit_disabled)
+                    .min_width(px(OPEN_ACTION_MIN_WIDTH))
+                    .disabled(
+                        submit_disabled
+                            || self.receive_ui.pickup_kind == PickupInputKind::WrongLength,
+                    )
                     .focus_handle(&self.primary_focus),
                 )
             })
@@ -57,7 +65,9 @@ impl Desktop {
         model: &Model,
         cx: &Context<Self>,
     ) -> Option<Div> {
-        if !model.preferences.custom_frontend || !self.receive_ui.has_pickup_code {
+        if !model.preferences.custom_frontend
+            || self.receive_ui.pickup_kind != PickupInputKind::Complete
+        {
             return None;
         }
         let locale = language(cx);

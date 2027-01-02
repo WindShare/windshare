@@ -320,9 +320,13 @@ impl Desktop {
         };
         let connectivity = cx.global::<ReceiveConnectivitySettings>().choice;
 
+        // Equal flex space around the main form lets the site and errors
+        // use the space below it without moving the input under the pointer.
         column()
             .w_full()
+            .flex_1()
             .items_center()
+            .child(div().flex_1())
             .child(scaled_spirit(
                 "receive-link-spirit",
                 SpiritMood::Idle,
@@ -345,7 +349,6 @@ impl Desktop {
                         col.child(Self::pending_resume_guide_strip(theme, target, cx))
                     })
                     .child(self.receive_link_action_row(!needs_key, disabled, cx))
-                    .children(self.pickup_entry_switch(theme, model, cx))
                     .when(needs_key, |col| {
                         col.child(
                             column()
@@ -406,19 +409,32 @@ impl Desktop {
                                         ),
                                 ),
                         )
-                    })
+                    }),
+            )
+            .child(
+                column()
+                    .flex_1()
+                    .w_full()
+                    .max_w(px(LINK_BAR_MAX_WIDTH))
+                    .children(
+                        self.pickup_entry_switch(theme, model, cx)
+                            .map(|row| row.mt(px(12.))),
+                    )
                     .when_some(error_text, |col, message| {
                         col.child(
                             theme
                                 .label(message, 14.)
+                                .mt(px(12.))
                                 .line_height(px(22.))
                                 .text_color(Tone::Rose.text(theme)),
                         )
-                    }),
-            )
-            .when_some(
-                Self::receive_entry_context_hints(theme, pending_resume_count, connectivity, cx),
-                gpui::ParentElement::child,
+                    })
+                    .children(Self::receive_entry_context_hints(
+                        theme,
+                        pending_resume_count,
+                        connectivity,
+                        cx,
+                    )),
             )
     }
 

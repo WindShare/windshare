@@ -17,8 +17,8 @@ use crate::{
 use gpui::{Context, Entity, Focusable, Window};
 use std::{sync::Arc, time::Instant};
 use windshare_host::{
-    Model, PickupCode, PickupEntry, ReceiveBrowseInput, ReceiveOpenInput, ReceivePreviewMode,
-    ReceiveSession, ReceiveSessionState,
+    Model, PickupCode, PickupEntry, PickupInputKind, ReceiveBrowseInput, ReceiveOpenInput,
+    ReceivePreviewMode, ReceiveSession, ReceiveSessionState,
 };
 use windshare_ui::{Input, InputEvent};
 
@@ -36,7 +36,7 @@ impl Desktop {
             return;
         }
         let value = self.link_input.read(cx).value();
-        if value.is_empty() {
+        if value.is_empty() || self.receive_ui.pickup_kind == PickupInputKind::WrongLength {
             window.focus(&self.link_input.read(cx).focus_handle(cx), cx);
             return;
         }
@@ -143,16 +143,16 @@ impl Desktop {
             .update(cx, |input, cx| input.set_value("", cx));
         if let Runtime::Native(session) = &self.runtime {
             let value = self.link_input.read(cx).value();
-            // Backspacing to correct one digit must not change the site the
-            // user chose. A blank field starts a fresh pickup.
-            if value.is_empty() {
+            let kind = PickupCode::input_kind(value);
+            // Keep the chosen site through digit corrections, but not across
+            // an intervening share link or an empty field.
+            if kind == PickupInputKind::Other {
                 self.receive_ui.pickup_entry = PickupEntry::Configured;
             }
-            let complete = PickupCode::from_input(value).is_some();
-            if complete && !self.receive_ui.has_pickup_code {
+            if kind == PickupInputKind::Complete && self.receive_ui.pickup_kind != kind {
                 session.controller(cx).refresh_preferences();
             }
-            self.receive_ui.has_pickup_code = complete;
+            self.receive_ui.pickup_kind = kind;
             self.dismiss_receive_entry_session(cx);
         }
     }

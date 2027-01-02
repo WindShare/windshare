@@ -388,7 +388,7 @@ messages! {
     ComponentsSubtitle => ("WindShare components, built directly with GPUI.", "WindShare 自有组件，直接基于 GPUI 构建。"),
     SearchShares => ("Search shares", "搜索分享名称"),
     ShareLink => ("Share link or pickup code", "分享链接或取件码"),
-    ShareLinkPlaceholder => ("Paste a share link or enter a 9-digit code", "粘贴分享链接或输入九位取件码"),
+    ShareLinkPlaceholder => ("Share link or 9-digit pickup code", "粘贴分享链接或输入九位取件码"),
     ClipboardEmpty => ("Clipboard has no text to paste", "剪贴板中没有可粘贴的文本"),
     Minimize => ("Minimize", "最小化"),
     Maximize => ("Maximize", "最大化"),

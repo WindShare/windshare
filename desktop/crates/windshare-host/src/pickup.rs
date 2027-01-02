@@ -122,22 +122,40 @@ impl PickupAction {
 #[serde(transparent)]
 pub struct PickupCode(String);
 
+/// Only the classification belongs in view state, never a second copy of the code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PickupInputKind {
+    #[default]
+    Other,
+    WrongLength,
+    Complete,
+}
+
 impl PickupCode {
-    /// Accept the same paste separators as engine.ParsePickupCode. Reject
-    /// mixed clipboard text rather than extracting a code from it.
-    pub fn from_input(value: &str) -> Option<Self> {
-        let mut digits = String::new();
+    /// Accept the same paste separators as engine.ParsePickupCode. Mixed
+    /// clipboard text is never a code, even when it contains nine digits.
+    pub fn input_kind(value: &str) -> PickupInputKind {
+        let mut digits = 0;
         for ch in value.chars() {
-            if ch.is_ascii_digit() && digits.len() < CODE_DIGITS {
-                digits.push(ch);
+            if ch.is_ascii_digit() {
+                digits += 1;
             } else if !(ch.is_whitespace()
                 || matches!(ch, '\u{feff}' | '−')
                 || ch.general_category() == GeneralCategory::DashPunctuation)
             {
-                return None;
+                return PickupInputKind::Other;
             }
         }
-        (digits.len() == CODE_DIGITS).then_some(Self(digits))
+        match digits {
+            0 => PickupInputKind::Other,
+            CODE_DIGITS => PickupInputKind::Complete,
+            _ => PickupInputKind::WrongLength,
+        }
+    }
+
+    pub fn from_input(value: &str) -> Option<Self> {
+        (Self::input_kind(value) == PickupInputKind::Complete)
+            .then(|| Self(value.chars().filter(char::is_ascii_digit).collect()))
     }
 
     pub fn digits(&self) -> &str {
