@@ -59,6 +59,14 @@ func (d Directory) Route(frontend string) (networkendpoint.PickupRoute, error) {
 	return route, nil
 }
 
+func (d Directory) Lookup(ctx context.Context, frontend string) (networkendpoint.Pairing, error) {
+	route, err := d.Route(frontend)
+	if err != nil {
+		return networkendpoint.Pairing{}, err
+	}
+	return d.Resolve(ctx, route)
+}
+
 func (d Directory) Resolve(ctx context.Context, route networkendpoint.PickupRoute) (networkendpoint.Pairing, error) {
 	if ctx == nil {
 		return networkendpoint.Pairing{}, ErrService

@@ -177,7 +177,7 @@ func TestPairingChargesOnlyReleasedChallengesAndNeverOverbooks(t *testing.T) {
 		busy()
 		a.Cancel()
 		a.Cancel()
-		now = now.Add(handshakeTimeout)
+		now = now.Add(PairingHandshakeTimeout)
 		if wire, err := b.ReleaseAnswer(); wire != nil || !errors.Is(err, pairing.ErrInactive) || c.PairingStatus().Failures != 0 {
 			t.Fatal("unsent WSP2 cost a failure or survived timeout")
 		}
@@ -194,7 +194,7 @@ func TestPairingChargesOnlyReleasedChallengesAndNeverOverbooks(t *testing.T) {
 			}
 			switch n {
 			case 1:
-				now = now.Add(handshakeTimeout)
+				now = now.Add(PairingHandshakeTimeout)
 			case 2:
 				lease.Suspend()
 				lease, err = lease.Resume(time.Hour)

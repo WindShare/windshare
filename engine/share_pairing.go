@@ -3,7 +3,6 @@ package engine
 import (
 	"context"
 
-	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/pairing"
 	transport "github.com/windshare/windshare/engine/internal/pairing"
 	"github.com/windshare/windshare/engine/internal/share"
@@ -40,15 +39,6 @@ var (
 	ErrPairingBusy          = transport.ErrBusy
 	ErrPairingLost          = transport.ErrLost
 )
-
-// ResolvePickup resolves a receiver's frontend base without sender credentials.
-func (engine *Engine) ResolvePickup(ctx context.Context, frontend string) (networkendpoint.Pairing, error) {
-	route, err := engine.pickups.Directory.Route(frontend)
-	if err != nil {
-		return networkendpoint.Pairing{}, err
-	}
-	return engine.pickups.Directory.Resolve(ctx, route)
-}
 
 type RepeatAccess string
 

@@ -344,6 +344,12 @@ func (engine *Engine) setTaskRefreshDemand(id task.ID, active bool) {
 func start[T any](engine *Engine, ctx context.Context, run func(context.Context, task.Control) task.Completion[T]) (*Task[T], error) {
 	return startWorkflow(engine, ctx, "", diagnostics.Sink{}, run)
 }
+
+func (engine *Engine) nextTaskIDLocked() task.ID {
+	engine.sequence++
+	return task.ID(fmt.Sprintf("%s:%d", engine.identity, engine.sequence))
+}
+
 func startWorkflow[T any](engine *Engine, ctx context.Context, workflow string, diagnosticSink diagnostics.Sink, run func(context.Context, task.Control) task.Completion[T]) (*Task[T], error) {
 	if ctx == nil {
 		return nil, errors.New("task context is nil")
@@ -356,8 +362,7 @@ func startWorkflow[T any](engine *Engine, ctx context.Context, workflow string, 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	engine.sequence++
-	id := task.ID(fmt.Sprintf("%s:%d", engine.identity, engine.sequence))
+	id := engine.nextTaskIDLocked()
 	var project func(task.Observation, func(task.Observation) bool) bool
 	if workflow != "" {
 		project = func(value task.Observation, emit func(task.Observation) bool) bool {

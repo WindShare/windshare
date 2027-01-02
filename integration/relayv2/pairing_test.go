@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"net"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -39,7 +39,7 @@ func TestNativePickup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	frontend, sockets, requests := senderProxy(t, base)
+	proxy := newPickupProxy(t, base)
 	application, err := engine.New(engine.Config{})
 	if err != nil {
 		t.Fatal(err)
@@ -50,7 +50,7 @@ func TestNativePickup(t *testing.T) {
 		t.Fatal(err)
 	}
 	sender, err := application.StartShare(ctx, engine.ShareRequest{
-		Frontend:    frontend,
+		Frontend:    proxy.frontend,
 		RelayIntent: relayprofile.UseExplicit([]relayprofile.Candidate{profile}),
 		Source: liveshare.FileSourceFactoryFunc(func(ctx context.Context, source liveshare.FileSourceContext) (liveshare.FileSource, error) {
 			return osfs.NewSelectedFileSource(ctx, osfs.SelectedCatalogSourceConfig{
@@ -65,24 +65,24 @@ func TestNativePickup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(sockets) != 0 || requests.Load() != 0 || sender.PairingStatus().Generation != 0 {
+	if len(proxy.senders) != 0 || proxy.discoveries.Load() != 0 || sender.PairingStatus().Generation != 0 {
 		t.Fatal("ordinary share opened a pairing service")
 	}
 
 	// A frontend without a declaration must leave the published share live.
 	if _, err := sender.OpenPairing(ctx, engine.SinglePickup); !errors.Is(err, engine.ErrPairingService) ||
-		len(sockets) != 0 || requests.Load() != 1 || sender.State() != engine.TaskRunning {
+		len(proxy.senders) != 0 || proxy.discoveries.Load() != 1 || sender.State() != engine.TaskRunning {
 		t.Fatal("unsupported pickup affected ordinary sharing or dialed a fallback", err)
 	}
 	generation, err := sender.OpenPairing(ctx, engine.SinglePickup)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if page, err := sender.PickupURL(); err != nil || page != frontend+"/p" || requests.Load() != 2 {
+	if page, err := sender.PickupURL(); err != nil || page != proxy.frontend+"/p" || proxy.discoveries.Load() != 2 {
 		t.Fatal("sender did not discover the published frontend", err)
 	}
 	service, err := application.ResolvePickup(ctx, ready.Frontend)
-	if err != nil || service.BaseURL != frontend+"/v2/pairing" {
+	if err != nil || service.BaseURL != proxy.frontend+"/v2/pairing" {
 		t.Fatal("receiver discovery", err)
 	}
 	native, err := application.ResolvePickup(ctx, base.String())
@@ -93,7 +93,7 @@ func TestNativePickup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	socket := nextSenderSocket(t, ctx, sockets)
+	socket := proxy.nextSender(t, ctx)
 	binding, err := pairing.NewContext(service.BaseURL, code.Slot())
 	if err != nil {
 		t.Fatal(err)
@@ -121,7 +121,7 @@ func TestNativePickup(t *testing.T) {
 	if err := socket.Close(); err != nil {
 		t.Fatal(err)
 	}
-	nextSenderSocket(t, ctx, sockets)
+	proxy.nextSender(t, ctx)
 	waitPickup(t, ctx, sender, func(s engine.PairingStatus) bool { return !s.Suspended && s.Phase == engine.PairingConsumed })
 	// Simulate a receiver that never saw any part of WSP4.
 	resumed := joinSocket(t, ctx, native)
@@ -156,21 +156,8 @@ func TestNativePickup(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		bound, err := pairing.NewContext(service.BaseURL, digits.Slot())
-		if err != nil {
-			t.Fatal(err)
-		}
-		peer := startPickup(t, ctx, native, bound, digits)
-		peer.submit(t, ctx)
-		delivery, ok := peer.read(t, ctx).(wire.Delivery)
-		if !ok {
-			t.Fatal("reusable code refused")
-		}
-		opened, err := peer.delivery.Open(delivery.Payload)
-		if err != nil {
-			t.Fatal(err)
-		}
-		peer.accept(t, ctx, opened, ready.Capability)
+		got := receivePickup(t, ctx, application, ready.Frontend, digits, ready.Capability)
+		clear(got.ReadSecret)
 		waitPickup(t, ctx, sender, func(s engine.PairingStatus) bool { return s.Confirmed == i && s.Phase == engine.PairingActive })
 	}
 	replacement, err := sender.OpenPairing(ctx, engine.SinglePickup)
@@ -188,6 +175,7 @@ func TestNativePickup(t *testing.T) {
 	if sender.PairingStatus().Phase != engine.PairingClosed || sender.State() != engine.TaskRunning {
 		t.Fatal("pickup closure affected share")
 	}
+	retryPickupDownload(t, ctx, sender, ready.Capability, proxy)
 	sender.StopShare()
 	if result, err := sender.Wait(ctx); err != nil || result.FailureClass != engine.FailureNone {
 		t.Fatal("share settlement", err, result.FailureClass)
@@ -195,16 +183,30 @@ func TestNativePickup(t *testing.T) {
 	trace.RequireSuccess(t)
 }
 
-// Only sender traffic passes through the fault injector. /join goes to the
-// same native shard directly and both peers authenticate the public mount.
-func senderProxy(t *testing.T, endpoint *url.URL) (string, <-chan net.Conn, *atomic.Int32) {
+type pickupProxy struct {
+	frontend     string
+	senders      chan io.Closer
+	discoveries  atomic.Int32
+	dropDelivery atomic.Bool
+}
+
+func newPickupProxy(t *testing.T, endpoint *url.URL) *pickupProxy {
 	t.Helper()
-	sockets := make(chan net.Conn, 4)
-	requests := new(atomic.Int32)
+	p := &pickupProxy{senders: make(chan io.Closer, 4)}
 	var upgrades atomic.Int32
 	upstream := httputil.NewSingleHostReverseProxy(endpoint)
-	proxy := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/.well-known/windshare" && requests.Add(1) == 1 {
+	upstream.ModifyResponse = func(r *http.Response) error {
+		if r.StatusCode == http.StatusSwitchingProtocols && r.Request.URL.Path == "/v2/pairing/sender" {
+			select {
+			case p.senders <- r.Body:
+			default:
+				return errors.New("too many sender connections")
+			}
+		}
+		return nil
+	}
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/.well-known/windshare" && p.discoveries.Add(1) == 1 {
 			http.NotFound(w, r)
 			return
 		}
@@ -214,26 +216,26 @@ func senderProxy(t *testing.T, endpoint *url.URL) (string, <-chan net.Conn, *ato
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		upstream.ServeHTTP(w, r)
-	}))
-	proxy.Config.ConnState = func(c net.Conn, state http.ConnState) {
-		if state == http.StateHijacked {
-			select {
-			case sockets <- c:
-			default:
-				_ = c.Close()
+		if r.URL.Path == "/v2/pairing/join" {
+			if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
+				t.Error("pickup sent credentials")
+			}
+			if p.dropDelivery.Swap(false) {
+				dropPickupDelivery(t, w, r, endpoint)
+				return
 			}
 		}
-	}
-	proxy.Start()
+		upstream.ServeHTTP(w, r)
+	}))
 	t.Cleanup(proxy.Close)
-	return proxy.URL, sockets, requests
+	p.frontend = proxy.URL
+	return p
 }
 
-func nextSenderSocket(t *testing.T, ctx context.Context, sockets <-chan net.Conn) net.Conn {
+func (p *pickupProxy) nextSender(t *testing.T, ctx context.Context) io.Closer {
 	t.Helper()
 	select {
-	case c := <-sockets:
+	case c := <-p.senders:
 		return c
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())

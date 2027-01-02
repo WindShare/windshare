@@ -1,5 +1,5 @@
-// Package pairing connects explicit pickup offers to an online routing service.
-// Share lifetime and all authorization decisions stay in package share.
+// Package pairing connects explicit pickup offers and receivers to an online
+// routing service. The share authorizes delivery and the receiver owns adoption.
 package pairing
 
 import (
@@ -94,15 +94,32 @@ func (*busyUpgrade) Unwrap() error { return ErrBusy }
 func refuseRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 func dial(ctx context.Context, service Service) (socket, error) {
+	var header http.Header
+	if service.bearer != "" {
+		header = http.Header{"Authorization": {"Bearer " + service.bearer}}
+	}
+	return upgrade(ctx, service.endpoint.SenderURL, header, wire.MaxSenderEvent)
+}
+
+// The receiver has neither a Service nor a reference to the sender pool.
+// Even a rejoin on our own deployment is a fresh anonymous connection.
+func dialJoin(ctx context.Context, endpoint networkendpoint.Pairing) (socket, error) {
+	conn, err := upgrade(ctx, endpoint.JoinURL, nil, wire.MaxJoinEvent)
+	if errors.Is(err, errGeneration) {
+		// Only registration can ask for a different signing generation.
+		return nil, ErrUnavailable
+	}
+	return conn, err
+}
+
+func upgrade(ctx context.Context, address string, header http.Header, limit int64) (socket, error) {
 	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
 	opts := websocket.DialOptions{
 		HTTPClient: &http.Client{CheckRedirect: refuseRedirect},
+		HTTPHeader: header,
 	}
-	if service.bearer != "" {
-		opts.HTTPHeader = http.Header{"Authorization": {"Bearer " + service.bearer}}
-	}
-	ws, response, err := websocket.Dial(ctx, service.endpoint.SenderURL, &opts)
+	ws, response, err := websocket.Dial(ctx, address, &opts)
 	if err != nil {
 		if response != nil {
 			switch response.StatusCode {
@@ -119,6 +136,6 @@ func dial(ctx context.Context, service Service) (socket, error) {
 		// Transport errors can quote headers, addresses or close reasons.
 		return nil, ErrUnavailable
 	}
-	ws.SetReadLimit(wire.MaxSenderEvent)
+	ws.SetReadLimit(limit)
 	return ws, nil
 }

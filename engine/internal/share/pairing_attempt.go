@@ -8,9 +8,11 @@ import (
 )
 
 const (
+	// Both peers budget one exchange. Reconnecting cannot restart either window.
+	PairingHandshakeTimeout = 15 * time.Second
+	PairingReceiptTimeout   = 30 * time.Second
+
 	maxConcurrentPickups = 2
-	handshakeTimeout     = 15 * time.Second
-	receiptTimeout       = 30 * time.Second
 	initialBackoff       = time.Second
 	maxBackoff           = 30 * time.Second
 )
@@ -74,7 +76,7 @@ func (l PairingLease) Reserve(pA []byte) (PairingAttempt, error) {
 		}
 		s.nextID++
 		attempt = PairingAttempt{l.offer, s.nextID}
-		s.attempts[attempt.id] = &pickupAttempt{deadline: now.Add(handshakeTimeout)}
+		s.attempts[attempt.id] = &pickupAttempt{deadline: now.Add(PairingHandshakeTimeout)}
 		sender = s.sender
 		s.event("reserved", attempt.id)
 		return nil
@@ -194,7 +196,7 @@ func (a PairingAttempt) Commit(cA []byte) ([]byte, error) {
 			return err
 		}
 		p.phase = awaitingReceipt
-		p.deadline = now.Add(receiptTimeout)
+		p.deadline = now.Add(PairingReceiptTimeout)
 		if s.status.Mode == SinglePickup {
 			// No other session may obtain a delivery, even if the writer
 			// fails before the peer receives a single byte.
