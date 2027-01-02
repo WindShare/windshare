@@ -45,7 +45,8 @@ Opt-in local commands (outside `make ci-full` so core gates need no `worker-buil
 
 - **Workflow tests**: `npm --prefix scripts/ci/workflows ci --ignore-scripts && node --test scripts/ci/workflows/*.test.mjs`
 - **Local Workers** (`relay-rust/crates/relay-cloudflare`, after `npm ci`): `npm run test:access`, `npm run test:managed-turn:browser`
-- **Live deployment smoke** (needs `wasm32-unknown-unknown`, `worker-build`, Playwright Chromium, `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`): `node scripts/deploy/cloudflare/smoke.mjs` (creates isolated Workers, tests `full` <-> `relay-only` upgrades, credentials, managed TURN, and STOP receipts, then cleans up).
+- **Live deployment smoke** requires `wasm32-unknown-unknown`, `worker-build`, Playwright Chromium, `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. Run `node scripts/deploy/cloudflare/smoke.mjs` for CLI-to-browser pickup, credentials, managed TURN, mode upgrades and STOP receipts on disposable Workers.
+- **Pickup recovery** uses the same command with `--pickup-only` or `--pickup-soak` (30 minutes before first reusable pickup). Both use an isolated test entrypoint to reset and pause pairing, verify two independent downloads and compare ordinary links. Reported SQLite row changes exclude probe writes and do not estimate billing.
 
 ### Manual macOS checks
 

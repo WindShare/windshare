@@ -1,11 +1,11 @@
 import { Transform } from 'node:stream'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { connect, createServer, type Server, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { PairingCode } from '../../src/pairing/code'
+import { readPickup, readSenderTrace, type Pickup } from './pickup/sender'
 import { RelayRequestProxy } from './relay-request-proxy'
 import { NativePickupProxy } from './pickup/native-proxy'
 import { DirectProcess } from './direct-process'
@@ -25,7 +25,6 @@ const RELAY_LISTENING_PATTERN = /^\{[^\r\n]*"event":"listening"[^\r\n]*\}$/mu
 // A stdout chunk boundary is not a line boundary. Never accept a partial credential.
 const BARE_LINK_PATTERN = /^Bare link: (.+)\r?\n/mu
 const SEPARATE_KEY_PATTERN = /^Key: (.+)\r?\n/mu
-const PICKUP_PATTERN = /^Pickup page: (.+)\r?\nPickup code: (.+)\r?\n/mu
 export const DIRECT_TEST_BLOCK_BYTES = 64 * 1024
 
 interface DirectRelayProfile {
@@ -54,10 +53,7 @@ export interface DirectShare {
 
 type PickupMode = 'single' | 'reusable'
 
-export interface DirectPickupShare extends DirectShare {
-  readonly pickupPage: string
-  readonly code: PairingCode
-}
+export type DirectPickupShare = DirectShare & Pickup
 
 export interface DirectDirectoryEntry {
   readonly name: string
@@ -186,17 +182,13 @@ export class DirectProductStack {
       const [bare, key, pickup] = await Promise.all([
         wait(BARE_LINK_PATTERN),
         wait(SEPARATE_KEY_PATTERN),
-        options.pickup && wait(PICKUP_PATTERN),
+        options.pickup && readPickup(sender),
       ])
       const link = {
         bareLink: requiredCapture(bare, 1, 'bare share link'),
         key: requiredCapture(key, 1, 'separate capability key'),
       }
-      share = Object.freeze(pickup ? {
-        ...link,
-        pickupPage: requiredCapture(pickup, 1, 'pickup page'),
-        code: new PairingCode(requiredCapture(pickup, 2, 'pickup code')),
-      } satisfies DirectPickupShare : link)
+      share = Object.freeze(pickup ? { ...link, ...pickup } : link)
     } catch (error) {
       this.#trace(operationId, 'failed')
       throw error
@@ -232,11 +224,7 @@ export class DirectProductStack {
     if (tracePath === undefined) {
       throw new TypeError('Direct share did not enable sender tracing')
     }
-    const encoded = await readFile(tracePath, 'utf8')
-    // The recorder owns newline-delimited record boundaries. Ignoring a trailing
-    // partial write lets a live sender be observed without inventing invalid data.
-    const completeBoundary = encoded.lastIndexOf('\n')
-    return completeBoundary < 0 ? '' : encoded.slice(0, completeBoundary + 1)
+    return readSenderTrace(tracePath)
   }
 
   async createRelayCutProxy(relayUrl = this.#requireRelayUrl(), bytesPerSecond?: number): Promise<RelayCutProxy> {

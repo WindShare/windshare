@@ -1,46 +1,14 @@
 import { randomBytes } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test } from '@playwright/test'
 import { connection } from '../src/ui/locales/en/connection'
-import { saving } from '../src/ui/locales/en/saving'
 import { openApplication, reloadApplication } from '../test/browser/application/navigation'
 import { withCapabilityRedaction } from './fixtures/capability-redactor'
 import { capabilityUrl, DirectProductStack, type DirectPickupShare } from './fixtures/direct-product-stack'
 import { interruptFirstJoin, observeTraffic } from './fixtures/pickup/browser'
+import { download, FILE_NAME, requireCleanAddress, requireFreshEntry, submit } from './fixtures/pickup/visit'
 import { installPortableRelayCapabilities } from './fixtures/portable-relay-capabilities'
 
-const FILE_NAME = 'pickup.bin'
 const FILE_BYTES = 4096
-const DOWNLOAD_TIMEOUT_MS = 20_000
-
-// A regression could put the credential into the URL. Never echo it in a failure.
-function requireCleanAddress(page: Page, expected: string) {
-  if (page.url() !== expected) throw new Error('Pickup changed the public entry URL')
-}
-
-async function requireFreshEntry(page: Page, share: DirectPickupShare) {
-  const input = page.getByRole('textbox')
-  await input.waitFor()
-  requireCleanAddress(page, share.pickupPage)
-  if (await input.inputValue()) throw new Error('The previous visit left a credential in the entry form')
-}
-
-async function submit(page: Page, share: DirectPickupShare) {
-  const input = page.getByRole('textbox')
-  await withCapabilityRedaction(async () => {
-    await input.fill(share.code.display())
-    await input.press('Enter')
-  }, { separateKey: share.code.display(), fragment: share.code.digits() })
-}
-
-async function download(page: Page, expected: Buffer) {
-  const [file] = await Promise.all([
-    page.waitForEvent('download', { timeout: DOWNLOAD_TIMEOUT_MS }),
-    page.getByRole('button', { name: saving.downloadFile, exact: true }).click(),
-  ])
-  expect(file.suggestedFilename()).toBe(FILE_NAME)
-  expect((await readFile(await file.path())).equals(expected)).toBe(true)
-}
 
 async function waitForSender(
   stack: DirectProductStack, share: DirectPickupShare, reason: 'confirmed' | 'resumed', count = 1,

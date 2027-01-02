@@ -2,10 +2,28 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { CloudflareRequestError } from './cloudflare.mjs';
 import { STATE_BINDING } from './deployment.mjs';
-import { CLEANUP_LOOKUP_RETRY_DELAYS_MS, cleanupSmokeResources } from './smoke.mjs';
+import { CLEANUP_LOOKUP_RETRY_DELAYS_MS, cleanupSmokeResources, waitForHostedPage } from './smoke.mjs';
+import { PropagationPendingError, VERIFICATION_DELAYS_MS } from './verification.mjs';
 import { turnKeyName } from './turn.mjs';
 
 const WORKER_NAME = 'windshare-actions-test-0123456789ab';
+
+test('live page checks tolerate rollout lag but bound missing routes and fail immediately on denial', async () => {
+  const url = 'https://isolated.example/p';
+  const waits = [];
+  const probe = (expected, ...statuses) => waitForHostedPage(url, expected, {
+    wait: async ms => waits.push(ms),
+    fetchImpl: async () => new Response(null, { status: statuses.length > 1 ? statuses.shift() : statuses[0] }),
+  });
+  assert.equal((await probe(200, 404, 200)).status, 200);
+  assert.equal((await probe(404, 200, 404)).status, 404);
+  assert.equal(waits.length, 2);
+  waits.length = 0;
+  await assert.rejects(probe(200, 403), assert.AssertionError);
+  assert.equal(waits.length, 0);
+  await assert.rejects(probe(200, 404), PropagationPendingError);
+  assert.deepEqual(waits, VERIFICATION_DELAYS_MS);
+});
 
 function resolveOutcome(outcome) {
   if (outcome instanceof Error) throw outcome;

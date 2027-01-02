@@ -4,16 +4,20 @@ import { DISCOVERY_PATH, PICKUP_JOIN_PATH } from './native-proxy'
 
 const RELAY_PATH = '/v2/ws'
 
-export function observeTraffic(page: Page) {
-  const traffic = { discoveries: 0, pickups: 0, refusals: 0, relayConnections: 0, pairingWorkers: 0 }
+export function observeTraffic(page: Page, deployment?: URL) {
+  const traffic = { discoveries: 0, pickups: 0, refusals: 0, relayConnections: 0, pairingWorkers: 0, offsite: 0 }
   page.on('request', request => {
-    if (new URL(request.url()).pathname === DISCOVERY_PATH) traffic.discoveries++
+    const url = new URL(request.url())
+    if (url.pathname !== DISCOVERY_PATH) return
+    traffic.discoveries++
+    if (deployment && url.origin !== deployment.origin) traffic.offsite++
   })
   page.on('worker', worker => {
     if (worker.url().includes('receiver-worker')) traffic.pairingWorkers++
   })
   page.on('websocket', socket => {
-    const path = new URL(socket.url()).pathname
+    const { host, pathname: path } = new URL(socket.url())
+    if (deployment && host !== deployment.host) traffic.offsite++
     if (path === RELAY_PATH) traffic.relayConnections++
     if (path !== PICKUP_JOIN_PATH) return
     traffic.pickups++

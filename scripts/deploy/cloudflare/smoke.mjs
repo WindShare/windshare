@@ -3,15 +3,17 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID, randomBytes } from 'node:crypto';
 import { realpathSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, rmdir } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 import { CloudflareRequestError, cloudflareClient } from './cloudflare.mjs';
-import { FULL_DEPLOYMENT, RELAY_ONLY_DEPLOYMENT } from './configuration.mjs';
-import { STATE_BINDING } from './deployment.mjs';
+import { FULL_DEPLOYMENT, RELAY_ONLY_DEPLOYMENT, relayConfig } from './configuration.mjs';
+import { STATE_BINDING, readDeployment, readInputs, readValidatedHostConfig } from './deployment.mjs';
 import { turnKeyName, turnKeyPrefix } from './turn.mjs';
+import { confirmConverged, PropagationPendingError } from './verification.mjs';
 
 const REQUEST_TIMEOUT_MS = 30_000;
 export const CLEANUP_LOOKUP_RETRY_DELAYS_MS = Object.freeze([500, 1000, 2000]);
@@ -119,27 +121,45 @@ export async function cleanupSmokeResources({
   if (failures.length) throw new AggregateError(failures, 'Owned smoke resource cleanup failed');
 }
 
+// A published route can briefly serve the previous hosting mode or a 404.
+// Only retry idempotent page reads, never login, enrollment or pickup.
+export function waitForHostedPage(url, expected, { deploymentId, wait, fetchImpl = fetch, log }) {
+  return confirmConverged(async () => {
+    const page = await fetchImpl(url, {
+      headers: { 'Sec-Fetch-Mode': 'navigate' }, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS), redirect: 'error',
+    });
+    if (page.status === expected) return page;
+    await page.body?.cancel();
+    if (page.status === 404 || (expected === 404 && page.status === 200)) {
+      throw new PropagationPendingError('Hosting mode did not converge for ' + url, 'hosting_pending');
+    }
+    assert.equal(page.status, expected);
+  }, { deploymentId, wait, log });
+}
+
 async function verifyHosting(deployment) {
+  const full = deployment.mode === FULL_DEPLOYMENT;
+  const page = (url, expected = 200) => waitForHostedPage(url, expected, {
+    deploymentId: deployment.deploymentId,
+    log: (event, fields) => console.log(JSON.stringify({ event, ...fields, url })),
+  });
   const request = path => fetch(new URL(path, deployment.endpoint), {
     headers: { 'Sec-Fetch-Mode': 'navigate' }, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS), redirect: 'error',
   });
-  const response = await request('/');
-  if (deployment.mode === FULL_DEPLOYMENT) {
-    assert.equal(response.status, 200);
+  const response = await page(deployment.endpoint, full ? 200 : 404);
+  if (full) {
     const modulePath = (await response.text()).match(/<script\b[^>]*\bsrc="([^"]+)"/)?.[1];
     assert.ok(modulePath);
     assert.match((await request(modulePath)).headers.get('Content-Type'), /javascript/);
-  } else assert.equal(response.status, 404);
+  }
   assert.equal((await request('/v2/ws')).status, 400);
   assert.equal((await request('/api/credentials')).status, 404);
   const discovery = await (await request('/.well-known/windshare')).json();
   assert.equal(discovery.console_url, deployment.consoleUrl);
-  const full = deployment.mode === FULL_DEPLOYMENT;
   assert.deepEqual(discovery.pairing, full ? { '/': '/v2/pairing' } : undefined);
-  assert.equal((await request('/p')).status, full ? 200 : 404);
+  await page(deployment.endpoint + '/p', full ? 200 : 404);
   assert.equal((await request('/v2/pairing/join')).status, full ? 426 : 404);
-  const consolePage = await fetch(deployment.consoleUrl, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS), redirect: 'error' });
-  assert.equal(consolePage.status, 200);
+  const consolePage = await page(deployment.consoleUrl);
   assert.match(consolePage.headers.get('Content-Security-Policy'), /frame-ancestors 'none'/);
 }
 
@@ -187,9 +207,39 @@ async function verifyTURN(deployment, credential, cookie, bindingFixture) {
   return true;
 }
 
+async function installPickupProbe({ env, deployment, settings, directory, host, wrangler, command }) {
+  const inputs = readInputs(env);
+  assert.match(inputs.workerName, /^windshare-actions-test-[0-9a-f]{12}$/);
+  assert.equal(inputs.route.kind, 'workers-dev');
+  const { state, pairingNamespaceId } = readDeployment(settings, inputs, deployment.endpoint);
+  assert.equal(state.deploymentId, deployment.deploymentId);
+  assert.ok(pairingNamespaceId, 'Expected a local pairing namespace');
+  // Reuse the exact Wasm, assets, device authority and namespaces just verified.
+  // Never make a production build or deployment script aware of test handlers.
+  const config = relayConfig(readValidatedHostConfig(host), inputs, FULL_DEPLOYMENT, state, { prebuilt: true });
+  config.main = 'tests/pickup-entry.mjs';
+  const path = join(host, 'wrangler.pickup-' + randomUUID() + '.json');
+  const secret = randomBytes(32).toString('base64url');
+  const secrets = join(directory, 'probe.json');
+  await writeFile(secrets, JSON.stringify({ PICKUP_PROBE_SECRET: secret }), { mode: 0o600, flag: 'wx' });
+  await writeFile(path, JSON.stringify(config), { flag: 'wx' });
+  try {
+    command(process.execPath, [wrangler, 'deploy', '--config', path, '--keep-vars', '--secrets-file', secrets]);
+    return secrets;
+  } finally {
+    await rm(path, { force: true });
+  }
+}
+
 async function runSmoke() {
+  const { values } = parseArgs({ options: {
+    'pickup-only': { type: 'boolean' }, 'pickup-soak': { type: 'boolean' },
+  } });
+  const soak = !!values['pickup-soak'];
+  const pickupOnly = soak || values['pickup-only'];
   const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
-  const wrangler = join(repositoryRoot, 'relay-rust/crates/relay-cloudflare/node_modules/wrangler/bin/wrangler.js');
+  const host = join(repositoryRoot, 'relay-rust/crates/relay-cloudflare');
+  const wrangler = join(host, 'node_modules/wrangler/bin/wrangler.js');
   const workerName = 'windshare-actions-test-' + randomUUID().replaceAll('-', '').slice(0, 12);
   const directory = await mkdtemp(join(tmpdir(), 'windshare-deploy-smoke-'));
   const stateFile = join(directory, 'share.json');
@@ -201,14 +251,14 @@ async function runSmoke() {
     CLOUDFLARE_RELAY_DOMAIN: '', CLOUDFLARE_CONSOLE_DOMAIN: '', CLOUDFLARE_ZONE_ID: '' };
   const paths = [stateFile, savedConfig, join(outputDirectory, 'deployment.json')];
 
-  function command(program, args, input, capture = false) {
+  if (pickupOnly) env.CLOUDFLARE_TURN_ENABLED = 'false';
+
+  function command(program, args, { environment = env, timeout = 20 * 60_000 } = {}) {
     const result = spawnSync(program, args, {
-      cwd: repositoryRoot, env, windowsHide: true, timeout: 20 * 60 * 1000,
-      stdio: [input === undefined ? 'ignore' : 'pipe', capture ? 'pipe' : 'inherit', 'inherit'],
-      input, encoding: 'utf8',
+      cwd: repositoryRoot, env: environment, windowsHide: true, timeout,
+      stdio: ['ignore', 'inherit', 'inherit'],
     });
     assert.ok(!result.error && result.status === 0, program + ' failed (exit ' + result.status + ')');
-    return result.stdout;
   }
 
   let attempted = false;
@@ -238,7 +288,7 @@ async function runSmoke() {
     assert.ok(ownedKeyName, 'Deployment report is missing deploymentId.');
     const { credential, cookie } = await createCredential(before, env.WINDSHARE_OWNER_PASSWORD);
     const discovery = async () => (await (await fetch(before.endpoint + '/.well-known/windshare')).json()).managed_turn === true;
-    const bindingFixture = !await discovery() && process.env.WINDSHARE_SMOKE_TURN_BINDING === 'true';
+    const bindingFixture = !pickupOnly && !await discovery() && process.env.WINDSHARE_SMOKE_TURN_BINDING === 'true';
     if (bindingFixture) {
       await client(workerName).putSecret('TURN_KEY', JSON.stringify({ key_id: 'test/invalid', api_token: randomBytes(24).toString('hex') }));
       for (let attempt = 0; attempt < 12 && !await discovery(); attempt++) await new Promise(resolve => setTimeout(resolve, 1000));
@@ -248,11 +298,31 @@ async function runSmoke() {
     const keys = async () => (await client(workerName).turnKeys()).filter(key => key.name === ownedKeyName).map(key => key.uid);
     const originalKeys = managedTURN ? await keys() : [];
     if (managedTURN) assert.equal(originalKeys.length, 1);
-    command('go', ['run', './cmd/wind', 'relay', 'add', credential.configuration.url, '--access-key', credential.configuration.access_key]);
-    command('go', ['run', './cmd/wind', 'relay', 'frontend', before.frontendUrl]);
+    const wind = join(directory, process.platform === 'win32' ? 'wind.exe' : 'wind');
+    command('go', ['build', '-o', wind, './cmd/wind']);
+    command(wind, ['relay', 'add', credential.configuration.url, '--access-key', credential.configuration.access_key]);
+    command(wind, ['relay', 'frontend', before.frontendUrl]);
     const imported = JSON.parse(await readFile(savedConfig, 'utf8'));
     assert.equal(imported.profiles[0].url, before.endpoint);
     assert.equal(imported.profiles[0].managed_turn === true, managedTURN || bindingFixture);
+    // The browser and sender have no need for account or deployment credentials.
+    const receiver = Object.fromEntries(Object.entries(process.env)
+      .filter(([name]) => !/^(CLOUDFLARE_|CF_|WINDSHARE_|PICKUP_PROBE_)/i.test(name)));
+    Object.assign(receiver, { CI: 'true', WINDSHARE_CONFIG_FILE: savedConfig,
+      WINDSHARE_PICKUP_ENDPOINT: before.endpoint, WINDSHARE_PICKUP_CLI: wind, WINDSHARE_PICKUP_SOAK: String(soak) });
+    if (pickupOnly) {
+      receiver.WINDSHARE_PICKUP_PROBE_FILE = await installPickupProbe({ env, deployment: before,
+        settings: await client(workerName).settings(), directory, host, wrangler, command });
+    }
+    // Keep even failure diagnostics inside the same private, disposable directory.
+    command(process.execPath, [
+      'web/node_modules/@playwright/test/cli.js', 'test', '--config', 'web/playwright.pickup.config.ts',
+      '--output', join(directory, 'browser'),
+    ], { environment: receiver, timeout: (soak ? 36 : 6) * 60_000 });
+    if (pickupOnly) {
+      console.log(JSON.stringify({ event: 'pickup_smoke_passed', workerName, deploymentId, soak }));
+      return;
+    }
     if (managedTURN || bindingFixture) {
       env.WINDSHARE_TURN_SMOKE_CONFIG = savedConfig;
       env.WINDSHARE_TURN_SMOKE_SOURCE = managedTURN ? 'managed' : 'local';
