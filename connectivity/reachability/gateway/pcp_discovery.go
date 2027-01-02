@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"net/netip"
-	"slices"
 
 	r "github.com/windshare/windshare/connectivity/reachability"
 )
@@ -76,7 +75,11 @@ func (options DHCPOptions) catalog(egress string) (pcpCatalog, error) {
 
 func (c *pcpCatalog) add(server PCPServer) {
 	var v4, v6 r.RouterGroup
-	for _, address := range server.Addresses {
+	for _, raw := range server.Addresses {
+		address, ok := canonicalServerAddr(raw)
+		if !ok {
+			continue
+		}
 		if address.Is4() {
 			v4 = append(v4, address)
 		} else {
@@ -92,6 +95,10 @@ func (c *pcpCatalog) add(server PCPServer) {
 }
 
 func (c pcpCatalog) forFamily(address netip.Addr) []r.RouterGroup {
+	address, ok := canonicalServerAddr(address)
+	if !ok {
+		return nil
+	}
 	if address.Is4() {
 		return c.v4
 	}
@@ -107,11 +114,19 @@ func (c pcpCatalog) forRoute(router netip.Addr) r.RouterOffer {
 	if !validServer(router) {
 		return r.RouterOffer{}
 	}
-	return r.RouterOffer{Source: r.DefaultRouterFallback, Groups: []r.RouterGroup{{router}}}
+	return r.RouterOffer{Source: r.DefaultRouterFallback, Groups: []r.RouterGroup{{router.Unmap()}}}
+}
+
+func canonicalServerAddr(address netip.Addr) (netip.Addr, bool) {
+	if !address.IsValid() || (address.Zone() != "" && address.WithZone("").Is4In6()) {
+		return netip.Addr{}, false
+	}
+	return address.Unmap(), true
 }
 
 func validServer(address netip.Addr) bool {
-	return address.IsValid() && !address.IsUnspecified() && !address.IsMulticast() && !address.IsLoopback()
+	address, ok := canonicalServerAddr(address)
+	return ok && !address.IsUnspecified() && !address.IsMulticast() && !address.IsLoopback()
 }
 
 func configuredPCPServers(configured []PCPServer, egress string) ([]PCPServer, error) {
@@ -123,12 +138,14 @@ func configuredPCPServers(configured []PCPServer, egress string) ([]PCPServer, e
 		if server.Egress != egress || len(server.Addresses) == 0 || len(server.Addresses) > MaxPCPServerAddresses {
 			return nil, r.ErrInvalid
 		}
-		server.Addresses = slices.Clone(server.Addresses)
-		for _, address := range server.Addresses {
+		addresses := make([]netip.Addr, len(server.Addresses))
+		for i, address := range server.Addresses {
 			if !validServer(address) {
 				return nil, r.ErrInvalid
 			}
+			addresses[i] = address.Unmap()
 		}
+		server.Addresses = addresses
 		result = append(result, server)
 	}
 	return result, nil

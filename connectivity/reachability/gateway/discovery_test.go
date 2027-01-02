@@ -2,6 +2,8 @@ package gateway
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/netip"
 	"slices"
 	"testing"
@@ -446,5 +448,81 @@ func TestGatewayGrantsFollowEndpointTransport(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPCPDiscoveryUnmapsAndValidatesIPv4MappedAddresses(t *testing.T) {
+	mappedRouter := netip.MustParseAddr("::ffff:192.168.1.3")
+	parsedSlice, ok := netip.AddrFromSlice(net.ParseIP("192.168.1.4"))
+	if !ok || !parsedSlice.Is4In6() {
+		t.Fatalf("expected IPv4-mapped slice address, got %v (ok=%v)", parsedSlice, ok)
+	}
+	linkLocal := netip.MustParseAddr("fe80::1%7")
+
+	configured := []PCPServer{{Egress: "7", Addresses: []netip.Addr{mappedRouter, parsedSlice, linkLocal}}}
+	servers, err := DiscoverPCP(PCPDiscovery{Egress: "7", Configured: configured})
+	if err != nil {
+		t.Fatalf("DiscoverPCP valid mapped configured server failed: %v", err)
+	}
+	wantAddrs := []netip.Addr{netip.MustParseAddr("192.168.1.3"), netip.MustParseAddr("192.168.1.4"), linkLocal}
+	if len(servers) != 1 || !slices.Equal(servers[0].Addresses, wantAddrs) {
+		t.Errorf("DiscoverPCP(Configured) = %v, want %v", servers, wantAddrs)
+	}
+	if !configured[0].Addresses[0].Is4In6() {
+		t.Errorf("DiscoverPCP mutated caller slice: %v", configured[0].Addresses[0])
+	}
+
+	for _, tc := range []struct {
+		name string
+		addr netip.Addr
+	}{
+		{"mapped loopback", netip.MustParseAddr("::ffff:127.0.0.1")},
+		{"mapped unspecified", netip.MustParseAddr("::ffff:0.0.0.0")},
+		{"mapped multicast", netip.MustParseAddr("::ffff:224.0.0.1")},
+		{"zoned mapped ipv4", netip.MustParseAddr("::ffff:192.168.1.3%7")},
+		{"zoned mapped loopback", netip.MustParseAddr("::ffff:127.0.0.1%7")},
+	} {
+		_, err := DiscoverPCP(PCPDiscovery{
+			Egress:     "7",
+			Configured: []PCPServer{{Egress: "7", Addresses: []netip.Addr{tc.addr}}},
+		})
+		if !errors.Is(err, r.ErrInvalid) {
+			t.Errorf("DiscoverPCP(%s = %v) err = %v, want %v", tc.name, tc.addr, err, r.ErrInvalid)
+		}
+	}
+
+	var catalog pcpCatalog
+	nativeV6 := netip.MustParseAddr("2001:4860::1")
+	catalog.add(PCPServer{Egress: "7", Addresses: []netip.Addr{mappedRouter, nativeV6}})
+
+	v4Offer := catalog.forRoute(netip.MustParseAddr("::ffff:192.168.1.1"))
+	if v4Offer.Source != r.ProvisionedRouters || len(v4Offer.Groups) != 1 || !slices.Equal(v4Offer.Groups[0], []netip.Addr{netip.MustParseAddr("192.168.1.3")}) {
+		t.Errorf("catalog.forRoute(::ffff:192.168.1.1) = %+v, want provisioned IPv4 [192.168.1.3]", v4Offer)
+	}
+	v6Offer := catalog.forRoute(linkLocal)
+	if v6Offer.Source != r.ProvisionedRouters || len(v6Offer.Groups) != 1 || !slices.Equal(v6Offer.Groups[0], []netip.Addr{nativeV6}) {
+		t.Errorf("catalog.forRoute(fe80::1%%7) = %+v, want provisioned IPv6 [%v]", v6Offer, nativeV6)
+	}
+	if groups := catalog.forFamily(netip.MustParseAddr("::ffff:192.168.1.1%7")); len(groups) != 0 {
+		t.Errorf("catalog.forFamily(zoned mapped) = %v, want nil", groups)
+	}
+	if groups := catalog.forFamily(netip.Addr{}); len(groups) != 0 {
+		t.Errorf("catalog.forFamily(invalid) = %v, want nil", groups)
+	}
+
+	var empty pcpCatalog
+	fallback := empty.forRoute(netip.MustParseAddr("::ffff:192.168.1.1"))
+	if fallback.Source != r.DefaultRouterFallback || len(fallback.Groups) != 1 || !slices.Equal(fallback.Groups[0], []netip.Addr{netip.MustParseAddr("192.168.1.1")}) {
+		t.Errorf("empty.forRoute(::ffff:192.168.1.1) = %+v, want fallback [192.168.1.1]", fallback)
+	}
+	for _, bad := range []netip.Addr{
+		netip.MustParseAddr("::ffff:127.0.0.1"),
+		netip.MustParseAddr("::ffff:0.0.0.0"),
+		netip.MustParseAddr("::ffff:224.0.0.1"),
+		netip.MustParseAddr("::ffff:192.168.1.1%7"),
+	} {
+		if offer := empty.forRoute(bad); len(offer.Groups) != 0 {
+			t.Errorf("empty.forRoute(%v) = %+v, want empty offer", bad, offer)
+		}
 	}
 }
