@@ -5,7 +5,9 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { PairingCode } from '../../src/pairing/code'
 import { RelayRequestProxy } from './relay-request-proxy'
+import { NativePickupProxy } from './pickup/native-proxy'
 import { DirectProcess } from './direct-process'
 import { preparedDirectBinaryPaths, type DirectBinaryPaths } from './direct-product-binaries'
 import {
@@ -20,8 +22,10 @@ const REPOSITORY_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../
 const PROCESS_READINESS_TIMEOUT_MILLISECONDS = 20_000
 const PROCESS_STOP_TIMEOUT_MILLISECONDS = 5_000
 const RELAY_LISTENING_PATTERN = /^\{[^\r\n]*"event":"listening"[^\r\n]*\}$/mu
-const BARE_LINK_PATTERN = /^Bare link: (.+)$/mu
-const SEPARATE_KEY_PATTERN = /^Key: (.+)$/mu
+// A stdout chunk boundary is not a line boundary. Never accept a partial credential.
+const BARE_LINK_PATTERN = /^Bare link: (.+)\r?\n/mu
+const SEPARATE_KEY_PATTERN = /^Key: (.+)\r?\n/mu
+const PICKUP_PATTERN = /^Pickup page: (.+)\r?\nPickup code: (.+)\r?\n/mu
 export const DIRECT_TEST_BLOCK_BYTES = 64 * 1024
 
 interface DirectRelayProfile {
@@ -48,6 +52,13 @@ export interface DirectShare {
   readonly key: string
 }
 
+type PickupMode = 'single' | 'reusable'
+
+export interface DirectPickupShare extends DirectShare {
+  readonly pickupPage: string
+  readonly code: PairingCode
+}
+
 export interface DirectDirectoryEntry {
   readonly name: string
   readonly bytes: Uint8Array
@@ -58,6 +69,7 @@ export interface DirectStackOptions {
 }
 
 export class DirectProductStack {
+  readonly pickup = new NativePickupProxy(() => this.#requireRelayUrl())
   readonly #scenarioId: string
   readonly #observe: (event: DirectStackTrace) => void
   readonly #frontendMode: ProductFrontendMode
@@ -122,7 +134,9 @@ export class DirectProductStack {
     return directory
   }
 
-  async share(path: string, options: DirectShareOptions = {}): Promise<DirectShare> {
+  async share(path: string, options: DirectShareOptions & { pickup: PickupMode }): Promise<DirectPickupShare>
+  async share(path: string, options?: DirectShareOptions): Promise<DirectShare>
+  async share(path: string, options: DirectShareOptions & { pickup?: PickupMode } = {}): Promise<DirectShare> {
     const binaries = this.#requireBinaries()
     const { relayProfile } = options
     const relayUrl = relayProfile?.url ?? this.#requireRelayUrl()
@@ -141,6 +155,10 @@ export class DirectProductStack {
       String(blockSizeBytes),
       '--split-key',
     ]
+    if (options.pickup) {
+      if (this.#frontendMode !== 'built-bundle') throw new Error('Pickup requires the production frontend')
+      commandArguments.push(options.pickup === 'single' ? '--code' : '--reusable-code')
+    }
     let senderTracePath: string | undefined
     if (options.senderTrace === true) {
       const traceDirectory = join(this.#requireRoot(), 'sender-traces')
@@ -160,29 +178,34 @@ export class DirectProductStack {
       disclosure: { stdout: 'capability', stderr: 'private' },
     }))
     this.#trace(operationId, 'started')
-    let bare: RegExpMatchArray
-    let key: RegExpMatchArray
+    const wait = (pattern: RegExp) => sender.waitFor('stdout', pattern, {
+      timeoutMilliseconds: PROCESS_READINESS_TIMEOUT_MILLISECONDS,
+    })
+    let share: DirectShare
     try {
-      [bare, key] = await Promise.all([
-        sender.waitFor('stdout', BARE_LINK_PATTERN, {
-          timeoutMilliseconds: PROCESS_READINESS_TIMEOUT_MILLISECONDS,
-        }),
-        sender.waitFor('stdout', SEPARATE_KEY_PATTERN, {
-          timeoutMilliseconds: PROCESS_READINESS_TIMEOUT_MILLISECONDS,
-        }),
+      const [bare, key, pickup] = await Promise.all([
+        wait(BARE_LINK_PATTERN),
+        wait(SEPARATE_KEY_PATTERN),
+        options.pickup && wait(PICKUP_PATTERN),
       ])
+      const link = {
+        bareLink: requiredCapture(bare, 1, 'bare share link'),
+        key: requiredCapture(key, 1, 'separate capability key'),
+      }
+      share = Object.freeze(pickup ? {
+        ...link,
+        pickupPage: requiredCapture(pickup, 1, 'pickup page'),
+        code: new PairingCode(requiredCapture(pickup, 2, 'pickup code')),
+      } satisfies DirectPickupShare : link)
     } catch (error) {
       this.#trace(operationId, 'failed')
       throw error
+    } finally {
+      // The CLI publishes the link before registration. Erase both credentials
+      // even if only the first publication succeeded.
+      sender.consumeReadiness('stdout')
     }
-    const bareLink = requiredCapture(bare, 1, 'bare share link')
-    const separateKey = requiredCapture(key, 1, 'separate capability key')
-    // Sender stdout is a readiness-only capability channel. Once both values
-    // have been copied into the frozen share record, erase the raw capture so
-    // later cleanup diagnostics cannot retain a second capability transport.
-    sender.consumeReadiness('stdout')
     this.#trace(operationId, 'ready')
-    const share = Object.freeze({ bareLink, key: separateKey })
     this.#senders.set(share, sender)
     if (senderTracePath !== undefined) this.#senderTracePaths.set(share, senderTracePath)
     return share
@@ -272,6 +295,7 @@ export class DirectProductStack {
         ? await startDevModuleFrontend(join(this.#requireRoot(), 'vite-cache'))
         : await serveBuiltProductFrontend(
             preparedProductFrontendDirectory(this.#requireBinaries().directory),
+            this.pickup,
           )
       this.baseURL = this.#frontend.url
       this.#trace(operationId, 'ready')

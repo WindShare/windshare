@@ -5,6 +5,7 @@ import { dirname, extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { build as buildViteApp, createServer as createViteServer, type ViteDevServer } from 'vite'
+import { DISCOVERY_PATH, type NativePickupProxy } from './pickup/native-proxy.ts'
 
 const REPOSITORY_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const WEB_ROOT = join(REPOSITORY_ROOT, 'web')
@@ -77,14 +78,20 @@ export async function buildProductFrontend(outputDirectory: string): Promise<voi
  * scanning/bundling and hundreds of in-process unbundled TS transforms that
  * starve Playwright initialization under concurrent CI load.
  */
-export async function serveBuiltProductFrontend(distDirectory: string): Promise<ProductFrontend> {
+export async function serveBuiltProductFrontend(
+  distDirectory: string, pickup?: NativePickupProxy,
+): Promise<ProductFrontend> {
   const root = resolve(distDirectory)
   const indexPath = join(root, INDEX_HTML_FILE)
   await access(indexPath)
 
   const server = createHttpServer((request, response) => {
+    if (pickup && request.method === 'GET' && request.url === DISCOVERY_PATH) {
+      return pickup.serveDiscovery(response)
+    }
     void handleBuiltBundleRequest(root, indexPath, request, response)
   })
+  if (pickup) server.on('upgrade', pickup.upgrade)
   await new Promise<void>((resolveListen, rejectListen) => {
     server.once('error', rejectListen)
     server.listen(0, LOOPBACK_HOST, () => {
@@ -109,6 +116,7 @@ export async function serveBuiltProductFrontend(distDirectory: string): Promise<
             else rejectClose(error)
           })
           // Close idle keep-alive sockets so test teardown finishes immediately.
+          pickup?.close()
           server.closeAllConnections()
         })
       }
