@@ -29,12 +29,22 @@ test('registration spends only its own source budget and preserves retry advice'
   assert.equal(fault.kind, 'rate_limited');
   assert.equal(fault.retry_after, edgeLimits().REGISTRATION_REQUESTS.simple.period);
   assert.equal(limited.headers.get('Retry-After'), String(fault.retry_after));
-  const refresh = await worker.fetch('https://localhost/v1/accounts/ticket', {
+  const issue = path => worker.fetch('https://localhost/v1/accounts/' + path, {
     method: 'POST', body: '{}',
     headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '2001:db8:1::1', Authorization: 'Bearer ' + secret },
   });
+  const pickup = await issue('pairing-ticket');
+  assert.equal(pickup.status, 200);
+  assert.equal(pickup.headers.get('Cache-Control'), 'no-store');
+  const pairing = await pickup.json();
+  assert.deepEqual(Object.keys(pairing).sort(), ['certificate', 'ticket']);
+  assert.equal((await issue('pairing-ticket')).status, 429);
+  const refresh = await issue('ticket');
   assert.equal(refresh.status, 200);
-  assert.deepEqual((await refresh.json()).account, account);
+  const session = await refresh.json();
+  assert.deepEqual(session.account, account);
+  assert.equal(session.certificate, pairing.certificate);
+  assert.notEqual(session.ticket, pairing.ticket);
   const retry = await register('2001:db8:2::1');
   assert.equal(retry.status, 200);
   assert.deepEqual((await retry.json()).account, account);
@@ -42,6 +52,7 @@ test('registration spends only its own source budget and preserves retry advice'
     const rejections = messages.filter(line => line.includes('"authority_edge_throttled"')).map(line => JSON.parse(line).fields);
     assert.deepEqual(rejections.map(({ operation, bucket, rejected }) => [operation, bucket, rejected]), [
       ['account_register', 'register', 1],
+      ['account_pairing_ticket', 'pairing_ticket', 1],
     ]);
   });
 });

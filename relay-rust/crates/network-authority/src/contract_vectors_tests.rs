@@ -1,5 +1,6 @@
 use super::*;
 use sha2::{Digest, Sha256};
+use windshare_relay_access::ticket::PairingTicket;
 
 #[test]
 fn account_contract_vectors_match_go_and_browser() {
@@ -7,6 +8,7 @@ fn account_contract_vectors_match_go_and_browser() {
     let session = authority.register("vector", registration(90)).unwrap();
     authority.set_nickname(&setup_secret(90), "春风").unwrap();
     let refreshed = authority.refresh(&setup_secret(90)).unwrap();
+    let pairing = authority.pairing_ticket(&setup_secret(90)).unwrap();
     let root = SigningKey::from_bytes(&[41; 32]);
     let node = SigningKey::from_bytes(&[43; 32]);
     let generation = Generation {
@@ -24,13 +26,18 @@ fn account_contract_vectors_match_go_and_browser() {
         authority.environment.now(),
     )
     .unwrap();
-    let mut noncanonical = ticket.encode();
-    noncanonical.splice(1..2, [24, 1]);
-    let noncanonical = URL_SAFE_NO_PAD.encode(trust::sign(
-        b"windshare/account-ticket/v1\0",
-        &noncanonical,
-        &authority.signing.key,
-    ));
+    let pickup = PairingTicket::verify(
+        &URL_SAFE_NO_PAD.decode(&pairing.ticket).unwrap(),
+        &trusted,
+        authority.environment.now(),
+    )
+    .unwrap();
+    assert_eq!(pickup.account, ticket.account);
+    assert_eq!(pickup.credential, ticket.credential);
+    let noncanonical = |domain: &[u8], mut payload: Vec<u8>| {
+        payload.splice(1..2, [24, 1]);
+        URL_SAFE_NO_PAD.encode(trust::sign(domain, &payload, &authority.signing.key))
+    };
     let descriptor = serde_json::to_vec(&serde_json::json!({
         "version":2,"platform":"native","node_key":URL_SAFE_NO_PAD.encode(node.verifying_key().to_bytes()),
         "node_id":URL_SAFE_NO_PAD.encode(Sha256::new().chain_update(b"windshare/node-identity/v1\0").chain_update(node.verifying_key().to_bytes()).finalize()),
@@ -43,9 +50,10 @@ fn account_contract_vectors_match_go_and_browser() {
     let data = serde_json::to_vec_pretty(&serde_json::json!({
         "now":authority.environment.now(),
         "root":URL_SAFE_NO_PAD.encode(authority.signing.generation.issuer),
-        "session":session,"refreshed":refreshed,
+        "session":session,"refreshed":refreshed,"pairing":pairing,
         "next_certificate":second_certificate,
-        "noncanonical_ticket":noncanonical,
+        "noncanonical_ticket":noncanonical(b"windshare/account-ticket/v1\0", ticket.encode()),
+        "noncanonical_pairing_ticket":noncanonical(b"windshare/pairing-ticket/v1\0", pickup.encode()),
         "node_key":URL_SAFE_NO_PAD.encode(node.verifying_key().to_bytes()),
         "descriptor":{"version":2,"descriptor":URL_SAFE_NO_PAD.encode(&descriptor),"signature":URL_SAFE_NO_PAD.encode(&signed[descriptor.len()..])}
     })).unwrap();

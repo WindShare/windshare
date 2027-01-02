@@ -143,7 +143,7 @@ fn access_fixture(now: u64) -> (SigningGeneration, String, Policy) {
         credential: [4; 16],
         issued_at: now,
         expires_at: now + 3600,
-        entitlement: Entitlement {
+        grant: Entitlement {
             version: 1,
             day: now / DAY_SECONDS,
             valid_until: now + ENTITLEMENT_LIFETIME,

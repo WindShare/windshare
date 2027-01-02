@@ -66,7 +66,7 @@ fn identity() -> (Service, Ticket, SigningKey, Generation, Policy) {
         credential: [4; 16],
         issued_at: NOW,
         expires_at: NOW + 3600,
-        entitlement: Entitlement {
+        grant: Entitlement {
             version: 1,
             day: NOW / DAY_SECONDS,
             valid_until: NOW + ENTITLEMENT_LIFETIME,
@@ -163,7 +163,7 @@ fn old_tickets_do_not_revive_allowance_or_revoked_credentials() {
         version: 2,
         valid_until: NOW + 1,
         remaining_bytes: 0,
-        ..ticket.entitlement
+        ..ticket.grant
     };
     assert!(service.refresh(ticket.issuer, ticket.account, spent, NOW));
     assert!(matches!(
@@ -214,7 +214,7 @@ fn old_tickets_do_not_revive_allowance_or_revoked_credentials() {
         ticket.account,
         Entitlement {
             version: 3,
-            ..ticket.entitlement
+            ..ticket.grant
         },
         NOW,
     ));
@@ -598,7 +598,7 @@ fn with_forwarding_allows_concurrent_readers_and_fences_revocation() {
 fn expire_quotas_skips_write_lock_until_a_deadline_is_due() {
     let (service, ticket, _, _, _) = identity();
     let attribution = ticket.attribution();
-    assert!(service.refresh(ticket.issuer, ticket.account, ticket.entitlement, NOW));
+    assert!(service.refresh(ticket.issuer, ticket.account, ticket.grant, NOW));
     // Establish the current day floor once; steady-state ticks within the same day need no writer.
     service.expire_quotas(NOW);
     assert_eq!(
@@ -615,9 +615,9 @@ fn expire_quotas_skips_write_lock_until_a_deadline_is_due() {
         .unwrap();
     drop(guard);
 
-    service.expire_quotas(ticket.entitlement.valid_until);
+    service.expire_quotas(ticket.grant.valid_until);
     assert_eq!(
-        service.class(attribution, ticket.entitlement.valid_until).1,
+        service.class(attribution, ticket.grant.valid_until).1,
         Some(Allowance::Stale)
     );
 }
@@ -799,11 +799,11 @@ fn class_revision_tracks_quota_and_owner_policy_mutations() {
             AccessUpdate {
                 authority: generation.into(),
                 quotas: Vec::new(),
-                quota_day_floor: ticket.entitlement.day,
+                quota_day_floor: ticket.grant.day,
             },
             SettledAccounts {
                 epoch: 3,
-                accounts: &[(ticket.account, ticket.entitlement.day)],
+                accounts: &[(ticket.account, ticket.grant.day)],
             },
             NOW,
         )
@@ -816,13 +816,13 @@ fn class_revision_tracks_quota_and_owner_policy_mutations() {
             AccessUpdate {
                 authority: generation.into(),
                 quotas: Vec::new(),
-                quota_day_floor: ticket.entitlement.day,
+                quota_day_floor: ticket.grant.day,
             },
             SettledAccounts {
                 epoch: 3,
                 accounts: &[
-                    (ticket.account, ticket.entitlement.day),
-                    ([9; 16], ticket.entitlement.day),
+                    (ticket.account, ticket.grant.day),
+                    ([9; 16], ticket.grant.day),
                 ],
             },
             NOW,
@@ -836,7 +836,7 @@ fn class_revision_tracks_quota_and_owner_policy_mutations() {
             AccessUpdate {
                 authority: generation.into(),
                 quotas: Vec::new(),
-                quota_day_floor: ticket.entitlement.day + 1,
+                quota_day_floor: ticket.grant.day + 1,
             },
             SettledAccounts::default(),
             NOW,

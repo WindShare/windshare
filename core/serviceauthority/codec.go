@@ -13,6 +13,7 @@ import (
 const (
 	CertificateDomain      = "windshare/authority-certificate/v1\x00"
 	TicketDomain           = "windshare/account-ticket/v1\x00"
+	PairingTicketDomain    = "windshare/pairing-ticket/v1\x00"
 	DescriptorDomain       = "windshare/node-descriptor/v2\x00"
 	MaximumTicketBytes     = 512
 	MaximumDescriptorBytes = 16 << 10

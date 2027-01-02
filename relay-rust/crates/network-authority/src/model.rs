@@ -225,6 +225,12 @@ pub enum RegistrationOutcome {
     Existing(Session),
 }
 
+#[derive(Serialize)]
+pub struct PairingTicketResponse {
+    pub ticket: String,
+    pub certificate: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Session {
     pub account: AccountId,

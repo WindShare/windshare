@@ -12,24 +12,34 @@ import (
 	"time"
 )
 
-func TestRustAuthorityContractsAndMonotonicIdentity(t *testing.T) {
+type authorityContracts struct {
+	Now                 int64
+	Root                string
+	Session             struct{ Ticket, Certificate string }
+	Refreshed           struct{ Ticket, Certificate string }
+	Pairing             struct{ Ticket, Certificate string }
+	NextCertificate     string `json:"next_certificate"`
+	Noncanonical        string `json:"noncanonical_ticket"`
+	NoncanonicalPairing string `json:"noncanonical_pairing_ticket"`
+	NodeKey             string `json:"node_key"`
+	Descriptor          json.RawMessage
+}
+
+func readAuthorityContracts(t *testing.T) authorityContracts {
+	t.Helper()
 	data, err := os.ReadFile("../../testdata/network/authority.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var fixture struct {
-		Now             int64
-		Root            string
-		Session         struct{ Ticket, Certificate string }
-		Refreshed       struct{ Ticket, Certificate string }
-		NextCertificate string `json:"next_certificate"`
-		Noncanonical    string `json:"noncanonical_ticket"`
-		NodeKey         string `json:"node_key"`
-		Descriptor      json.RawMessage
-	}
+	var fixture authorityContracts
 	if err := json.Unmarshal(data, &fixture); err != nil {
 		t.Fatal(err)
 	}
+	return fixture
+}
+
+func TestRustAuthorityContractsAndMonotonicIdentity(t *testing.T) {
+	fixture := readAuthorityContracts(t)
 	root, err := PublicKey(fixture.Root)
 	if err != nil {
 		t.Fatal(err)

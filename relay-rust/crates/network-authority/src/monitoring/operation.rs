@@ -23,6 +23,7 @@ operations! {
     Register => (Registration, "account_register"),
     Login => (Login, "account_login"),
     RefreshTicket => (Tickets, "account_refresh_ticket"),
+    PairingTicket => (Tickets, "account_pairing_ticket"),
     SendProfileEmail => (Accounts, "profile_send_email"),
     SetPassword => (Accounts, "account_set_password"),
     SetNickname => (Accounts, "account_set_nickname"),

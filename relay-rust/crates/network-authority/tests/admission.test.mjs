@@ -19,7 +19,7 @@ test('route, session and body checks precede the authority and keep CORS on reje
     assert.equal(response.headers.get('Access-Control-Allow-Origin'), origin);
     assert.equal(response.headers.get('Cache-Control'), 'no-store');
   }
-  for (const path of ['/v1/accounts/ticket', '/v1/accounts/profile/email']) {
+  for (const path of ['/v1/accounts/ticket', '/v1/accounts/pairing-ticket', '/v1/accounts/profile/email']) {
     assert.equal((await post(path)).status, 403, path);
   }
   for (const path of ['/v1/device/preview', '/v1/device/approve', '/v1/admin/login']) {

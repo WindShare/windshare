@@ -235,6 +235,7 @@ export const zhCN = {
   apiOperations: {
     registration_send_email: '注册验证码发送', account_register: '账号注册',
     account_login: '账号登录', account_refresh_ticket: '票据刷新',
+    account_pairing_ticket: '取件票据签发',
     profile_send_email: '绑定邮箱验证码发送', account_set_password: '密码设置',
     account_set_nickname: '昵称修改', account_verify_email: '邮箱验证',
     account_revoke_credential: '凭据撤销', device_preview: '设备授权预览',

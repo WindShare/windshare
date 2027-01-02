@@ -231,6 +231,11 @@ pub fn dispatch(
             )?)?
         }
         Api::Ticket => serde_json::to_value(authority.refresh(bearer)?)?,
+        Api::PairingTicket => {
+            let parameters = parse::<serde_json::Map<String, serde_json::Value>>(bytes)?;
+            ensure!(parameters.is_empty(), Fault::Invalid);
+            serde_json::to_value(authority.pairing_ticket(bearer)?)?
+        }
         Api::Nickname => {
             let input: SetNickname = parse(bytes)?;
             serde_json::to_value(authority.set_nickname(bearer, &input.nickname)?)?

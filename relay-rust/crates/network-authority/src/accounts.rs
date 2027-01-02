@@ -1,5 +1,6 @@
 use crate::{
-    Account, Authority, Credential, Environment, Fault, Rate, Session, Store,
+    Account, Authority, Credential, Environment, Fault, PairingTicketResponse, Rate, Session,
+    Store,
     admission::ThrottleTarget,
     registration::digest,
     store::{key, load, save},
@@ -10,7 +11,7 @@ use windshare_relay_access::{
     AccountId, CredentialId,
     blocks::BlockEntry,
     entitlement::{DAY_SECONDS, Entitlement, expires_at as entitlement_expiry},
-    ticket::{TICKET_LIFETIME, Ticket},
+    ticket::{PairingTicket, Pickup, Ticket},
 };
 
 pub const ALLOWANCE_POLICY_VERSION_KEY: &str = "daily-bytes-version";
@@ -110,24 +111,49 @@ impl<R: Store, E: Environment> Authority<R, E> {
         let account = self.live_account(&credential)?;
         Ok((credential, account))
     }
+
+    /// # Errors
+    /// Requires a live account credential and an active signing generation.
+    pub fn pairing_ticket(&self, secret: &str) -> Result<PairingTicketResponse> {
+        // An exhausted or unavailable relay allowance cannot affect pickup admission.
+        let (credential, _) = self.authenticate(secret)?;
+        let ticket = PairingTicket::new(
+            self.signing.generation,
+            credential.account,
+            credential.id,
+            self.environment.now(),
+            Pickup,
+        );
+        let signed = ticket
+            .issue(self.signing.generation, &self.signing.key)
+            .map_err(|error| anyhow!("pairing ticket signing: {error:?}"))?;
+        tracing::info!(
+            event = "account_pairing_ticket_issued",
+            account = ?ticket.account,
+            credential = ?ticket.credential,
+            generation = ticket.key_id,
+            expires_at = ticket.expires_at,
+        );
+        Ok(PairingTicketResponse {
+            ticket: URL_SAFE_NO_PAD.encode(signed),
+            certificate: self.signing.certificate.clone(),
+        })
+    }
+
     /// # Errors
     /// Revoked credentials and blocked accounts cannot obtain tickets; signing and storage failures propagate.
     pub fn refresh(&self, secret: &str) -> Result<Session> {
         let (credential, account) = self.authenticate(secret)?;
         let now = self.environment.now();
         let entitlement = self.entitlement_for(&account, now)?;
-        let expires_at = now
-            .saturating_add(TICKET_LIFETIME)
-            .min(self.signing.generation.expires_at);
-        let ticket = Ticket {
-            issuer: self.signing.generation.issuer,
-            key_id: self.signing.generation.number,
-            account: credential.account,
-            credential: credential.id,
-            issued_at: now,
-            expires_at,
+        let ticket = Ticket::new(
+            self.signing.generation,
+            credential.account,
+            credential.id,
+            now,
             entitlement,
-        };
+        );
+        let expires_at = ticket.expires_at;
         let signed = ticket
             .issue(self.signing.generation, &self.signing.key)
             .map_err(|error| anyhow!("ticket signing: {error:?}"))?;

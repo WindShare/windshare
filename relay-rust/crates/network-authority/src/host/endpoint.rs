@@ -34,6 +34,7 @@ pub(super) enum Api {
     Login,
     Password,
     Ticket,
+    PairingTicket,
     Nickname,
     VerifyEmail,
     Revoke,
@@ -111,6 +112,7 @@ impl Endpoint {
             (Method::Post, "/v1/accounts/login") => Self::Api(Api::Login),
             (Method::Post, "/v1/accounts/password") => Self::Api(Api::Password),
             (Method::Post, "/v1/accounts/ticket") => Self::Api(Api::Ticket),
+            (Method::Post, "/v1/accounts/pairing-ticket") => Self::Api(Api::PairingTicket),
             (Method::Post, "/v1/accounts/profile/nickname") => Self::Api(Api::Nickname),
             (Method::Post, "/v1/accounts/profile/email/verify") => Self::Api(Api::VerifyEmail),
             (Method::Post, "/v1/accounts/credentials/revoke") => Self::Api(Api::Revoke),
@@ -165,6 +167,7 @@ impl Endpoint {
         let (access, budget) = match self {
             Self::Api(Api::Register) => (Access::Public, Registration),
             Self::Api(Api::Login) => (Access::Public, Authority("login")),
+            Self::Api(Api::PairingTicket) => (Access::Bearer, Authority("pairing_ticket")),
             Self::Api(Api::Device(_)) => (Access::Browser, Authority("device")),
             Self::Api(Api::Usage) => (Access::NodeReport, Authority("usage")),
             Self::Api(Api::NodeBlocks | Api::Revocations) => {
@@ -222,6 +225,7 @@ impl Endpoint {
             Self::Api(Api::Login) => Monitored(Operation::Login),
             Self::Api(Api::Password) => Monitored(Operation::SetPassword),
             Self::Api(Api::Ticket) => Monitored(Operation::RefreshTicket),
+            Self::Api(Api::PairingTicket) => Monitored(Operation::PairingTicket),
             Self::Api(Api::Nickname) => Monitored(Operation::SetNickname),
             Self::Api(Api::VerifyEmail) => Monitored(Operation::VerifyEmail),
             Self::Api(Api::Revoke) => Monitored(Operation::RevokeCredential),

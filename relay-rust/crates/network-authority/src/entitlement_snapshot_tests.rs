@@ -159,6 +159,40 @@ fn empty_status_skips_allowance_policy_reads() {
 }
 
 #[test]
+fn pickup_issuance_is_independent_of_traffic_accounting_and_stops_at_certificate_expiry() {
+    use windshare_relay_access::ticket::PairingTicket;
+
+    let mut authority = fixture();
+    let session = authority.register("source", registration(7)).unwrap();
+    let generation = authority.signing.generation;
+    let now = generation.expires_at - 1;
+    authority.environment.now = now;
+    authority.store.reset_reads();
+    let writes = authority.store.put_count;
+    let response = authority.pairing_ticket(&setup_secret(7)).unwrap();
+    assert_eq!(authority.store.put_count, writes);
+    assert_eq!(authority.store.key_reads("settings"), 0);
+    assert_eq!(authority.store.key_reads(ALLOWANCE_POLICY_VERSION_KEY), 0);
+    assert!(
+        !authority
+            .store
+            .read_counts
+            .borrow()
+            .keys()
+            .any(|k| k.starts_with("usage/"))
+    );
+    let mut trusted = TrustStore::default();
+    trusted.accept(generation, now).unwrap();
+    let signed = URL_SAFE_NO_PAD.decode(response.ticket).unwrap();
+    let ticket = PairingTicket::verify(&signed, &trusted, now).unwrap();
+    assert_eq!(ticket.account, session.account);
+    assert_eq!(ticket.credential, session.credential);
+    assert_eq!(ticket.expires_at, generation.expires_at);
+    authority.environment.now = generation.expires_at;
+    assert!(authority.pairing_ticket(&setup_secret(7)).is_err());
+}
+
+#[test]
 fn refresh_and_device_approval_avoid_redundant_account_reads() {
     let mut authority = fixture();
     let secret = URL_SAFE_NO_PAD.encode([7; 32]);
@@ -185,7 +219,7 @@ fn refresh_and_device_approval_avoid_redundant_account_reads() {
         authority.environment.now,
     )
     .unwrap();
-    assert!(ticket.entitlement.valid_snapshot(ticket.issued_at));
+    assert!(ticket.grant.valid_snapshot(ticket.issued_at));
 
     let account = load::<Account>(&authority.store, &account_key)
         .unwrap()

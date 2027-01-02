@@ -236,6 +236,7 @@ export const en = {
   apiOperations: {
     registration_send_email: 'Registration code delivery', account_register: 'Account registration',
     account_login: 'Login', account_refresh_ticket: 'Ticket refresh',
+    account_pairing_ticket: 'Pickup ticket issuance',
     profile_send_email: 'Email verification code delivery', account_set_password: 'Password change',
     account_set_nickname: 'Nickname change', account_verify_email: 'Email verification',
     account_revoke_credential: 'Credential revocation', device_preview: 'Device authorization preview',

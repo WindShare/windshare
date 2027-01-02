@@ -62,15 +62,31 @@ func (value Entitlement) ResetAt() time.Time {
 	return time.Unix(int64((value.Day+1)*DaySeconds), 0).UTC()
 }
 
+type TicketIdentity struct {
+	Issuer     [32]byte
+	KeyID      uint64
+	Account    [16]byte
+	Credential [16]byte
+	IssuedAt   uint64
+	ExpiresAt  uint64
+}
+
 type Ticket struct {
-	Issuer      [32]byte
-	KeyID       uint64
-	Account     [16]byte
-	Credential  [16]byte
-	IssuedAt    uint64
-	ExpiresAt   uint64
+	TicketIdentity
 	Entitlement Entitlement
 }
+
+// PairingTicket only authorizes pickup admission. It cannot establish relay quota.
+type PairingTicket struct {
+	TicketIdentity
+}
+
+const (
+	ticketFormat    = 1
+	relayAudience   = "official"
+	pairingAudience = "pairing"
+)
+
 type entitlementWire struct {
 	_                        struct{} `cbor:",toarray"`
 	Version                  uint64
@@ -79,17 +95,21 @@ type entitlementWire struct {
 	RemainingBytes           uint64
 	RemainingPrioritySeconds uint64
 }
+type ticketFields struct {
+	Format uint64
+	TicketIdentity
+	Audience string
+}
+
 type ticketWire struct {
-	_           struct{} `cbor:",toarray"`
-	Format      uint64
-	Issuer      []byte
-	KeyID       uint64
-	Account     []byte
-	Credential  []byte
-	IssuedAt    uint64
-	ExpiresAt   uint64
-	Audience    string
+	_ struct{} `cbor:",toarray"`
+	ticketFields
 	Entitlement entitlementWire
+}
+
+type pairingTicketWire struct {
+	_ struct{} `cbor:",toarray"`
+	ticketFields
 }
 
 func VerifyTicket(encoded string, generation Generation, now time.Time) (Ticket, error) {
@@ -98,26 +118,48 @@ func VerifyTicket(encoded string, generation Generation, now time.Time) (Ticket,
 		return Ticket{}, err
 	}
 	var wire ticketWire
-	if decodeCanonical(payload, &wire) != nil || wire.Format != 1 || wire.Audience != "official" ||
-		len(wire.Issuer) != 32 || len(wire.Account) != 16 || len(wire.Credential) != 16 {
+	if decodeCanonical(payload, &wire) != nil || wire.Audience != relayAudience {
 		return Ticket{}, ErrFormat
+	}
+	if err := wire.validate(generation, now); err != nil {
+		return Ticket{}, err
 	}
 	snapshot := wire.Entitlement
-	ticket := Ticket{Issuer: [32]byte(wire.Issuer), KeyID: wire.KeyID, Account: [16]byte(wire.Account),
-		Credential: [16]byte(wire.Credential), IssuedAt: wire.IssuedAt, ExpiresAt: wire.ExpiresAt,
-		Entitlement: Entitlement{snapshot.Version, snapshot.Day, snapshot.ValidUntil, snapshot.RemainingBytes, snapshot.RemainingPrioritySeconds}}
-	if ticket.Issuer != generation.Issuer || ticket.KeyID != generation.Number {
-		return Ticket{}, ErrRollback
-	}
-	if ticket.Account == [16]byte{} || ticket.Credential == [16]byte{} ||
-		ticket.ExpiresAt <= ticket.IssuedAt || ticket.ExpiresAt-ticket.IssuedAt > TicketLifetime ||
-		!ticket.Entitlement.ValidSnapshot(ticket.IssuedAt) {
+	entitlement := Entitlement{snapshot.Version, snapshot.Day, snapshot.ValidUntil, snapshot.RemainingBytes, snapshot.RemainingPrioritySeconds}
+	if !entitlement.ValidSnapshot(wire.IssuedAt) {
 		return Ticket{}, ErrFormat
+	}
+	return Ticket{TicketIdentity: wire.TicketIdentity, Entitlement: entitlement}, nil
+}
+
+func VerifyPairingTicket(encoded string, generation Generation, now time.Time) (PairingTicket, error) {
+	payload, err := VerifySigned(PairingTicketDomain, encoded, generation.Key, MaximumTicketBytes)
+	if err != nil {
+		return PairingTicket{}, err
+	}
+	var wire pairingTicketWire
+	if decodeCanonical(payload, &wire) != nil || wire.Audience != pairingAudience {
+		return PairingTicket{}, ErrFormat
+	}
+	if err := wire.validate(generation, now); err != nil {
+		return PairingTicket{}, err
+	}
+	return PairingTicket{TicketIdentity: wire.TicketIdentity}, nil
+}
+
+func (ticket ticketFields) validate(generation Generation, now time.Time) error {
+	if ticket.Format != ticketFormat || ticket.Issuer == [32]byte{} || ticket.KeyID == 0 || ticket.KeyID > MaximumCounter ||
+		ticket.Account == [16]byte{} || ticket.Credential == [16]byte{} ||
+		ticket.ExpiresAt <= ticket.IssuedAt || ticket.ExpiresAt-ticket.IssuedAt > TicketLifetime {
+		return ErrFormat
+	}
+	if ticket.Issuer != generation.Issuer || ticket.KeyID != generation.Number {
+		return ErrRollback
 	}
 	if !generation.Usable(now) || uint64(now.Unix())+ClockSkew < ticket.IssuedAt ||
 		uint64(now.Unix()) >= ticket.ExpiresAt || ticket.IssuedAt < generation.NotBefore ||
 		ticket.ExpiresAt > generation.ExpiresAt {
-		return Ticket{}, ErrExpired
+		return ErrExpired
 	}
-	return ticket, nil
+	return nil
 }

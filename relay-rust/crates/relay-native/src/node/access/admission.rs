@@ -307,7 +307,7 @@ impl Service {
             AuthorizedIdentity::Ticket(ticket) => {
                 if state.quotas.advance(
                     (ticket.issuer, ticket.account),
-                    super::Quota::from_snapshot(ticket.entitlement, now),
+                    super::Quota::from_snapshot(ticket.grant, now),
                     now,
                 ) {
                     self.bump_class_revision();

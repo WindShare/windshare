@@ -142,7 +142,7 @@ fn ticket_admission_reclassifies_existing_lanes_in_same_second_without_waking_ac
         credential: [4; 16],
         issued_at: now,
         expires_at: now + 3600,
-        entitlement: Entitlement {
+        grant: Entitlement {
             version,
             day,
             valid_until: now + ENTITLEMENT_LIFETIME,

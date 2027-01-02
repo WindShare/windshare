@@ -1,6 +1,7 @@
 export type Service = 'registration' | 'login' | 'tickets' | 'accounts' | 'devices' | 'nodes'
 export type ApiOperation =
   | 'registration_send_email' | 'account_register' | 'account_login' | 'account_refresh_ticket'
+  | 'account_pairing_ticket'
   | 'profile_send_email' | 'account_set_password' | 'account_set_nickname' | 'account_verify_email'
   | 'account_revoke_credential' | 'device_preview' | 'device_approve'
   | 'node_report_usage' | 'node_sync_blocks' | 'node_sync_revocations'

@@ -345,6 +345,9 @@ test('the local Worker preserves account and node policy across signed reports a
   assert.equal(afterSecond.entitlements[0].entitlement.remaining_priority_seconds, allowance.remaining_priority_seconds - 2);
   assert.deepEqual(afterSecond.sync, { block_version: 0, revocation_seq: 0 });
   const revoke = '/v1/accounts/credentials/revoke';
+  const pickup = '/v1/accounts/pairing-ticket';
+  await call(pickup, [], { secret, status: 400 });
+  await call(pickup, { account: first.account }, { secret, status: 400 });
   await call(revoke, { credential: first.credential, extra: 1 }, { secret: second.credential_secret, status: 400 });
   for (let attempt = 0; attempt < 2; attempt++) {
     await call(revoke, { credential: first.credential }, { secret: second.credential_secret });
@@ -365,6 +368,8 @@ test('the local Worker preserves account and node policy across signed reports a
     { kind: 'checked', revoked: [first.credential] });
   await revocations({ kind: 'check', credentials: [first.credential, first.credential] }, { status: 400 });
   await call('/v1/accounts/ticket', {}, { secret, status: 403 });
+  await call(pickup, {}, { secret, status: 403 });
+  await call(pickup, {}, { secret: second.credential_secret });
   await call('/v1/accounts/ticket', {}, { secret: second.credential_secret });
   const share = [...randomBytes(12)];
   assert.equal(consoleState.reports, undefined);
@@ -380,6 +385,7 @@ test('the local Worker preserves account and node policy across signed reports a
   })).status, 404);
   await call('/v1/admin/blocks', { kind: 'account', id: first.account, blocked: true }, { admin: true });
   await call('/v1/accounts/ticket', {}, { secret: second.credential_secret, status: 403 });
+  await call(pickup, {}, { secret: second.credential_secret, status: 403 });
   const blocked = await status();
   const { value: account } = await call(accountDetail, undefined, adminGet);
   assert(account.blocked && account.has_password);
