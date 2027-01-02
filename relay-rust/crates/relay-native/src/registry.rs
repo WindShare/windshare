@@ -292,6 +292,8 @@ impl Server {
         .with_node(node.clone());
         ingress.discovery = Some(discovery.clone());
         let ingress = Arc::new(ingress);
+        let pairing = ingress.pairing.maintain();
+        tokio::pin!(pairing);
         let gossip = discovery.run(
             receiver,
             node,
@@ -323,6 +325,7 @@ impl Server {
         tokio::pin!(reporting);
         let result = loop {
             tokio::select! {
+                () = &mut pairing => unreachable!("pairing lives with ingress"),
                 () = &mut retention => unreachable!("retention lives with ingress"),
                 () = &mut gossip => unreachable!("discovery lives with ingress"),
                 () = &mut shutdown => break Ok(()),
@@ -336,7 +339,7 @@ impl Server {
                 }
                 accepted = listener.accept() => {
                     let (stream, peer) = match accepted { Ok(value) => value, Err(error) => break Err(error.into()) };
-                    let http_permit = match slots.try_http() {
+                    let http_permit = match ingress.try_preface() {
                         Ok(permit) => permit,
                         Err(error) => {
                             tracing::warn!(event = "http_connection_refused", %peer, %error);

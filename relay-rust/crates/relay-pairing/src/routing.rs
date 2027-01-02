@@ -8,7 +8,7 @@ use crate::{
     AttemptId, Control, Error, JoinCommand, JoinEvent, Lease, Mode, Quotas, Refusal, Rejection,
     Reply, Response, Route, SLOT_COUNT, SenderEvent, Slot, SourceBucket, Token, admission::Owner,
 };
-use alloc::collections::BTreeMap;
+use alloc::{collections::BTreeMap, vec::Vec};
 use attempt::Attempts;
 use core::{
     num::{NonZeroU16, NonZeroU32},
@@ -148,29 +148,33 @@ impl Record {
     }
 }
 
-pub struct Shard<C> {
+pub struct Shard {
     slots: BTreeMap<Slot, Record>,
     quotas: Quotas,
-    pub close: C,
+    pub closed: Vec<Socket>,
 }
 
-impl<C: FnMut(Socket)> Shard<C> {
+impl Shard {
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
     /// A reservation counts against its mode's quota but stays invisible to /join.
-    pub fn new(quotas: Quotas, close: C) -> Self {
+    pub fn new(quotas: Quotas) -> Self {
         Self {
             slots: BTreeMap::new(),
             quotas,
-            close,
+            closed: Vec::new(),
         }
     }
 
     pub fn reap(&mut self, now: Duration) {
         self.slots.retain(|_, record| {
             if now >= record.expires {
-                record.attempts.close_all(&mut self.close);
+                record.attempts.close_all(&mut self.closed);
                 return false;
             }
-            record.attempts.reap(now, &mut self.close);
+            record.attempts.reap(now, &mut self.closed);
             true
         });
     }
@@ -275,7 +279,7 @@ impl<C: FnMut(Socket)> Shard<C> {
             }
             Control::Renew(_) if record.active() == Some(socket) => {}
             Control::Release(_) if record.owner() == Some(socket) => {
-                record.attempts.close_all(&mut self.close);
+                record.attempts.close_all(&mut self.closed);
                 self.slots.remove(&lease.slot);
                 return Ok(Reply::Released);
             }
@@ -286,7 +290,7 @@ impl<C: FnMut(Socket)> Shard<C> {
                 if next.get() <= *epoch || *sender == Some(socket) {
                     return Ok(lost);
                 }
-                record.attempts.suspend(&mut self.close);
+                record.attempts.suspend(&mut self.closed);
                 *sender = Some(socket);
                 *epoch = next.get();
             }
@@ -308,7 +312,7 @@ impl<C: FnMut(Socket)> Shard<C> {
                 return false;
             };
             *sender = None;
-            record.attempts.suspend(&mut self.close);
+            record.attempts.suspend(&mut self.closed);
             true
         });
     }
@@ -345,7 +349,7 @@ impl<C: FnMut(Socket)> Shard<C> {
         {
             return Err(Refusal::Unavailable);
         }
-        record.attempts.reap(now, &mut self.close);
+        record.attempts.reap(now, &mut self.closed);
         let (attempt, event) = record
             .attempts
             .receive(now, receiver, command, issue, || available(sender))?;
@@ -379,10 +383,10 @@ impl<C: FnMut(Socket)> Shard<C> {
                 r.lease == route.lease && now < r.expires && r.active() == Some(sender.socket)
             })
             .ok_or(Error::OutOfOrder)?;
-        record.attempts.reap(now, &mut self.close);
+        record.attempts.reap(now, &mut self.closed);
         record
             .attempts
-            .respond(now, route.attempt, response, &mut self.close, available)
+            .respond(now, route.attempt, response, &mut self.closed, available)
     }
 
     #[expect(

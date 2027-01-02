@@ -16,6 +16,16 @@ impl WriteOrigin {
 }
 
 #[tokio::test]
+async fn pairing_respects_the_node_cap_without_consuming_public_transfer_credit() {
+    let (_dir, node, public, _) = public_and_owner_node(12, 4);
+    let write = |origin| Metered::new(tokio::io::sink(), node.clone(), node.epoch(), origin);
+    let mut pairing = Metered::new(tokio::io::sink(), node.clone(), node.epoch(), PairingOrigin);
+    pairing.write_all(&[0; 8]).await.unwrap();
+    write(public).write_all(&[0; 4]).await.unwrap();
+    assert!(pairing.write_all(&[0]).await.is_err());
+}
+
+#[tokio::test]
 async fn pending_unlimited_write_cannot_spend_credit_after_budget_is_enabled() {
     let directory = tempfile::tempdir().unwrap();
     let endpoint = crate::Endpoint::parse("wss://node.example/v2/ws").unwrap();

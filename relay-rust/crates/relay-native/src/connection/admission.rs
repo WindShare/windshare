@@ -114,6 +114,15 @@ pub struct Admission {
 }
 
 impl Capacity {
+    pub(crate) fn socket_limit(&self) -> usize {
+        let limits = self.limits;
+        limits
+            .senders
+            .saturating_add(super::handover::handover_limit(limits.senders))
+            .saturating_add(limits.receivers)
+            .saturating_add(limits.controls)
+    }
+
     pub fn new(
         limits: ConnectionLimits,
         attempts: AttemptRate,

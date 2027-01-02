@@ -13,6 +13,126 @@ const TEST_PIPE_BYTES: usize = MAX_HTTP_HEADER_BYTES * 4;
 const UPGRADE_REQUEST: &str = "GET /base/v2/ws?share_id=AQEBAQEBAQEBAQEB HTTP/1.1\r\nHost: relay.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
 const HEALTH_REQUEST: &str = "GET /healthz HTTP/1.1\r\nHost: relay.test\r\n\r\n";
 
+fn pickup(path: &str, headers: &str) -> String {
+    let request = UPGRADE_REQUEST.replace("/base/v2/ws?share_id=AQEBAQEBAQEBAQEB", path);
+    format!("{request}{headers}\r\n")
+}
+
+#[tokio::test]
+async fn pairing_requires_the_exact_mount_and_shares_origin_and_source_validation() {
+    const JOIN: &str = "/base/v2/pairing/join";
+    const SENDER: &str = "/base/v2/pairing/sender";
+    let mut ingress = ingress(1);
+    for (path, headers, status) in [
+        (JOIN, "Origin: https://app.example\r\n", 101),
+        (SENDER, "", 101),
+        (SENDER, "Origin: null\r\n", 403),
+        (JOIN, "Origin: https://other.example\r\n", 403),
+        (JOIN, "Authorization: Bearer private\r\n", 400),
+        (SENDER, "Authorization: Bearer unknown\r\n", 403),
+        (
+            SENDER,
+            "Authorization: Bearer x\r\nAuthorization: Bearer y\r\n",
+            400,
+        ),
+        ("/v2/pairing/join", "", 404),
+        ("/base/v2/pairing/join?share_id=AQEBAQEBAQEBAQEB", "", 400),
+        ("/base/v2/pairing/sender/", "", 404),
+        (JOIN, "Content-Length: 1\r\n", 400),
+    ] {
+        let (response, upgrade) = exchange(&ingress, &pickup(path, headers)).await;
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        assert_eq!(upgrade.unwrap().is_some(), status == 101);
+    }
+    ingress.sources = SourcePolicy::trusted_proxy([peer().ip()], "cf-connecting-ip").unwrap();
+    for path in [SENDER, JOIN] {
+        let (response, _) = exchange(&ingress, &pickup(path, "")).await;
+        assert!(response.starts_with("HTTP/1.1 400 "));
+        let (response, _) =
+            exchange(&ingress, &pickup(path, "CF-Connecting-IP: 192.0.2.1\r\n")).await;
+        assert!(response.starts_with("HTTP/1.1 101 "));
+    }
+    assert!(admission(&ingress).is_ok());
+}
+
+#[tokio::test]
+async fn saturated_pairing_pools_leave_the_last_relay_control_slot_available() {
+    use windshare_relay_pairing::Socket;
+    let mut ingress = ingress(1);
+    ingress.pairing = pairing::Host::new(1);
+    let held = [pairing::Endpoint::Sender(None), pairing::Endpoint::Join]
+        .into_iter()
+        .enumerate()
+        .map(|(n, endpoint)| {
+            ingress
+                .pairing
+                .open(
+                    Socket(n as u64 + 2),
+                    endpoint,
+                    peer().ip(),
+                    &ingress.node.access,
+                )
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    for path in ["/base/v2/pairing/join", "/base/v2/pairing/sender"] {
+        let (response, upgrade) = exchange(&ingress, &pickup(path, "")).await;
+        assert!(response.starts_with("HTTP/1.1 503 "));
+        assert!(!response.contains("owner-reserve"));
+        assert!(upgrade.unwrap().is_none());
+    }
+    let (response, relay) = exchange(&ingress, &format!("{UPGRADE_REQUEST}\r\n")).await;
+    assert!(response.starts_with("HTTP/1.1 101 "));
+    assert!(matches!(
+        relay.unwrap().unwrap().session,
+        Session::Relay { .. }
+    ));
+    drop(held);
+}
+
+#[tokio::test]
+async fn stalled_fragmented_pairing_headers_cannot_borrow_relay_http_capacity() {
+    use crate::config::MAX_HTTP_REQUESTS;
+    let ingress = ingress(1);
+    let mut pending = Vec::new();
+    for id in 1..=MAX_HTTP_REQUESTS {
+        let (stream, mut peer_io) = tokio::io::duplex(TEST_PIPE_BYTES);
+        let mut request = Box::pin(ingress.accept(
+            stream,
+            peer(),
+            connection(id as u64),
+            ingress.try_preface().unwrap(),
+        ));
+        peer_io.write_all(b"GET /base/v2/pa").await.unwrap();
+        assert!(futures_util::poll!(&mut request).is_pending());
+        peer_io
+            .write_all(b"iring/join HTTP/1.1\r\nHost: example\r\n")
+            .await
+            .unwrap();
+        match futures_util::poll!(&mut request) {
+            std::task::Poll::Ready(result) => assert!(result.is_err()),
+            std::task::Poll::Pending => pending.push((request, peer_io)),
+        }
+    }
+    assert!(!pending.is_empty() && pending.len() < MAX_HTTP_REQUESTS);
+    let held = (1..MAX_HTTP_REQUESTS)
+        .map(|_| ingress.capacity.try_http().unwrap())
+        .collect::<Vec<_>>();
+    let (response, ready) = exchange(&ingress, &format!("{UPGRADE_REQUEST}\r\n")).await;
+    assert!(response.starts_with("HTTP/1.1 101 "));
+    assert!(matches!(
+        ready.unwrap().unwrap().session,
+        Session::Relay { .. }
+    ));
+    drop(held);
+    drop(pending);
+    let (response, _) = exchange(&ingress, &pickup("/base/v2/pairing/join", "")).await;
+    assert!(response.starts_with("HTTP/1.1 101 "));
+}
+
 fn peer() -> SocketAddr {
     "127.0.0.1:12345".parse().unwrap()
 }
@@ -100,7 +220,10 @@ async fn exchange_bytes(
         }
         response
     };
-    let (response, upgraded) = tokio::join!(reader, ingress.accept(server, peer, connection(1)));
+    let (response, upgraded) = tokio::join!(
+        reader,
+        ingress.accept(server, peer, connection(1), ingress.try_preface().unwrap())
+    );
     (response, upgraded)
 }
 
@@ -427,7 +550,9 @@ async fn owner_reserve_hint_tracks_resident_ownership_under_control_pressure() {
 
     let request = format!("{UPGRADE_REQUEST}\r\n");
     let (_, first) = exchange(&ingress, &request).await;
-    let share = first.unwrap().unwrap().share;
+    let Session::Relay { share, .. } = first.unwrap().unwrap().session else {
+        panic!("expected relay")
+    };
     let _held: Vec<_> = std::iter::from_fn(|| admission(&ingress).ok()).collect();
     let check_hint = async |expected| {
         let (response, upgrade) = exchange(&ingress, &request).await;
@@ -470,10 +595,15 @@ async fn upgrade_preserves_frames_read_with_request_headers() {
     let Upgrade {
         stream,
         buffered,
-        admission,
+        session,
         ..
     } = ingress
-        .accept(server, peer(), connection(1))
+        .accept(
+            server,
+            peer(),
+            connection(1),
+            ingress.try_preface().unwrap(),
+        )
         .await
         .unwrap()
         .unwrap();
@@ -484,7 +614,7 @@ async fn upgrade_preserves_frames_read_with_request_headers() {
         Message::Binary(b"ab".to_vec().into())
     );
     drop(socket);
-    drop(admission);
+    drop(session);
 }
 
 #[tokio::test]
@@ -511,7 +641,17 @@ async fn incomplete_request_expires_on_the_http_deadline() {
         .await
         .unwrap();
     let started = tokio::time::Instant::now();
-    assert!(ingress.accept(server, peer(), connection(1)).await.is_err());
+    assert!(
+        ingress
+            .accept(
+                server,
+                peer(),
+                connection(1),
+                ingress.try_preface().unwrap()
+            )
+            .await
+            .is_err()
+    );
     assert_eq!(started.elapsed(), HTTP_REQUEST_TIMEOUT);
     assert_eq!(
         client.read_u8().await.unwrap_err().kind(),
@@ -527,7 +667,12 @@ async fn blocked_response_expires_and_releases_pending_upgrade_admission() {
         let (server, mut client) = tokio::io::duplex(1);
         let started = tokio::time::Instant::now();
         let (upgraded, written) = tokio::join!(
-            ingress.accept(server, peer(), connection(1)),
+            ingress.accept(
+                server,
+                peer(),
+                connection(1),
+                ingress.try_preface().unwrap()
+            ),
             client.write_all(request.as_bytes()),
         );
         written.unwrap();

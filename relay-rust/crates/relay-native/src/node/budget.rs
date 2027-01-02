@@ -4,8 +4,8 @@ mod ledger;
 use super::{MonthlyBudget, Settings};
 use crate::storage::budget::{BudgetRecords, Window};
 use anyhow::Result;
-pub(super) use egress::WriteAttempt;
-pub use egress::WriteOrigin;
+pub(super) use egress::{Egress, WriteAttempt};
+pub use egress::{PairingOrigin, WriteOrigin};
 use ledger::Ledger;
 
 #[derive(Clone, Copy)]

@@ -12,7 +12,7 @@ use windshare_relay_core::{
 // limit can replace its live socket without touching control/STOP capacity.
 const HANDOVER_OVERLAP_DIVISOR: usize = 8;
 
-const fn handover_limit(senders: usize) -> usize {
+pub(super) const fn handover_limit(senders: usize) -> usize {
     senders.div_ceil(HANDOVER_OVERLAP_DIVISOR)
 }
 

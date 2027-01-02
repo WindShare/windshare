@@ -131,12 +131,34 @@ fn owner_node() -> windshare_relay_native::node::Settings {
     settings
 }
 
+async fn saturate_pairing(
+    address: std::net::SocketAddr,
+) -> Vec<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>>
+{
+    use tokio_tungstenite::{connect_async, tungstenite::Error};
+    let mut held = Vec::new();
+    for role in ["join", "sender"] {
+        let initial = held.len();
+        loop {
+            match connect_async(format!("ws://{address}/v2/pairing/{role}")).await {
+                Ok((socket, _)) => held.push(socket),
+                Err(Error::Http(reply)) if matches!(reply.status().as_u16(), 429 | 503) => break,
+                _ => panic!("unexpected {role} admission"),
+            }
+            assert!(held.len() < 128, "unbounded pairing source pool");
+        }
+        assert!(held.len() > initial);
+    }
+    held
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn go_runtime_client_drives_native_io_and_process_restart() {
     let (directory, client) = tokio::task::spawn_blocking(client).await.unwrap();
     let database = directory.path().join("in-process.sqlite");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("ws://{}/v2/ws", listener.local_addr().unwrap());
+    let address = listener.local_addr().unwrap();
+    let endpoint = format!("ws://{address}/v2/ws");
     let server = Server::open(
         Endpoint::parse(&endpoint).unwrap(),
         OriginPolicy::default(),
@@ -155,6 +177,9 @@ async fn go_runtime_client_drives_native_io_and_process_restart() {
             })
             .await
     });
+    // Hold both pairing pools at the source ceiling throughout the existing
+    // Go REGISTER / JOIN / transfer / STOP exchange on this same listener.
+    let held = saturate_pairing(address).await;
     let helper = client.clone();
     let result = tokio::task::spawn_blocking(move || {
         Command::new(helper)
@@ -167,6 +192,7 @@ async fn go_runtime_client_drives_native_io_and_process_restart() {
     .unwrap();
     shutdown.send(()).unwrap();
     task.await.unwrap().unwrap();
+    drop(held);
     success(&result);
     stopped(&database);
 

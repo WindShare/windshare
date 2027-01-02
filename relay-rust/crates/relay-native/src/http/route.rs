@@ -12,15 +12,26 @@ const DISCOVERY_PATH: &str = "/.well-known/windshare";
 pub(super) enum Route {
     Reply(Response<ResponseBody>),
     Upgrade {
-        share: ShareId,
+        target: Target,
         response: Response<ResponseBody>,
     },
+}
+
+pub(super) enum Target {
+    Relay(ShareId),
+    Sender,
+    Join,
 }
 
 impl Ingress {
     pub(super) fn route<B>(&self, request: &Request<B>) -> Route {
         let path = request.uri().path();
-        if path != HEALTH_PATH && path != DISCOVERY_PATH && path != self.endpoint.path {
+        let pairing = path.strip_prefix(&self.gates.prefix);
+        if path != HEALTH_PATH
+            && path != DISCOVERY_PATH
+            && path != self.endpoint.path
+            && !matches!(pairing, Some("sender" | "join"))
+        {
             return Route::Reply(reply(StatusCode::NOT_FOUND, "not found\n"));
         }
         if request.method() != Method::GET
@@ -37,7 +48,7 @@ impl Ingress {
                 .insert(header::ALLOW, allowed.parse().expect("static methods"));
             return Route::Reply(response);
         }
-        // Neither endpoint consumes HTTP bodies. Reject them without waiting so
+        // These endpoints reject HTTP bodies without waiting so
         // body bytes cannot be reinterpreted as frames at the protocol boundary.
         if request.headers().contains_key(header::TRANSFER_ENCODING)
             || request
@@ -76,11 +87,21 @@ impl Ingress {
         if !self.origins.allows(request.headers()) {
             return Route::Reply(reply(StatusCode::FORBIDDEN, "origin is not allowed\n"));
         }
-        let Ok(share) = share_hint(request) else {
-            return Route::Reply(reply(
-                StatusCode::BAD_REQUEST,
-                "invalid share_id routing hint\n",
-            ));
+        let target = match pairing {
+            Some(_) if request.uri().query().is_some() || request.uri().authority().is_some() => {
+                return Route::Reply(reply(StatusCode::BAD_REQUEST, "invalid pairing target\n"));
+            }
+            Some("sender") => Target::Sender,
+            Some("join") => Target::Join,
+            _ => match share_hint(request) {
+                Ok(share) => Target::Relay(share),
+                Err(_) => {
+                    return Route::Reply(reply(
+                        StatusCode::BAD_REQUEST,
+                        "invalid share_id routing hint\n",
+                    ));
+                }
+            },
         };
         create_response_with_body(request, Full::default).map_or_else(
             |_| {
@@ -89,7 +110,7 @@ impl Ingress {
                     "invalid WebSocket upgrade\n",
                 ))
             },
-            |response| Route::Upgrade { share, response },
+            |response| Route::Upgrade { target, response },
         )
     }
 }

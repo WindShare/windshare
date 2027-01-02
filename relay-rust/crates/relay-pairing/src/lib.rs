@@ -18,7 +18,7 @@ pub use admission::{Anonymous, Grant, Policy, Quotas};
 pub use rate::Denial;
 pub use routing::Socket;
 pub use service::Service;
-pub use traffic::{Event, Frame};
+pub use traffic::{Event, Frame, SOCKET_FRAMES};
 pub use windshare_relay_access::source::SourceBucket;
 
 use core::{

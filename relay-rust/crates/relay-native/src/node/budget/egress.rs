@@ -22,19 +22,40 @@ pub struct WriteOrigin {
     pub(crate) share_attribution: Arc<OnceLock<Attribution>>,
 }
 
-impl WriteOrigin {
+pub(in crate::node) trait Egress: Clone + Send + Unpin + 'static {
+    fn relay(&self) -> Option<&WriteOrigin>;
     fn limits(&self, settings: &Settings, access: &Service) -> Limits {
         let mut limits = Limits::configured(settings);
+        // The operator's monthly cap covers all WebSocket writes. Only
+        // transfers draw on the separate daily public relay allowance.
         limits.public_daily = limits.public_daily.filter(|_| {
-            access.egress_owner(
-                self.share,
-                self.bearer.as_ref(),
-                self.usage
-                    .attribution()
-                    .or_else(|| self.share_attribution.get().copied()),
-            ) != Some(true)
+            self.relay().is_some_and(|origin| {
+                access.egress_owner(
+                    origin.share,
+                    origin.bearer.as_ref(),
+                    origin
+                        .usage
+                        .attribution()
+                        .or_else(|| origin.share_attribution.get().copied()),
+                ) != Some(true)
+            })
         });
         limits
+    }
+}
+
+impl Egress for WriteOrigin {
+    fn relay(&self) -> Option<&WriteOrigin> {
+        Some(self)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct PairingOrigin;
+
+impl Egress for PairingOrigin {
+    fn relay(&self) -> Option<&WriteOrigin> {
+        None
     }
 }
 
@@ -101,7 +122,7 @@ impl Runtime {
     pub(in crate::node) fn write_egress(
         &self,
         connection_epoch: u64,
-        origin: &WriteOrigin,
+        origin: &impl Egress,
         requested: usize,
         timestamp: i64,
         poll_socket: impl FnOnce(usize) -> Poll<io::Result<usize>>,
@@ -145,7 +166,7 @@ impl Runtime {
             ));
         }
         if limits.public_daily.is_some() && state.budgets.public_remaining(&state.settings) == 0 {
-            tracing::debug!(event = "public_relay_write_refused", share = ?origin.share);
+            tracing::debug!(event = "public_relay_write_refused", share = ?origin.relay().map(|relay| relay.share));
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 "public daily relay budget exhausted",
@@ -173,7 +194,7 @@ impl Runtime {
         }
         drop(state);
         if let Some(daily_bytes) = public_exhausted {
-            tracing::info!(event = "public_relay_budget_exhausted", share = ?origin.share, daily_bytes);
+            tracing::info!(event = "public_relay_budget_exhausted", share = ?origin.relay().map(|relay| relay.share), daily_bytes);
             // Wake active actors so idle public shares disconnect without revoking owners.
             self.access.notify_policy_changed();
         }
@@ -182,7 +203,7 @@ impl Runtime {
 
     pub(in crate::node) fn refill_budgets(
         &self,
-        origin: &WriteOrigin,
+        origin: &impl Egress,
         requested: u64,
         timestamp: i64,
     ) -> Result<()> {
@@ -224,7 +245,7 @@ impl Runtime {
                 drop(state);
                 change.log();
             }
-            tracing::error!(event = "relay_budget_reservation_failed", share = ?origin.share,
+            tracing::error!(event = "relay_budget_reservation_failed", share = ?origin.relay().map(|relay| relay.share),
                 monthly = records.monthly.is_some(), public_daily = records.public_daily.is_some(), %error);
             return Err(error);
         }

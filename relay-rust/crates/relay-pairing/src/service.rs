@@ -49,25 +49,36 @@ impl Peer {
 ///
 /// Hosts supply a trusted source, absolute time including sleep,
 /// and unique socket IDs never reused in this
-/// instance. Queue closes in order and report every disconnect, including
+/// instance. Drain close effects after each operation, in order, after
+/// dispatching any returned frame. Report every disconnect, including
 /// failed upgrades. No relay connection, queue or traffic budget is shared.
-pub struct Service<C> {
+pub struct Service {
     policy: Policy,
     registrations: Pool<Registrations>,
     joins: Pool<Joins>,
     peers: BTreeMap<Socket, Peer>,
-    shard: Shard<C>,
+    shard: Shard,
     traffic: Traffic,
 }
 
-impl<C: FnMut(Socket)> Service<C> {
-    pub fn new(policy: Policy, quotas: Quotas, close: C) -> Self {
+impl Service {
+    /// Deferred closes let the host own its writer map without a reentrant
+    /// callback into a partially applied shard transition.
+    pub fn drain_closed(&mut self) -> impl Iterator<Item = Socket> + '_ {
+        self.shard.closed.drain(..)
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.peers.is_empty() && self.shard.is_empty()
+    }
+
+    pub fn new(policy: Policy, quotas: Quotas) -> Self {
         Self {
             policy,
             registrations: Pool::senders(),
             joins: Pool::receivers(),
             peers: BTreeMap::new(),
-            shard: Shard::new(quotas, close),
+            shard: Shard::new(quotas),
             traffic: Traffic::default(),
         }
     }
@@ -273,7 +284,7 @@ impl<C: FnMut(Socket)> Service<C> {
 
     pub fn written(&mut self, frame: Frame) {
         if matches!(frame.event(), Event::Refused(_)) && self.peers.contains_key(&frame.socket()) {
-            (self.shard.close)(frame.socket());
+            self.shard.closed.push(frame.socket());
         }
         self.traffic.complete(frame);
     }
@@ -316,7 +327,7 @@ impl<C: FnMut(Socket)> Service<C> {
                 && now >= deadline
             {
                 peer.lifetime = Lifetime::Closing;
-                (self.shard.close)(socket);
+                self.shard.closed.push(socket);
             }
         }
     }

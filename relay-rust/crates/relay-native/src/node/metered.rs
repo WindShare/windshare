@@ -1,4 +1,7 @@
-use super::{Runtime, WriteOrigin, budget::WriteAttempt};
+use super::{
+    Runtime,
+    budget::{Egress, WriteAttempt},
+};
 use std::{
     future::Future,
     io,
@@ -10,16 +13,16 @@ use tokio::{
     task::JoinHandle,
 };
 
-pub struct Metered<S> {
+pub struct Metered<S, O> {
     stream: S,
-    origin: WriteOrigin,
+    origin: O,
     node: Runtime,
     epoch: u64,
     refill: Option<JoinHandle<anyhow::Result<()>>>,
 }
 
-impl<S> Metered<S> {
-    pub(crate) const fn new(stream: S, node: Runtime, epoch: u64, origin: WriteOrigin) -> Self {
+impl<S, O> Metered<S, O> {
+    pub(crate) const fn new(stream: S, node: Runtime, epoch: u64, origin: O) -> Self {
         Self {
             stream,
             origin,
@@ -30,7 +33,7 @@ impl<S> Metered<S> {
     }
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for Metered<S> {
+impl<S: AsyncRead + Unpin, O: Unpin> AsyncRead for Metered<S, O> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -40,7 +43,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Metered<S> {
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for Metered<S> {
+impl<S: AsyncWrite + Unpin, O: Egress> AsyncWrite for Metered<S, O> {
     fn poll_write(
         self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -67,21 +70,24 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Metered<S> {
                 WriteAttempt::Socket(result) => {
                     if let Poll::Ready(Ok(written)) = result {
                         this.node.metrics.wire(written);
+                        let Some(origin) = this.origin.relay() else {
+                            return result;
+                        };
                         this.node.governor.record_egress(
                             || {
                                 this.node.access.egress_owner(
-                                    this.origin.share,
-                                    this.origin.bearer.as_ref(),
-                                    this.origin
+                                    origin.share,
+                                    origin.bearer.as_ref(),
+                                    origin
                                         .usage
                                         .attribution()
-                                        .or_else(|| this.origin.share_attribution.get().copied()),
+                                        .or_else(|| origin.share_attribution.get().copied()),
                                 ) == Some(true)
                             },
                             written as u64,
                         );
                         if this.node.usage.is_configured() {
-                            this.origin.usage.record(
+                            origin.usage.record(
                                 &this.node.usage,
                                 written,
                                 timestamp.unsigned_abs(),

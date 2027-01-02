@@ -36,9 +36,9 @@ impl Attempt {
         !matches!(self.phase, Phase::Incoming | Phase::Answered)
     }
 
-    fn detach(&mut self, close: &mut impl FnMut(Socket)) {
+    fn detach(&mut self, close: &mut Vec<Socket>) {
         if let Some(socket) = self.peer.take() {
-            close(socket);
+            close.push(socket);
         }
     }
 }
@@ -50,13 +50,13 @@ pub(super) struct Attempts {
 }
 
 impl Attempts {
-    pub(super) fn close_all(&mut self, close: &mut impl FnMut(Socket)) {
+    pub(super) fn close_all(&mut self, close: &mut Vec<Socket>) {
         for mut attempt in self.active.drain(..) {
             attempt.detach(close);
         }
     }
 
-    pub(super) fn reap(&mut self, now: Duration, close: &mut impl FnMut(Socket)) {
+    pub(super) fn reap(&mut self, now: Duration, close: &mut Vec<Socket>) {
         self.active.retain_mut(|a| {
             if now < a.deadline {
                 return true;
@@ -69,7 +69,7 @@ impl Attempts {
         });
     }
 
-    pub(super) fn suspend(&mut self, close: &mut impl FnMut(Socket)) {
+    pub(super) fn suspend(&mut self, close: &mut Vec<Socket>) {
         self.active.retain_mut(|a| {
             a.detach(close);
             a.submitted()
@@ -177,7 +177,7 @@ impl Attempts {
         now: Duration,
         id: AttemptId,
         response: Response<'a>,
-        close: &mut impl FnMut(Socket),
+        close: &mut Vec<Socket>,
         available: impl FnOnce(Socket) -> bool,
     ) -> Result<Outcome<'a>, Error> {
         let i = self

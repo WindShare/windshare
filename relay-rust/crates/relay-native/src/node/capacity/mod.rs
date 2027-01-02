@@ -26,6 +26,8 @@ struct Resources {
     open_files: Option<u64>,
 }
 
+static HOST: LazyLock<Resources> = LazyLock::new(Resources::detect);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CapacityDefaults {
     pub(super) public_connections: usize,
@@ -43,7 +45,7 @@ impl CapacityDefaults {
     pub(super) fn host() -> Self {
         // File reloads and console edits must agree with the pools bound at startup.
         static PROFILE: LazyLock<CapacityDefaults> = LazyLock::new(|| {
-            let resources = Resources::detect();
+            let resources = *HOST;
             let profile = CapacityDefaults::from_resources(resources);
             tracing::info!(
                 event = "relay_capacity_defaults",
@@ -54,6 +56,23 @@ impl CapacityDefaults {
             profile
         });
         *PROFILE
+    }
+
+    pub(crate) fn pairing_per_role(reserved_sockets: usize) -> usize {
+        Self::host().pairing_slots(HOST.open_files, reserved_sockets)
+    }
+
+    fn pairing_slots(self, open_files: Option<u64>, reserved_sockets: usize) -> usize {
+        // Never shrink the sender, receiver, handover or HTTP pools to
+        // make room for pairing. Leave descriptors for SQLite, STUN and logs.
+        const HOST_FILES: usize = 32;
+        const ROLES: usize = 2;
+        let available = open_files
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(usize::MAX)
+            .saturating_sub(reserved_sockets)
+            .saturating_sub(HOST_FILES);
+        self.public_connections.min(available) / ROLES
     }
 
     fn from_resources(resources: Resources) -> Self {

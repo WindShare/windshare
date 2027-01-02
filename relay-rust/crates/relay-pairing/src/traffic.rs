@@ -5,7 +5,7 @@ use core::{num::NonZeroU32, time::Duration};
 const SECOND: Duration = Duration::from_secs(1);
 const MAX_QUEUED: usize = 4 << 20;
 const SOCKET_QUEUE: usize = 64 << 10;
-const SOCKET_FRAMES: usize = 32;
+pub const SOCKET_FRAMES: usize = 32;
 const BYTES_PER_SECOND: u32 = 8 << 20;
 const SOCKET_BYTES_PER_SECOND: u32 = 256 << 10;
 

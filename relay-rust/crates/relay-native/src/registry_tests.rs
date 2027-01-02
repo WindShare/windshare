@@ -31,6 +31,9 @@ const PIPE_BYTES: usize = 16;
 #[path = "registry_http_tests.rs"]
 mod http;
 
+#[path = "registry_pairing_tests.rs"]
+mod pairing;
+
 #[path = "registry_recovery_tests.rs"]
 mod recovery;
 

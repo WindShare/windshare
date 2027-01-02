@@ -46,6 +46,12 @@ pub(super) enum NodeAdmission {
     ContributionDisabled,
 }
 
+#[derive(Clone, Copy)]
+enum Resource {
+    Share(ShareId),
+    Pairing,
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct PublicAccess {
     pub anonymous: bool,
@@ -393,6 +399,10 @@ impl State {
         share: ShareId,
         attribution: Attribution,
     ) -> Option<RefusalReason> {
+        self.denial(Resource::Share(share), attribution)
+    }
+
+    fn denial(&self, resource: Resource, attribution: Attribution) -> Option<RefusalReason> {
         match self.admission() {
             NodeAdmission::AuthorityDisabled => {
                 return Some(RefusalReason::NodePublicDisabled);
@@ -416,7 +426,9 @@ impl State {
         {
             return Some(RefusalReason::IssuerInactive);
         }
-        if self.share_blocked(share) {
+        if let Resource::Share(share) = resource
+            && self.share_blocked(share)
+        {
             return Some(RefusalReason::ShareBlocked);
         }
         if let Attribution::Account {

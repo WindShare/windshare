@@ -10,6 +10,7 @@ mod environment;
 mod generation;
 mod http;
 pub mod node;
+mod pairing;
 mod registry;
 mod socket;
 mod storage;

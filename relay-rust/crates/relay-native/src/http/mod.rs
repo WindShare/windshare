@@ -1,4 +1,5 @@
 mod origin;
+mod preface;
 mod route;
 mod source;
 
@@ -10,6 +11,7 @@ use crate::{
     connection::{Admission, Capacity},
     environment::{Environment, NativeEnvironment},
     node::access::Bearer,
+    pairing,
 };
 use anyhow::Result;
 use http_body_util::Full;
@@ -20,17 +22,22 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::TokioIo;
-use route::{Route, reply};
+use route::{Route, Target, reply};
 use std::{
     convert::Infallible,
     net::SocketAddr,
     sync::{Arc, Mutex},
 };
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    sync::OwnedSemaphorePermit,
+};
+use windshare_relay_access::Digest;
 use windshare_relay_core::{identifiers::ShareId, lifecycle::ConnectionRef};
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_HEADERS: usize = 64;
+const MAX_BEARER_BYTES: usize = 4096;
 type ResponseBody = Full<Bytes>;
 
 pub struct Ingress {
@@ -41,13 +48,22 @@ pub struct Ingress {
     capacity: Arc<Capacity>,
     environment: NativeEnvironment,
     pub(crate) node: crate::node::Runtime,
+    pub(crate) pairing: pairing::Host,
+    gates: preface::Gates,
 }
 
 pub struct Upgrade<S> {
     pub stream: S,
     pub buffered: Vec<u8>,
-    pub share: ShareId,
-    pub admission: Arc<Admission>,
+    pub session: Session,
+}
+
+pub enum Session {
+    Relay {
+        share: ShareId,
+        admission: Arc<Admission>,
+    },
+    Pairing(pairing::Session),
 }
 
 impl Ingress {
@@ -60,6 +76,12 @@ impl Ingress {
     ) -> Self {
         Self {
             discovery: None,
+            gates: preface::Gates::new(&endpoint.path),
+            pairing: pairing::Host::new(crate::node::CapacityDefaults::pairing_per_role(
+                capacity
+                    .socket_limit()
+                    .saturating_add(preface::HTTP_SOCKETS),
+            )),
             endpoint,
             origins,
             sources,
@@ -81,6 +103,7 @@ impl Ingress {
         stream: S,
         peer: SocketAddr,
         connection: ConnectionRef,
+        permit: OwnedSemaphorePermit,
     ) -> Result<Option<Upgrade<S>>>
     where
         S: AsyncRead + AsyncWrite + Unpin,
@@ -89,14 +112,14 @@ impl Ingress {
         // A slow reader cannot keep HTTP or upgrade admission alive indefinitely.
         tokio::time::timeout(
             HTTP_REQUEST_TIMEOUT,
-            self.exchange(stream, peer, connection),
+            self.exchange(preface::Gated::new(stream, self, permit), peer, connection),
         )
         .await?
     }
 
     async fn exchange<S>(
         &self,
-        stream: S,
+        stream: preface::Gated<'_, S>,
         peer: SocketAddr,
         connection: ConnectionRef,
     ) -> Result<Option<Upgrade<S>>>
@@ -112,7 +135,11 @@ impl Ingress {
         // One bounded HTTP exchange precedes ownership by the connection runtime.
         // Taking the transport back avoids detached upgrade tasks and preserves
         // every byte read ahead of the 101 response under the existing supervisor.
-        let parts = http1::Builder::new()
+        let http1::Parts {
+            io,
+            read_buf: buffered,
+            ..
+        } = http1::Builder::new()
             // Ordinary replies carry Connection: close. Disabling persistence
             // globally would also strip Connection: Upgrade from the 101 reply.
             .keep_alive(true)
@@ -125,9 +152,8 @@ impl Ingress {
             )
             .without_shutdown()
             .await?;
-        let mut stream = parts.io.into_inner();
-        let buffered = parts.read_buf;
-        if let Some((share, admission)) = service
+        let mut stream = io.into_inner().release();
+        if let Some(session) = service
             .upgrade
             .into_inner()
             .expect("HTTP exchange finished")
@@ -135,8 +161,7 @@ impl Ingress {
             return Ok(Some(Upgrade {
                 stream,
                 buffered: buffered.to_vec(),
-                share,
-                admission,
+                session,
             }));
         }
         stream.shutdown().await?;
@@ -148,14 +173,34 @@ struct RequestService<'a> {
     ingress: &'a Ingress,
     peer: SocketAddr,
     connection: ConnectionRef,
-    upgrade: Mutex<Option<(ShareId, Arc<Admission>)>>,
+    upgrade: Mutex<Option<Session>>,
+}
+
+fn credential(headers: &hyper::HeaderMap) -> Result<Option<&str>, &'static str> {
+    let mut values = headers.get_all(hyper::header::AUTHORIZATION).iter();
+    let Some(header) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err("duplicate authorization header\n");
+    }
+    header
+        .to_str()
+        .ok()
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|value| {
+            (1..=MAX_BEARER_BYTES).contains(&value.len())
+                && value.bytes().all(|byte| (b'!'..=b'~').contains(&byte))
+        })
+        .map(Some)
+        .ok_or("invalid authorization header\n")
 }
 
 impl RequestService<'_> {
     async fn upgrade(
         &self,
         request: &Request<Incoming>,
-        share: ShareId,
+        target: Target,
         response: Response<ResponseBody>,
     ) -> Response<ResponseBody> {
         let source = match self
@@ -170,30 +215,22 @@ impl RequestService<'_> {
                 return reply(StatusCode::BAD_REQUEST, "invalid proxy source identity\n");
             }
         };
-        let mut bearer = match request
-            .headers()
-            .get_all(hyper::header::AUTHORIZATION)
-            .iter()
-            .collect::<Vec<_>>()
-            .as_slice()
-        {
-            [] => None,
-            [header] => match header
-                .to_str()
-                .ok()
-                .and_then(|value| value.strip_prefix("Bearer "))
-            {
-                Some(value)
-                    if !value.is_empty()
-                        && value.len() <= 4096
-                        && value.bytes().all(|byte| (b'!'..=b'~').contains(&byte)) =>
-                {
-                    Some(Bearer::new(value))
-                }
-                _ => return reply(StatusCode::BAD_REQUEST, "invalid authorization header\n"),
-            },
-            _ => return reply(StatusCode::BAD_REQUEST, "duplicate authorization header\n"),
+        let credential = match credential(request.headers()) {
+            Ok(value) => value,
+            Err(reason) => return reply(StatusCode::BAD_REQUEST, reason),
         };
+        let share = match target {
+            Target::Relay(share) => share,
+            Target::Sender => {
+                let key = credential.map(|key| Digest::of(key.as_bytes()));
+                return self.pairing(pairing::Endpoint::Sender(key), source, response);
+            }
+            Target::Join if credential.is_some() => {
+                return reply(StatusCode::BAD_REQUEST, "unexpected join credential\n");
+            }
+            Target::Join => return self.pairing(pairing::Endpoint::Join, source, response),
+        };
+        let mut bearer = credential.map(Bearer::new);
         match self
             .ingress
             .node
@@ -235,7 +272,8 @@ impl RequestService<'_> {
                     if let Some(bearer) = bearer {
                         admission.set_bearer(bearer);
                     }
-                    *self.upgrade.lock().expect("HTTP upgrade") = Some((share, admission));
+                    *self.upgrade.lock().expect("HTTP upgrade") =
+                        Some(Session::Relay { share, admission });
                     response
                 },
             )
@@ -243,6 +281,36 @@ impl RequestService<'_> {
 }
 
 impl RequestService<'_> {
+    fn pairing(
+        &self,
+        endpoint: pairing::Endpoint,
+        source: std::net::IpAddr,
+        response: Response<ResponseBody>,
+    ) -> Response<ResponseBody> {
+        use windshare_relay_pairing::{Denial, Error, Socket};
+        let id = Socket(self.connection.id.get());
+        match self
+            .ingress
+            .pairing
+            .open(id, endpoint, source, &self.ingress.node.access)
+        {
+            Ok(session) => {
+                *self.upgrade.lock().expect("HTTP upgrade") = Some(Session::Pairing(session));
+                response
+            }
+            Err(reason) => {
+                tracing::debug!(event = "pairing_admission_refused", ?id, ?reason);
+                match reason {
+                    Error::Forbidden => reply(StatusCode::FORBIDDEN, "pairing access denied\n"),
+                    Error::Connection(Denial::SourceCapacity | Denial::SourceRate) => {
+                        reply(StatusCode::TOO_MANY_REQUESTS, "pairing limit exceeded\n")
+                    }
+                    _ => route::unavailable("pairing busy\n"),
+                }
+            }
+        }
+    }
+
     async fn handle(
         &self,
         request: Request<Incoming>,
@@ -265,6 +333,7 @@ impl RequestService<'_> {
         // A configured relay mount can share the console's /api/ prefix.
         if let Some(console) = self.ingress.node.console.get()
             && path != self.ingress.endpoint.path
+            && !path.starts_with(&self.ingress.gates.prefix)
             && crate::console::Console::handles(path)
         {
             let source = match self
@@ -284,7 +353,7 @@ impl RequestService<'_> {
         }
         let response = match self.ingress.route(&request) {
             Route::Reply(response) => response,
-            Route::Upgrade { share, response } => self.upgrade(&request, share, response).await,
+            Route::Upgrade { target, response } => self.upgrade(&request, target, response).await,
         };
         tracing::debug!(event = "http_request", connection = ?self.connection, peer = %self.peer,
             method = %request.method(), path,

@@ -8,7 +8,7 @@ use core::{
     num::{NonZeroU16, NonZeroU32},
 };
 
-type Node = Service<fn(Socket)>;
+type Node = Service;
 const HOME: SourceBucket = SourceBucket::V4(Ipv4Addr::new(192, 0, 2, 1));
 const SHOP: SourceBucket = SourceBucket::V4(Ipv4Addr::new(192, 0, 2, 2));
 const START: Duration = Duration::ZERO;
@@ -45,7 +45,6 @@ fn node(policy: Policy) -> Node {
             per_device: 1,
             reusable: 2,
         },
-        |_| {},
     )
 }
 
@@ -679,10 +678,7 @@ fn reusable_pickup_survives_half_an_hour_and_multiple_pickups_on_one_network() {
 
 #[test]
 fn idle_or_terminal_sockets_cannot_restart_or_double_release_capacity() {
-    let mut closed = Vec::new();
-    let mut service = Service::new(Policy::Official, Quotas::default(), |socket| {
-        closed.push(socket);
-    });
+    let mut service = Service::new(Policy::Official, Quotas::default());
     service
         .open_sender(START, SENDER, HOME, Grant::Anonymous)
         .unwrap();
@@ -711,7 +707,10 @@ fn idle_or_terminal_sockets_cannot_restart_or_double_release_capacity() {
     ));
     service.reap(FIRST_COMMAND);
     service.reap(seconds(100));
-    assert_eq!(closed, [RECEIVER, SENDER, idle]);
+    assert_eq!(
+        service.drain_closed().collect::<Vec<_>>(),
+        [RECEIVER, SENDER, idle]
+    );
 }
 
 #[test]

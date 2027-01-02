@@ -1,7 +1,5 @@
 use super::*;
 use crate::{Delivery, Recovery};
-use alloc::vec::Vec;
-use core::cell::RefCell;
 
 const START: Duration = Duration::ZERO;
 const OWNER: Owner = Owner::Device([1; 16]);
@@ -31,12 +29,7 @@ fn number(n: u32) -> NonZeroU32 {
     NonZeroU32::new(n).unwrap()
 }
 
-fn apply<C: FnMut(Socket)>(
-    shard: &mut Shard<C>,
-    s: &mut Sender,
-    now: Duration,
-    c: Control,
-) -> Reply {
+fn apply(shard: &mut Shard, s: &mut Sender, now: Duration, c: Control) -> Reply {
     let id = s.latest + 1;
     let token = Token::new([u8::try_from(id % 255 + 1).unwrap(); 32]).unwrap();
     let start = Slot(u16::try_from(id % u32::from(SLOT_COUNT)).unwrap());
@@ -45,25 +38,20 @@ fn apply<C: FnMut(Socket)>(
         .unwrap()
 }
 
-fn reserve<C: FnMut(Socket)>(shard: &mut Shard<C>, s: &mut Sender, mode: Mode) -> Lease {
+fn reserve(shard: &mut Shard, s: &mut Sender, mode: Mode) -> Lease {
     let Reply::Reserved(lease) = apply(shard, s, START, Control::Register(mode)) else {
         panic!("reserve failed")
     };
     lease
 }
 
-fn activate<C: FnMut(Socket)>(shard: &mut Shard<C>, s: &mut Sender) -> Lease {
+fn activate(shard: &mut Shard, s: &mut Sender) -> Lease {
     let lease = reserve(shard, s, Mode::Single);
     assert_eq!(apply(shard, s, START, Control::Activate(lease)), LIVE);
     lease
 }
 
-fn join<C: FnMut(Socket)>(
-    shard: &mut Shard<C>,
-    r: &mut Receiver,
-    lease: Lease,
-    id: u8,
-) -> Result<Route, Refusal> {
+fn join(shard: &mut Shard, r: &mut Receiver, lease: Lease, id: u8) -> Result<Route, Refusal> {
     let attempt = AttemptId::new([id; 16]).unwrap();
     let f = shard.receive(
         START,
@@ -77,7 +65,7 @@ fn join<C: FnMut(Socket)>(
     Ok(f.route)
 }
 
-fn submit<C: FnMut(Socket)>(shard: &mut Shard<C>, s: &Sender, r: &mut Receiver, route: Route) {
+fn submit(shard: &mut Shard, s: &Sender, r: &mut Receiver, route: Route) {
     let answer = shard.respond(START, s, route, Response::Answer(POINT), |_| true);
     assert!(
         matches!(answer, Ok(Outcome::Send(peer, JoinEvent::Answered(id, _)))
@@ -97,7 +85,7 @@ fn submit<C: FnMut(Socket)>(shard: &mut Shard<C>, s: &Sender, r: &mut Receiver, 
 
 #[test]
 fn reserved_slots_are_invisible_and_replays_cannot_extend_them() {
-    let mut shard = Shard::new(quotas(), |_| {});
+    let mut shard = Shard::new(quotas());
     let mut s = sender(1);
     let lease = reserve(&mut shard, &mut s, Mode::Reusable);
     assert_eq!(
@@ -141,7 +129,7 @@ fn reserved_slots_are_invisible_and_replays_cannot_extend_them() {
 
 #[test]
 fn renewal_and_resume_cannot_turn_a_single_pickup_into_a_reusable_one() {
-    let mut shard = Shard::new(quotas(), |_| {});
+    let mut shard = Shard::new(quotas());
     let mut s = sender(1);
     let mut next = sender(2);
     let single = reserve(&mut shard, &mut s, Mode::Single);
@@ -199,14 +187,11 @@ fn renewal_and_resume_cannot_turn_a_single_pickup_into_a_reusable_one() {
 
 #[test]
 fn full_shard_reuses_only_free_slots_and_fences_previous_owner() {
-    let mut shard = Shard::new(
-        Quotas {
-            reusable: 0,
-            per_device: SLOT_COUNT,
-            ..Quotas::default()
-        },
-        |_| {},
-    );
+    let mut shard = Shard::new(Quotas {
+        reusable: 0,
+        per_device: SLOT_COUNT,
+        ..Quotas::default()
+    });
     let mut s = sender(1);
     let first = activate(&mut shard, &mut s);
     for _ in 1..SLOT_COUNT {
@@ -235,7 +220,7 @@ fn full_shard_reuses_only_free_slots_and_fences_previous_owner() {
 
 #[test]
 fn resume_fences_old_sockets_and_preserves_independent_leases() {
-    let mut shard = Shard::new(quotas(), |_| {});
+    let mut shard = Shard::new(quotas());
     let mut old = sender(1);
     let mut fresh = sender(2);
     let a = activate(&mut shard, &mut old);
@@ -287,8 +272,7 @@ fn resume_fences_old_sockets_and_preserves_independent_leases() {
 
 #[test]
 fn only_the_committed_attempt_can_request_recovery() {
-    let closed = RefCell::new(Vec::new());
-    let mut shard = Shard::new(quotas(), |socket| closed.borrow_mut().push(socket));
+    let mut shard = Shard::new(quotas());
     let mut old = sender(1);
     let lease = activate(&mut shard, &mut old);
     let mut r = receiver(10);
@@ -331,7 +315,7 @@ fn only_the_committed_attempt_can_request_recovery() {
         ),
         LIVE
     );
-    assert_eq!(*closed.borrow(), [Socket(10), Socket(11)]);
+    assert_eq!(shard.closed, [Socket(10), Socket(11)]);
     assert!(
         shard
             .respond(START, &old, route, Response::Deliver(PAYLOAD), |_| true)
@@ -424,12 +408,12 @@ fn only_the_committed_attempt_can_request_recovery() {
             .respond(START, &new, route, Response::Finish, |_| true)
             .is_err()
     );
-    assert_eq!(closed.borrow().last(), Some(&Socket(12)));
+    assert_eq!(shard.closed.last(), Some(&Socket(12)));
 }
 
 #[test]
 fn disconnect_before_proof_cancels_once_and_receipt_loss_never_restarts_authentication() {
-    let mut shard = Shard::new(quotas(), |_| {});
+    let mut shard = Shard::new(quotas());
     let mut s = sender(1);
     let lease = activate(&mut shard, &mut s);
     let mut r = receiver(10);
@@ -492,8 +476,7 @@ fn disconnect_before_proof_cancels_once_and_receipt_loss_never_restarts_authenti
 
 #[test]
 fn timeouts_and_refusals_free_capacity_without_a_timer() {
-    let closed = RefCell::new(Vec::new());
-    let mut shard = Shard::new(quotas(), |socket| closed.borrow_mut().push(socket));
+    let mut shard = Shard::new(quotas());
     let mut s = sender(1);
     let lease = activate(&mut shard, &mut s);
     let a = join(&mut shard, &mut receiver(10), lease, 1).unwrap();
@@ -513,7 +496,7 @@ fn timeouts_and_refusals_free_capacity_without_a_timer() {
             )
             .is_err()
     );
-    assert_eq!(*closed.borrow(), [Socket(11)]);
+    assert_eq!(shard.closed, [Socket(11)]);
     assert!(
         shard
             .receive(

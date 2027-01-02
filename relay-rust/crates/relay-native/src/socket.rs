@@ -1,4 +1,9 @@
-use crate::{config::MAX_MESSAGE_BYTES, connection, http::Ingress, registry::Registry};
+use crate::{
+    config::MAX_MESSAGE_BYTES,
+    connection,
+    http::{Ingress, Session},
+    registry::Registry,
+};
 use anyhow::Result;
 use socket2::SockRef;
 use std::{sync::Arc, time::Duration};
@@ -28,12 +33,30 @@ pub async fn serve(
     stream.set_nodelay(true)?;
     let peer = stream.peer_addr()?;
     let Some(upgrade) = (tokio::select! {
-        result = ingress.accept(stream, peer, connection) => result?,
+        result = ingress.accept(stream, peer, connection, http_permit) => result?,
         () = connection::stopped(&mut shutdown) => return Ok(()),
     }) else {
         return Ok(());
     };
-    drop(http_permit);
+    let node = ingress.node.clone();
+    let epoch = node.epoch();
+    anyhow::ensure!(node.available(), "relay temporarily unavailable");
+    let (share, admission) = match upgrade.session {
+        Session::Pairing(session) => {
+            let stream = crate::node::Metered::new(
+                upgrade.stream,
+                node.clone(),
+                epoch,
+                crate::node::PairingOrigin,
+            );
+            return tokio::select! {
+                result = session.run(stream, upgrade.buffered, &node.access) => result,
+                () = node.revoked(epoch) => Ok(()),
+                () = connection::stopped(&mut shutdown) => Ok(()),
+            };
+        }
+        Session::Relay { share, admission } => (share, admission),
+    };
     let report =
         connection::observation::Report::upgraded(connection, ingress.node.metrics.clone());
     // Default TCP close may retain and transmit queued bytes after the application
@@ -45,19 +68,16 @@ pub async fn serve(
         .max_frame_size(Some(MAX_MESSAGE_BYTES))
         .write_buffer_size(0)
         .max_write_buffer_size(MAX_MESSAGE_BYTES * 2);
-    let node = ingress.node.clone();
-    let epoch = node.epoch();
-    anyhow::ensure!(node.available(), "relay temporarily unavailable");
     let socket = WebSocketStream::from_partially_read(
         crate::node::Metered::new(
             upgrade.stream,
             node.clone(),
             epoch,
             crate::node::WriteOrigin {
-                share: upgrade.share,
-                bearer: upgrade.admission.bearer().cloned(),
-                usage: upgrade.admission.usage.clone(),
-                share_attribution: upgrade.admission.share_attribution(),
+                share,
+                bearer: admission.bearer().cloned(),
+                usage: admission.usage.clone(),
+                share_attribution: admission.share_attribution(),
             },
         ),
         upgrade.buffered,
@@ -65,8 +85,7 @@ pub async fn serve(
         Some(config),
     )
     .await;
-    let share = upgrade.share;
-    let handle = registry.attach(share, upgrade.admission.tier())?;
+    let handle = registry.attach(share, admission.tier())?;
     tracing::debug!(event = "socket_connected", ?share, ?connection);
     let (stop, stopping) = watch::channel(false);
     let running = handle.generation.admit(
@@ -77,7 +96,7 @@ pub async fn serve(
             report,
             stopping,
             handle.generation.clone(),
-            upgrade.admission,
+            admission,
             node.clone(),
         ),
     )?;

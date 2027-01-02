@@ -5,6 +5,16 @@ const MEMINFO_8_GIB: (&str, &str) = ("/proc/meminfo", "MemTotal:    8388608 kB\n
 const UNIFIED_LIMIT: &str = "/sys/fs/cgroup/memory.max";
 const LEGACY_LIMIT: &str = "/sys/fs/cgroup/memory/memory.limit_in_bytes";
 
+#[test]
+fn pairing_uses_only_headroom_after_the_relay_and_http_reservations() {
+    let capacity = CapacityDefaults {
+        public_connections: 512,
+    };
+    assert_eq!(capacity.pairing_slots(Some(1024), 944), 24);
+    assert_eq!(capacity.pairing_slots(Some(1024), 1024), 0);
+    assert_eq!(capacity.pairing_slots(None, 944), 256);
+}
+
 fn read(files: &[(&str, &str)]) -> Resources {
     linux::read(|path| {
         files.iter().find_map(|(key, value)| {

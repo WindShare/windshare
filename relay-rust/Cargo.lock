@@ -2373,6 +2373,7 @@ dependencies = [
  "ed25519-dalek",
  "futures-util",
  "getrandom 0.4.3",
+ "hex",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -2395,6 +2396,7 @@ dependencies = [
  "windshare-relay-access",
  "windshare-relay-console",
  "windshare-relay-core",
+ "windshare-relay-pairing",
 ]
 
 [[package]]

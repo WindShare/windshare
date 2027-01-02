@@ -174,6 +174,39 @@ impl AuthorizedIdentity<'_> {
 }
 
 impl Service {
+    // Pairing has no share identity. Only the local credential index may
+    // establish device ownership, never a relay ticket or a claimed ID.
+    pub(crate) fn pairing_grant(
+        &self,
+        credential: Option<Digest>,
+        now: std::time::Duration,
+    ) -> Result<windshare_relay_pairing::Grant, RefusalReason> {
+        use windshare_relay_pairing::Grant;
+        const VALIDITY: std::time::Duration = std::time::Duration::from_secs(60);
+        let state = self.read();
+        if state.admission() == super::NodeAdmission::Draining {
+            return Err(RefusalReason::NodeDraining);
+        }
+        let Some(digest) = credential else {
+            return state
+                .anonymous()
+                .then_some(Grant::Anonymous)
+                .ok_or(RefusalReason::AnonymousDisabled);
+        };
+        let inactive = RefusalReason::CredentialInactive;
+        let entry = state.credentials.get(digest).ok_or(inactive)?;
+        let attribution = state.local_attribution(entry).ok_or(inactive)?;
+        if let Some(reason) = state.denial(super::Resource::Pairing, attribution) {
+            return Err(reason);
+        }
+        let principal = entry.value.principal;
+        drop(state);
+        Ok(Grant::Device {
+            principal,
+            valid_until: now.saturating_add(VALIDITY),
+        })
+    }
+
     pub(crate) fn control_tier(
         &self,
         share: ShareId,

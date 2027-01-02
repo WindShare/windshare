@@ -9,6 +9,13 @@ On HTTPS deployments, open the one-time initialization link, set the admin passw
 and approve the device code. Guests can use `wind relay add <url> --anonymous`.
 For headless HTTP deployments, the first start prints the owner access key.
 
+For short-code pickup, proxy `/v2/pairing/sender` and `/v2/pairing/join`
+as WebSockets under the same mount as `/v2/ws`. Both use the configured
+origins and trusted proxy. Senders use a local bearer key or the node's
+anonymous policy. Receivers need no credentials. Leases live in memory.
+Pairing has separate connection and traffic limits and counts toward the
+node's monthly cap. Check `pairing_capacity` for available sockets per role.
+
 Back up the Ed25519 identity, relay SQLite database and its sibling `.console.sqlite`
 using a consistent SQLite backup. The console stores sessions, per-device installation
 receipts and revocations. Owner-approved devices share owner priority. Devices approved

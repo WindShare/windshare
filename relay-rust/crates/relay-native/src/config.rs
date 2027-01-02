@@ -102,7 +102,7 @@ pub const MAX_MESSAGE_BYTES: usize = if MAX_DATA_BYTES > MAX_CONTROL_BYTES {
     MAX_CONTROL_BYTES
 };
 const RELAY_IDENTITY_DOMAIN: &[u8] = b"windshare/v2 relay-identity\0";
-const WEBSOCKET_PATH: &str = "/v2/ws";
+pub const WEBSOCKET_PATH: &str = "/v2/ws";
 
 /// An explicit canonical public WebSocket endpoint, independent of the bind address.
 #[derive(Clone, Debug)]
