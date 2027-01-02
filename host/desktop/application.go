@@ -2,6 +2,8 @@ package desktop
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -62,6 +64,7 @@ type dependencies struct {
 	accounts              accountService
 	redemption            RedemptionService
 	start                 func(context.Context, engine.ShareRequest) (shareTask, error)
+	pickup                func(context.Context, engine.PickupRequest) error
 	openReceiveSession    func(context.Context, engine.ReceiveSessionRequest) (receiveSessionHandle, error)
 	startReceive          func(context.Context, engine.ReceiveRequest, receiveSessionHandle) (receiveTaskHandle, error)
 	listRetainedReceives  func(context.Context, string) (recovery.Snapshot, error)
@@ -155,8 +158,8 @@ type Application struct {
 	receiveSessionSeq        uint64
 	receives                 map[string]*receiveTransferRecord
 	receiveDownloadReceipts  receiveReceipts[receiveDownloadReceipt]
-	stageReceipts            receiveReceipts[receiveCommandReceipt]
-	discardReceipts          receiveReceipts[receiveCommandReceipt]
+	receiptKey               []byte
+	receiveCommandReceipts   receiveReceipts[receiveCommandReceipt]
 	senderStops              map[catalog.ShareInstance]engine.ReceiveStopEvidence
 	pendingRetainedStops     []engine.ReceiveStopEvidence
 	sourceChangedSingleFiles map[catalog.ShareInstance]struct{}
@@ -179,8 +182,7 @@ func newApplication(sessionID string, deps dependencies) *Application {
 		receiveSessions:          make(map[string]*receiveSessionRecord),
 		receives:                 make(map[string]*receiveTransferRecord),
 		receiveDownloadReceipts:  newReceiveReceipts[receiveDownloadReceipt](maximumOperations),
-		stageReceipts:            newReceiveReceipts[receiveCommandReceipt](maximumOperations),
-		discardReceipts:          newReceiveReceipts[receiveCommandReceipt](maximumOperations),
+		receiveCommandReceipts:   newReceiveReceipts[receiveCommandReceipt](maximumOperations),
 		senderStops:              make(map[catalog.ShareInstance]engine.ReceiveStopEvidence),
 		sourceChangedSingleFiles: make(map[catalog.ShareInstance]struct{}),
 		retainedDiscards:         make(map[string]struct{}),
@@ -459,8 +461,10 @@ func (a *Application) close() CloseResult {
 }
 
 func (a *Application) closeReceiveLocked() {
+	a.detachReceiveStageLocked()
+	clear(a.receiptKey)
 	for _, rec := range a.receiveSessions {
-		rec.stageActive = false
+		rec.closed = true
 		rec.clearAuthority()
 		if rec.stageCancel != nil {
 			rec.stageCancel()
@@ -541,7 +545,7 @@ type receiveCommandReceipt struct {
 	rejection error
 }
 
-func receiveCommandDigest(request Request) (receiveDigest, error) {
+func (a *Application) receiveCommandDigest(request Request) (receiveDigest, error) {
 	encoded, err := json.Marshal(struct {
 		Command           string
 		OperationID       string
@@ -552,36 +556,42 @@ func receiveCommandDigest(request Request) (receiveDigest, error) {
 	if err != nil {
 		return receiveDigest{}, err
 	}
-	digest := sha256.Sum256(encoded)
-	clear(encoded)
+	defer clear(encoded)
+	if request.Receive == nil || request.Receive.Pickup == nil {
+		return sha256.Sum256(encoded), nil
+	}
+	// A receipt for a nine-digit code must not be a reusable verifier.
+	// The key lives only as long as this host's replay window.
+	if a.receiptKey == nil {
+		a.receiptKey = make([]byte, sha256.Size)
+		rand.Read(a.receiptKey)
+	}
+	mac := hmac.New(sha256.New, a.receiptKey)
+	mac.Write(encoded)
+	var digest receiveDigest
+	mac.Sum(digest[:0])
 	return digest, nil
 }
 
-// A lost reply must never reopen a closed share or close a later one.
-// Replay the decision and let execute project the current snapshot.
-func (a *Application) receiveStageCommandLocked(request Request) error {
-	if a.closing {
-		return engine.ErrClosed
-	}
-	digest, err := receiveCommandDigest(request)
+// Replaying an unacknowledged command must neither consume another code
+// nor discard a later checkpoint. Keep rejections too, and let execute
+// project the current snapshot instead of caching a stale reply.
+func (a *Application) receiveOnceLocked(request Request, admit func(Request) error) error {
+	digest, err := a.receiveCommandDigest(request)
 	if err != nil {
 		return errors.New("invalid receive payload")
 	}
-	if previous, seen := a.stageReceipts.lookup(request.ID); seen {
+	if previous, seen := a.receiveCommandReceipts.lookup(request.ID); seen {
 		if previous.digest != digest {
 			return requestError{code: "request_id_conflict", err: errors.New("request ID already belongs to another receive command")}
 		}
-		a.deps.log("host.receive_stage_replayed", map[string]any{"command": request.Command, "request_id": request.ID, "accepted": previous.rejection == nil})
+		a.deps.log("host.receive_command_replayed", map[string]any{
+			"command": request.Command, "request_id": request.ID,
+			"operation_id": request.OperationID, "accepted": previous.rejection == nil,
+		})
 		return previous.rejection
 	}
-	switch request.Command {
-	case "receive_open":
-		err = a.receiveOpenLocked(request.Receive)
-	case "receive_retry_session":
-		err = a.retryReceiveSessionLocked(request.Receive)
-	case "receive_close_session":
-		a.detachReceiveStageLocked()
-	}
-	a.stageReceipts.record(request.ID, receiveCommandReceipt{digest: digest, rejection: err})
+	err = admit(request)
+	a.receiveCommandReceipts.record(request.ID, receiveCommandReceipt{digest: digest, rejection: err})
 	return err
 }

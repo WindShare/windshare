@@ -51,31 +51,34 @@ type Request struct {
 }
 
 type ReceiveInput struct {
-	URL                 string   `json:"url,omitempty"`
-	SeparateKey         string   `json:"separate_key,omitempty"`
-	Connectivity        string   `json:"connectivity,omitempty"`
-	SessionID           string   `json:"session_id,omitempty"`
-	DirectoryID         string   `json:"directory_id,omitempty"`
-	Name                string   `json:"name,omitempty"`
-	BreadcrumbIndex     *int     `json:"breadcrumb_index,omitempty"`
-	PageIndex           uint32   `json:"page_index,omitempty"`
-	ForceRefresh        bool     `json:"force_refresh,omitempty"`
-	Retry               bool     `json:"retry,omitempty"`
-	Destination         string   `json:"destination,omitempty"`
-	SelectionMode       string   `json:"selection_mode,omitempty"`
-	DefaultSelected     bool     `json:"default_selected,omitempty"`
-	Paths               []string `json:"paths,omitempty"`
-	IncludeDirectoryIDs []string `json:"include_directory_ids,omitempty"`
-	IncludeFileIDs      []string `json:"include_file_ids,omitempty"`
-	ExcludeDirectoryIDs []string `json:"exclude_directory_ids,omitempty"`
-	ExcludeFileIDs      []string `json:"exclude_file_ids,omitempty"`
-	DisplayName         string   `json:"display_name,omitempty"`
-	DisplayKind         string   `json:"display_kind,omitempty"`
+	Pickup              *pickup.Claim `json:"pickup,omitempty"`
+	URL                 string        `json:"url,omitempty"`
+	SeparateKey         string        `json:"separate_key,omitempty"`
+	Connectivity        string        `json:"connectivity,omitempty"`
+	SessionID           string        `json:"session_id,omitempty"`
+	DirectoryID         string        `json:"directory_id,omitempty"`
+	Name                string        `json:"name,omitempty"`
+	BreadcrumbIndex     *int          `json:"breadcrumb_index,omitempty"`
+	PageIndex           uint32        `json:"page_index,omitempty"`
+	ForceRefresh        bool          `json:"force_refresh,omitempty"`
+	Retry               bool          `json:"retry,omitempty"`
+	Destination         string        `json:"destination,omitempty"`
+	SelectionMode       string        `json:"selection_mode,omitempty"`
+	DefaultSelected     bool          `json:"default_selected,omitempty"`
+	Paths               []string      `json:"paths,omitempty"`
+	IncludeDirectoryIDs []string      `json:"include_directory_ids,omitempty"`
+	IncludeFileIDs      []string      `json:"include_file_ids,omitempty"`
+	ExcludeDirectoryIDs []string      `json:"exclude_directory_ids,omitempty"`
+	ExcludeFileIDs      []string      `json:"exclude_file_ids,omitempty"`
+	DisplayName         string        `json:"display_name,omitempty"`
+	DisplayKind         string        `json:"display_kind,omitempty"`
 }
 
 type ReceiveSessionState string
 
 const (
+	ReceiveSessionPickingUp    ReceiveSessionState = "picking_up"
+	ReceiveSessionPickupFailed ReceiveSessionState = "pickup_failed"
 	ReceiveSessionNeedsKey     ReceiveSessionState = "needs_key"
 	ReceiveSessionConnecting   ReceiveSessionState = "connecting"
 	ReceiveSessionConnected    ReceiveSessionState = "connected"
@@ -136,7 +139,7 @@ func (v *ReceiveSessionView) busy() bool {
 	if v == nil {
 		return false
 	}
-	return v.BrowseLoading != nil || v.State == ReceiveSessionConnecting || v.State == ReceiveSessionReconnecting
+	return v.BrowseLoading != nil || v.State == ReceiveSessionPickingUp || v.State == ReceiveSessionConnecting || v.State == ReceiveSessionReconnecting
 }
 
 type ReceiveTransferState string

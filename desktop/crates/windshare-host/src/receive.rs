@@ -14,6 +14,11 @@ pub enum ReceiveOpenInput {
         separate_key: Option<String>,
         connectivity: ReceiveConnectivity,
     },
+    Pickup {
+        code: crate::PickupCode,
+        entry: crate::PickupEntry,
+        connectivity: ReceiveConnectivity,
+    },
     Retry {
         session_id: String,
     },
@@ -106,6 +111,18 @@ impl Controller {
                     receive: ReceiveWireInput {
                         url,
                         separate_key: separate_key.unwrap_or_default(),
+                        connectivity: Some(connectivity),
+                        ..Default::default()
+                    },
+                    pending_id,
+                },
+                ReceiveOpenInput::Pickup {
+                    code,
+                    entry,
+                    connectivity,
+                } => Command::ReceiveOpen {
+                    receive: ReceiveWireInput {
+                        pickup: Some(crate::pickup::PickupClaim { code, entry }),
                         connectivity: Some(connectivity),
                         ..Default::default()
                     },

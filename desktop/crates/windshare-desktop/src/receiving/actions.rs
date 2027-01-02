@@ -17,47 +17,74 @@ use crate::{
 use gpui::{Context, Entity, Focusable, Window};
 use std::{sync::Arc, time::Instant};
 use windshare_host::{
-    Model, ReceiveBrowseInput, ReceiveOpenInput, ReceivePreviewMode, ReceiveSession,
-    ReceiveSessionState,
+    Model, PickupCode, PickupEntry, ReceiveBrowseInput, ReceiveOpenInput, ReceivePreviewMode,
+    ReceiveSession, ReceiveSessionState,
 };
 use windshare_ui::{Input, InputEvent};
 
 impl Desktop {
-    pub fn open_native_receive_link(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let url = self.link_input.read(cx).value().to_owned();
-        if url.is_empty() {
-            let focus = self.link_input.read(cx).focus_handle(cx);
-            window.focus(&focus, cx);
-            return;
-        }
-        let key_value = self.receive_ui.key_input.read(cx).value().to_owned();
-        let separate_key = (!key_value.is_empty()).then_some(key_value);
-        let connectivity = cx.global::<ReceiveConnectivitySettings>().choice.to_host();
+    pub fn open_native_receive(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Runtime::Native(session) = &self.runtime else {
             return;
         };
-        let needs_key = session
-            .model(cx)
-            .receive_session
-            .as_ref()
-            .is_some_and(|s| s.state == ReceiveSessionState::NeedsKey);
-        if needs_key && separate_key.is_none() {
-            let focus = self.receive_ui.key_input.read(cx).focus_handle(cx);
-            window.focus(&focus, cx);
+        let model = session.model(cx);
+        let stage = classify_native_receive_stage(model.receive_session.as_ref());
+        if !stage.is_link_entry()
+            || model.receive_open_request.is_pending()
+            || self.runtime.selection_disabled(cx)
+        {
             return;
         }
-        let host = session.host.clone();
-        host.update(cx, |store, cx| {
-            store.receive_open(
-                ReceiveOpenInput::Link {
-                    url,
-                    separate_key,
-                    connectivity,
-                },
-                cx,
-            );
-        });
+        let value = self.link_input.read(cx).value();
+        if value.is_empty() {
+            window.focus(&self.link_input.read(cx).focus_handle(cx), cx);
+            return;
+        }
+        let connectivity = cx.global::<ReceiveConnectivitySettings>().choice.to_host();
+        let input = if let Some(code) = PickupCode::from_input(value) {
+            let entry = if model.preferences.custom_frontend {
+                self.receive_ui.pickup_entry
+            } else {
+                PickupEntry::Configured
+            };
+            ReceiveOpenInput::Pickup {
+                code,
+                entry,
+                connectivity,
+            }
+        } else {
+            let key = self.receive_ui.key_input.read(cx).value();
+            if model
+                .receive_session
+                .as_ref()
+                .is_some_and(|s| s.state == ReceiveSessionState::NeedsKey)
+                && key.is_empty()
+            {
+                window.focus(&self.receive_ui.key_input.read(cx).focus_handle(cx), cx);
+                return;
+            }
+            ReceiveOpenInput::Link {
+                url: value.to_owned(),
+                separate_key: (!key.is_empty()).then(|| key.to_owned()),
+                connectivity,
+            }
+        };
+        session
+            .host
+            .clone()
+            .update(cx, |store, cx| store.receive_open(input, cx));
         self.focus_task(window, cx);
+    }
+
+    pub fn switch_pickup_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.receive_ui.pickup_entry = match self.receive_ui.pickup_entry {
+            PickupEntry::Configured => PickupEntry::Official,
+            PickupEntry::Official => PickupEntry::Configured,
+        };
+        self.clear_native_receive_open_error(cx);
+        self.dismiss_receive_entry_session(cx);
+        window.focus(&self.link_input.read(cx).focus_handle(cx), cx);
+        cx.notify();
     }
 
     pub fn retry_native_receive(&self, cx: &mut Context<Self>) {
@@ -114,17 +141,37 @@ impl Desktop {
         self.receive_ui
             .key_input
             .update(cx, |input, cx| input.set_value("", cx));
-        if let Runtime::Native(session) = &self.runtime
-            && session
-                .model(cx)
-                .receive_session
-                .as_ref()
-                .is_some_and(|s| s.state == ReceiveSessionState::NeedsKey)
-        {
-            let host = session.host.clone();
-            host.update(cx, |store, cx| {
-                store.receive_close_session(cx);
-            });
+        if let Runtime::Native(session) = &self.runtime {
+            let value = self.link_input.read(cx).value();
+            // Backspacing to correct one digit must not change the site the
+            // user chose. A blank field starts a fresh pickup.
+            if value.is_empty() {
+                self.receive_ui.pickup_entry = PickupEntry::Configured;
+            }
+            let complete = PickupCode::from_input(value).is_some();
+            if complete && !self.receive_ui.has_pickup_code {
+                session.controller(cx).refresh_preferences();
+            }
+            self.receive_ui.has_pickup_code = complete;
+            self.dismiss_receive_entry_session(cx);
+        }
+    }
+
+    fn dismiss_receive_entry_session(&self, cx: &mut Context<Self>) {
+        if let Runtime::Native(session) = &self.runtime {
+            let model = session.model(cx);
+            if model.receive_session.as_ref().is_some_and(|s| {
+                matches!(
+                    s.state,
+                    ReceiveSessionState::NeedsKey | ReceiveSessionState::PickupFailed
+                )
+            }) || (model.receive_open_request.is_pending() && model.receive_session.is_none())
+            {
+                session
+                    .host
+                    .clone()
+                    .update(cx, crate::live::HostStore::receive_close_session);
+            }
         }
     }
 
@@ -259,13 +306,24 @@ impl Desktop {
             );
         }
 
-        // Focus the separate decryption key field automatically when the host asks for it.
-        if self.page == Page::Receive
-            && curr_session.is_some_and(|s| s.state == ReceiveSessionState::NeedsKey)
-            && prev_state != Some(ReceiveSessionState::NeedsKey)
+        // Once the host owns the authority, even a failed JOIN no longer
+        // needs the original link, key, or one-time code in the form.
+        if curr_session.is_some_and(|s| !s.share_id.is_empty())
+            && prev_session.is_none_or(|s| s.share_id.is_empty())
         {
-            let key_focus = self.receive_ui.key_input.read(cx).focus_handle(cx);
-            window.focus(&key_focus, cx);
+            self.link_input
+                .update(cx, |input, cx| input.set_value("", cx));
+        }
+        if self.page == Page::Receive && prev_state != curr_session.map(|s| s.state) {
+            match curr_session.map(|s| s.state) {
+                Some(ReceiveSessionState::NeedsKey) => {
+                    window.focus(&self.receive_ui.key_input.read(cx).focus_handle(cx), cx);
+                }
+                Some(ReceiveSessionState::PickupFailed) => {
+                    window.focus(&self.link_input.read(cx).focus_handle(cx), cx);
+                }
+                _ => {}
+            }
         }
 
         // Clear guided resume context once its target is gone, active, completed,

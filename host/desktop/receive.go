@@ -13,6 +13,7 @@ import (
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/host/desktop/internal/pickup"
 )
 
 type receiveSessionHandle interface {
@@ -99,6 +100,23 @@ func (a *Application) nextReceiveSessionIDLocked() string {
 	return fmt.Sprintf("rs:%d", a.receiveSessionSeq)
 }
 
+func (a *Application) receiveStageCommandLocked(request Request) error {
+	if a.closing {
+		return engine.ErrClosed
+	}
+	switch request.Command {
+	case "receive_open":
+		return a.receiveOpenLocked(request.Receive)
+	case "receive_retry_session":
+		return a.retryReceiveSessionLocked(request.Receive)
+	case "receive_close_session":
+		a.detachReceiveStageLocked()
+		return nil
+	default:
+		return errors.New("unknown receive session command")
+	}
+}
+
 func (a *Application) receiveOpenLocked(input *ReceiveInput) error {
 	if input == nil {
 		return errors.New("receive payload is required")
@@ -106,6 +124,9 @@ func (a *Application) receiveOpenLocked(input *ReceiveInput) error {
 	connectivity, err := parseConnectivityOrDefault(input.Connectivity)
 	if err != nil {
 		return requestError{code: "invalid_connectivity", err: err}
+	}
+	if input.Pickup != nil {
+		return a.startPickupLocked(input, connectivity)
 	}
 	rawURL := strings.TrimSpace(input.URL)
 	if rawURL == "" && a.receiveStage != nil && a.receiveStage.state == ReceiveSessionNeedsKey {
@@ -131,6 +152,80 @@ func (a *Application) receiveOpenLocked(input *ReceiveInput) error {
 	rec := a.replaceReceiveStageLocked(ReceiveSessionConnecting, connectivity)
 	a.joinReceiveLocked(rec, capability)
 	return nil
+}
+
+func (a *Application) startPickupLocked(input *ReceiveInput, connectivity engine.ConnectivityPolicy) error {
+	claim := input.Pickup
+	code, err := engine.ParsePickupCode(claim.Code)
+	if err != nil || input.URL != "" || input.SeparateKey != "" || input.SessionID != "" || (claim.Entry != pickup.Configured && claim.Entry != pickup.Official) {
+		return requestError{code: "invalid_pickup_code", err: errors.New("invalid pickup request")}
+	}
+	if a.deps.pickup == nil || a.deps.openReceiveSession == nil {
+		return requestError{code: "pickup_unsupported", err: engine.ErrPairingService}
+	}
+	rec := a.replaceReceiveStageLocked(ReceiveSessionPickingUp, connectivity)
+	entry := claim.Entry
+	a.deps.log("host.receive_pickup_started", map[string]any{"session_id": rec.id, "entry": entry})
+	a.work.Go(func() {
+		request := engine.PickupRequest{
+			Code: code,
+			CanAccept: func() bool {
+				a.mu.Lock()
+				defer a.mu.Unlock()
+				return a.awaitingPickupLocked(rec)
+			},
+			Accept: func(capability link.Link) bool {
+				a.mu.Lock()
+				defer a.mu.Unlock()
+				if !a.awaitingPickupLocked(rec) {
+					return false
+				}
+				// The engine may acknowledge as soon as this returns. Retain the
+				// authority and schedule JOIN in the same critical section.
+				a.joinReceiveLocked(rec, capability)
+				a.deps.log("host.receive_pickup_accepted", map[string]any{"session_id": rec.id})
+				a.snapshotLocked()
+				return true
+			},
+		}
+		err := a.pickupAtEntry(rec.stageCtx, entry, request)
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if !a.awaitingPickupLocked(rec) {
+			return
+		}
+		rec.state = ReceiveSessionPickupFailed
+		rec.err = &Failure{Code: pickup.FailureCode(err)}
+		a.deps.log("host.receive_pickup_failed", map[string]any{"session_id": rec.id, "reason": rec.err.Code})
+		a.snapshotLocked()
+	})
+	return nil
+}
+
+func (a *Application) awaitingPickupLocked(rec *receiveSessionRecord) bool {
+	return !a.closing && a.receiveStage == rec && rec.state == ReceiveSessionPickingUp && rec.stageCtx.Err() == nil
+}
+
+func (a *Application) pickupAtEntry(ctx context.Context, entry pickup.Entry, request engine.PickupRequest) error {
+	request.Frontend = a.deps.defaultFrontend
+	if entry == pickup.Configured {
+		// The preferences snapshot can still contain startup defaults. A settings
+		// read failure must never silently route a custom pickup to the official site.
+		settings, err := a.deps.load()
+		if err != nil {
+			return err
+		}
+		if settings.FrontURL != "" {
+			request.Frontend = settings.FrontURL
+		}
+	}
+	if request.Frontend == "" {
+		return engine.ErrPairingService
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return a.deps.pickup(ctx, request)
 }
 
 func (a *Application) retryReceiveSessionLocked(input *ReceiveInput) error {
@@ -199,7 +294,7 @@ func (a *Application) joinReceiveLocked(rec *receiveSessionRecord, capability li
 func (a *Application) dispatchReceiveCommandLocked(request Request) (bool, error) {
 	switch request.Command {
 	case "receive_open", "receive_retry_session", "receive_close_session":
-		return true, a.receiveStageCommandLocked(request)
+		return true, a.receiveOnceLocked(request, a.receiveStageCommandLocked)
 	case "receive_browse":
 		return true, a.receiveBrowseLocked(request)
 	case "receive_dismiss_page_error":
@@ -208,11 +303,11 @@ func (a *Application) dispatchReceiveCommandLocked(request Request) (bool, error
 		return true, a.receivePauseLocked(request)
 	case "receive_resume":
 		if request.RestartCheckpoint != "" {
-			return true, a.receiveDiscardCommandLocked(request)
+			return true, a.receiveOnceLocked(request, a.receiveDiscardCommandLocked)
 		}
 		return true, a.blockedReceiveLocked(request.OperationID, a.receiveResumeLocked(request))
 	case "receive_redownload", "receive_discard":
-		return true, a.receiveDiscardCommandLocked(request)
+		return true, a.receiveOnceLocked(request, a.receiveDiscardCommandLocked)
 	case "receive_dismiss":
 		return true, a.receiveDismissLocked(request)
 	case "receive_clear_completed":
@@ -236,26 +331,7 @@ const (
 )
 
 func (a *Application) receiveDiscardCommandLocked(request Request) error {
-	digest, err := receiveCommandDigest(request)
-	if err != nil {
-		return errors.New("invalid receive payload")
-	}
-	if previous, seen := a.discardReceipts.lookup(request.ID); seen {
-		if previous.digest != digest {
-			return requestError{code: "request_id_conflict", err: errors.New("request ID already belongs to another discard command")}
-		}
-		a.deps.log("host.receive_discard_replayed", map[string]any{
-			"command":      request.Command,
-			"request_id":   request.ID,
-			"operation_id": request.OperationID,
-			"accepted":     previous.rejection == nil,
-		})
-		return previous.rejection
-	}
-
-	// A single confirmation cannot authorize discarding a later checkpoint.
-	// Freeze the admission decision (even a rejection) under the application
-	// lock. execute still projects the latest snapshot for an accepted replay.
+	var err error
 	switch request.Command {
 	case "receive_resume":
 		err = a.restartFileCheckpointLocked(request)
@@ -264,9 +340,7 @@ func (a *Application) receiveDiscardCommandLocked(request Request) error {
 	default:
 		err = a.receiveDiscardLocked(request)
 	}
-	err = a.blockedReceiveLocked(request.OperationID, err)
-	a.discardReceipts.record(request.ID, receiveCommandReceipt{digest: digest, rejection: err})
-	return err
+	return a.blockedReceiveLocked(request.OperationID, err)
 }
 
 func (r Request) discardPolicy(id receivecontract.OperationID) (receivecontract.DiscardPolicy, error) {

@@ -2,6 +2,7 @@ mod actions;
 mod browser;
 mod browser_rows;
 mod browser_table;
+mod entry;
 mod presentation;
 mod preview;
 mod preview_controller;
@@ -69,9 +70,12 @@ fn classify_native_receive_stage(session: Option<&ReceiveSession>) -> NativeRece
         session.root_loaded || session.page_error.is_some() || !session.entries.is_empty();
     match session.state {
         ReceiveSessionState::NeedsKey => NativeReceiveStage::LinkEntry { needs_key: true },
-        ReceiveSessionState::Connecting => NativeReceiveStage::Connecting {
-            reconnecting: false,
-        },
+        ReceiveSessionState::PickupFailed => NativeReceiveStage::LinkEntry { needs_key: false },
+        ReceiveSessionState::PickingUp | ReceiveSessionState::Connecting => {
+            NativeReceiveStage::Connecting {
+                reconnecting: false,
+            }
+        }
         ReceiveSessionState::Failed => NativeReceiveStage::Terminal { stopped: false },
         ReceiveSessionState::Stopped => {
             if session.single_file.is_some() {
@@ -186,45 +190,6 @@ impl Desktop {
             .then_some((model, session))
     }
 
-    pub(super) fn receive_link_action_row(
-        &self,
-        include_submit: bool,
-        submit_disabled: bool,
-        cx: &Context<Self>,
-    ) -> Div {
-        let locale = language(cx);
-        row()
-            .w_full()
-            .gap(px(10.))
-            .child(div().flex_1().min_w_0().child(self.link_input.clone()))
-            .child(
-                Self::button(
-                    "paste-link",
-                    locale.text(Text::Paste),
-                    Icon::Copy,
-                    ButtonStyle::Secondary,
-                    Action::PasteLink,
-                    cx,
-                )
-                .large(),
-            )
-            .when(include_submit, |el| {
-                el.child(
-                    Self::button(
-                        "open-link",
-                        locale.text(Text::OpenShare),
-                        Icon::Arrow,
-                        ButtonStyle::Tinted(Tone::Lavender),
-                        Action::OpenPreview,
-                        cx,
-                    )
-                    .large()
-                    .disabled(submit_disabled)
-                    .focus_handle(&self.primary_focus),
-                )
-            })
-    }
-
     fn native_receiving_content(
         &self,
         theme: Theme,
@@ -328,6 +293,14 @@ impl Desktop {
         let error_text = model
             .receive_open_request
             .error()
+            .or_else(|| {
+                model
+                    .receive_session
+                    .as_ref()
+                    .filter(|s| s.state == ReceiveSessionState::PickupFailed)?
+                    .error
+                    .as_ref()
+            })
             .map(|failure| locale.receive_open_error(failure));
         let link_empty = self.link_input.read(cx).value().is_empty();
         let key_empty = needs_key && self.receive_ui.key_input.read(cx).value().is_empty();
@@ -372,6 +345,7 @@ impl Desktop {
                         col.child(Self::pending_resume_guide_strip(theme, target, cx))
                     })
                     .child(self.receive_link_action_row(!needs_key, disabled, cx))
+                    .children(self.pickup_entry_switch(theme, model, cx))
                     .when(needs_key, |col| {
                         col.child(
                             column()
@@ -566,7 +540,9 @@ impl Desktop {
         } else {
             (Text::OpeningShare, Tone::Lavender)
         };
-        let detail = if reconnecting {
+        let detail = if session.is_some_and(|s| s.state == ReceiveSessionState::PickingUp) {
+            locale.text(Text::CheckingPickupCode).to_owned()
+        } else if reconnecting {
             locale.text(Text::ReconnectingSenderDetail).to_owned()
         } else if let Some(loading) = session.and_then(|s| s.browse_loading.as_ref()) {
             locale.browse_loading_label(loading)

@@ -114,9 +114,10 @@ impl Desktop {
                 if self.runtime.is_preview() {
                     self.open_preview(window, cx);
                 } else {
-                    self.open_native_receive_link(window, cx);
+                    self.open_native_receive(window, cx);
                 }
             }
+            Action::SwitchPickupEntry => self.switch_pickup_entry(window, cx),
             Action::RetryReceiveSession => self.retry_native_receive(cx),
             Action::PasteLink => {
                 let input = self.link_input.clone();

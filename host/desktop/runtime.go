@@ -120,6 +120,7 @@ func Start(network *networkconfig.Config, redemption RedemptionService) (*Host, 
 			}
 			return task, nil
 		},
+		pickup: application.Pickup,
 		openReceiveSession: func(ctx context.Context, request engine.ReceiveSessionRequest) (receiveSessionHandle, error) {
 			session, err := application.OpenReceiveSession(ctx, request)
 			if err != nil {

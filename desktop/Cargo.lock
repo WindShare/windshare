@@ -6685,6 +6685,7 @@ dependencies = [
  "strum",
  "tracing",
  "tungstenite",
+ "unicode-properties",
  "windshare-activation",
 ]
 

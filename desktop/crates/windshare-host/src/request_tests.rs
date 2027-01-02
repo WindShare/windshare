@@ -508,3 +508,36 @@ fn oversized_validation_tailors_failure_code_and_message_to_command_kind() {
     assert!(!open_error.message.contains("share"));
     assert!(!open_error.message.contains("containing folder"));
 }
+
+#[test]
+fn pickup_normalizes_only_complete_codes_and_keeps_them_out_of_logs() {
+    use crate::{
+        PickupCode, PickupEntry, ReceiveConnectivity, ReceiveOpenInput,
+        supershare::tests::test_controller,
+    };
+    for text in [
+        "04219360",
+        "0421936059",
+        "link 042193605",
+        "０42193605",
+        "042/193/605",
+        "042193605!",
+    ] {
+        assert!(PickupCode::from_input(text).is_none());
+    }
+    let (controller, receiver) = test_controller();
+    let code = PickupCode::from_input("\u{feff}042\u{202f}193—605\n").unwrap();
+    assert!(controller.receive_open(ReceiveOpenInput::Pickup {
+        code,
+        entry: PickupEntry::Configured,
+        connectivity: ReceiveConnectivity::Auto,
+    }));
+    let request = receiver.try_recv().unwrap();
+    assert!(!format!("{:?}", request.log_fields()).contains("042193605"));
+    let wire = serde_json::to_value(&request).unwrap();
+    assert_eq!(
+        wire["receive"]["pickup"],
+        serde_json::json!({"code":"042193605", "entry":"configured"})
+    );
+    assert!(wire["receive"].get("url").is_none());
+}

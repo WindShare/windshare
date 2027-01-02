@@ -1,5 +1,22 @@
 use crate::{Controller, request::Command};
 use serde::{Deserialize, Serialize};
+use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
+
+const CODE_DIGITS: usize = 9;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PickupEntry {
+    #[default]
+    Configured,
+    Official,
+}
+
+#[derive(Serialize)]
+pub struct PickupClaim {
+    pub code: PickupCode,
+    pub entry: PickupEntry,
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -99,11 +116,30 @@ impl PickupAction {
     }
 }
 
-// Deliberately neither Debug nor Clone. A credential only travels from an
-// acknowledged private request to its panel, never through Model or feedback.
+// Deliberately neither Debug nor Clone. Only private control messages can
+// carry digits, never a model snapshot or a feedback event.
+#[derive(Serialize)]
+#[serde(transparent)]
 pub struct PickupCode(String);
 
 impl PickupCode {
+    /// Accept the same paste separators as engine.ParsePickupCode. Reject
+    /// mixed clipboard text rather than extracting a code from it.
+    pub fn from_input(value: &str) -> Option<Self> {
+        let mut digits = String::new();
+        for ch in value.chars() {
+            if ch.is_ascii_digit() && digits.len() < CODE_DIGITS {
+                digits.push(ch);
+            } else if !(ch.is_whitespace()
+                || matches!(ch, '\u{feff}' | '−')
+                || ch.general_category() == GeneralCategory::DashPunctuation)
+            {
+                return None;
+            }
+        }
+        (digits.len() == CODE_DIGITS).then_some(Self(digits))
+    }
+
     pub fn digits(&self) -> &str {
         &self.0
     }
@@ -135,7 +171,10 @@ impl PickupReply {
         }
         if matches!(action, PickupAction::Read { .. }) {
             return match code {
-                Some(digits) if digits.len() == 9 && digits.bytes().all(|b| b.is_ascii_digit()) => {
+                Some(digits)
+                    if digits.len() == CODE_DIGITS
+                        && digits.bytes().all(|b| b.is_ascii_digit()) =>
+                {
                     Self::Code(PickupCode(digits))
                 }
                 _ => Self::Failed(PickupProblem::Unavailable),

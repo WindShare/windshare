@@ -205,7 +205,14 @@ impl Language {
 
     pub fn receive_open_error(self, error: &windshare_host::Failure) -> String {
         match error.code.as_str() {
-            "invalid_receive_link" => self.text(Text::InvalidReceiveLink).to_owned(),
+            "pickup_refused" => self.text(Text::PickupRefused).to_owned(),
+            "pickup_uncertain" => self.text(Text::PickupInterrupted).to_owned(),
+            "pickup_unsupported" => self.text(Text::PickupUnsupported).to_owned(),
+            "pickup_busy" => self.text(Text::PickupTryLater).to_owned(),
+            "pickup_unavailable" => self.text(Text::PickupConnectionFailed).to_owned(),
+            "invalid_receive_link" | "invalid_pickup_code" => {
+                self.text(Text::InvalidReceiveLink).to_owned()
+            }
             "invalid_receive_key" => self.text(Text::InvalidReceiveKey).to_owned(),
             "receive_key_mismatch" => self.text(Text::ReceiveKeyMismatch).to_owned(),
             "receive_key_conflict" => self.text(Text::ReceiveKeyConflict).to_owned(),

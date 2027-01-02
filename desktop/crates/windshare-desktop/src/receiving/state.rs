@@ -76,6 +76,8 @@ pub(super) enum SelectionAction<'a> {
 
 pub struct ReceiveUiState {
     pub key_input: Entity<Input>,
+    pub(super) pickup_entry: windshare_host::PickupEntry,
+    pub(super) has_pickup_code: bool,
     pub resume_focus: FocusHandle,
     session_id: String,
     selection: SelectionState,
@@ -104,6 +106,8 @@ impl ReceiveUiState {
         });
         Self {
             key_input,
+            pickup_entry: windshare_host::PickupEntry::Configured,
+            has_pickup_code: false,
             resume_focus: cx.focus_handle(),
             session_id: String::new(),
             selection: SelectionState::default(),

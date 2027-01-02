@@ -40,6 +40,8 @@ pub enum ReceiveContentPath {
 #[serde(rename_all = "snake_case")]
 pub enum ReceiveSessionState {
     NeedsKey,
+    PickingUp,
+    PickupFailed,
     Connecting,
     Connected,
     Reconnecting,
@@ -181,7 +183,9 @@ impl ReceiveSession {
         self.is_loading_page()
             || matches!(
                 self.state,
-                ReceiveSessionState::Connecting | ReceiveSessionState::Reconnecting
+                ReceiveSessionState::PickingUp
+                    | ReceiveSessionState::Connecting
+                    | ReceiveSessionState::Reconnecting
             )
     }
 
@@ -765,6 +769,8 @@ pub struct ReceiveDownloadInput {
 
 #[derive(Default, Serialize)]
 pub struct ReceiveWireInput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pickup: Option<crate::pickup::PickupClaim>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub url: String,
     #[serde(skip_serializing_if = "String::is_empty")]

@@ -299,7 +299,9 @@ impl Desktop {
                 }
                 Runtime::Native(session) => {
                     match session.model(cx).receive_session.as_ref().map(|s| s.state) {
-                        None => self.link_input.read(cx).focus_handle(cx),
+                        None | Some(windshare_host::ReceiveSessionState::PickupFailed) => {
+                            self.link_input.read(cx).focus_handle(cx)
+                        }
                         Some(windshare_host::ReceiveSessionState::NeedsKey) => {
                             self.receive_ui.key_input.read(cx).focus_handle(cx)
                         }
