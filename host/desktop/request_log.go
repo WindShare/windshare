@@ -10,9 +10,11 @@ import (
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/account"
 	"github.com/windshare/windshare/engine/recovery"
+	"github.com/windshare/windshare/host/desktop/internal/pickup"
 )
 
 type requestResultLog struct {
+	Generation        uint64 `json:"generation,omitempty"`
 	RequestID         string `json:"request_id"`
 	Command           string `json:"command"`
 	Action            string `json:"action,omitempty"`
@@ -42,6 +44,13 @@ func (a *Application) logRequestResult(request Request, rejection *Failure) {
 		fields.ErrorCode = rejection.Code
 	}
 	switch request.Command {
+	case "pickup":
+		if in := request.Pickup; in != nil {
+			switch in.Action {
+			case pickup.Open, pickup.Close, pickup.Read:
+				fields.Action, fields.Generation = in.Action, in.Generation
+			}
+		}
 	case "account":
 		if request.Account != nil && accountHandlerFor(account.Operation(request.Account.Action)) != nil {
 			fields.Action = request.Account.Action
@@ -403,6 +412,14 @@ func (a *Application) logShareState(share Share) {
 		"state": share.State, "blocking": share.Blocking,
 	}
 	addShareErrorLogFields(fields, share.Error)
+	if p := share.Pickup; p != nil {
+		fields["pickup_generation"] = p.Generation
+		fields["pickup_mode"] = p.Mode
+		fields["pickup_phase"] = p.Phase
+		fields["pickup_suspended"] = p.Suspended
+		fields["pickup_problem"] = p.Problem
+		fields["pickup_confirmed"] = p.Confirmed
+	}
 	if share.Omissions != nil && share.Omissions.Count > 0 {
 		fields["omitted_count"] = share.Omissions.Count
 	}

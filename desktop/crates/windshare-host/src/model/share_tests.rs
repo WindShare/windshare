@@ -4,6 +4,49 @@ use super::{
 };
 
 #[test]
+fn pickup_readability_and_registration_failure_are_local_to_the_offer() {
+    use crate::{PickupPhase, PickupProblem};
+    let mut wire = serde_json::json!({
+        "operation_id": "op", "state": "sharing", "task_id": "task",
+        "url": "https://front.example/id#key",
+        "pickup": {
+            "generation": 1, "mode": "single", "phase": "active",
+            "page_url": "https://front.example/p", "allows_reusable": false,
+            "expires_at_ms": 5000, "confirmed": 0
+        }
+    });
+    let offer = |value: &serde_json::Value| {
+        let share: Share = serde_json::from_value(value.clone()).unwrap();
+        assert!(share.error().is_none());
+        let ShareState::Sharing {
+            pickup: Some(p), ..
+        } = share.state
+        else {
+            panic!("missing published share or pickup");
+        };
+        p
+    };
+    let active = offer(&wire);
+    assert!(active.readable(4999));
+    assert!(!active.readable(5000));
+    wire["pickup"]["suspended"] = true.into();
+    assert!(!offer(&wire).readable(4999));
+    wire["pickup"] = serde_json::json!({
+        "generation": 2, "mode": "single", "phase": "registration_failed",
+        "page_url": "https://front.example/p", "allows_reusable": false,
+        "confirmed": 0, "problem": "busy"
+    });
+    let failed = offer(&wire);
+    assert_eq!(
+        failed.phase,
+        PickupPhase::RegistrationFailed {
+            problem: PickupProblem::Busy
+        }
+    );
+    assert!(!failed.running());
+}
+
+#[test]
 fn idle_expiration_ends_the_share_without_a_failure() {
     let share: Share = serde_json::from_value(serde_json::json!({
         "operation_id": "expired",

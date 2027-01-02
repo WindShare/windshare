@@ -145,8 +145,17 @@ func TestDiscoveryBelongsToOfferGeneration(t *testing.T) {
 		if _, err := pool.Open(t.Context(), owner, custom, share.SinglePickup); !errors.Is(err, ErrUnavailable) {
 			t.Fatal("expected bounded discovery timeout", err)
 		}
-		if owner.PairingStatus().Phase != share.PairingFailed {
+		if status := owner.PairingStatus(); status.Phase != share.PairingFailed || status.Problem != share.PairingUnavailable {
 			t.Fatal("discovery failure restored the previous generation")
+		}
+		registration, err := pool.Start(owner, custom, share.SinglePickup)
+		if err != nil || owner.PairingStatus().Phase != share.PairingRegistering {
+			t.Fatal("Start waited for discovery", err)
+		}
+		owner.ClosePairing(registration.Generation())
+		synctest.Wait()
+		if owner.PairingStatus().Phase != share.PairingClosed {
+			t.Fatal("late discovery overwrote explicit close")
 		}
 	})
 }

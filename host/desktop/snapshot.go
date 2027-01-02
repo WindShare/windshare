@@ -208,6 +208,9 @@ func projectTaskSnapshot(view *Share, current running, state engine.ShareSnapsho
 	if state.Result == nil && view.State == Sharing && state.Idle.Timeout > 0 {
 		view.Idle = &ShareIdle{Hours: uint8(state.Idle.Timeout / time.Hour), CanExtend: state.Idle.CanExtend}
 	}
+	if state.Result == nil && view.State == Sharing {
+		view.Pickup = current.pickup.View(current.task)
+	}
 	if state.Result == nil && state.RelayAvailability != nil &&
 		(view.State == Sharing || view.State == Preparing && state.State == engine.TaskRunning && state.RelayAvailability.ProxyProblem != "") {
 		availability := *state.RelayAvailability

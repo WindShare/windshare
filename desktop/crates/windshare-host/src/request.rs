@@ -57,6 +57,13 @@ pub enum Command {
     Cancel {
         operation_id: String,
     },
+    Pickup {
+        operation_id: String,
+        task_id: String,
+        pickup: crate::PickupAction,
+        #[serde(skip_serializing)]
+        reply: async_channel::Sender<crate::PickupReply>,
+    },
     ExtendIdleTimeout {
         #[serde(skip_serializing)]
         operation_id: String,
@@ -283,6 +290,17 @@ impl Command {
                 fields.operation_id = Some(operation_id);
                 "cancel"
             }
+            Self::Pickup {
+                operation_id,
+                task_id,
+                pickup,
+                ..
+            } => {
+                fields.operation_id = Some(operation_id);
+                fields.task_id = Some(task_id);
+                fields.action = Some(pickup.name());
+                "pickup"
+            }
             Self::ExtendIdleTimeout {
                 operation_id,
                 task_id,
@@ -438,6 +456,14 @@ impl CommandValidationError {
 }
 
 impl Command {
+    // Closing the panel withdraws the need for digits. Mutations belong to
+    // the share and must still reach the host even if their caller has gone.
+    pub(crate) fn abandoned_pickup_read(&self) -> bool {
+        matches!(self, Self::Pickup {
+            pickup: crate::PickupAction::Read { .. }, reply, ..
+        } if reply.is_closed())
+    }
+
     pub(crate) const fn pending_receive_id(&self) -> Option<u64> {
         match self {
             Self::ReceiveDownload { pending_id, .. }

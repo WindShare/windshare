@@ -97,6 +97,7 @@ impl Desktop {
                 Self::share_qr(theme, share.id, slot, traced, cx),
             ))
             .children(self.expanded_link(theme, share.id, publication, cx))
+            .children(self.expanded_pickup(share.id, cx))
             .child(self.result_footer(theme, share, revealed, link.is_some(), cx));
         // The result's natural height owns scrolling, including expanded links
         // and the stacked QR layout in a narrow window.

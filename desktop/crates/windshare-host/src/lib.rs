@@ -20,6 +20,10 @@ pub use feedback::{
     RefreshFailureId, RefreshFailures, RefreshSource, TransferLaunch,
 };
 mod model;
+mod pickup;
+pub use pickup::{
+    Delivery, Pickup, PickupAction, PickupCode, PickupMode, PickupPhase, PickupProblem, PickupReply,
+};
 mod preview;
 mod receive;
 pub use receive::ReceiveOpenRequest;

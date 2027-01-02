@@ -158,6 +158,7 @@ pub enum ShareState {
         url: String,
         #[serde(default)]
         backup_url: Option<String>,
+        pickup: Option<Arc<crate::Pickup>>,
         relay: Option<RelayAvailability>,
         idle: Option<ShareIdle>,
     },

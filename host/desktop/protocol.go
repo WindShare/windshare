@@ -11,6 +11,7 @@ import (
 	"github.com/windshare/windshare/engine/relaysetup"
 	"github.com/windshare/windshare/host/desktop/internal/filereview"
 	"github.com/windshare/windshare/host/desktop/internal/omissions"
+	"github.com/windshare/windshare/host/desktop/internal/pickup"
 )
 
 const ProtocolVersion = 1
@@ -27,6 +28,7 @@ type DiscardPrompt struct {
 }
 
 type Request struct {
+	Pickup             *pickup.Input           `json:"pickup,omitempty"`
 	IdleHours          uint8                   `json:"idle_hours,omitempty"`
 	ConflictPage       *filereview.PageRequest `json:"conflict_page,omitempty"`
 	RestartCheckpoint  string                  `json:"restart_checkpoint,omitempty"`
@@ -314,6 +316,7 @@ type RelayAlternatives struct {
 }
 
 type Share struct {
+	Pickup            *pickup.View               `json:"pickup,omitempty"`
 	RelayAlternatives *RelayAlternatives         `json:"relay_alternatives,omitempty"`
 	StartupRetryAtMS  int64                      `json:"startup_retry_at_ms,omitempty"`
 	Idle              *ShareIdle                 `json:"idle,omitempty"`
@@ -435,6 +438,7 @@ func (e requestError) Error() string { return e.err.Error() }
 func (e requestError) Unwrap() error { return e.err }
 
 type Message struct {
+	PickupCode     *pickup.Credential       `json:"pickup_code,omitempty"`
 	RelayRecovery  *relaysetup.Recovery     `json:"relay_recovery,omitempty"`
 	ConflictPage   []ReceiveItemFailureView `json:"conflict_page,omitempty"`
 	Version        int                      `json:"version"`

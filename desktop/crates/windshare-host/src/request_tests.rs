@@ -2,6 +2,34 @@ use super::{Command, CommandValidationError, SetupInput};
 use crate::{AccountCommand, PreferenceEdit, RelayOperation, supershare::SuperShareInput};
 
 #[test]
+fn only_private_reads_depend_on_the_pickup_panel_lifetime() {
+    use crate::{PickupAction, PickupMode};
+    let generation = 4;
+    for pickup in [
+        PickupAction::Read { generation },
+        PickupAction::Close { generation },
+        PickupAction::Open {
+            generation,
+            mode: PickupMode::Single,
+        },
+    ] {
+        let (reply, panel) = async_channel::bounded(1);
+        let command = Command::Pickup {
+            operation_id: "share".into(),
+            task_id: "task".into(),
+            pickup,
+            reply,
+        };
+        assert!(!command.abandoned_pickup_read());
+        drop(panel);
+        assert_eq!(
+            command.abandoned_pickup_read(),
+            matches!(pickup, PickupAction::Read { .. })
+        );
+    }
+}
+
+#[test]
 fn preference_commands_log_the_action_and_keep_the_address_on_the_wire() {
     let address = "https://relay.example/private?route=query-fixture";
     let cases = [

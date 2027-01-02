@@ -14,9 +14,11 @@ import (
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
+	"github.com/windshare/windshare/host/desktop/internal/pickup"
 )
 
 type fakeShare struct {
+	pickup.Sender
 	id               engine.TaskID
 	mu               sync.Mutex
 	state            engine.ShareSnapshot

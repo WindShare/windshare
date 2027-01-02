@@ -11,19 +11,51 @@ import (
 	"github.com/windshare/windshare/engine/internal/share"
 )
 
-// Open waits for activation. Only a validated target may replace an existing
-// offer, and failure never automatically registers another.
+// Registration belongs to the share. An interactive caller needs the generation
+// immediately for cancellation, while a CLI can wait for activation.
+type Registration struct {
+	offer share.PairingOffer
+	ready <-chan error
+}
+
+func (r Registration) Generation() uint64 { return r.offer.Generation() }
+
 func (p *Pool) Open(ctx context.Context, owner *share.Controller, source Source, mode share.PairingMode) (uint64, error) {
-	route, err := p.Directory.Route(source.Frontend)
-	if ctx == nil || err != nil {
+	if ctx == nil {
 		return 0, ErrService
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	offer, err := owner.BeginPairing(mode)
+	registration, err := p.Start(owner, source, mode)
 	if err != nil {
 		return 0, err
+	}
+	select {
+	case <-ctx.Done():
+		if registration.offer.CancelRegistration() {
+			return 0, ctx.Err()
+		}
+		// Activation may already have won, including an immediate pickup.
+		err = <-registration.ready
+	case err = <-registration.ready:
+	}
+	if err != nil {
+		return 0, err
+	}
+	return registration.Generation(), nil
+}
+
+// Start commits the replacement locally. Discovery, credential derivation
+// and all remote work run on the share's generation-scoped worker.
+func (p *Pool) Start(owner *share.Controller, source Source, mode share.PairingMode) (Registration, error) {
+	route, err := p.Directory.Route(source.Frontend)
+	if err != nil {
+		return Registration{}, err
+	}
+	offer, err := owner.BeginPairing(mode)
+	if err != nil {
+		return Registration{}, err
 	}
 	kind := wire.Single
 	if mode == share.ReusablePickup {
@@ -39,7 +71,7 @@ func (p *Pool) Open(ctx context.Context, owner *share.Controller, source Source,
 			s.log("discovery", err, 0)
 		}
 		if err != nil {
-			offer.RegistrationFailed()
+			offer.RegistrationFailed(registrationProblem(err))
 			ready <- err
 			return
 		}
@@ -48,7 +80,7 @@ func (p *Pool) Open(ctx context.Context, owner *share.Controller, source Source,
 		ttl, err := s.register(lifetime, kind)
 		if err != nil {
 			s.log("registration", err, 0)
-			offer.RegistrationFailed()
+			offer.RegistrationFailed(registrationProblem(err))
 			ready <- err
 			return
 		}
@@ -57,21 +89,22 @@ func (p *Pool) Open(ctx context.Context, owner *share.Controller, source Source,
 		s.serve(lifetime, ttl)
 	})
 	if err != nil {
-		return 0, err
+		return Registration{}, err
 	}
-	select {
-	case <-ctx.Done():
-		if offer.CancelRegistration() {
-			return 0, ctx.Err()
-		}
-		// Activation may already have won, including an immediate pickup.
-		err = <-ready
-	case err = <-ready:
+	return Registration{offer, ready}, nil
+}
+
+func registrationProblem(err error) share.PairingProblem {
+	switch {
+	case errors.Is(err, ErrBusy):
+		return share.PairingCapacity
+	case errors.Is(err, ErrDenied):
+		return share.PairingDenied
+	case errors.Is(err, ErrService):
+		return share.PairingUnsupported
+	default:
+		return share.PairingUnavailable
 	}
-	if err != nil {
-		return 0, err
-	}
-	return offer.Generation(), nil
 }
 
 // One worker per explicit offer owns its remote lease and attempt routes.

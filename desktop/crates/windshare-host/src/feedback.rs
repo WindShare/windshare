@@ -360,6 +360,7 @@ impl Command {
             }
             Self::ReceiveClearCompleted => Action(HostAction::ClearCompleted),
             Self::Account { .. }
+            | Self::Pickup { .. }
             | Self::RedeemSupershareCode { .. }
             | Self::Configure { .. }
             | Self::GuestSetup { .. }

@@ -31,6 +31,50 @@ fn pending_create() -> (Shared, BTreeMap<u64, Request>) {
 }
 
 #[test]
+fn pickup_read_is_private_and_task_scoped() {
+    use crate::{PickupAction, PickupReply};
+    let (shared, mut pending) = pending_create();
+    let original = Arc::clone(&shared.model.lock().unwrap());
+    let (reply, result) = async_channel::bounded(1);
+    let request = Request {
+        id: "2".into(),
+        command: Command::Pickup {
+            operation_id: "selection".into(),
+            task_id: "task:1".into(),
+            pickup: PickupAction::Read { generation: 7 },
+            reply,
+        },
+    };
+    assert_eq!(
+        serde_json::to_value(&request).unwrap(),
+        serde_json::json!({
+            "id":"2", "command":"pickup", "task_id":"task:1", "operation_id":"selection",
+            "pickup": {"action":"read", "generation":7}
+        })
+    );
+    pending.insert(2, request);
+    receive(
+        &shared,
+        &mut pending,
+        r#"{"version":1,"id":"3","pickup_code":"222222222"}"#,
+    )
+    .unwrap();
+    assert!(result.is_empty());
+    receive(
+        &shared,
+        &mut pending,
+        r#"{"version":1,"id":"2","pickup_code":"001002003"}"#,
+    )
+    .unwrap();
+    let Ok(PickupReply::Code(code)) = result.try_recv() else {
+        panic!("missing code")
+    };
+    assert_eq!(code.grouped(), "001 002 003");
+    assert!(pending.contains_key(&1));
+    assert!(Arc::ptr_eq(&original, &shared.model.lock().unwrap()));
+}
+
+#[test]
 fn relay_recovery_is_private_and_independent_of_foreground_setup() {
     let (shared, mut pending) = pending_create();
     let original = Arc::clone(&shared.model.lock().unwrap());

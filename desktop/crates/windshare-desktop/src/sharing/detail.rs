@@ -105,6 +105,7 @@ impl Desktop {
                 Self::share_qr(theme, id, slot, traced, cx),
             ))
             .children(self.expanded_link(theme, id, publication, cx))
+            .children(self.expanded_pickup(id, cx))
             .child(
                 row()
                     .justify_between()

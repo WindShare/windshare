@@ -51,6 +51,7 @@ pub struct Desktop {
     pub operation_sequence: usize,
     pub overlays: Vec<OverlayFrame>,
     pub link_disclosure: LinkDisclosure,
+    pub pickup_panel: Option<Entity<crate::sharing::PickupPanel>>,
     pub idle_choices_for: Option<usize>,
     pub feedback: ShellFeedback,
     pub preview_transfer_details: bool,
@@ -162,6 +163,7 @@ impl Desktop {
             operation_sequence: if preview { 3 } else { 0 },
             overlays: Vec::new(),
             link_disclosure: LinkDisclosure::default(),
+            pickup_panel: None,
             idle_choices_for: None,
             feedback: ShellFeedback::default(),
             preview_transfer_details: true,
@@ -576,6 +578,7 @@ impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_account_view_visibility(window, cx);
         self.intro_anchors.begin_frame();
+        self.retain_pickup_panel(cx);
         let theme = Theme::current(window, cx);
         let compact = window.viewport_size().width < px(COMPACT_WIDTH);
         let pane = self.main_pane(window, cx);

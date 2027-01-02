@@ -6,6 +6,8 @@ mod library;
 mod link;
 mod link_views;
 mod notice;
+mod pickup;
+pub use pickup::PickupPanel;
 mod preview;
 mod qr;
 mod qr_slot;

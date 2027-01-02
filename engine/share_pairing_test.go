@@ -12,9 +12,36 @@ import (
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/liveshare"
 	"github.com/windshare/windshare/core/pairing"
+	transport "github.com/windshare/windshare/engine/internal/pairing"
 	"github.com/windshare/windshare/engine/internal/share"
+	"github.com/windshare/windshare/engine/networkconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
 )
+
+func TestPickupEntryFollowsPublishedFrontendEvenWithExplicitRelay(t *testing.T) {
+	network := &networkconfig.Config{
+		LinkHost: "https://front.example", BackupEntry: "https://backup.example",
+		PairingURL: "https://pair.example",
+	}
+	task := ShareTask{
+		pickups:     &transport.Pool{Directory: transport.NewDirectory(network)},
+		relayIntent: relayprofile.UseExplicit([]relayprofile.Candidate{{PublicURL: "https://relay.example"}}),
+	}
+	for _, tc := range []struct {
+		frontend string
+		reusable bool
+	}{
+		{network.LinkHost, false},
+		{network.BackupEntry, false},
+		{network.LinkHost + "/custom", true},
+	} {
+		task.selection.Frontend = tc.frontend
+		entry, err := task.PickupEntry()
+		if err != nil || entry.PageURL != tc.frontend+"/p" || entry.Reusable != tc.reusable {
+			t.Fatalf("pickup entry for %s: %+v, %v", tc.frontend, entry, err)
+		}
+	}
+}
 
 type pickupSource struct {
 	preparedFacadeShare

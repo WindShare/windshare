@@ -44,6 +44,17 @@ const (
 	DeliveryUnconfirmed DeliveryResult = "unconfirmed"
 )
 
+// Only stable categories cross into snapshots. Discovery and transport
+// errors may contain addresses or other sensitive request details.
+type PairingProblem string
+
+const (
+	PairingCapacity    PairingProblem = "busy"
+	PairingDenied      PairingProblem = "denied"
+	PairingUnsupported PairingProblem = "unsupported"
+	PairingUnavailable PairingProblem = "unavailable"
+)
+
 // PairingStatus never carries a credential, including while registration is live.
 type PairingStatus struct {
 	Generation     uint64
@@ -56,6 +67,8 @@ type PairingStatus struct {
 	Confirmed      uint64
 	LastDelivery   DeliveryResult
 	LastDeliveryAt time.Time
+	Problem        PairingProblem
+	IdleExpiresAt  time.Time
 }
 
 var ErrPairingBusy = errors.New("pairing: attempt capacity unavailable")
@@ -205,12 +218,12 @@ func (o PairingOffer) Prepare(binding pairing.Context) (PairingActivation, error
 		code, err = pairing.NewCode(binding.Slot())
 	}
 	if err != nil {
-		o.RegistrationFailed()
+		o.RegistrationFailed(PairingUnavailable)
 		return PairingActivation{}, err
 	}
 	sender, err := pairing.NewSender(binding, code)
 	if err != nil {
-		o.RegistrationFailed()
+		o.RegistrationFailed(PairingUnavailable)
 		return PairingActivation{}, err
 	}
 	err = o.update(func(s *pairingState, _ time.Time) error {
@@ -249,9 +262,10 @@ func (p PairingActivation) Activate(ttl time.Duration) (PairingLease, error) {
 	return lease, err
 }
 
-func (o PairingOffer) RegistrationFailed() {
+func (o PairingOffer) RegistrationFailed(problem PairingProblem) {
 	_ = o.update(func(s *pairingState, _ time.Time) error {
 		if s.status.Phase == PairingRegistering {
+			s.status.Problem = problem
 			s.retire(PairingFailed)
 		}
 		return nil

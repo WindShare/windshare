@@ -68,7 +68,13 @@ func (c *Controller) PairingStatus() PairingStatus {
 	if a.pairing != nil {
 		_ = a.updatePairingLocked(nil)
 	}
-	return a.pairing.snapshot()
+	status := a.pairing.snapshot()
+	// A visit defers idle expiry. Sample the deadline without subscribing
+	// the desktop to each transfer read or extending the share ourselves.
+	if status.Mode == ReusablePickup && status.Phase == PairingActive && a.status.Timeout > 0 && a.inFlight == 0 {
+		status.IdleExpiresAt = a.lastAccess.Add(a.status.Timeout)
+	}
+	return status
 }
 
 // Share the idle scheduler, including when a real read defers idle expiry.

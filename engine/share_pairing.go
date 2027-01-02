@@ -13,6 +13,7 @@ type PairingMode = share.PairingMode
 type PairingStatus = share.PairingStatus
 type PairingPhase = share.PairingPhase
 type DeliveryResult = share.DeliveryResult
+type PairingProblem = share.PairingProblem
 
 const (
 	SinglePickup        = share.SinglePickup
@@ -48,10 +49,30 @@ func (engine *Engine) ResolvePickup(ctx context.Context, frontend string) (netwo
 	return engine.pickups.Directory.Resolve(ctx, route)
 }
 
+type PickupEntry struct {
+	PageURL  string
+	Reusable bool
+}
+
+// PickupEntry is local to the published frontend. Pinned services currently
+// accept anonymous single pickup only. A custom relay does not change that.
+func (current *ShareTask) PickupEntry() (PickupEntry, error) {
+	route, err := current.pickups.Directory.Route(current.selection.Frontend)
+	return PickupEntry{PageURL: route.PageURL, Reusable: route.DiscoveryURL != ""}, err
+}
+
 // PickupURL is the bookmarkable address to show next to an active code.
 func (current *ShareTask) PickupURL() (string, error) {
-	route, err := current.pickups.Directory.Route(current.selection.Frontend)
-	return route.PageURL, err
+	entry, err := current.PickupEntry()
+	return entry.PageURL, err
+}
+
+// StartPairing returns once the generation is reserved, before network I/O
+// completes. Observe Changes and PairingStatus for activation or failure.
+func (current *ShareTask) StartPairing(mode PairingMode) (uint64, error) {
+	source := transport.Source{Frontend: current.selection.Frontend, Relays: current.relayIntent}
+	registration, err := current.pickups.Start(current.controller, source, mode)
+	return registration.Generation(), err
 }
 
 // OpenPairing replaces the current code after local validation. The returned

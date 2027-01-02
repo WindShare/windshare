@@ -14,6 +14,7 @@ import (
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
 	"github.com/windshare/windshare/engine/relaysetup"
+	"github.com/windshare/windshare/host/desktop/internal/pickup"
 )
 
 const (
@@ -22,6 +23,7 @@ const (
 )
 
 type shareTask interface {
+	pickup.Sender
 	ID() engine.TaskID
 	Snapshot() engine.ShareSnapshot
 	Changes() <-chan struct{}
@@ -88,6 +90,7 @@ type awaitingAuthorization struct {
 }
 type admission struct{ cancelling bool }
 type running struct {
+	pickup           pickup.Control
 	task             shareTask
 	frontURL         string
 	relayMode        relayprofile.IntentMode
@@ -246,6 +249,8 @@ func (a *Application) execute(request Request) Message {
 	reply := Message{Version: ProtocolVersion, ID: request.ID}
 	var err error
 	switch request.Command {
+	case "pickup":
+		reply.PickupCode, err = a.controlPickup(request)
 	case "receive_download":
 		reply.DownloadTransferID, err = a.receiveDownloadLocked(request)
 	case "receive_conflict_page":
@@ -308,7 +313,7 @@ func (a *Application) execute(request Request) Message {
 	if request.Command != "list" && request.Command != "query" {
 		a.logRequestResult(request, reply.Error)
 	}
-	if err == nil {
+	if err == nil && reply.PickupCode == nil {
 		snapshot := a.snapshotLocked()
 		reply.Snapshot = &snapshot
 	}
@@ -332,6 +337,27 @@ func (a *Application) watchCommunityNotices(notices <-chan struct{}) {
 }
 
 func validOperation(id string) bool { return len(id) > 0 && len(id) <= maximumOperationIDBytes }
+
+func (a *Application) controlPickup(request Request) (*pickup.Credential, error) {
+	op := a.operations[request.OperationID]
+	if a.closing || op == nil || request.Pickup == nil {
+		return nil, pickup.ErrInactive
+	}
+	current, ok := op.phase.(running)
+	if !ok || current.publicationError != nil || string(current.task.ID()) != request.TaskID {
+		return nil, pickup.ErrInactive
+	}
+	state := current.task.Snapshot()
+	if state.State != engine.TaskRunning || state.Startup != engine.ShareReadyReached || state.Result != nil {
+		return nil, pickup.ErrInactive
+	}
+	code, err := current.pickup.Execute(current.task, request.ID, *request.Pickup)
+	if errors.Is(err, pickup.ErrUnsupported) {
+		return nil, requestError{code: "pickup_unsupported", err: err}
+	}
+	op.phase = current
+	return code, err
+}
 
 func (a *Application) controlShare(request Request) error {
 	for _, op := range a.operations {

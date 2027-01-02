@@ -47,6 +47,24 @@ func pairingController(t *testing.T, now func() time.Time) (*Controller, pairing
 	return c, binding
 }
 
+func TestReusablePickupReportsOnlyRealIdleDeadline(t *testing.T) {
+	now := time.Now().Round(0)
+	c, binding := pairingController(t, func() time.Time { return now })
+	activatePickup(t, c, binding, ReusablePickup)
+	deadline := now.Add(time.Hour)
+	now = now.Add(time.Second)
+	if status := c.PairingStatus(); !status.IdleExpiresAt.Equal(deadline) || !status.ExpiresAt.IsZero() {
+		t.Fatal("pickup should neither renew the share nor add its own timeout", status)
+	}
+	if !c.activity.BeginRequest() || !c.PairingStatus().IdleExpiresAt.IsZero() {
+		t.Fatal("in-flight transfer was shown as idle")
+	}
+	c.activity.EndRequest()
+	if !c.PairingStatus().IdleExpiresAt.Equal(now.Add(time.Hour)) {
+		t.Fatal("new visit not reflected in pickup status")
+	}
+}
+
 func TestPairingRequiresPortablePublication(t *testing.T) {
 	c := NewController()
 	route := "https://relay.example/?token=" + strings.Repeat("a", link.MaximumPortableBytes)
@@ -288,7 +306,7 @@ func TestPairingReplacementAndWakeFenceAsyncResults(t *testing.T) {
 		t.Fatal("late registration replaced active lease")
 	}
 	stale.Close()
-	offer.RegistrationFailed()
+	offer.RegistrationFailed(PairingUnavailable)
 	if first.Code() != firstCode || firstCode == (pairing.Code{}) {
 		t.Fatal("stale failure closed an active code")
 	}

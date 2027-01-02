@@ -43,6 +43,7 @@ struct Envelope {
     #[serde(default)]
     id: String,
     snapshot: Option<Snapshot>,
+    pickup_code: Option<String>,
     download_transfer_id: Option<String>,
     receive_blocker: Option<crate::ReceiveBlocker>,
     conflict_page: Option<Vec<crate::ReceiveItemFailure>>,
@@ -174,7 +175,10 @@ fn pump(
     socket: &mut RegisteredSocket<'_>,
 ) -> Result<()> {
     // Visibility is owned by each socket. Replay only application commands.
-    pending.retain(|_, request| !matches!(request.command, Command::SetAccountView { .. }));
+    pending.retain(|_, request| {
+        !matches!(request.command, Command::SetAccountView { .. })
+            && !request.command.abandoned_pickup_read()
+    });
     for command in pending.values() {
         send(socket, command)?;
     }
@@ -193,6 +197,9 @@ fn pump(
             } else {
                 break;
             };
+            if command.abandoned_pickup_read() {
+                continue;
+            }
             *sequence += 1;
             let request = Request {
                 id: sequence.to_string(),
@@ -246,7 +253,7 @@ fn send(socket: &mut RegisteredSocket<'_>, request: &Request) -> Result<()> {
 }
 
 fn receive(shared: &Shared, pending: &mut BTreeMap<u64, Request>, text: &str) -> Result<()> {
-    let message: Envelope = serde_json::from_str(text)?;
+    let mut message: Envelope = serde_json::from_str(text)?;
     if message.version != 1 {
         bail!("unsupported host control protocol");
     }
@@ -258,6 +265,18 @@ fn receive(shared: &Shared, pending: &mut BTreeMap<u64, Request>, text: &str) ->
     // Request-scoped results must not overwrite the current setup or produce
     // a shared model update. Dropping the sender communicates failure.
     match acknowledged.as_ref().map(|request| &request.command) {
+        Some(Command::Pickup { pickup, reply, .. }) => {
+            let response = crate::PickupReply::from_host(
+                *pickup,
+                message.pickup_code.take(),
+                message.error.as_ref(),
+            );
+            if !matches!(pickup, crate::PickupAction::Read { .. }) && message.snapshot.is_some() {
+                shared.update(|draft| apply_reply(draft, None, message));
+            }
+            let _ = reply.try_send(response);
+            return Ok(());
+        }
         Some(Command::ReceiveConflictPage { reply, .. }) => {
             if message.error.is_none()
                 && let Some(items) = message.conflict_page

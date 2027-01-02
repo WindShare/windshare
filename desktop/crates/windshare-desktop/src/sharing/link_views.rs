@@ -137,7 +137,7 @@ impl Desktop {
         }
     }
 
-    pub(super) fn share_link_disclosure(&self, id: usize, cx: &Context<Self>) -> Button {
+    pub(super) fn share_link_disclosure(&self, id: usize, cx: &Context<Self>) -> Div {
         let locale = language(cx);
         let expanded = self.link_disclosure.expanded(id);
         let label = locale.text(if expanded {
@@ -145,7 +145,7 @@ impl Desktop {
         } else {
             Text::ShowFullLink
         });
-        Button::new(("share-link-disclosure", id), label)
+        let disclosure = Button::new(("share-link-disclosure", id), label)
             .trailing_icon(if expanded {
                 Icon::ChevronUp
             } else {
@@ -155,8 +155,13 @@ impl Desktop {
             .on_press(cx.listener(move |this, (), window, cx| {
                 this.dispatch(Action::ToggleLink(id), window, cx);
             }))
-            .compact()
-            .full_width()
+            .compact();
+        row()
+            .justify_center()
+            .flex_wrap()
+            .gap(px(4.))
+            .child(disclosure)
+            .children(self.pickup_controls(id, cx))
     }
 
     pub(super) fn expanded_link(
@@ -219,6 +224,9 @@ impl Desktop {
     pub(crate) fn toggle_link(&mut self, id: usize) {
         if self.shares.iter().any(|share| share.id == id) {
             self.link_disclosure.toggle(id);
+            if self.link_disclosure.expanded(id) {
+                self.pickup_panel = None;
+            }
             tracing::info!(
                 event = "share.link_disclosure",
                 session = std::process::id(),
