@@ -36,6 +36,74 @@ func TestInvalidDiscoveryEndpoint(t *testing.T) {
 	}
 }
 
+func TestDirectDiscoveryNormalizesCanonicalSTUNEndpoints(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want STUNServer
+	}{
+		{raw: "stun:stun.example", want: STUNServer{Host: "stun.example", Port: 3478}},
+		{raw: "stun:STUN.Example:03478", want: STUNServer{Host: "stun.example", Port: 3478}},
+		{raw: "stun:192.0.2.1", want: STUNServer{Host: "192.0.2.1", Port: 3478}},
+		{raw: "stun:127.0.0.1:54321", want: STUNServer{Host: "127.0.0.1", Port: 54321}},
+		{raw: "stun:localhost", want: STUNServer{Host: "localhost", Port: 3478}},
+		{raw: "stun:[2001:db8::1]", want: STUNServer{Host: "2001:db8::1", Port: 3478}},
+		{raw: "stun:[2001:db8:0:0::1]:3478", want: STUNServer{Host: "2001:db8::1", Port: 3478}},
+		{raw: "stun:[::1]:54321", want: STUNServer{Host: "::1", Port: 54321}},
+		{raw: "stun:[::ffff:192.0.2.1]", want: STUNServer{Host: "192.0.2.1", Port: 3478}},
+		{raw: "stun:[::ffff:192.0.2.1]:3478", want: STUNServer{Host: "192.0.2.1", Port: 3478}},
+	}
+	for _, tc := range cases {
+		connection, err := NewDirect([]string{tc.raw})
+		if err != nil {
+			t.Errorf("NewDirect(%q) unexpected error: %v", tc.raw, err)
+			continue
+		}
+		got := connection.DiscoveryServers()
+		if len(got) != 1 || got[0] != tc.want {
+			t.Errorf("NewDirect(%q) = %+v, want [%+v]", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestDirectDiscoveryRejectsMalformedSTUNEndpoints(t *testing.T) {
+	for _, raw := range []string{
+		"",
+		"stun:",
+		"stun::3478",
+		"stuns:stun.example:5349",
+		"STUN:stun.example:3478",
+		"stun://stun.example:3478",
+		"stun:stun.example/path",
+		"stun:stun.example:3478/path",
+		"stun:user@stun.example:3478",
+		"stun:@stun.example:3478",
+		"stun:stun.example:3478#secret",
+		"stun:stun.example?",
+		"stun:stun.example:3478?transport=udp",
+		"stun:stun.example:3478?transport=tcp",
+		"stun:stun.example:+3478",
+		"stun:stun.example:",
+		"stun:[2001:db8::1]:",
+		"stun:stun.example:abc",
+		"stun:[not-an-ip]:3478",
+		"stun:[192.0.2.1]:3478",
+		"stun:[2001:db8::1%25eth0]:3478",
+		"stun:2001:db8::1",
+		"stun:127.1:3478",
+		"stun:2130706433:3478",
+		"stun:relay.123:3478",
+		"stun:host_name:3478",
+		"stun:-host:3478",
+		"stun: stun.example:3478",
+		"stun:stun.example\\other:3478",
+	} {
+		connection, err := NewDirect([]string{raw})
+		if !errors.Is(err, ErrConfiguration) {
+			t.Errorf("NewDirect(%q) = %+v, err = %v, want ErrConfiguration", raw, connection.DiscoveryServers(), err)
+		}
+	}
+}
+
 func TestTURNConfigurationOwnsCredentialsAndRejectsDiscoveryURLs(t *testing.T) {
 	const endpoint = "turns:[2001:db8::1]:443?transport=tcp"
 	urls := []string{endpoint}
