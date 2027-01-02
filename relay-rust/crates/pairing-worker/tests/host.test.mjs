@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { authority } from './tickets.mjs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
@@ -9,7 +11,7 @@ const config = unstable_readConfig({ config: root + 'pairing-worker/wrangler.tom
 const [burst] = config.ratelimits;
 const origin = config.vars.ALLOWED_ORIGINS.split(',')[0];
 
-function host(t, className = 'PairingObject') {
+function host(t, className = 'PairingObject', bindings = {}) {
   const module = (path, type = 'ESModule') => ({ type, path: root + path });
   const mf = new Miniflare(convertV4MiniflareOptions({
     modulesRoot: root, compatibilityDate: config.compatibility_date,
@@ -20,7 +22,7 @@ function host(t, className = 'PairingObject') {
       module('pairing-worker/build/index_bg.wasm', 'CompiledWasm'),
       module('pairing-cloudflare/object.mjs'), module('pairing-cloudflare/storage.mjs'),
     ],
-    bindings: config.vars,
+    bindings: { ...config.vars, ...bindings },
     ratelimits: { PAIRING_BURSTS: { namespace_id: burst.namespace_id, simple: burst.simple } },
     durableObjects: { PAIRING: { className, useSQLite: true } },
   }));
@@ -55,6 +57,43 @@ function exchange(ws, bytes, target = ws) {
   const result = read(target);
   ws.send(Uint8Array.from(bytes));
   return result;
+}
+
+test('official pickup pins the network release authority', () => {
+  const release = JSON.parse(readFileSync(new URL('../../../../deploy/network/release.json', import.meta.url)));
+  assert.equal(config.vars.AUTHORITY_ROOT, release.authority.root);
+});
+
+for (const className of ['PairingObject', 'ColdPairing']) {
+  test('account leases survive signing rotation on ' + className, { timeout: 15000 }, async t => {
+    const keys = authority();
+    const fetch = host(t, className, { AUTHORITY_ROOT: keys.root });
+    const old = keys.issue(1);
+    const next = keys.issue(2);
+    assert.equal((await fetch('join', old)).status, 403);
+    assert.equal((await fetch('sender', authority().issue(3))).status, 403);
+    assert.equal((await fetch('sender', keys.issue(3, { until: Math.floor(Date.now() / 1000) - 1 }))).status, 403);
+    assert.equal((await fetch('sender', keys.issue(3, { domain: 'account-ticket' }))).status, 403);
+    const first = await connect(fetch, 'sender', old);
+    const reserve = await exchange(first, [1, 1, 0, 0, 0, 1, 2]);
+    assert.equal(reserve[1], 0x41);
+    const lease = reserve.subarray(6);
+    assert.equal((await exchange(first, [1, 2, 0, 0, 0, 2, ...lease]))[1], 0x42);
+    const closed = new Promise(resolve => first.addEventListener('close', resolve, { once: true }));
+    const second = await connect(fetch, 'sender', next);
+    await closed;
+    const stale = await fetch('sender', old);
+    assert.equal(stale.status, 409);
+    assert.equal(stale.headers.get('X-Windshare-Error'), 'generation_mismatch');
+    assert.equal((await fetch('sender', keys.issue(2))).status, 403);
+    const resume = [1, 4, 0, 0, 0, 1, ...lease, 0, 0, 0, 1];
+    const anonymous = await connect(fetch, 'sender');
+    assert.equal((await exchange(anonymous, resume))[1], 0x44);
+    assert.equal((await exchange(second, resume))[1], 0x42);
+    assert.equal((await exchange(second, [1, 3, 0, 0, 0, 2, ...lease]))[1], 0x42);
+    anonymous.close();
+    second.close();
+  });
 }
 
 test('edge refuses untrusted browser origins, credentials and foreign routes', async t => {

@@ -8,6 +8,7 @@ export class Store {
     sql.exec('CREATE TABLE IF NOT EXISTS limits (source TEXT PRIMARY KEY, expires INTEGER NOT NULL, value BLOB NOT NULL) STRICT');
     sql.exec('CREATE INDEX IF NOT EXISTS limit_expiry ON limits(expires)');
     sql.exec('CREATE TABLE IF NOT EXISTS sequence (singleton INTEGER PRIMARY KEY, last_id INTEGER NOT NULL) STRICT');
+    sql.exec('CREATE TABLE IF NOT EXISTS trust (singleton INTEGER PRIMARY KEY, generation BLOB NOT NULL) STRICT');
     this.lastId = sql.exec('SELECT COALESCE(MAX(last_id),0) AS id FROM sequence').one().id;
     this.nextExpiry = this.firstExpiry();
   }
@@ -19,6 +20,7 @@ export class Store {
   inventory(now, sockets) {
     const sql = this.storage.sql;
     return {
+      generation: sql.exec('SELECT generation FROM trust WHERE singleton=1').toArray()[0]?.generation,
       leases: Array.from(sql.exec('SELECT slot, value FROM leases').raw()),
       limits: Array.from(sql.exec('SELECT source, value FROM limits WHERE expires > ?', now).raw()),
       sockets,
@@ -35,10 +37,12 @@ export class Store {
   async commit(now, effects) {
     const id = effects.upgrade?.Ok;
     const deadline = effects.deadline ?? Infinity;
-    if (!id && !effects.leases.length && !effects.limits.length && now < this.nextExpiry
+    if (!id && !effects.generation && !effects.leases.length && !effects.limits.length && now < this.nextExpiry
         && Math.min(deadline, this.nextExpiry) >= (this.alarm ?? Infinity)) return;
     const sql = this.storage.sql;
     await this.storage.transaction(async () => {
+      // The first socket using a new key and its rollback barrier commit together.
+      if (effects.generation) sql.exec('INSERT OR REPLACE INTO trust VALUES (1,?)', effects.generation);
       if (id) {
         sql.exec('INSERT OR REPLACE INTO sequence VALUES (1,?)', id);
         this.lastId = id;

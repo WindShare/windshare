@@ -2322,6 +2322,7 @@ dependencies = [
  "serde",
  "serde_bytes",
  "serde_json",
+ "windshare-relay-access",
  "windshare-relay-pairing",
 ]
 
@@ -2329,6 +2330,7 @@ dependencies = [
 name = "windshare-pairing-worker"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "serde-wasm-bindgen",
  "serde_json",
  "wasm-bindgen",

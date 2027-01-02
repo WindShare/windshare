@@ -586,6 +586,7 @@ fn discarded_sockets_do_not_grant_a_fresh_scan_budget() {
 #[test]
 fn stale_grants_missing_attachments_and_idle_sockets_do_not_keep_slots_bound() {
     let mut s = opened(Grant::Account {
+        generation: 1,
         issuer: [9; 32],
         account: [1; 16],
         valid_until: seconds(12),

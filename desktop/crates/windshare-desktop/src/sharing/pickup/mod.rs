@@ -1,6 +1,7 @@
 mod view;
 
 use crate::{
+    account::{AccountEntry, AccountPage},
     desktop::Desktop,
     flow_state::{COPY_FEEDBACK_MS, ShareFlow},
     live::{HostStore, Runtime, host_share_state},
@@ -8,11 +9,13 @@ use crate::{
     model::{Overlay, Page, ShareSource},
     sharing::LinkDisclosure,
 };
-use gpui::{App, ClipboardItem, Div, Entity, Subscription, Task, Window, prelude::*, px};
+use gpui::{
+    App, ClipboardItem, Div, Entity, Subscription, Task, WeakEntity, Window, prelude::*, px,
+};
 use std::{sync::Arc, time::Duration};
 use windshare_host::{
-    Connection, Controller, Pickup, PickupAction, PickupCode, PickupMode, PickupPhase,
-    PickupProblem, PickupReply, ShareState,
+    AccountState, AccountView, Connection, Controller, Pickup, PickupAction, PickupCode,
+    PickupMode, PickupPhase, PickupProblem, PickupReply, RepeatAccess, ShareState,
 };
 use windshare_ui::{Button, ButtonStyle, Icon, Tone, row};
 
@@ -102,7 +105,15 @@ impl Desktop {
             return;
         };
         let id = panel.read(cx).id;
-        let visible = match self.overlays.last().map(|frame| &frame.content) {
+        // A sign-in dialog temporarily covers the panel. Dismissing it must
+        // return to the same running offer, without opening another code.
+        let visible = match self
+            .overlays
+            .iter()
+            .rev()
+            .map(|frame| &frame.content)
+            .find(|layer| !matches!(layer, Overlay::Account(_)))
+        {
             Some(Overlay::Detail(detail)) => *detail == id,
             None => {
                 self.page == Page::Share
@@ -123,8 +134,10 @@ impl Desktop {
             let operation = target.operation.to_owned();
             let task = target.task.to_owned();
             self.link_disclosure = LinkDisclosure::Summary;
-            self.pickup_panel =
-                Some(cx.new(|cx| PickupPanel::new(id, operation, task, &host, window, cx)));
+            let desktop = cx.weak_entity();
+            self.pickup_panel = Some(
+                cx.new(|cx| PickupPanel::new(desktop, id, operation, task, &host, window, cx)),
+            );
         }
         cx.notify();
     }
@@ -157,7 +170,45 @@ enum Reveal {
     Failed(PickupProblem),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RepeatControl {
+    Unavailable,
+    Toggle,
+    SignIn,
+    Manage(AccountEntry),
+}
+
+impl RepeatControl {
+    fn resolve(offer: Option<&Pickup>, account: Option<&AccountView>) -> Self {
+        let Some(offer) = offer else {
+            return Self::Unavailable;
+        };
+        if offer.repeat_access == RepeatAccess::Deployment {
+            return Self::Toggle;
+        }
+        let Some(view) = account else {
+            return Self::Unavailable;
+        };
+        // A stored selection may have been revoked. Relay quota, on the
+        // other hand, has no bearing on pickup admission.
+        if view.status.unknown()
+            || matches!(
+                view.status.state,
+                AccountState::StorageError | AccountState::Denied
+            )
+        {
+            Self::Manage(AccountEntry::for_view(view))
+        } else if view.status.signed_out() {
+            Self::SignIn
+        } else {
+            Self::Toggle
+        }
+    }
+}
+
 pub struct PickupPanel {
+    desktop: WeakEntity<Desktop>,
+    repeat: RepeatControl,
     id: usize,
     operation: String,
     task: String,
@@ -173,6 +224,7 @@ pub struct PickupPanel {
 
 impl PickupPanel {
     fn new(
+        desktop: WeakEntity<Desktop>,
         id: usize,
         operation: String,
         task: String,
@@ -181,6 +233,8 @@ impl PickupPanel {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut panel = Self {
+            desktop,
+            repeat: RepeatControl::Unavailable,
             id,
             operation,
             task,
@@ -223,16 +277,19 @@ impl PickupPanel {
             }) if task_id == &self.task => pickup.clone(),
             _ => None,
         };
+        let repeat = RepeatControl::resolve(offer.as_deref(), model.account.as_ref());
         let connected = model.connection == Connection::Connected;
         let changed =
             self.offer.as_ref().map(|p| p.generation) != offer.as_ref().map(|p| p.generation);
         let readable = connected && offer.as_ref().is_some_and(|p| p.readable(now_ms()));
         if self.connected == connected
+            && self.repeat == repeat
             && self.offer == offer
             && (!matches!(self.reveal, Reveal::Visible(_)) || readable)
         {
             return;
         }
+        self.repeat = repeat;
         self.offer = offer;
         self.connected = connected;
         // An unacknowledged replacement can be replayed on reconnect. Do not

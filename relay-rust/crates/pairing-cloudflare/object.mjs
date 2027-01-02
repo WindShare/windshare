@@ -98,8 +98,14 @@ export function pairingObject(Kernel) {
           await this.store.commit(now, effects);
           if (effects.upgrade?.Err) {
             trace('pairing_denied', { operation, status: effects.upgrade.Err });
+            if (effects.upgrade.Err === 409) {
+              return new Response('generation_mismatch', {
+                status: 409, headers: { 'X-Windshare-Error': 'generation_mismatch' },
+              });
+            }
             return new Response('unavailable', { status: effects.upgrade.Err });
           }
+          if (effects.generation) trace('pairing_generation_advanced', { id: effects.upgrade.Ok });
           const response = effects.upgrade ? this.accept(effects.upgrade.Ok) : undefined;
           this.publish(effects);
           return response;

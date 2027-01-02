@@ -16,6 +16,7 @@ pattern = "pairing.windshare.cc"
 custom_domain = true
 
 [vars]
+AUTHORITY_ROOT = "muqKKR27_yRzv0BaLIdgHTVQZQAIWC9NoiEQS2J5qUs"
 ALLOWED_ORIGINS = "https://ws.ourworld.top,https://windshare.cc"
 
 [[migrations]]
@@ -38,6 +39,7 @@ enabled = true
 invocation_logs = false
 
 [previews.vars]
+AUTHORITY_ROOT = "muqKKR27_yRzv0BaLIdgHTVQZQAIWC9NoiEQS2J5qUs"
 ALLOWED_ORIGINS = "https://ws.ourworld.top,https://windshare.cc,http://127.0.0.1:5173"
 
 [[previews.durable_objects.bindings]]

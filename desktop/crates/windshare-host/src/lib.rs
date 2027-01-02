@@ -22,7 +22,8 @@ pub use feedback::{
 mod model;
 mod pickup;
 pub use pickup::{
-    Delivery, Pickup, PickupAction, PickupCode, PickupMode, PickupPhase, PickupProblem, PickupReply,
+    Delivery, Pickup, PickupAction, PickupCode, PickupMode, PickupPhase, PickupProblem,
+    PickupReply, RepeatAccess,
 };
 mod preview;
 mod receive;

@@ -69,7 +69,8 @@ func TestMissingRenewalReplyDoesNotSuspendSibling(t *testing.T) {
 			}
 			return normal(cmd)
 		}
-		pool, target := testPool(t, old, fresh)
+		pool, _ := testPool(t, old, fresh)
+		target := selfHosted(pool)
 		first, second := publish(t), publish(t)
 		for _, owner := range []*share.Controller{first, second} {
 			if _, err := pool.Open(t.Context(), owner, target, share.ReusablePickup); err != nil {
@@ -92,7 +93,8 @@ func TestPoolRenewsEachGrantAndRetiresLastUser(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := newPipe()
 		p.automatic(9)
-		pool, service := testPool(t, p)
+		pool, _ := testPool(t, p)
+		service := selfHosted(pool)
 		first, second := publish(t), publish(t)
 		synctest.Wait()
 		if pool.active != nil || first.PairingStatus() != (share.PairingStatus{}) {
@@ -194,7 +196,8 @@ func TestRejectedAndReplacedOffersAreIndependent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := newPipe()
 		p.automatic(45)
-		pool, target := testPool(t, p)
+		pool, _ := testPool(t, p)
+		target := selfHosted(pool)
 		keeper, owner := publish(t), publish(t)
 		if _, err := pool.Open(t.Context(), keeper, target, share.SinglePickup); err != nil {
 			t.Fatal(err)

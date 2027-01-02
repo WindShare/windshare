@@ -13,10 +13,11 @@ import (
 // A zero Pool owns no resources. A dial is shared too, so cancelling the
 // first registration must not cancel another share's handshake.
 type Pool struct {
-	Directory Directory
-	mu        sync.Mutex
-	active    map[Service]*connection
-	connect   func(context.Context, Service) (socket, error)
+	Directory      Directory
+	CurrentAccount func() TicketSource
+	mu             sync.Mutex
+	active         map[Service]*connection
+	connect        func(context.Context, Service) (socket, error)
 }
 
 type connection struct {

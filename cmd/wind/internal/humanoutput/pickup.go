@@ -4,6 +4,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/windshare/windshare/cmd/wind/internal/command"
 	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
 	"github.com/windshare/windshare/engine"
 )
@@ -13,6 +14,8 @@ import (
 func (renderer *Renderer) RenderPickupUnavailable(err error) {
 	message := "Could not issue a pickup code."
 	switch {
+	case errors.Is(err, engine.ErrPairingLoginRequired):
+		message = "Sign in with " + command.Name + " account login <username> to enable repeated pickups, or use --code for a single pickup."
 	case errors.Is(err, engine.ErrPairingService):
 		message = "Pickup codes are unavailable on this frontend."
 	case errors.Is(err, engine.ErrPairingBusy):

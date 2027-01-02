@@ -289,7 +289,15 @@ func New(config Config) (*Engine, error) {
 	}
 	config.RelaySetup.Diagnostics = engineDiagnostics
 	return &Engine{
-		pickups:      pairing.Pool{Directory: pairing.NewDirectory(config.Network)},
+		pickups: pairing.Pool{
+			Directory: pairing.NewDirectory(config.Network),
+			CurrentAccount: func() pairing.TicketSource {
+				if session := network.Accounts().Pickup(); session != nil {
+					return session
+				}
+				return nil
+			},
+		},
 		networkState: networkState,
 		network:      network,
 		diagnostics:  engineDiagnostics,

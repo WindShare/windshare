@@ -42,7 +42,7 @@ func TestViewTracksOneGenerationWithoutAliasingLaterEvents(t *testing.T) {
 	if c.View(nil) != nil {
 		t.Fatal("ordinary share should not inspect pickup state")
 	}
-	s := &sender{entry: engine.PickupEntry{PageURL: "https://example.test/mount/p", Reusable: true}}
+	s := &sender{entry: engine.PickupEntry{PageURL: "https://example.test/mount/p", RepeatAccess: engine.RepeatByDeployment}}
 	in := Input{Action: Open, Mode: Reusable}
 	if _, err := c.Execute(s, "a", in); err != nil {
 		t.Fatal(err)

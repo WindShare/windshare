@@ -22,6 +22,10 @@ type PickupRoute struct {
 	mount        string
 }
 
+// Pinned identifies the release-configured service. A discovery document
+// cannot opt into official account credentials, even at the same origin.
+func (r PickupRoute) Pinned() bool { return r.pinned.BaseURL != "" }
+
 func pickupBase(raw string) (string, error) {
 	scheme, _, _ := strings.Cut(raw, ":")
 	if !strings.EqualFold(scheme, "https") && !strings.EqualFold(scheme, "http") {

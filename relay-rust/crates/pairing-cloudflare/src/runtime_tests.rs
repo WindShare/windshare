@@ -15,10 +15,7 @@ fn sender() -> Runtime {
         Runtime::restore(START, Policy::Official, &Inventory::default()).unwrap();
     assert_eq!(setup.deadline, None);
     let opened = runtime
-        .apply(
-            START,
-            open(SENDER, &Admission::Sender(SOURCE, Grant::Anonymous)),
-        )
+        .apply(START, open(SENDER, &Admission::Anonymous(SOURCE)))
         .unwrap();
     assert_eq!(opened.attachments.len(), 1);
     assert_eq!(opened.limits.len(), 1);
@@ -42,6 +39,7 @@ fn committed_reservation_wakes_with_its_original_clock_and_quota() {
     let reserved = command(&mut live, SENDER, &[1, 1, 0, 0, 0, 2, 1]);
     let lease = &reserved.frames[0].1[6..];
     let inventory = Inventory {
+        generation: None,
         leases: reserved
             .leases
             .into_iter()
@@ -106,6 +104,53 @@ fn refusal_precedes_retirement_and_invalid_input_only_closes_its_owner() {
     assert_eq!(effects.leases.len(), 0);
     assert_eq!(command(&mut live, SENDER, &[1]).closes, [SENDER]);
     assert!(live.inputs.is_empty());
+}
+
+#[test]
+fn a_cold_shard_keeps_the_rollback_barrier_even_after_certificate_expiry() {
+    let previous = Generation {
+        issuer: [1; 32],
+        number: 2,
+        key: [2; 32],
+        not_before: 1,
+        expires_at: START.as_secs(),
+    };
+    let mut inventory = Inventory {
+        generation: Some(ByteBuf::from(previous.encode())),
+        ..Inventory::default()
+    };
+    let (mut runtime, _) = Runtime::restore(START, Policy::Official, &inventory).unwrap();
+    let account = |number| Admission::Account {
+        source: SOURCE,
+        generation: Generation {
+            number,
+            expires_at: 500,
+            ..previous
+        },
+        account: [1; 16],
+        expires_at: 300,
+    };
+    for (number, status) in [(1, 409), (2, 403)] {
+        let refused = runtime
+            .apply(START, open(SENDER, &account(number)))
+            .unwrap();
+        assert_eq!(refused.upgrade, Some(Err(status)));
+        assert!(refused.generation.is_none());
+    }
+    let opened = runtime.apply(START, open(SENDER, &account(3))).unwrap();
+    assert_eq!(opened.upgrade, Some(Ok(SENDER)));
+    let stored = opened.generation.unwrap();
+    assert_eq!(Generation::decode(&stored).unwrap().number, 3);
+    let next = runtime.apply(START, open(Socket(3), &account(4))).unwrap();
+    assert_eq!(next.closes, [SENDER]);
+    let same = runtime.apply(START, open(Socket(4), &account(4))).unwrap();
+    assert!(same.generation.is_none());
+    assert_eq!(same.closes.len(), 0);
+    inventory.generation = Some(ByteBuf::from([0]));
+    assert!(matches!(
+        Runtime::restore(START, Policy::Official, &inventory),
+        Err(RecoveryError::InvalidTrust)
+    ));
 }
 
 #[test]

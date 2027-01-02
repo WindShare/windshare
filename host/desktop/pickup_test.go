@@ -56,7 +56,10 @@ func pickupFixture(t *testing.T, reusable bool) (*Application, *testPickup) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &testPickup{task: task, code: code, entry: engine.PickupEntry{PageURL: "https://front.example/mount/p", Reusable: reusable}}
+	p := &testPickup{task: task, code: code, entry: engine.PickupEntry{PageURL: "https://front.example/mount/p"}}
+	if reusable {
+		p.entry.RepeatAccess = engine.RepeatByDeployment
+	}
 	task.Sender = p
 	a.execute(createRequest())
 	awaitShare(t, a, "operation", func(s Share) bool { return s.State == Preparing })

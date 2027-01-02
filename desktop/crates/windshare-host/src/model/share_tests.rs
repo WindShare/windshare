@@ -11,7 +11,7 @@ fn pickup_readability_and_registration_failure_are_local_to_the_offer() {
         "url": "https://front.example/id#key",
         "pickup": {
             "generation": 1, "mode": "single", "phase": "active",
-            "page_url": "https://front.example/p", "allows_reusable": false,
+            "page_url": "https://front.example/p", "repeat_access": "account",
             "expires_at_ms": 5000, "confirmed": 0
         }
     });
@@ -33,7 +33,7 @@ fn pickup_readability_and_registration_failure_are_local_to_the_offer() {
     assert!(!offer(&wire).readable(4999));
     wire["pickup"] = serde_json::json!({
         "generation": 2, "mode": "single", "phase": "registration_failed",
-        "page_url": "https://front.example/p", "allows_reusable": false,
+        "page_url": "https://front.example/p", "repeat_access": "account",
         "confirmed": 0, "problem": "busy"
     });
     let failed = offer(&wire);

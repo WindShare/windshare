@@ -24,7 +24,7 @@ type Source struct {
 }
 
 func (source Source) bind(route networkendpoint.PickupRoute, endpoint networkendpoint.Pairing) Service {
-	if route.DiscoveryURL != "" {
+	if !route.Pinned() {
 		for _, profile := range source.Relays.Candidates() {
 			if profile.AccessKey == "" {
 				continue

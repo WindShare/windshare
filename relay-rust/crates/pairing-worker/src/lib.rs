@@ -3,8 +3,13 @@
 #[cfg(target_arch = "wasm32")]
 mod platform;
 
-use windshare_pairing_cloudflare::{Admission, Grant};
-use windshare_relay_access::source::SourceBucket;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use windshare_pairing_cloudflare::Admission;
+use windshare_relay_access::{
+    source::SourceBucket,
+    ticket::{MAX_TICKET_BYTES, PairingTicket},
+    trust::{Generation, TrustStore},
+};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Endpoint {
@@ -24,8 +29,7 @@ impl Endpoint {
             "/v1/pairing/join" => Self::Join,
             _ => return Err(404),
         };
-        // A device or relay credential must never silently degrade to anonymous access.
-        if credential
+        if (credential && endpoint == Self::Join)
             || origin.is_some_and(|value| {
                 value.is_empty() || !allowed.split(',').any(|item| item.trim() == value)
             })
@@ -35,12 +39,42 @@ impl Endpoint {
         Ok(endpoint)
     }
 
-    fn admission(&self, source: SourceBucket) -> Admission {
-        match self {
-            Self::Sender => Admission::Sender(source, Grant::Anonymous),
-            Self::Join => Admission::Join(source),
+    fn admission(
+        &self,
+        source: SourceBucket,
+        authorization: Option<&str>,
+        root: &str,
+        now: u64,
+    ) -> Option<Admission> {
+        match (self, authorization) {
+            (Self::Join, None) => Some(Admission::Join(source)),
+            (Self::Sender, None) => Some(Admission::Anonymous(source)),
+            (Self::Join, Some(_)) => None,
+            (Self::Sender, Some(value)) => {
+                // Only verified claims cross the binding. An invalid presentation
+                // must never silently downgrade to an anonymous registration.
+                let (ticket, cert) = value.strip_prefix("Bearer ")?.split_once('.')?;
+                let root = URL_SAFE_NO_PAD.decode(root).ok()?.try_into().ok()?;
+                let generation = Generation::verify(&decode(cert)?, root).ok()?;
+                let mut trust = TrustStore::default();
+                trust.accept(generation, now).ok()?;
+                let ticket = PairingTicket::verify(&decode(ticket)?, &trust, now).ok()?;
+                Some(Admission::Account {
+                    source,
+                    generation,
+                    account: ticket.account,
+                    expires_at: ticket.expires_at,
+                })
+            }
         }
     }
+}
+
+fn decode(value: &str) -> Option<Vec<u8>> {
+    if value.len() > (MAX_TICKET_BYTES * 4).div_ceil(3) {
+        return None;
+    }
+    URL_SAFE_NO_PAD.decode(value).ok()
 }
 
 #[cfg(test)]

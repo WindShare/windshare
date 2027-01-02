@@ -57,6 +57,7 @@ func usageText() string {
       Commit selected roots, wait for relay registration, print a suite-02 link, and scan descendants on demand.
       --split-key prints a bare link and key string for delivery over separate channels.
       --code allows one pickup and --reusable-code allows repeated pickups. Both grant full link access.
+      Repeated pickups on the official service require sign-in.
       Sharing defaults load from the user config directory's windshare/config.json (or ` + relayconfig.ConfigFileEnvironment + `).
       --front-url overrides the saved frontend; otherwise links use ws.ourworld.top.
       --configured-relays-only disables built-in candidates for this share.

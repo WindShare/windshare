@@ -53,6 +53,15 @@ func (p *Pool) Start(owner *share.Controller, source Source, mode share.PairingM
 	if err != nil {
 		return Registration{}, err
 	}
+	var tickets TicketSource
+	if route.Pinned() && mode == share.ReusablePickup {
+		if p.CurrentAccount != nil {
+			tickets = p.CurrentAccount()
+		}
+		if tickets == nil {
+			return Registration{}, ErrLoginRequired
+		}
+	}
 	offer, err := owner.BeginPairing(mode)
 	if err != nil {
 		return Registration{}, err
@@ -63,7 +72,7 @@ func (p *Pool) Start(owner *share.Controller, source Source, mode share.PairingM
 	}
 	ready := make(chan error, 1)
 	err = offer.Start(func(lifetime context.Context, trace diagnostics.Sink) {
-		s := sender{pool: p, offer: offer, trace: trace, attempts: make(attempts)}
+		s := sender{pool: p, tickets: tickets, offer: offer, trace: trace, attempts: make(attempts)}
 		// Discovery belongs to this generation. A slow response must never
 		// replace a newer code or outlive the share that requested it.
 		endpoint, err := p.Directory.Resolve(lifetime, route)
@@ -111,6 +120,7 @@ func registrationProblem(err error) share.PairingProblem {
 // A new socket always gets a new inbox, fencing events from its predecessor.
 type sender struct {
 	pool     *Pool
+	tickets  TicketSource
 	target   Service
 	offer    share.PairingOffer
 	trace    diagnostics.Sink
@@ -123,7 +133,7 @@ type sender struct {
 }
 
 func (s *sender) register(ctx context.Context, mode wire.Mode) (time.Duration, error) {
-	c, err := s.pool.acquire(ctx, s.target)
+	c, err := s.acquire(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -150,6 +160,9 @@ func (s *sender) register(ctx context.Context, mode wire.Mode) (time.Duration, e
 	ttl, err := c.live(ctx, s.remote.Activate)
 	if err != nil {
 		return 0, err
+	}
+	if !selected(s.tickets) {
+		return 0, ErrDenied
 	}
 	s.local, err = prepared.Activate(ttl)
 	return ttl, err
@@ -188,7 +201,7 @@ func (s *sender) serve(ctx context.Context, ttl time.Duration) {
 			return
 		}
 		s.log("interrupted", err, 0)
-		if !errors.Is(err, ErrUnavailable) {
+		if !errors.Is(err, ErrUnavailable) && !errors.Is(err, errTicketChanged) {
 			s.local.Lost()
 			return
 		}
@@ -205,25 +218,38 @@ func (s *sender) serve(ctx context.Context, ttl time.Duration) {
 func (s *sender) pump(ctx context.Context, ttl time.Duration) error {
 	renew := time.NewTimer(renewAfter(ttl))
 	defer renew.Stop()
+	var signedOut <-chan struct{}
+	var checked <-chan error
+	if s.tickets != nil {
+		signedOut = s.tickets.Done()
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-s.conn.ctx.Done():
 			return ErrUnavailable
+		case <-signedOut:
+			return ErrDenied
 		case <-renew.C:
 			if !s.local.NeedsRenewal() {
 				continue
 			}
-			ttl, err := s.conn.live(ctx, s.remote.Renew)
-			if err == nil {
-				err = s.local.Renew(ttl)
+			if s.tickets != nil {
+				checked = checkTicket(ctx, s.tickets, s.target.bearer)
+				continue
 			}
-			s.log("renew", err, ttl)
+			if err := s.renew(ctx, renew); err != nil {
+				return err
+			}
+		case err := <-checked:
+			checked = nil
 			if err != nil {
 				return err
 			}
-			renew.Reset(renewAfter(ttl))
+			if err := s.renew(ctx, renew); err != nil {
+				return err
+			}
 		case event, ok := <-s.inbox:
 			if !ok {
 				return ErrBusy
@@ -236,6 +262,21 @@ func (s *sender) pump(ctx context.Context, ttl time.Duration) error {
 			}
 		}
 	}
+}
+
+func (s *sender) renew(ctx context.Context, timer *time.Timer) error {
+	if !selected(s.tickets) {
+		return ErrDenied
+	}
+	ttl, err := s.conn.live(ctx, s.remote.Renew)
+	if err == nil {
+		err = s.local.Renew(ttl)
+	}
+	s.log("renew", err, ttl)
+	if err == nil {
+		timer.Reset(renewAfter(ttl))
+	}
+	return err
 }
 
 // Leave a third of each grant for transport recovery.
@@ -269,7 +310,7 @@ func (s *sender) resume(ctx context.Context) (time.Duration, error) {
 	if !s.local.CanResume() {
 		return 0, pairing.ErrInactive
 	}
-	c, err := s.pool.acquire(ctx, s.target)
+	c, err := s.acquire(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -287,6 +328,9 @@ func (s *sender) resume(ctx context.Context) (time.Duration, error) {
 	if err != nil {
 		return 0, err
 	}
+	if !selected(s.tickets) {
+		return 0, ErrDenied
+	}
 	resumed, err := s.local.Resume(ttl)
 	if err == nil {
 		s.local = resumed
@@ -300,6 +344,8 @@ func (s *sender) log(operation string, err error, ttl time.Duration) {
 	}
 	result := "ok"
 	switch {
+	case errors.Is(err, errTicketChanged):
+		result = "ticket_changed"
 	case errors.Is(err, ErrBusy):
 		result = "busy"
 	case errors.Is(err, ErrDenied):

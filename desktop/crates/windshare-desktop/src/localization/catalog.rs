@@ -436,6 +436,7 @@ messages! {
     PickupStarting => ("Getting a pickup code…", "正在生成取件码…"),
     PickupReplace => ("New code", "换一个"),
     PickupCopy => ("Copy code", "复制取件码"),
+    PickupSignIn => ("Sign in for repeat pickups", "登录后可重复取件"),
     PickupRepeat => ("Allow repeat pickups while sharing", "分享期间可重复取件"),
     PickupModeChange => ("Changing modes generates a new code", "切换模式会生成新码"),
     PickupOnline => ("Keep this device online and awake", "请保持设备在线，避免休眠"),

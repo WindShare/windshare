@@ -44,12 +44,19 @@ pub enum PickupPhase {
     LeaseLost,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RepeatAccess {
+    Account,
+    Deployment,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Pickup {
     pub generation: u64,
     pub mode: PickupMode,
     pub page_url: String,
-    pub allows_reusable: bool,
+    pub repeat_access: RepeatAccess,
     #[serde(default)]
     pub suspended: bool,
     pub confirmed: u64,

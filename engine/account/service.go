@@ -47,6 +47,7 @@ type Service struct {
 	workers              sync.WaitGroup
 	nodes                *nodePolicyCache
 	verifiedCertificate  string
+	pickup               *PickupSession
 
 	// Only the next refresh may reuse a read started by the preceding command.
 	// The operation gate orders this handoff with intervening account changes.
@@ -181,6 +182,7 @@ func (service *Service) Close() {
 	}
 	service.mu.Lock()
 	service.cancel()
+	service.invalidatePickupLocked()
 	if service.deliveryExpiry != nil {
 		service.deliveryExpiry.Stop()
 		service.deliveryExpiry = nil
@@ -191,6 +193,7 @@ func (service *Service) Close() {
 }
 
 func (service *Service) notifyLocked() {
+	service.invalidatePickupLocked()
 	close(service.changed)
 	service.changed = make(chan struct{})
 }

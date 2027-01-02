@@ -1,4 +1,4 @@
-use super::{PickupPanel, Reveal, now_ms};
+use super::{AccountPage, PickupPanel, RepeatControl, Reveal, now_ms};
 use crate::localization::{Language, Text, language};
 use chrono::{DateTime, Local};
 use gpui::{Div, Window, prelude::*, px};
@@ -162,6 +162,7 @@ impl PickupPanel {
     ) -> Div {
         let mode = offer.map_or(PickupMode::Single, |p| p.mode);
         let reusable = mode == PickupMode::Reusable;
+        let account = self.account_button(locale, reusable, cx);
         let failed = matches!(self.reveal, Reveal::Failed(_));
         let reread = failed && offer.is_some_and(|p| p.readable(now_ms()));
         let retry = failed
@@ -190,11 +191,11 @@ impl PickupPanel {
             }
         }));
         // A failed reusable registration must still allow going back to single.
-        let switchable =
-            offer.is_some_and(|p| p.allows_reusable && (reusable || p.readable(now_ms())));
+        let switchable = reusable || self.repeat == RepeatControl::Toggle;
+        let paired = switchable || account.is_some();
         row()
-            .when(switchable, Styled::justify_between)
-            .when(!switchable, Styled::justify_end)
+            .when(paired, Styled::justify_between)
+            .when(!paired, Styled::justify_end)
             .flex_wrap()
             .gap(px(8.))
             .when(switchable, |el| {
@@ -224,7 +225,42 @@ impl PickupPanel {
                         .on_click(cx.listener(move |this, _, _, cx| this.open(next, cx))),
                 )
             })
-            .child(replace)
+            .children(account)
+            .when(!reusable || self.repeat == RepeatControl::Toggle, |el| {
+                el.child(replace)
+            })
+    }
+
+    fn account_button(
+        &self,
+        locale: Language,
+        reusable: bool,
+        cx: &Context<Self>,
+    ) -> Option<Button> {
+        let action = self.repeat;
+        let label = match action {
+            RepeatControl::Manage(entry) => entry.label(),
+            RepeatControl::SignIn if reusable => Text::AccountLogin,
+            RepeatControl::SignIn => Text::PickupSignIn,
+            _ => return None,
+        };
+        Some(
+            Button::new("pickup-account", locale.text(label))
+                .style(ButtonStyle::Quiet)
+                .compact()
+                .on_press(cx.listener(move |this, (), window, cx| {
+                    let _ = this.desktop.update(cx, |desktop, cx| {
+                        match action {
+                            RepeatControl::Manage(entry) => desktop.open_account(entry, window, cx),
+                            RepeatControl::SignIn => {
+                                desktop.open_account_modal(AccountPage::Login, window, cx);
+                            }
+                            _ => return,
+                        }
+                        cx.notify();
+                    });
+                })),
+        )
     }
 }
 

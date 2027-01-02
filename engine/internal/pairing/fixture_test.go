@@ -7,7 +7,9 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"io"
+	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -215,4 +217,11 @@ func testPool(t *testing.T, pipes ...*pipe) (*Pool, Source) {
 		return next, nil
 	}
 	return &Pool{connect: connect, Directory: Directory{network: network}}, Source{Frontend: network.Primary}
+}
+
+func selfHosted(pool *Pool) Source {
+	pool.Directory.transport = discoveryTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"pairing":{"/":"/pair"}}`))}, nil
+	})
+	return Source{Frontend: "https://self.example"}
 }

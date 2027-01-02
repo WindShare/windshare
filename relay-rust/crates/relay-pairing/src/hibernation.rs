@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryError {
+    InvalidTrust,
     InvalidLease,
     InvalidLimit,
     DuplicateSocket,

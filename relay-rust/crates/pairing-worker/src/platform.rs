@@ -55,14 +55,28 @@ pub async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     {
         return Response::error("busy", 429);
     }
+    let authorization = headers.get("Authorization")?;
+    let root = if authorization.is_some() {
+        env.var("AUTHORITY_ROOT")?.to_string()
+    } else {
+        String::new()
+    };
+    let Some(admission) = endpoint.admission(
+        source,
+        authorization.as_deref(),
+        &root,
+        worker::Date::now().as_millis() / 1000,
+    ) else {
+        worker::console_warn!(r#"{{"event":"pairing_ticket_rejected"}}"#);
+        return Response::error("unavailable", 403);
+    };
     // Build an internal upgrade from scratch. No cookies, connection tags
     // or client-supplied identity headers should cross the binding.
     let mut internal = Request::new("https://pairing.internal/", Method::Get)?;
     internal.headers_mut()?.set("Upgrade", "websocket")?;
-    internal.headers_mut()?.set(
-        ADMISSION,
-        &serde_json::to_string(&endpoint.admission(source))?,
-    )?;
+    internal
+        .headers_mut()?
+        .set(ADMISSION, &serde_json::to_string(&admission)?)?;
     env.durable_object("PAIRING")?
         .id_from_name(SHARD)?
         .get_stub()?

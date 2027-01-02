@@ -73,6 +73,27 @@ impl Service {
         self.shard.closed.drain(..)
     }
 
+    /// A signing rotation invalidates socket grants, but the account still
+    /// owns its leases and may resume them on a newly authenticated socket.
+    pub fn retain_generation(
+        &mut self,
+        current: Option<windshare_relay_access::trust::Generation>,
+    ) {
+        for (&socket, peer) in &mut self.peers {
+            if let Endpoint::Sender {
+                grant: Grant::Account {
+                    issuer, generation, ..
+                },
+                ..
+            } = peer.endpoint
+                && !current.is_some_and(|key| key.issuer == issuer && key.number == generation)
+            {
+                peer.lifetime = Lifetime::Closing;
+                self.shard.closed.push(socket);
+            }
+        }
+    }
+
     pub fn is_idle(&self) -> bool {
         self.peers.is_empty() && self.shard.is_empty()
     }

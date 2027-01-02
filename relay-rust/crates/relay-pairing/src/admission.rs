@@ -29,6 +29,7 @@ pub enum Grant {
     Anonymous,
     Account {
         issuer: Issuer,
+        generation: u64,
         account: AccountId,
         valid_until: Duration,
     },
@@ -83,6 +84,7 @@ impl Policy {
                 issuer,
                 account,
                 valid_until,
+                ..
             } if now < valid_until => Owner::Account(issuer, account),
             Grant::Device {
                 principal,

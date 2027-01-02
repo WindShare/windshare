@@ -33,11 +33,12 @@ const (
 )
 
 var (
-	ErrPairingService     = transport.ErrService
-	ErrPairingUnavailable = transport.ErrUnavailable
-	ErrPairingDenied      = transport.ErrDenied
-	ErrPairingBusy        = transport.ErrBusy
-	ErrPairingLost        = transport.ErrLost
+	ErrPairingLoginRequired = transport.ErrLoginRequired
+	ErrPairingService       = transport.ErrService
+	ErrPairingUnavailable   = transport.ErrUnavailable
+	ErrPairingDenied        = transport.ErrDenied
+	ErrPairingBusy          = transport.ErrBusy
+	ErrPairingLost          = transport.ErrLost
 )
 
 // ResolvePickup resolves a receiver's frontend base without sender credentials.
@@ -49,16 +50,30 @@ func (engine *Engine) ResolvePickup(ctx context.Context, frontend string) (netwo
 	return engine.pickups.Directory.Resolve(ctx, route)
 }
 
+type RepeatAccess string
+
+const (
+	RepeatWithAccount  RepeatAccess = "account"
+	RepeatByDeployment RepeatAccess = "deployment"
+)
+
 type PickupEntry struct {
-	PageURL  string
-	Reusable bool
+	PageURL      string
+	RepeatAccess RepeatAccess
 }
 
-// PickupEntry is local to the published frontend. Pinned services currently
-// accept anonymous single pickup only. A custom relay does not change that.
+// The published frontend decides the admission policy. The account selection
+// stays live, so signing in never requires publishing a new link.
 func (current *ShareTask) PickupEntry() (PickupEntry, error) {
 	route, err := current.pickups.Directory.Route(current.selection.Frontend)
-	return PickupEntry{PageURL: route.PageURL, Reusable: route.DiscoveryURL != ""}, err
+	if err != nil {
+		return PickupEntry{}, err
+	}
+	access := RepeatByDeployment
+	if route.Pinned() {
+		access = RepeatWithAccount
+	}
+	return PickupEntry{PageURL: route.PageURL, RepeatAccess: access}, nil
 }
 
 // PickupURL is the bookmarkable address to show next to an active code.

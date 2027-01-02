@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Hibernating Durable Object host for WindShare pickup services"
 
 [dependencies]
+windshare-relay-access = { path = "../relay-access" }
 windshare-relay-pairing = { path = "../relay-pairing", features = ["hibernation"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

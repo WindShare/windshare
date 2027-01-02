@@ -6,6 +6,10 @@ mod tests;
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 use std::{collections::BTreeMap, time::Duration};
+use windshare_relay_access::{
+    AccountId,
+    trust::{Generation, TrustStore},
+};
 use windshare_relay_pairing::{
     Command, Error, Frame, InputBudget, Quotas, Service, Socket, SourceBucket,
     hibernation::{LimitKey, RecoveryError, Report},
@@ -15,12 +19,19 @@ pub use windshare_relay_pairing::{Grant, MAX_SENDER_COMMAND, Policy};
 /// Only sent over the private Worker-to-object binding.
 #[derive(Serialize, Deserialize)]
 pub enum Admission {
-    Sender(SourceBucket, Grant),
+    Anonymous(SourceBucket),
+    Account {
+        source: SourceBucket,
+        generation: Generation,
+        account: AccountId,
+        expires_at: u64,
+    },
     Join(SourceBucket),
 }
 
 #[derive(Default, Deserialize)]
 pub struct Inventory {
+    generation: Option<ByteBuf>,
     leases: Vec<(u16, ByteBuf)>,
     limits: Vec<(String, ByteBuf)>,
     sockets: Vec<(Socket, Option<ByteBuf>)>,
@@ -36,6 +47,7 @@ pub enum Input {
 
 #[derive(Default, Serialize)]
 pub struct Effects {
+    generation: Option<ByteBuf>,
     leases: Vec<(u16, Option<ByteBuf>)>,
     limits: Vec<(String, u64, ByteBuf)>,
     attachments: Vec<(Socket, ByteBuf)>,
@@ -48,6 +60,7 @@ pub struct Effects {
 
 pub struct Runtime {
     service: Service,
+    generation: Option<Generation>,
     inputs: BTreeMap<Socket, InputBudget>,
 }
 
@@ -93,10 +106,18 @@ impl Runtime {
                 .iter()
                 .map(|(id, bytes)| (*id, bytes.as_ref().map(AsRef::as_ref))),
         )?;
+        // Expiry must never erase the rollback barrier during hibernation.
+        let generation = inventory
+            .generation
+            .as_ref()
+            .map(|bytes| Generation::decode(bytes).map_err(|_| RecoveryError::InvalidTrust))
+            .transpose()?;
         let mut runtime = Self {
+            generation,
             service: restored.service,
             inputs: BTreeMap::new(),
         };
+        runtime.service.retain_generation(generation);
         let mut effects = Effects {
             report: Some(restored.report),
             ..Effects::default()
@@ -115,18 +136,7 @@ impl Runtime {
         let mut effects = Effects::default();
         match input {
             Input::Open(socket, admission) => {
-                let opened = match serde_json::from_str(&admission) {
-                    Ok(Admission::Sender(source, grant)) => {
-                        self.service.open_sender(now, socket, source, grant)
-                    }
-                    Ok(Admission::Join(source)) => self.service.open_receiver(now, socket, source),
-                    Err(_) => Err(Error::Forbidden),
-                };
-                effects.upgrade = Some(opened.map(|()| socket).map_err(|reason| match reason {
-                    Error::Forbidden => 403,
-                    Error::Connection(_) => 429,
-                    _ => 503,
-                }));
+                effects.upgrade = Some(self.open(now, socket, &admission, &mut effects));
             }
             Input::Message(socket, bytes) => match self.command(now, socket, &bytes) {
                 Ok(Some(frame)) => self.stage(frame, &mut effects),
@@ -138,6 +148,70 @@ impl Runtime {
             Input::Alarm => self.service.reap(now),
         }
         self.settle(now, effects)
+    }
+
+    fn open(
+        &mut self,
+        now: Duration,
+        socket: Socket,
+        admission: &str,
+        effects: &mut Effects,
+    ) -> Result<Socket, u16> {
+        let mut advance = None;
+        let opened = match serde_json::from_str(admission).map_err(|_| 403_u16)? {
+            Admission::Anonymous(source) => {
+                self.service
+                    .open_sender(now, socket, source, Grant::Anonymous)
+            }
+            Admission::Join(source) => self.service.open_receiver(now, socket, source),
+            Admission::Account {
+                source,
+                generation,
+                account,
+                expires_at,
+            } => {
+                // The edge verified both signatures before forwarding the
+                // claims. Only this serialized shard can order concurrent upgrades.
+                let mut trust = TrustStore::default();
+                if let Some(current) = self.generation {
+                    if current.issuer != generation.issuer {
+                        return Err(403);
+                    }
+                    if current.number > generation.number {
+                        return Err(409);
+                    }
+                    trust.remember(current).map_err(|_| 503_u16)?;
+                }
+                trust
+                    .accept(generation, now.as_secs())
+                    .map_err(|_| 403_u16)?;
+                if self.generation != Some(generation) {
+                    advance = Some(generation);
+                }
+                self.service.open_sender(
+                    now,
+                    socket,
+                    source,
+                    Grant::Account {
+                        issuer: generation.issuer,
+                        generation: generation.number,
+                        account,
+                        valid_until: Duration::from_secs(expires_at),
+                    },
+                )
+            }
+        };
+        opened.map_err(|reason| match reason {
+            Error::Forbidden => 403_u16,
+            Error::Connection(_) => 429,
+            _ => 503,
+        })?;
+        if let Some(next) = advance {
+            self.generation = Some(next);
+            effects.generation = Some(ByteBuf::from(next.encode()));
+            self.service.retain_generation(self.generation);
+        }
+        Ok(socket)
     }
 
     fn command(

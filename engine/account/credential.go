@@ -3,10 +3,13 @@ package account
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"time"
 
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
+	"github.com/windshare/windshare/engine/account/internal/pickup"
 )
 
 type credentialSession struct {
@@ -264,4 +267,155 @@ func (service *Service) persistRetained(ctx context.Context, previous, record Re
 		service.emitIssuanceSupersededByDenial(service.ctx, record, supersededReason)
 	}
 	return record, err
+}
+
+const pairingTicketPath = "/v1/accounts/pairing-ticket"
+
+var errPickupBackoff = errors.New("account pickup authorization retry deferred")
+var ErrPickupDenied = errors.New("account pickup authorization denied")
+
+// A pickup follows the selected device, even when the share was published
+// anonymously or through a private relay. It never retains a previous login.
+type PickupSession struct {
+	service    *Service
+	credential Credential
+	ctx        context.Context
+	cancel     context.CancelFunc
+	gate       chan struct{}
+	// Only active offers enter the gate. There is no background refresh timer.
+	cache   pickup.Cache
+	checked time.Time
+	retry   time.Time
+}
+
+func (*PickupSession) Format(s fmt.State, _ rune) { _, _ = io.WriteString(s, "[pickup session]") }
+
+func (service *Service) pickupAllowedLocked() bool {
+	return service.ctx.Err() == nil && service.selection == Selected && service.record.Credential != nil &&
+		service.record.Denial == "" && service.state != StorageError && service.state != Denied
+}
+
+func (service *Service) invalidatePickupLocked() {
+	p := service.pickup
+	if p == nil {
+		return
+	}
+	if !service.pickupAllowedLocked() || !service.record.sameDevice(Record{Credential: &p.credential}) {
+		p.cancel()
+		service.pickup = nil
+	}
+}
+
+// Pickup is a local preflight. The caller can leave an existing single-use
+// offer untouched while sign-in is pending or cancelled.
+func (service *Service) Pickup() *PickupSession {
+	if service == nil {
+		return nil
+	}
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	if !service.pickupAllowedLocked() {
+		return nil
+	}
+	if service.pickup == nil {
+		ctx, cancel := context.WithCancel(service.ctx)
+		service.pickup = &PickupSession{service: service, credential: *service.record.Credential,
+			ctx: ctx, cancel: cancel, gate: make(chan struct{}, 1),
+			cache: pickup.New(service.config.Root, service.record.Credential.Account, service.record.Credential.ID)}
+	}
+	return service.pickup
+}
+
+func (p *PickupSession) Done() <-chan struct{} { return p.ctx.Done() }
+
+func (p *PickupSession) selection() (string, error) {
+	s := p.service
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pickup != p || p.ctx.Err() != nil {
+		return "", ErrPickupDenied
+	}
+	return s.record.Certificate, nil
+}
+
+// Ticket coalesces renewal across shares. A stale socket can invalidate
+// exactly the presentation it used, never a sibling's newer ticket.
+func (p *PickupSession) Ticket(parent context.Context, rejected string) (string, error) {
+	select {
+	case <-parent.Done():
+		return "", parent.Err()
+	case <-p.Done():
+		return "", ErrPickupDenied
+	case p.gate <- struct{}{}:
+	}
+	defer func() { <-p.gate }()
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	stop := context.AfterFunc(p.ctx, cancel)
+	defer stop()
+	s := p.service
+	now := s.config.Now()
+	// CLI and desktop can change the same local selection independently.
+	if p.checked.IsZero() || now.Sub(p.checked) >= PollInterval {
+		if err := s.ReloadSelection(ctx); err != nil {
+			return "", err
+		}
+		p.checked = now
+	}
+	certificate, err := p.selection()
+	if err != nil {
+		return "", err
+	}
+	p.cache.Reject(rejected)
+	if cached := p.cache.Current(now.Add(TicketMargin), certificate); cached != "" {
+		return cached, nil
+	}
+	if now.Before(p.retry) {
+		if cached := p.cache.Current(now, certificate); cached != "" {
+			return cached, nil
+		}
+		return "", errPickupBackoff
+	}
+	var response pickup.Response
+	err = s.call(ctx, pairingTicketPath, p.credential.Secret, struct{}{}, &response)
+	certificate, selectionErr := p.selection()
+	if selectionErr != nil {
+		return "", selectionErr
+	}
+	if err != nil {
+		return p.issueFailure(ctx, certificate, err)
+	}
+	bearer, err := p.cache.Install(s.config.Now(), certificate, response)
+	if err != nil {
+		return "", err
+	}
+	p.retry = time.Time{}
+	s.emitDiagnostic("pickup_ticket_issued", diagnostics.Fields{
+		"generation":          diagnostics.Uint(p.cache.Generation()),
+		"generation_mismatch": diagnostics.Bool(rejected != ""),
+	})
+	return bearer, nil
+}
+
+func (p *PickupSession) issueFailure(ctx context.Context, certificate string, err error) (string, error) {
+	s := p.service
+	if authorityDenial(err) != nil {
+		s.mu.Lock()
+		if s.pickup == p {
+			p.cancel()
+			s.pickup = nil
+		}
+		s.mu.Unlock()
+		return "", ErrPickupDenied
+	}
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	now := s.config.Now()
+	p.retry = now.Add(rateLimitDelay(PollInterval, err))
+	s.emitDiagnostic("pickup_ticket_retry", diagnostics.Fields{"generation": diagnostics.Uint(p.cache.Generation())})
+	if cached := p.cache.Current(now, certificate); cached != "" {
+		return cached, nil
+	}
+	return "", err
 }

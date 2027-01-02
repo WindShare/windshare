@@ -102,7 +102,7 @@ func (c *Control) open(task Sender, id string, in Input) error {
 	case Single:
 		mode = engine.SinglePickup
 	case Reusable:
-		if !entry.Reusable {
+		if entry.RepeatAccess != engine.RepeatWithAccount && entry.RepeatAccess != engine.RepeatByDeployment {
 			return ErrUnsupported
 		}
 		mode = engine.ReusablePickup
@@ -122,7 +122,7 @@ type View struct {
 	Mode             string                `json:"mode"`
 	Phase            engine.PairingPhase   `json:"phase"`
 	PageURL          string                `json:"page_url"`
-	AllowsReusable   bool                  `json:"allows_reusable"`
+	RepeatAccess     engine.RepeatAccess   `json:"repeat_access"`
 	Suspended        bool                  `json:"suspended,omitempty"`
 	ExpiresAtMS      int64                 `json:"expires_at_ms,omitempty"`
 	IdleExpiresAtMS  int64                 `json:"idle_expires_at_ms,omitempty"`
@@ -143,7 +143,7 @@ func (c Control) View(task Sender) *View {
 	}
 	return &View{
 		Generation: s.Generation, Mode: r.input.Mode, Phase: s.Phase,
-		PageURL: r.entry.PageURL, AllowsReusable: r.entry.Reusable,
+		PageURL: r.entry.PageURL, RepeatAccess: r.entry.RepeatAccess,
 		Suspended: s.Suspended, ExpiresAtMS: millis(s.ExpiresAt), IdleExpiresAtMS: millis(s.IdleExpiresAt),
 		Confirmed: s.Confirmed, LastDelivery: s.LastDelivery, LastDeliveryAtMS: millis(s.LastDeliveryAt),
 		Problem: s.Problem,

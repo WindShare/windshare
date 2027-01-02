@@ -32,6 +32,7 @@ fn seconds(value: u64) -> Duration {
 
 fn account(id: u8) -> Grant {
     Grant::Account {
+        generation: 1,
         issuer: [9; 32],
         account: [id; 16],
         valid_until: seconds(3600),
@@ -268,6 +269,7 @@ fn account_limits_follow_the_issuer_and_account_across_devices_and_refresh() {
         Reply::Reserved(fixture_lease(2)),
     );
     let other = Grant::Account {
+        generation: 1,
         issuer: [8; 32],
         account: [1; 16],
         valid_until: seconds(100),

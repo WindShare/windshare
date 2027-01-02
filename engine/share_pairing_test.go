@@ -29,15 +29,15 @@ func TestPickupEntryFollowsPublishedFrontendEvenWithExplicitRelay(t *testing.T) 
 	}
 	for _, tc := range []struct {
 		frontend string
-		reusable bool
+		access   RepeatAccess
 	}{
-		{network.LinkHost, false},
-		{network.BackupEntry, false},
-		{network.LinkHost + "/custom", true},
+		{network.LinkHost, RepeatWithAccount},
+		{network.BackupEntry, RepeatWithAccount},
+		{network.LinkHost + "/custom", RepeatByDeployment},
 	} {
 		task.selection.Frontend = tc.frontend
 		entry, err := task.PickupEntry()
-		if err != nil || entry.PageURL != tc.frontend+"/p" || entry.Reusable != tc.reusable {
+		if err != nil || entry.PageURL != tc.frontend+"/p" || entry.RepeatAccess != tc.access {
 			t.Fatalf("pickup entry for %s: %+v, %v", tc.frontend, entry, err)
 		}
 	}

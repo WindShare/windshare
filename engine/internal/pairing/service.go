@@ -20,11 +20,13 @@ import (
 const nativeMount = "/v2/pairing"
 
 var (
-	ErrService     = errors.New("pairing: invalid service binding")
-	ErrUnavailable = errors.New("pairing: service unavailable")
-	ErrDenied      = errors.New("pairing: access denied")
-	ErrBusy        = errors.New("pairing: service busy")
-	ErrLost        = errors.New("pairing: lease lost")
+	ErrLoginRequired = errors.New("pairing: sign in to enable repeated pickups")
+	errGeneration    = errors.New("pairing: signing generation changed")
+	ErrService       = errors.New("pairing: invalid service binding")
+	ErrUnavailable   = errors.New("pairing: service unavailable")
+	ErrDenied        = errors.New("pairing: access denied")
+	ErrBusy          = errors.New("pairing: service busy")
+	ErrLost          = errors.New("pairing: lease lost")
 )
 
 // The admission key participates in connection identity and cannot be
@@ -93,6 +95,10 @@ func dial(ctx context.Context, service Service) (socket, error) {
 	if err != nil {
 		if response != nil {
 			switch response.StatusCode {
+			case http.StatusConflict:
+				if response.Header.Get("X-Windshare-Error") == "generation_mismatch" {
+					return nil, errGeneration
+				}
 			case http.StatusForbidden, http.StatusUnauthorized:
 				return nil, ErrDenied
 			case http.StatusTooManyRequests, http.StatusServiceUnavailable:
