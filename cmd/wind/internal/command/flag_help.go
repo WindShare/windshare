@@ -30,7 +30,7 @@ func writeOptions(help *strings.Builder, registered []registeredOption) {
 	usageLayout := strings.NewReplacer("\n", "\n"+optionUsageIndent, "\t", " ")
 	for _, opt := range options {
 		help.WriteString(optionIndent)
-		help.WriteString(opt.label(", "))
+		help.WriteString(opt.label(", ", opt.optionalValue))
 		help.WriteByte('\n')
 		help.WriteString(optionUsageIndent)
 		help.WriteString(usageLayout.Replace(opt.Usage))
@@ -43,9 +43,9 @@ func writeOptions(help *strings.Builder, registered []registeredOption) {
 
 // Syntax leaves grouping, optionality and repetition to the command that
 // owns the grammar. The option itself owns spellings and value arity.
-func (opt Option) Syntax() string { return opt.label("|") }
+func (opt Option) Syntax() string { return opt.label("|", false) }
 
-func (opt Option) label(separator string) string {
+func (opt Option) label(separator string, optional bool) string {
 	names := append([]string{opt.Name}, opt.Aliases...)
 	// Short spellings come first even when the long name is canonical.
 	slices.SortStableFunc(names, func(a, b string) int {
@@ -58,7 +58,9 @@ func (opt Option) label(separator string) string {
 		names[i] = formatOptionName(name)
 	}
 	label := strings.Join(names, separator)
-	if opt.Placeholder != "" {
+	if optional {
+		label += " [<" + opt.Placeholder + ">]"
+	} else if opt.Placeholder != "" {
 		label += " <" + opt.Placeholder + ">"
 	}
 	return label

@@ -410,16 +410,15 @@ func TestGetAliasLinkKeepsDirectoryRefreshAndSkipsFrontendsAndCommunity(t *testi
 
 func TestReceiveNetworkPolicy(t *testing.T) {
 	cases := []struct {
-		name string
-		req  receiveRequest
-		want networkPolicy
+		name         string
+		capability   link.Link
+		connectivity engine.ConnectivityPolicy
+		want         networkPolicy
 	}{
 		{
-			name: "direct relay auto link refreshes directory when expired and disables frontends and community",
-			req: receiveRequest{
-				link:         link.Link{Relays: []string{"ws://127.0.0.1:18080/v2/ws"}},
-				connectivity: engine.ConnectivityAuto,
-			},
+			name:         "direct relay auto link refreshes directory when expired and disables frontends and community",
+			capability:   link.Link{Relays: []string{"ws://127.0.0.1:18080/v2/ws"}},
+			connectivity: engine.ConnectivityAuto,
 			want: networkPolicy{
 				directoryRefresh:   networkdirectory.RefreshWhenExpired,
 				skipFrontendProbes: true,
@@ -427,11 +426,9 @@ func TestReceiveNetworkPolicy(t *testing.T) {
 			},
 		},
 		{
-			name: "direct relay p2p-only link refreshes directory when expired and disables frontends and community",
-			req: receiveRequest{
-				link:         link.Link{Relays: []string{"ws://127.0.0.1:18080/v2/ws"}},
-				connectivity: engine.ConnectivityP2POnly,
-			},
+			name:         "direct relay p2p-only link refreshes directory when expired and disables frontends and community",
+			capability:   link.Link{Relays: []string{"ws://127.0.0.1:18080/v2/ws"}},
+			connectivity: engine.ConnectivityP2POnly,
 			want: networkPolicy{
 				directoryRefresh:   networkdirectory.RefreshWhenExpired,
 				skipFrontendProbes: true,
@@ -439,11 +436,9 @@ func TestReceiveNetworkPolicy(t *testing.T) {
 			},
 		},
 		{
-			name: "direct relay-only link disables directory polling, frontend probes, and community",
-			req: receiveRequest{
-				link:         link.Link{Relays: []string{"ws://127.0.0.1:18080/v2/ws"}},
-				connectivity: engine.ConnectivityRelayOnly,
-			},
+			name:         "direct relay-only link disables directory polling, frontend probes, and community",
+			capability:   link.Link{Relays: []string{"ws://127.0.0.1:18080/v2/ws"}},
+			connectivity: engine.ConnectivityRelayOnly,
 			want: networkPolicy{
 				directoryRefresh:   networkdirectory.RefreshManual,
 				skipFrontendProbes: true,
@@ -451,11 +446,9 @@ func TestReceiveNetworkPolicy(t *testing.T) {
 			},
 		},
 		{
-			name: "alias auto link keeps periodic directory and disables frontend probes and community",
-			req: receiveRequest{
-				link:         link.Link{NodeAliases: []string{"jp1"}},
-				connectivity: engine.ConnectivityAuto,
-			},
+			name:         "alias auto link keeps periodic directory and disables frontend probes and community",
+			capability:   link.Link{NodeAliases: []string{"jp1"}},
+			connectivity: engine.ConnectivityAuto,
 			want: networkPolicy{
 				directoryRefresh:   networkdirectory.RefreshPeriodic,
 				skipFrontendProbes: true,
@@ -463,11 +456,9 @@ func TestReceiveNetworkPolicy(t *testing.T) {
 			},
 		},
 		{
-			name: "alias relay-only link keeps periodic directory and disables frontend probes and community",
-			req: receiveRequest{
-				link:         link.Link{NodeAliases: []string{"jp1"}},
-				connectivity: engine.ConnectivityRelayOnly,
-			},
+			name:         "alias relay-only link keeps periodic directory and disables frontend probes and community",
+			capability:   link.Link{NodeAliases: []string{"jp1"}},
+			connectivity: engine.ConnectivityRelayOnly,
 			want: networkPolicy{
 				directoryRefresh:   networkdirectory.RefreshPeriodic,
 				skipFrontendProbes: true,
@@ -477,7 +468,7 @@ func TestReceiveNetworkPolicy(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := receiveNetworkPolicy(tc.req); got != tc.want {
+			if got, _ := (linkSource{tc.capability}).prepare(tc.connectivity); got != tc.want {
 				t.Fatalf("receiveNetworkPolicy() = %+v, want %+v", got, tc.want)
 			}
 		})

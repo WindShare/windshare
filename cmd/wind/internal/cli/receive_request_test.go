@@ -249,8 +249,9 @@ func TestReceiveLinkDiagnosticsDistinguishKnownFailures(t *testing.T) {
 				var stderr bytes.Buffer
 				app := &App{Stderr: &stderr, Stdout: &bytes.Buffer{}, Stdin: strings.NewReader("")}
 				request, outcome := app.parseReceiveRequest(context.Background(), command, valid.args)
-				if outcome != requestParseReady || request.link.ShareID != capability.ShareID || stderr.Len() != 0 {
-					t.Fatalf("outcome=%d share=%q stderr=%q", outcome, request.link.ShareID, stderr.String())
+				source, ok := request.source.(linkSource)
+				if outcome != requestParseReady || !ok || source.capability.ShareID != capability.ShareID || stderr.Len() != 0 {
+					t.Fatalf("outcome=%d share=%q stderr=%q", outcome, source.capability.ShareID, stderr.String())
 				}
 			})
 		}

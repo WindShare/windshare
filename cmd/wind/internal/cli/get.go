@@ -39,7 +39,7 @@ type receiveRequest struct {
 	restartCheckpoint string
 	outDir            string
 	selection         receiveSelection
-	link              link.Link
+	source            receiveSource
 	connectivity      engine.ConnectivityPolicy
 	observation       observationOptions
 	waitTimeout       time.Duration
@@ -66,7 +66,8 @@ func (a *App) runReceive(ctx context.Context, command receiveCommand, args []str
 		return ExitFailure
 	}
 	defer runtime.Close()
-	closeApp, err := a.ensureApplication(runtime.diagnosticSink(), receiveNetworkPolicy(request))
+	policy, acquire := request.source.prepare(request.connectivity)
+	closeApp, err := a.ensureApplication(runtime.diagnosticSink(), policy)
 	if err != nil {
 		runtime.StageCommandFailure(ExitFailure, classifyFailure(err))
 		return ExitFailure
@@ -88,18 +89,24 @@ func (a *App) runReceive(ctx context.Context, command receiveCommand, args []str
 			RestartCheckpoint: request.restartCheckpoint,
 		}
 	}
+	capability, err := acquire(ctx, a.application, factory)
+	if err != nil {
+		return runtime.failPickup(err)
+	}
+	defer clear(capability.ReadSecret)
 	pause := a.interactiveReceivePause()
+	_, fromPickup := request.source.(pickupSource)
 	task, err := a.application.StartReceive(ctx, engine.ReceiveRequest{
 		Admission:    request.admission,
 		OperationID:  request.operationID,
-		Capability:   request.link,
+		Capability:   capability,
 		Only:         request.selection.paths,
 		Connectivity: request.connectivity,
 		WaitTimeout:  request.waitTimeout,
 		Output:       factory,
 		Destination:  destination,
 		Diagnostics:  runtime.diagnosticSink(),
-		OnPause:      pause.handler(),
+		OnPause:      receivePauseHandler(pause, fromPickup, request.waitTimeout),
 	})
 	if err != nil {
 		return runtime.failToStart(err)
@@ -124,6 +131,7 @@ func (a *App) runReceive(ctx context.Context, command receiveCommand, args []str
 		selection:       request.selection,
 		outputDirectory: destination,
 		taskID:          task.ID(),
+		fromPickup:      fromPickup,
 	}, runtime, closeErr)
 }
 
@@ -153,6 +161,9 @@ func receiveLinkDiagnostic(err error) string {
 }
 
 func receiveHelpSynopsis(cmd receiveCommand) string {
+	if cmd == receiveGet {
+		return "get [options] <link>\n       " + command.Name + " get [options] --code [<digits>] [--front-url <url>]"
+	}
 	return string(cmd) + " [options] <link>"
 }
 
@@ -164,6 +175,8 @@ type receiveFlagValues struct {
 	outDir            string
 	waitTimeout       time.Duration
 	keyString         string
+	code              command.OptionalValue
+	frontURL          string
 	connectivityName  string
 	only              command.RepeatedFlag
 	observation       observationOptions
@@ -180,6 +193,8 @@ func newReceiveFlagSet(cmd receiveCommand) (*command.FlagSet, *receiveFlagValues
 	// their contracts allow. Retry can never silently become a new download.
 	switch cmd {
 	case receiveGet:
+		flags.Var(&values.code, command.Option{Name: "code", Placeholder: "digits", Usage: "use a 9-digit pickup code. Omit the digits for hidden input to avoid shell history"})
+		flags.StringVar(&values.frontURL, "", command.Option{Name: "front-url", Placeholder: "url", Usage: "frontend base URL for --code (defaults to the saved or built-in website)"})
 		flags.BoolVar(&values.redownload, false, command.Option{Name: "redownload", Usage: "start a separate download in a new reserved destination; retain the original task"})
 	case receiveResumeRetry:
 		values.admission = engine.ReceiveResumeExisting
@@ -254,10 +269,6 @@ func (a *App) parseReceiveRequest(ctx context.Context, cmd receiveCommand, args 
 		a.writeCompleteLine("%s: -o must name an output directory", name)
 		return receiveRequest{}, requestParseUsageFailure
 	}
-	if len(positional) != 1 {
-		a.writeCompleteLine("%s: exactly one link argument is required", name)
-		return receiveRequest{}, requestParseUsageFailure
-	}
 	selection, err := normalizeReceiveSelection(values.only)
 	if err != nil {
 		a.writeCompleteLine("%s: %v", name, err)
@@ -285,14 +296,9 @@ func (a *App) parseReceiveRequest(ctx context.Context, cmd receiveCommand, args 
 		a.writeCompleteLine("%s: invalid value %q for --connectivity: must be auto, relay-only, or p2p-only", name, command.RedactToken(values.connectivityName))
 		return receiveRequest{}, requestParseUsageFailure
 	}
-	capability, err := a.resolveLink(ctx, positional[0], values.keyString)
-	if ctx.Err() != nil {
-		a.writeCompleteLine("%s: cancelled", name)
-		return receiveRequest{}, requestParseCancelled
-	}
-	if err != nil {
-		a.writeCompleteLine("%s: %s", name, receiveLinkDiagnostic(err))
-		return receiveRequest{}, requestParseUsageFailure
+	source, outcome := a.parseReceiveSource(ctx, flags, values, positional)
+	if outcome != requestParseReady {
+		return receiveRequest{}, outcome
 	}
 	admission := values.admission
 	if values.redownload {
@@ -300,9 +306,37 @@ func (a *App) parseReceiveRequest(ctx context.Context, cmd receiveCommand, args 
 	}
 	return receiveRequest{
 		admission: admission, operationID: operationID, restartCheckpoint: values.restartCheckpoint,
-		outDir: values.outDir, selection: selection, link: capability, connectivity: connectivity,
+		outDir: values.outDir, selection: selection, source: source, connectivity: connectivity,
 		observation: values.observation, waitTimeout: values.waitTimeout,
 	}, requestParseReady
+}
+
+// Resolve local options first so an invalid download never prompts for a secret.
+func (a *App) parseReceiveSource(ctx context.Context, flags *command.FlagSet, values *receiveFlagValues, positional []string) (receiveSource, requestParseOutcome) {
+	switch {
+	case flags.WasSet("code"):
+		if flags.WasSet("key") || !acceptPickupGroups(&values.code, positional) {
+			a.writeCompleteLine("%s: use --code without a link or --key", flags.Name())
+			return nil, requestParseUsageFailure
+		}
+		return a.parsePickup(ctx, flags, values)
+	case flags.WasSet("front-url"):
+		a.writeCompleteLine("%s: --front-url requires --code", flags.Name())
+		return nil, requestParseUsageFailure
+	case len(positional) != 1:
+		a.writeCompleteLine("%s: exactly one link argument is required", flags.Name())
+		return nil, requestParseUsageFailure
+	}
+	capability, err := a.resolveLink(ctx, positional[0], values.keyString)
+	if ctx.Err() != nil {
+		a.writeCompleteLine("%s: cancelled", flags.Name())
+		return nil, requestParseCancelled
+	}
+	if err != nil {
+		a.writeCompleteLine("%s: %s", flags.Name(), receiveLinkDiagnostic(err))
+		return nil, requestParseUsageFailure
+	}
+	return linkSource{capability}, requestParseReady
 }
 
 // receiveSelection pairs each canonical --only target with the spelling the
@@ -523,15 +557,15 @@ func parseBareTimeoutSeconds(value string) (time.Duration, error) {
 // relay links stay quiet while local trust is fresh and refresh on expiry so
 // ICE keeps signed STUN endpoints, while relay-only direct links disable
 // background polling completely because they create no ICE connections.
-func receiveNetworkPolicy(request receiveRequest) networkPolicy {
+func receiveNetworkPolicy(capability link.Link, connectivity engine.ConnectivityPolicy) networkPolicy {
 	policy := networkPolicy{
 		skipFrontendProbes: true,
 		disableCommunity:   true,
 	}
-	if len(request.link.NodeAliases) > 0 {
+	if len(capability.NodeAliases) > 0 {
 		return policy
 	}
-	if request.connectivity == engine.ConnectivityRelayOnly {
+	if connectivity == engine.ConnectivityRelayOnly {
 		policy.directoryRefresh = networkdirectory.RefreshManual
 		return policy
 	}

@@ -77,11 +77,17 @@ type Config struct {
 	Now             func() time.Time
 	Order           func(int) []int
 	Diagnostics     diagnostics.Sink
+
+	// RefreshAfter delays background traffic until a command learns its
+	// routing requirements. The first value can only narrow RefreshMode.
+	// Closing without a value leaves the directory in manual mode.
+	RefreshAfter <-chan RefreshMode
 }
 
 type Directory struct {
 	config            Config
 	mu                sync.Mutex
+	refreshMode       RefreshMode
 	current           nodedirectory.Snapshot
 	highest           nodedirectory.Cursor
 	refreshing        *refreshCycle
@@ -122,13 +128,17 @@ func New(config Config) (*Directory, error) {
 		close(directory.done)
 		return directory, nil
 	}
-	directory.initSchedule()
+	if config.RefreshAfter != nil {
+		directory.refreshMode = RefreshManual
+	} else {
+		directory.initSchedule()
+	}
 	go directory.run()
 	return directory, nil
 }
 
 func (directory *Directory) initSchedule() {
-	if directory.config.RefreshMode != RefreshWhenExpired {
+	if directory.refreshMode != RefreshWhenExpired {
 		return
 	}
 	// Schedule at pre-grace expiry (TrustedUntil(0)) so background refresh runs
@@ -145,7 +155,7 @@ func (directory *Directory) initSchedule() {
 // fresh (pre-grace), so failures in those states throttle explicit callers
 // without starting background polling.
 func (directory *Directory) backgroundMaintenanceActiveLocked(now time.Time) bool {
-	switch directory.config.RefreshMode {
+	switch directory.refreshMode {
 	case RefreshPeriodic:
 		return true
 	case RefreshWhenExpired:
@@ -156,7 +166,7 @@ func (directory *Directory) backgroundMaintenanceActiveLocked(now time.Time) boo
 }
 
 func (directory *Directory) nextPeriodicRefreshLocked(now time.Time) time.Time {
-	switch directory.config.RefreshMode {
+	switch directory.refreshMode {
 	case RefreshManual:
 		return time.Time{}
 	case RefreshWhenExpired:
@@ -277,6 +287,7 @@ func openDirectory(parent context.Context, config Config) (*Directory, error) {
 	ctx, cancel := context.WithCancel(parent)
 	directory := &Directory{
 		config: config, ctx: ctx, cancel: cancel, done: make(chan struct{}),
+		refreshMode:     config.RefreshMode,
 		scheduleChanged: make(chan struct{}, 1), changed: make(chan struct{}),
 		aliasRetries: make(map[string]aliasRetry),
 	}
@@ -386,7 +397,7 @@ func (directory *Directory) Refresh(ctx context.Context) error {
 func (directory *Directory) TriggerRefresh() {
 	directory.mu.Lock()
 	defer directory.mu.Unlock()
-	if directory.config.RefreshMode == RefreshManual || !directory.hasRefreshSource() {
+	if directory.refreshMode == RefreshManual || !directory.hasRefreshSource() {
 		return
 	}
 	if directory.refreshing != nil || directory.failures != 0 {
@@ -536,6 +547,20 @@ func (directory *Directory) emitMirrorAttempt(now time.Time, read mirrorRead, st
 
 func (directory *Directory) run() {
 	defer close(directory.done)
+	if ready := directory.config.RefreshAfter; ready != nil {
+		select {
+		case <-directory.ctx.Done():
+			return
+		case demand, ok := <-ready:
+			if !ok || demand >= RefreshManual {
+				return
+			}
+			directory.mu.Lock()
+			directory.refreshMode = directory.config.RefreshMode.Narrow(demand)
+			directory.initSchedule()
+			directory.mu.Unlock()
+		}
+	}
 	directory.mu.Lock()
 	delay := directory.scheduleWaitLocked()
 	directory.mu.Unlock()

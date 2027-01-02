@@ -2,14 +2,28 @@ package engine
 
 import (
 	"context"
+	"strings"
+	"unicode"
 
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/networkendpoint"
+	"github.com/windshare/windshare/core/pairing"
 	transport "github.com/windshare/windshare/engine/internal/pairing"
 	"github.com/windshare/windshare/engine/internal/task"
 )
 
 type PickupRequest = transport.PickupRequest
+
+// ParsePickupCode accepts separators found in pasted user input, while the
+// protocol parser remains strict about ASCII digits and wire spelling.
+func ParsePickupCode(input string) (pairing.Code, error) {
+	return pairing.ParseCode(strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || unicode.Is(unicode.Pd, r) || r == '−' || r == '\ufeff' {
+			return -1
+		}
+		return r
+	}, input))
+}
 
 var (
 	ErrPickupBlocked   = transport.ErrBlocked

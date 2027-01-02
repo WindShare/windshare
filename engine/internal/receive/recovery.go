@@ -326,7 +326,7 @@ func (outcome RecoveryOutcome) Retryable() bool {
 	return !outcome.NeedsInspection() && outcome.RetryableAfterInspection()
 }
 
-// Pause is a settled attempt while the operation still owns its output. The
+// Pause is a settled attempt while the task still owns its destination. The
 // decision port is optional; unattended callers always get an explicit result.
 // Cause stays internal to package engine, which projects it into a closed
 // engine.Failure before invoking caller callbacks.
@@ -491,29 +491,24 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 	for attemptNumber := uint64(1); ; attemptNumber++ {
 		outcome := attempt(ctx, input, deps, &retained)
 		completed = state.beginAttempt(outcome, retained.scope, &input, &deps)
-		if cleanCompletedAttempt(completed) || retained.operation == nil || !retained.operation.Valid() {
+		if cleanCompletedAttempt(completed) {
 			return
 		}
-		control := settleRetainedOutput(&completed, &state, &retained, deps.Control)
+		var control output.OperationControl
+		var actions []RecoveryAction
+		switch {
+		case retained.operation != nil && retained.operation.Valid():
+			control = settleRetainedOutput(&completed, &state, &retained, deps.Control)
+			actions = pauseActions(completed.Value.Recovery, control != nil)
+		case request.OnPause != nil && input.session == nil && retained.authority != nil && outcome.initialJoinTimedOut() && completed.Value.Recovery.Retryable():
+			// Initial JOIN precedes output reservation. Keep the authority,
+			// capability and relay cooldowns alive without offering discard.
+			actions = []RecoveryAction{RecoveryRetry, RecoveryExit}
+		default:
+			return
+		}
 		recovery := completed.Value.Recovery
-		actions := pauseActions(recovery, control != nil)
-		deps.Control.Diagnostics.Emit(diagnostics.New("receive.output_recovery_evaluated", diagnostics.Fields{
-			"operation":           diagnostics.Identity(completed.Value.Operation.Bytes()),
-			"share_instance_id":   diagnostics.Identity(state.shareInstance.Bytes()),
-			"attempt":             diagnostics.Uint(attemptNumber),
-			"outcome":             diagnostics.Text(completed.Outcome.String()),
-			"failure_class":       diagnostics.Text(completed.FailureClass.String()),
-			"reason":              diagnostics.Text(recovery.Reason.String()),
-			"retention":           diagnostics.Text(recovery.Retention.String()),
-			"cleanup_scope":       diagnostics.Text(completed.Value.CleanupScope.String()),
-			"share_stop":          diagnostics.Text(recovery.ShareStop.String()),
-			"source_drift":        diagnostics.Text(recovery.SourceDrift.String()),
-			"inspection_required": diagnostics.Bool(recovery.NeedsInspection()),
-			"cleanup_pending":     diagnostics.Bool(recovery.CleanupPending()),
-			"needs_new_link":      diagnostics.Bool(recovery.NeedsNewLink()),
-			"output_idle":         diagnostics.Bool(control != nil),
-			"retry_allowed":       diagnostics.Bool(slices.Contains(actions, RecoveryRetry)),
-		}))
+		state.traceRecovery(deps.Control.Diagnostics, completed, attemptNumber, control != nil, actions)
 		if ctx.Err() != nil || request.OnPause == nil || len(actions) == 0 {
 			return
 		}

@@ -4,7 +4,7 @@
 > This page only outlines the CLI's shape and vocabulary. The code under [`cmd/wind/`](../cmd/wind/)
 > and [`engine/`](../engine/) is the source of truth for specifics.
 
-`wind` shares local files and directories, downloads capability links, enrolls or imports relay settings,
+`wind` shares local files and directories, downloads by link or pickup code, enrolls or imports relay settings,
 and inspects or discards unfinished downloads. Capability links, split keys, pickup codes, and version output
 (`wind --version`, `-V`, `version`) are written to stdout; progress, prompts, and diagnostics go to stderr.
 See [installation](installation.md).
@@ -71,9 +71,12 @@ wind config import <file|-> [--front-url <url>] [-v|--verbose]
 
 ```text
 wind get <link> [-o <directory>] [--only <path>]... [--redownload] [--key <key-string>] [--connectivity auto|relay-only|p2p-only] [--wait-timeout <duration>]
+wind get --code [<digits>] [--front-url <url>] [download options]
 ```
 
-- `--wait-timeout` limits the wait for the first connection and each later reconnection; `0` uses the default first-join limit and waits indefinitely after joining. A bare integer is seconds (`10` or `10s`).
+- `--code` reads nine digits privately from the terminal or one line from stdin. Inline codes may remain in shell history. `--front-url` overrides the saved or built-in website with the sender’s base URL (omit the pickup page suffix `/p`).
+- Retry a connection timeout in the same terminal without another code. Non-interactive pickups retry the first connection once unless `--wait-timeout` is positive. The CLI forgets the grant on exit.
+- `--wait-timeout` limits the wait for the first connection and each later reconnection. `0` uses the default first-join limit and waits indefinitely after joining. A bare integer is seconds (`10` or `10s`).
 - Joins the share, resolves the selected catalog paths (`--only`, repeatable), and writes the result under `-o` (default `.`), validating `-o` before connecting and creating a missing `-o` directory when starting the download. Paths are relative, slash-separated, case-sensitive, and start with the shared file or folder name (`d/a.txt` when sharing `d`); a trailing directory slash and equivalent Unicode forms are normalized, and repeated paths are ignored. A bare link uses `--key` or prompts for the key on stdin.
 - Terminal result states are `success`, `partial`, `paused`, `stopped`, and `failed`. Source omissions produce `partial` with a nonzero exit status; published files remain complete. The sender reports sampled skipped names and reasons, including missing permissions and sibling names that match ignoring letter case or Unicode form. A skipped directory excludes its whole subtree. Fix source access or names and share again; retrying the same link does not restore omitted items.
 

@@ -166,6 +166,18 @@ func parseFlagOccurrence(fs *flag.FlagSet, args []string) (int, error) {
 		return 0, classifyUnregisteredOption(prefix, name, hasValue)
 	}
 	option := formatOptionName(registered.Name)
+	if optional, ok := registered.Value.(*OptionalValue); ok {
+		if optional.seen {
+			return 0, fmt.Errorf("specify %s only once", option)
+		}
+		if !hasValue && (len(args) < 2 || strings.HasPrefix(args[1], "-")) {
+			if err := fs.Set(registered.Name, ""); err != nil {
+				return 0, err
+			}
+			optional.Supplied = false
+			return 1, nil
+		}
+	}
 	if isSwitch(registered.Value) {
 		if !hasValue {
 			value = "true"

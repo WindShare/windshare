@@ -29,8 +29,9 @@ type ReceiveDirectoryFailureKind = receive.DirectoryFailureKind
 type ReceiveDirectoryFailure = receive.DirectoryFailure
 type ReceiveItemFailures = receive.ItemFailures
 
-// ReceivePause describes a settled receive attempt while the operation still
-// owns its retained output and awaits a recovery decision. Both Failure and
+// ReceivePause describes a settled attempt while the task owns its destination.
+// A zero Operation means initial JOIN timed out before any output reservation.
+// Only retry and exit are available then. Both Failure and
 // ItemFailures are closed, privacy-safe domain projections computed by Engine.
 type ReceivePause struct {
 	// RelayRetryAfter is the remaining wait at pause time when every relay is cooling down.

@@ -513,6 +513,11 @@ type attemptOutcome struct {
 	preparation preparationOutcome
 }
 
+func (outcome attemptOutcome) initialJoinTimedOut() bool {
+	return outcome.kind == attemptOutcomePreparation && outcome.preparation.step == stepNetworkFailure &&
+		outcome.preparation.shareInstance.IsZero() && errors.Is(outcome.preparation.failure.Cause, relayset.ErrReceiverUnavailable)
+}
+
 func transferAttemptOutcome(input SettlementInput) attemptOutcome {
 	return attemptOutcome{kind: attemptOutcomeTransfer, transfer: input}
 }

@@ -97,8 +97,9 @@ func TestPublishedLinksPreserveCapabilityAndResolveRelays(t *testing.T) {
 					request, outcome := app.parseReceiveRequest(context.Background(), receiveGet, args)
 					want := capability
 					want.Relays = test.wantRelays
-					if outcome != requestParseReady || !reflect.DeepEqual(request.link, want) {
-						t.Fatalf("published link cannot be received: outcome=%d relays=%v stderr=%s", outcome, request.link.Relays, stderr.String())
+					source, ok := request.source.(linkSource)
+					if outcome != requestParseReady || !ok || !reflect.DeepEqual(source.capability, want) {
+						t.Fatalf("published link cannot be received: outcome=%d relays=%v stderr=%s", outcome, source.capability.Relays, stderr.String())
 					}
 				}
 			}

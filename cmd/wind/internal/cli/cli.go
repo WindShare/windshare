@@ -65,6 +65,8 @@ func usageText() string {
 
   ` + command.Name + ` get <link> ` + getOptions + `
   ` + command.Name + ` get -o <directory> <link> ` + getOptions + `
+  ` + command.Name + ` get --code [<digits>] [--front-url <url>] [-o <directory>] [options]
+      Omit the digits for hidden input. Command-line codes may remain in shell history.
       Save one ordinary named result inside the output container; -o defaults to the current directory.
       Compatible active downloads reuse their frozen result name and verified progress.
       --redownload starts a separate download in a new reserved destination while retaining existing progress.
@@ -373,6 +375,7 @@ func accountEmptyConfigEnvError(service *account.Service) error {
 // mutating trust or identity fields on the cached base network config.
 type networkPolicy struct {
 	directoryRefresh   networkdirectory.RefreshMode
+	refreshAfter       <-chan networkdirectory.RefreshMode
 	skipFrontendProbes bool
 	disableCommunity   bool
 }
@@ -383,6 +386,9 @@ func applyNetworkPolicy(base *networkconfig.Config, policy networkPolicy) *netwo
 	}
 	scoped := *base
 	scoped.Directory.RefreshMode = scoped.Directory.RefreshMode.Narrow(policy.directoryRefresh)
+	if policy.refreshAfter != nil {
+		scoped.Directory.RefreshAfter = policy.refreshAfter
+	}
 	if policy.skipFrontendProbes {
 		scoped.SkipFrontendProbes = true
 	}

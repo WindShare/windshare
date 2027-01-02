@@ -20,7 +20,23 @@ type Option struct {
 
 type registeredOption struct {
 	Option
-	defaultText string
+	defaultText   string
+	optionalValue bool
+}
+
+// OptionalValue distinguishes a bare option (prompt) from an explicitly
+// empty value. Its contents never become a help default.
+type OptionalValue struct {
+	Value    string
+	Supplied bool
+	seen     bool
+}
+
+func (*OptionalValue) String() string { return "" }
+
+func (v *OptionalValue) Set(value string) error {
+	v.Value, v.Supplied, v.seen = value, true, true
+	return nil
 }
 
 // FlagSet keeps parsed values private. Both help entry points must see the
@@ -85,7 +101,8 @@ func (fs *FlagSet) register(opt Option, defaultText string) {
 	for _, alias := range opt.Aliases {
 		fs.parser.Var(value, alias, opt.Usage)
 	}
-	fs.options = append(fs.options, registeredOption{Option: opt, defaultText: defaultText})
+	_, optional := value.(*OptionalValue)
+	fs.options = append(fs.options, registeredOption{Option: opt, defaultText: defaultText, optionalValue: optional})
 }
 
 func (opt Option) matches(name string) bool {

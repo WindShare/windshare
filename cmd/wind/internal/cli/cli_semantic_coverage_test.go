@@ -195,7 +195,7 @@ func detailedOptions(section string) map[string]string {
 			continue
 		}
 		var placeholder string
-		if last := fields[len(fields)-1]; strings.HasPrefix(last, "<") {
+		if last := strings.Trim(fields[len(fields)-1], "[]"); strings.HasPrefix(last, "<") {
 			placeholder = last
 			fields = fields[:len(fields)-1]
 		}
@@ -566,8 +566,9 @@ func TestGetCapabilityInputStaysLocalAndUnambiguous(t *testing.T) {
 		for _, args := range [][]string{{full}, {bare, "--key", key}} {
 			app, _, stderr := newSemanticTestApp(strings.NewReader(""))
 			request, parse := app.parseReceiveRequest(context.Background(), receiveGet, args)
-			if parse != requestParseReady || !reflect.DeepEqual(request.link.Relays, []string{"https://relay.example"}) {
-				t.Fatalf("parse=%d relays=%v stderr=%q", parse, request.link.Relays, stderr.String())
+			source, ok := request.source.(linkSource)
+			if parse != requestParseReady || !ok || !reflect.DeepEqual(source.capability.Relays, []string{"https://relay.example"}) {
+				t.Fatalf("parse=%d relays=%v stderr=%q", parse, source.capability.Relays, stderr.String())
 			}
 		}
 	})
