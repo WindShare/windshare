@@ -126,8 +126,11 @@ same comma-separated ingress IPv4 and IPv6 addresses as the authority before
 enabling mainland traffic. The more specific `api.ourworld.top/v1/pairing/*`
 route and the mainland [Caddy](authority.Caddyfile.template) or
 [Nginx](nginx-authority.conf.template) upstream `pairing.windshare.cc` must
-reach the same Worker. Verify a one-time pickup across the two ingress paths.
-Anonymous senders need no signing secrets and cannot issue reusable codes.
+reach the same Worker. Verify one-time and signed-in reusable pickups across
+the two ingress paths. The Worker needs no signing secrets: reusable codes
+verify authority pickup tickets offline against `AUTHORITY_ROOT` in
+`wrangler.toml` (matching `authority.root` in [release.json](release.json)),
+while anonymous senders remain limited to one-time codes.
 
 ### Donations Worker
 
