@@ -13,7 +13,6 @@ import {
   createProtocolTraceSource,
   createReceiverTraceSource,
 } from '../application/diagnostics/receive-trace'
-import { isShareRouteUrl } from '../ui/capability/location'
 import { ReceiverController } from '../ui/controller'
 import { ReceiverApp } from '../ui/ReceiverApp'
 import { ReceiverDownloads } from '../ui/receiver-presentation/ReceiverTasks'
@@ -38,7 +37,6 @@ export function createReceiverRuntime(
     recordFailure: createFailureReporter(runtime),
   })
   controller.initialize({ capabilityInput: null, pageUrl })
-  const isShareRoute = isShareRouteUrl(pageUrl)
   return {
     // Pickup is a child of the loaded receiver. A sibling entry would split
     // relay parsing into another request on every ordinary link open.
@@ -49,7 +47,7 @@ export function createReceiverRuntime(
     openLocation: captured => controller.openLocation(captured),
     refreshDownloads: () => controller.refreshDownloads(),
     View: function ReceiverSurface(props) {
-      return <ReceiverApp controller={controller} isShareRoute={isShareRoute} {...props} />
+      return <ReceiverApp controller={controller} {...props} />
     },
     Downloads: function RuntimeDownloads(props) {
       return <ReceiverDownloads controller={controller} {...props} />

@@ -1,3 +1,4 @@
+import type { ReceiveEntry } from '../capability/receive-entry'
 import { AppIcon } from '../controls/AppIcon'
 import { FailureNotice } from '../controls/FailureNotice'
 import { DiagnosticsEntry } from '../diagnostics/DiagnosticsEntry'
@@ -15,17 +16,17 @@ export function InitialJoinFailureCard({
   publicShareId,
   onRetry,
   onEnterAnotherLink,
-  isShareRoute = true,
+  entry,
 }: {
   readonly failure: ReceiverFailure
   readonly publicShareId: string | null
   readonly onRetry: (() => void) | undefined
   readonly onEnterAnotherLink: () => void
-  readonly isShareRoute?: boolean
+  readonly entry: ReceiveEntry
 }) {
   const t = useCopy(receiverCopy).connection
   const shell = useCopy(shellCopy)
-  const model = presentInitialJoinFailure(failure, t, isShareRoute)
+  const model = presentInitialJoinFailure(failure, t, entry === 'share-recovery')
 
   return <FocusedStatusCard
     variant="status"
@@ -45,7 +46,7 @@ export function InitialJoinFailureCard({
       {onRetry && <button type="button" className="primary-action" onClick={onRetry}>{t.retryNow}</button>}
       <button type="button" className={onRetry ? 'focused-secondary-action' : 'primary-action'} onClick={onEnterAnotherLink}>
         <AppIcon name="link" />
-        <span>{t.enterAnotherLink}</span>
+        <span>{entry === 'pickup' ? t.enterAnotherCode : t.enterAnotherLink}</span>
       </button>
     </> : undefined}
     footer={<>

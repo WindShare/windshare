@@ -333,6 +333,13 @@ export async function deleteOPFSTask(
   if (task.target.kind !== 'opfs') throw new TypeError('Only OPFS tasks own browser storage objects')
   const lock = await acquireTaskLock(task.taskId, env.locks)
   try {
+    // A different tab may have changed the record between selection and lock acquisition.
+    const current = await store.getTask(task.taskId)
+    if (current === undefined) return
+    if (current.backend !== 'opfs' || current.target.kind !== 'opfs' ||
+        current.shareInstance !== task.shareInstance || current.target.objectName !== task.target.objectName) {
+      throw new DOMException('The browser copy changed', 'InvalidStateError')
+    }
     const dir = await openTasksDirectory(env).catch((error: unknown) => {
       if (isNotFound(error)) return undefined
       throw error

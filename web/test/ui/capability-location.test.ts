@@ -146,12 +146,12 @@ describe('document capability intake', () => {
     port.dispatchEvent(pageTransitionEvent('pageshow', false))
     expect(accepted).not.toHaveBeenCalled()
 
-    // Restoring the exact frozen URL from bfcache (e.g. portal '/' during a cross-origin submitKey handoff) is a no-op.
+    // Restoring the exact frozen URL from bfcache (e.g. portal '/' during a cross-origin submitReceive handoff) is a no-op.
     port.dispatchEvent(pageTransitionEvent('pagehide', true))
     port.dispatchEvent(pageTransitionEvent('pageshow', true))
     expect(accepted).not.toHaveBeenCalled()
 
-    // Same-origin submitKey mutates location via replaceState without firing hashchange.
+    // Same-origin submitReceive mutates location via replaceState without firing hashchange.
     port.history.replaceState(port.history.state, '', 'https://receiver.invalid/s/share#synced-key')
 
     // A bfcache round-trip on the replaceState-updated URL must not emit a duplicate handoff inspection.

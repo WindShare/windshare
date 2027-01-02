@@ -1,5 +1,18 @@
 .detail-sheet.preview-sheet { width: min(960px, 90vw); }
 
+.detail-sheet .visit-copies {
+  margin: 20px 0;
+  min-width: 0;
+  border: 1px solid var(--receiver-rule);
+  border-radius: var(--receiver-radius-control);
+  padding: 12px 16px;
+  font-size: .875rem;
+}
+.visit-copies legend { font-weight: 600; }
+.visit-copies p { color: var(--receiver-muted); margin: 0 0 10px; }
+.visit-copies label { display: flex; align-items: center; gap: 8px; min-height: 40px; cursor: pointer; }
+.visit-copies input { accent-color: var(--receiver-accent); }
+
 /* Unified Inspector Sheet primitives */
 .detail-sheet .task-details {
   display: flex;

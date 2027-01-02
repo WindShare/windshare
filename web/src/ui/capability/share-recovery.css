@@ -133,11 +133,7 @@
   color: var(--receiver-accent);
 }
 
-.share-recovery-feedback[data-state="empty"],
-.share-recovery-feedback[data-state="unavailable"],
-.share-recovery-feedback[data-state="invalid"],
-.share-recovery-feedback[data-state="failed"],
-.share-recovery-feedback[data-state="requiresFullLink"] {
+.share-recovery-feedback:is([role="alert"], [data-state="empty"], [data-state="unavailable"]) {
   color: var(--receiver-error);
 }
 

@@ -4,6 +4,7 @@ import { DetailSheet } from './ui/controls/DetailSheet'
 import { RouteErrorBoundary } from './ui/controls/RouteErrorBoundary'
 import { isDonatePathname } from './ui/donate/route'
 import { shellCopy } from './ui/locales/shell'
+import { keyInputCopy } from './ui/locales/key-input'
 import { OpenInBrowserView } from './ui/open-in-browser/OpenInBrowserView'
 import { PortalApp } from './ui/portal/PortalApp'
 import { PortalIcon } from './ui/portal/PortalIcon'
@@ -19,6 +20,7 @@ import { FocusedStatusCard } from './ui/shell/FocusedStage'
 import type { DocumentOwner, DocumentSnapshot } from './document/owner'
 
 const DonatePage = lazy(() => import('./ui/donate/DonatePage'))
+const PickupPage = lazy(() => import('./ui/capability/PickupPage'))
 const ShareRecoveryView = lazy(() => import('./ui/capability/ShareRecoveryView').then(module => ({
   default: module.ShareRecoveryView,
 })))
@@ -28,6 +30,7 @@ function renderDocumentView(
   snapshot: DocumentSnapshot,
   connectingMotion: ConnectingMotionHandoff,
   isDonateRoute: boolean,
+  onEndAccess: (cleanup?: () => Promise<void>) => void,
 ): ReactNode {
   if (isDonateRoute) {
     return <RouteErrorBoundary
@@ -42,6 +45,8 @@ function renderDocumentView(
   }
   if (snapshot.view === 'receiver' && snapshot.runtime !== null) {
     return <snapshot.runtime.View
+      entry={owner.entry}
+      onEndAccess={onEndAccess}
       downloadsOpen={snapshot.downloadsOpen}
       onDownloadsOpenChange={owner.setDownloadsOpen}
     />
@@ -53,6 +58,14 @@ function renderDocumentView(
       connectingMotion={connectingMotion}
       downloads={<DocumentDownloads owner={owner} snapshot={snapshot} iconVariant="shell" />}
     />
+  }
+  if (snapshot.view === 'pickup') {
+    return <RouteErrorBoundary
+      fallback={<ShareRecoveryLoadFallback pickup />}
+      onError={error => console.error({ event: 'pickup_route_load_failed', error })}
+    >
+      <Suspense fallback={<AppShell />}><PickupPage controller={owner} /></Suspense>
+    </RouteErrorBoundary>
   }
   if (snapshot.view === 'share-recovery' && snapshot.recoveryReason !== null) {
     const downloads = <DocumentDownloads owner={owner} snapshot={snapshot} iconVariant="shell" />
@@ -71,6 +84,10 @@ function renderDocumentView(
 export default function App({ owner }: { readonly owner: DocumentOwner }) {
   const snapshot = useSyncExternalStore(owner.subscribe, owner.getSnapshot, owner.getSnapshot)
   const [connectingMotion] = useState(() => createConnectingMotionHandoff())
+  const [cleanupFailed, setCleanupFailed] = useState(false)
+  const onEndAccess = (cleanup?: () => Promise<void>) => {
+    void owner.endAccess(cleanup).catch(() => setCleanupFailed(true))
+  }
   const isDonateRoute = typeof window !== 'undefined' && isDonatePathname(window.location.pathname)
   const activeOpening = !isDonateRoute && snapshot.view === 'opening' && !snapshot.failed
 
@@ -81,8 +98,17 @@ export default function App({ owner }: { readonly owner: DocumentOwner }) {
   }, [activeOpening, connectingMotion])
 
   return <ConnectingMotionContext value={connectingMotion}>
-    {renderDocumentView(owner, snapshot, connectingMotion, isDonateRoute)}
+    {renderDocumentView(owner, snapshot, connectingMotion, isDonateRoute, onEndAccess)}
+    {cleanupFailed && <CleanupFailure onDismiss={() => setCleanupFailed(false)} />}
   </ConnectingMotionContext>
+}
+
+function CleanupFailure({ onDismiss }: { readonly onDismiss: () => void }) {
+  const shell = useCopy(shellCopy)
+  return <div role="alert" className="cleanup-failure">
+    <span>{shell.cleanupFailed}</span>
+    <button type="button" onClick={onDismiss}>{shell.dismiss}</button>
+  </div>
 }
 
 function OpeningConnectingCard({
@@ -197,9 +223,10 @@ function DonateLoadFallback() {
   return <RouteLoadFallback title={t.donateTitle} message={t.donateLoadFailed} />
 }
 
-function ShareRecoveryLoadFallback() {
+function ShareRecoveryLoadFallback({ pickup = false }: { readonly pickup?: boolean }) {
   const t = useCopy(shellCopy)
-  return <RouteLoadFallback title={t.recoveryTitle} message={t.recoveryLoadFailed} />
+  const input = useCopy(keyInputCopy)
+  return <RouteLoadFallback title={pickup ? input.pickupTitle : t.recoveryTitle} message={t.recoveryLoadFailed} />
 }
 
 function StartupStatus({ owner, snapshot }: { readonly owner: DocumentOwner; readonly snapshot: DocumentSnapshot }) {

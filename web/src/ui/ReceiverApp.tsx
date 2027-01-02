@@ -1,4 +1,6 @@
 import { useRef, useState, useSyncExternalStore, type RefObject } from 'react'
+import type { DocumentRuntimeViewProps } from '../document/owner'
+import type { ReceiveEntry } from './capability/receive-entry'
 import { InitialJoinCard } from './connection/InitialJoinCard'
 import { InitialJoinFailureCard } from './connection/InitialJoinFailureCard'
 import type { ReceiverController } from './controller'
@@ -7,6 +9,7 @@ import { ConnectionDetails } from './experience/ConnectionDetails'
 import { shareConnectionLabel } from './experience/share-presentation'
 import { receiverCopy } from './locales/receiver'
 import { useCopy } from './preferences/use-preferences'
+import { EndAccess } from './receiver-presentation/EndAccess'
 import { ReceiverBrowsing } from './receiver-presentation/ReceiverBrowsing'
 import { ReceiverHeading } from './receiver-presentation/ReceiverHeading'
 import { ReceiverActivity, ReceiverDownloads, ReceiverPrimarySaving } from './receiver-presentation/ReceiverTasks'
@@ -33,20 +36,20 @@ function ReceiverJoiningStage({
 
 function ReceiverJoinFailureStage({
   controller,
-  isShareRoute,
+  entry,
 }: {
   readonly controller: ReceiverController
-  readonly isShareRoute: boolean
+  readonly entry: ReceiveEntry
 }) {
   const source = controller.presentation.connection
   const { error, publicShareId } = useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot)
   if (error === null) return null
   return <InitialJoinFailureCard
     failure={error}
+    entry={controller.isPickupVisit ? 'pickup' : entry}
     publicShareId={publicShareId}
     onRetry={controller.canRetryJoin ? () => controller.retryJoin() : undefined}
     onEnterAnotherLink={() => controller.dismissJoinFailure()}
-    isShareRoute={isShareRoute}
   />
 }
 
@@ -72,12 +75,14 @@ export function ReceiverApp({
   controller,
   downloadsOpen,
   onDownloadsOpenChange,
-  isShareRoute = true,
+  onEndAccess,
+  entry = 'share-recovery',
 }: {
   readonly controller: ReceiverController
+  readonly onEndAccess?: DocumentRuntimeViewProps['onEndAccess']
   readonly downloadsOpen: boolean
   readonly onDownloadsOpenChange: (open: boolean) => void
-  readonly isShareRoute?: boolean
+  readonly entry?: ReceiveEntry
 }) {
   const scopeSource = controller.presentation.shareScope
   const stageSource = controller.presentation.viewStage
@@ -119,10 +124,14 @@ export function ReceiverApp({
   return <AppShell
     className={`receiver-shell receiver-content-${kind}`}
     bodyClassName="share-workspace"
-    trailingActions={<ReceiverDownloads controller={controller} open={downloadsOpen} onOpenChange={onDownloadsOpenChange} />}
+    trailingActions={<>
+      <ReceiverDownloads controller={controller} open={downloadsOpen} onOpenChange={onDownloadsOpenChange} />
+      {viewStage === 'workspace' && controller.isPickupVisit && onEndAccess &&
+        <EndAccess key={visitId} controller={controller} onEndAccess={onEndAccess} />}
+    </>}
   >
     {viewStage === 'joining' && <ReceiverJoiningStage controller={controller} onOpenDetails={openDetails} />}
-    {viewStage === 'join-failed' && <ReceiverJoinFailureStage controller={controller} isShareRoute={isShareRoute} />}
+    {viewStage === 'join-failed' && <ReceiverJoinFailureStage controller={controller} entry={entry} />}
     {viewStage === 'workspace' && <>
       <ReceiverHeading
         controller={controller}

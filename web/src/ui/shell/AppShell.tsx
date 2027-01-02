@@ -8,11 +8,13 @@ import './shell-frame.css'
 
 export function AppShell({
   className,
+  homeHref = '/',
   bodyClassName,
   trailingActions,
   children,
 }: {
   readonly className?: string
+  readonly homeHref?: string
   readonly bodyClassName?: string
   readonly trailingActions?: ReactNode
   readonly children?: ReactNode
@@ -23,7 +25,7 @@ export function AppShell({
   return <main className={shellClass}>
     <header className="app-shell-header">
       <div className="app-shell-header-inner">
-        <a className="brand" href="/" aria-label={t.home}>
+        <a className="brand" href={homeHref} aria-label={t.home}>
           <WindShareMark size={32} />
           <span>WindShare</span>
         </a>

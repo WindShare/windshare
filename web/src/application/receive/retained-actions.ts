@@ -1,4 +1,4 @@
-import type { BrowserOutputWindow, OutputSessionHandle } from '../../output/backends/contract'
+import { safeIndexedDB, type BrowserOutputWindow, type OutputSessionHandle } from '../../output/backends/contract'
 import { loadFSARestorePlan, writeFSARestoreArtifact } from '../../output/backends/fsa-restore'
 import type { OPFSEnvironment } from '../../output/backends/opfs'
 import { diagnosticBackendName, emitOutputTrace, type OutputTraceSource } from '../../output/diagnostics'
@@ -8,6 +8,7 @@ import type {
   SafeNameRestorePrepared,
 } from '../../output/model'
 import { formatInlineRestoreCommand } from '../../output/names/restore-plan'
+import { ReceiveStore } from '../../output/store/database'
 import { TaskBusyError } from '../../output/store/tab-lock'
 import { classifyNativeError, isPermissionDeniedError, isQuotaExceededError } from '../../transfer/fault'
 import {
@@ -19,11 +20,12 @@ import type { JoinedBrowserShare, StoppedShare } from '../browser-share/gateway'
 import type { TerminalConnectionBlock } from './contracts'
 import type { ExecutionState, RetainedLocalCommand, WorkspaceTask } from './execution-state'
 import type { ReceiveStorage, ReceiveStoreAccess } from './receive-storage'
-import { executeRetainedTaskAction, reopenRetainedTask, retainedSnapshot, retainedTaskEnvironment } from './retained'
+import { discardVisitCopy, executeRetainedTaskAction, reopenRetainedTask, retainedSnapshot, retainedTaskEnvironment } from './retained'
 import type { RetainedTaskInventory } from './retained-inventory'
 import type { SessionRunInput } from './session-runner'
 import { ReceiveBlockedError } from './single-file'
 import { retireStoppedShare } from './stopped-share'
+import type { BrowserCopy, VisitCopies } from './visit-copies'
 
 export interface RetainedActionCallbacks {
   readonly onActivated?: () => void
@@ -32,6 +34,7 @@ export interface RetainedActionCallbacks {
 }
 
 export interface RetainedTaskActionsOptions {
+  readonly visitCopies?: () => VisitCopies | undefined
   readonly storage: ReceiveStorage
   readonly inventory: RetainedTaskInventory
   readonly execution: ExecutionState
@@ -61,6 +64,31 @@ export class RetainedTaskActions {
 
   constructor(options: RetainedTaskActionsOptions) {
     this.#options = options
+  }
+
+  async discardCopies(copies: readonly BrowserCopy[], databaseName?: string): Promise<void> {
+    if (!copies.length) return
+    // The old storage owner has drained and released its task locks. Cleanup
+    // must not inherit the aborted signal or require a new share connection.
+    const store = await ReceiveStore.open(databaseName, safeIndexedDB(this.#options.windowPort))
+    const env = retainedTaskEnvironment(store, this.#envPorts())
+    let failed = false
+    try {
+      for (const copy of copies) {
+        try {
+          await discardVisitCopy(env, copy)
+        } catch (error) {
+          failed = true
+          emitOutputTrace(env.outputTrace, 'cleanup', {
+            task_id: copy.taskId, share_instance_id: copy.shareInstance,
+            transition: 'visit_copy_failed', error_class: classifyNativeError(error),
+          })
+        }
+      }
+    } finally {
+      store.close()
+    }
+    if (failed) throw new Error('Could not remove all selected browser copies')
   }
 
   retireShare(share: StoppedShare): Promise<void> {
@@ -263,8 +291,10 @@ export class RetainedTaskActions {
     callbacks: RetainedActionCallbacks | undefined,
   ): void {
     const removing = action === 'forget' || action === 'discard'
-    if (removing) this.#options.inventory.removeTask(taskId)
-    else if (updated !== undefined) this.#options.inventory.upsertRecord(updated)
+    if (removing) {
+      this.#options.visitCopies?.()?.forget(taskId)
+      this.#options.inventory.removeTask(taskId)
+    } else if (updated !== undefined) this.#options.inventory.upsertRecord(updated)
 
     // Release slot and publish before invoking callbacks so subscribers observe idle pending state.
     this.#options.execution.releaseLocalIfOwned(token)

@@ -11,6 +11,8 @@ export const shell = {
   reload: 'Reload',
   loading: 'Loading…',
   encrypted: 'Encrypted',
+  cleanupFailed: 'Access ended. Some browser copies may remain. Check Downloads.',
+  dismiss: 'Dismiss',
   recoveryTitle: 'Share link or key needed',
   recoveryDescription: 'For privacy, keys aren’t kept in the address bar. Reopen the original link, or paste the link or key below.',
   recoveryCancelledTitle: 'Connection cancelled',

@@ -1,6 +1,7 @@
 /* Appearance belongs to the opening surface; descendant dialogs inherit it. */
 .app-shell,
 .portal-root,
+.cleanup-failure,
 .diagnostics-surface {
   --receiver-page: light-dark(#f6f8f7, #0f1613);
   --receiver-header: light-dark(rgba(246, 248, 247, 0.84), rgba(15, 22, 19, 0.84));

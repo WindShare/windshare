@@ -1,14 +1,12 @@
 import type { ComponentType } from 'react'
 import type { CapabilityRecipient, PickupIntent, PickupTransition } from '../application/browser-share/pickup-handoff'
 import type { PickupInterruption, PickupResult } from '../application/pickup/client'
-import type { PairingCode } from '../pairing/code'
-import {
-  classifyCapabilitySubmission,
-  isShareRouteUrl,
-  type CapabilitySubmissionClassification,
-  type CapturedLocation,
+import type {
+  CapabilitySubmissionClassification,
+  CapturedLocation,
 } from '../ui/capability/location'
-import type { KeySubmissionOutcome } from '../ui/portal/commands'
+import { pickupPageUrl } from '../ui/capability/pickup-input'
+import { classifyReceiveInput, pickupOutcome, receiveEntry, type ReceiveEntry, type ReceiveOutcome } from '../ui/capability/receive-entry'
 import {
   classifyShareHandoffLocation,
   resolveBareKeyShareHandoff,
@@ -25,6 +23,8 @@ export type ShareRecoveryReason = 'missing-key' | 'cancelled' | 'enter-another'
 export type ReceiverSurfaceState = 'active' | 'idle' | 'cancelled' | 'enter-another'
 
 export interface DocumentRuntimeViewProps {
+  readonly entry: ReceiveEntry
+  readonly onEndAccess: (cleanup?: () => Promise<void>) => void
   readonly downloadsOpen: boolean
   readonly onDownloadsOpenChange: (open: boolean) => void
 }
@@ -74,7 +74,7 @@ type RuntimeState =
   | { readonly kind: 'disposed' }
 
 export interface DocumentSnapshot {
-  readonly view: 'portal' | 'share-recovery' | 'opening' | 'receiver' | 'open-in-browser'
+  readonly view: ReceiveEntry | 'opening' | 'receiver' | 'open-in-browser'
   readonly recoveryReason: ShareRecoveryReason | null
   readonly loading: boolean
   readonly failed: boolean
@@ -87,14 +87,15 @@ export interface DocumentOwnerOptions {
   readonly pageUrl: string
   readonly inAppBrowser?: InAppBrowser | null
   readonly supportsPickup?: () => boolean
-  readonly prepareHandoffUrl?: (shareUrl: string) => boolean
+  readonly prepareHandoffUrl?: (url: string) => boolean
   readonly buildBareKeyHandoffUrl?: BareKeyHandoffUrlBuilder
   readonly load: () => Promise<() => DocumentRuntime>
   readonly acceptDiagnostics: (location: CapturedLocation) => void
   readonly record: (event: Readonly<{
     attempt: number
     intentId: number | null
-    transition: 'handoff' | 'handoff-rejected' | 'handoff-failed' | 'loading' | 'ready' | 'failed' | 'disposed' | PickupTransition
+    transition: 'handoff' | 'handoff-rejected' | 'handoff-failed' | 'loading' | 'ready' | 'failed' | 'disposed'
+      | 'access-ended' | 'cleanup-complete' | 'cleanup-failed' | PickupTransition
     handoffResolution?: ShareHandoffResolutionKind
     handoffRejection?: ShareHandoffRejectionReason
     handoffFailure?: ShareHandoffFailureReason
@@ -105,7 +106,7 @@ export interface DocumentOwnerOptions {
 function sameHandoff(a: ExternalBrowserHandoff | null, b: ExternalBrowserHandoff | null): boolean {
   if (a === b) return true
   if (a === null || b === null) return false
-  return a.shareUrl === b.shareUrl
+  return a.kind === b.kind && a.url === b.url
     && a.canUseMenuHandoff === b.canUseMenuHandoff
     && a.browser.app === b.browser.app
     && a.browser.platform === b.browser.platform
@@ -124,7 +125,7 @@ function sameSnapshot(left: DocumentSnapshot, right: DocumentSnapshot): boolean 
 /** One document owns loading and pending intent across React remounts and bfcache. */
 export class DocumentOwner {
   readonly #options: DocumentOwnerOptions
-  readonly #isShareRoute: boolean
+  readonly entry: ReceiveEntry
   readonly #listeners = new Set<() => void>()
   #state: RuntimeState = { kind: 'unloaded', recoveryReason: 'missing-key' }
   #attempt = 0
@@ -136,7 +137,7 @@ export class DocumentOwner {
 
   constructor(options: DocumentOwnerOptions) {
     this.#options = options
-    this.#isShareRoute = isShareRouteUrl(options.pageUrl)
+    this.entry = receiveEntry(options.pageUrl)
     const { view, recoveryReason } = this.#idleProjection('missing-key')
     this.#snapshot = Object.freeze({
       view,
@@ -156,25 +157,34 @@ export class DocumentOwner {
 
   openLocation(location: CapturedLocation): void {
     if (this.#state.kind === 'disposed') return
-    this.cancelPickup()
+    this.cancelSubmission()
     const inAppBrowser = this.#options.inAppBrowser ?? null
     if (inAppBrowser !== null) {
+      if (this.entry === 'pickup') {
+        this.#handoffPickup(inAppBrowser)
+        return
+      }
       this.#openInAppLocation(inAppBrowser, location)
       return
     }
     this.#openNormalLocation(location)
   }
 
-  submitKey(input: string): KeySubmissionOutcome | Promise<KeySubmissionOutcome> {
+  submitReceive(input: string): ReceiveOutcome | Promise<ReceiveOutcome> {
     if (this.#state.kind === 'disposed') return 'ignored'
-    this.cancelPickup()
+    this.cancelSubmission()
     const trimmed = input.trim()
     if (trimmed.length === 0) return 'invalid'
     // Interactive form submissions share one strict Suite-02 syntax gate across normal and
     // in-app browsers so typos, truncated links, and unrelated `#anchor` URLs stay editable
     // in place without loading receiver runtime or bouncing to an external browser.
-    const classified = classifyCapabilitySubmission(trimmed)
+    const classified = classifyReceiveInput(this.entry, trimmed)
     const inAppBrowser = this.#options.inAppBrowser ?? null
+    if (classified.kind === 'malformed-code') return 'malformed-code'
+    if (classified.kind === 'pickup') {
+      if (inAppBrowser) return this.#handoffPickup(inAppBrowser)
+      return this.#submitPickup(classified.digits).then(pickupOutcome)
+    }
     if (inAppBrowser !== null) {
       return this.#submitInAppKey(inAppBrowser, trimmed, classified)
     }
@@ -186,10 +196,17 @@ export class DocumentOwner {
     return 'accepted'
   }
 
-  async submitPickup(code: PairingCode): Promise<PickupResult> {
+  #handoffPickup(browser: InAppBrowser): 'accepted' {
+    const url = pickupPageUrl(this.#options.pageUrl)
+    this.#commitInAppHandoff(browser, { id: ++this.#intentId }, url, 'pickup')
+    return 'accepted'
+  }
+
+  async #submitPickup(digits: string): Promise<PickupResult> {
     // Reserve synchronously so navigation or an edit during lazy loading wins.
     const prepared = await this.preparePickup()
     if (prepared.kind !== 'ready') return prepared
+    const code = new prepared.client.PairingCode(digits)
     return prepared.client.receivePickup(prepared.intent, this.#options.pageUrl, code)
   }
 
@@ -244,7 +261,8 @@ export class DocumentOwner {
     return runtime.canAcceptCapability() ? { runtime, client } : 'blocked' as const
   }
 
-  cancelPickup(): void {
+  cancelSubmission(): void {
+    this.#pendingHandoffId = null
     const previous = this.#pickup
     this.#pickup = undefined
     previous?.abort()
@@ -266,6 +284,7 @@ export class DocumentOwner {
     const opening = open && !this.#downloadsOpen
     this.#downloadsOpen = open
     if (opening) {
+      this.cancelSubmission()
       if (this.#state.kind === 'ready') void this.#state.runtime.refreshDownloads()
       else if (this.#state.kind === 'unloaded') this.#start(null, this.#state.recoveryReason)
     }
@@ -277,7 +296,7 @@ export class DocumentOwner {
   }
 
   cancelOpening(): void {
-    this.cancelPickup()
+    this.cancelSubmission()
     if (this.#state.kind !== 'loading' && this.#state.kind !== 'failed') return
     if (this.#state.intent === null) return
     if (this.#downloadsOpen) {
@@ -292,25 +311,34 @@ export class DocumentOwner {
     this.#publish()
   }
 
-  async endAccess(): Promise<void> {
+  async endAccess(cleanup?: () => Promise<void>): Promise<void> {
     const previous = this.#state
     if (previous.kind === 'disposed') return
-    this.#pendingHandoffId = null
+    const operation = { id: ++this.#intentId }
     this.#state = { kind: 'unloaded', recoveryReason: 'enter-another' }
     this.#downloadsOpen = false
-    this.cancelPickup()
+    this.cancelSubmission()
     if (previous.kind === 'ready') previous.stop()
     const closing = previous.kind === 'ready' ? previous.runtime.dispose() : undefined
+    this.#record('access-ended', operation)
     this.#publish()
-    await closing
+    try {
+      await closing
+      if (cleanup) {
+        await cleanup()
+        this.#record('cleanup-complete', operation)
+      }
+    } catch (error) {
+      this.#record('cleanup-failed', operation)
+      throw error
+    }
   }
 
   async dispose(): Promise<void> {
     const previous = this.#state
     if (previous.kind === 'disposed') return
-    this.#pendingHandoffId = null
     this.#state = { kind: 'disposed' }
-    this.cancelPickup()
+    this.cancelSubmission()
     this.#listeners.clear()
     this.#record('disposed', null)
     if (previous.kind === 'ready') {
@@ -346,7 +374,7 @@ export class DocumentOwner {
     browser: InAppBrowser,
     trimmedInput: string,
     classified: CapabilitySubmissionClassification,
-  ): KeySubmissionOutcome | Promise<KeySubmissionOutcome> {
+  ): ReceiveOutcome | Promise<ReceiveOutcome> {
     const intent = Object.freeze({
       id: ++this.#intentId,
       location: { capabilityInput: trimmedInput, pageUrl: this.#options.pageUrl },
@@ -372,7 +400,7 @@ export class DocumentOwner {
     intent: OpenIntent,
     capabilityInput: string,
     pageUrl: string,
-  ): Promise<KeySubmissionOutcome> {
+  ): Promise<ReceiveOutcome> {
     try {
       const resolved = await resolveBareKeyShareHandoff(
         capabilityInput,
@@ -407,13 +435,15 @@ export class DocumentOwner {
 
   #commitInAppHandoff(
     browser: InAppBrowser,
-    intent: OpenIntent,
-    shareUrl: string,
+    intent: Pick<OpenIntent, 'id'>,
+    url: string,
     resolution: ShareHandoffResolutionKind,
   ): void {
     const previous = this.#state
-    const canUseMenuHandoff = this.#options.prepareHandoffUrl?.(shareUrl) ?? false
-    const handoff: ExternalBrowserHandoff = Object.freeze({ browser, shareUrl, canUseMenuHandoff })
+    const canUseMenuHandoff = this.#options.prepareHandoffUrl?.(url) ?? false
+    const handoff: ExternalBrowserHandoff = Object.freeze({
+      browser, url, kind: resolution === 'pickup' ? 'pickup' : 'share', canUseMenuHandoff,
+    })
     if (previous.kind === 'handoff' && sameHandoff(previous.handoff, handoff)) {
       // Redundant location re-inspections for the active handoff are not new transitions.
       this.#downloadsOpen = false
@@ -500,10 +530,10 @@ export class DocumentOwner {
   }
 
   #idleProjection(reason: ShareRecoveryReason): Readonly<{
-    readonly view: 'portal' | 'share-recovery'
+    readonly view: ReceiveEntry
     readonly recoveryReason: ShareRecoveryReason | null
   }> {
-    if (!this.#isShareRoute) return { view: 'portal', recoveryReason: null }
+    if (this.entry !== 'share-recovery') return { view: this.entry, recoveryReason: null }
     return { view: 'share-recovery', recoveryReason: reason }
   }
 

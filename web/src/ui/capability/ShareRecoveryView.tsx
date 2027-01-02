@@ -3,11 +3,11 @@ import type { ShareRecoveryReason } from '../../document/owner'
 import { AppIcon } from '../controls/AppIcon'
 import { keyInputCopy } from '../locales/key-input'
 import { shellCopy } from '../locales/shell'
-import type { PortalCommands } from '../portal/commands'
+import type { ReceiveCommands } from './receive-entry'
 import { useCopy } from '../preferences/use-preferences'
 import { AppShell } from '../shell/AppShell'
 import { FocusedStage } from '../shell/FocusedStage'
-import { formatKeyFormFeedback, useKeySubmissionForm } from './use-key-submission-form'
+import { formatReceiveFeedback, useReceiveForm } from './use-receive-form'
 import './share-recovery.css'
 
 function recoveryHeading(
@@ -29,7 +29,7 @@ export function ShareRecoveryView({
   downloads,
   reason = 'missing-key',
 }: {
-  readonly controller: PortalCommands
+  readonly controller: ReceiveCommands
   readonly downloads: ReactNode
   readonly reason?: ShareRecoveryReason
 }) {
@@ -37,10 +37,8 @@ export function ShareRecoveryView({
   const keyCopy = useCopy(keyInputCopy)
   const heading = recoveryHeading(reason, t)
   const inputRef = useRef<HTMLInputElement>(null)
-  const form = useKeySubmissionForm(controller, inputRef)
-  const feedbackText = formatKeyFormFeedback(form.feedbackStatus, keyCopy, {
-    actionLabel: t.recoveryOpen,
-  })
+  const form = useReceiveForm(controller, inputRef, 'share-recovery')
+  const feedbackText = formatReceiveFeedback(form.feedbackStatus, keyCopy, t.recoveryOpen)
 
   return <AppShell className="share-recovery-surface" trailingActions={downloads}>
     <FocusedStage ariaLabelledBy="share-recovery-title">

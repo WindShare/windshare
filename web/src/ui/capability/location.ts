@@ -179,11 +179,13 @@ function subscribeLocationEvents(
 export function observeLocation(
   windowPort: LocationEventsPort,
   accept: (captured: BrowserLocationCapture) => void,
+  onIdleNavigation?: () => void,
 ): () => void {
   const capture = () => {
     // Queued hashchange events may describe a URL already replaced by a newer link.
     const captured = captureLocation(windowPort)
     if (captured.capabilityInput !== null || captured.diagnosticsRequested) accept(captured)
+    else onIdleNavigation?.()
   }
   return subscribeLocationEvents(windowPort, capture, capture)
 }
@@ -208,7 +210,7 @@ export function observeExternalHandoffLocation(
       persistedHiddenHref = null
       const href = windowPort.location.href
       // Restoring the frozen URL from bfcache is not a navigation; re-inspecting it would
-      // discard a cross-origin submitKey handoff whose location stayed on the portal.
+      // discard a cross-origin submitReceive handoff whose location stayed on the portal.
       if (hiddenHref !== null && href === hiddenHref) return
       accept(inspectLocation(href))
     },

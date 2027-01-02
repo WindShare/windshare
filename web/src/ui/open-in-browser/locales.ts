@@ -4,6 +4,8 @@ import type { Language } from '../preferences/model'
 export interface OpenInBrowserCopy {
   readonly title: string
   readonly reason: (app: InAppBrowserApp) => string
+  readonly pickupReason: string
+  readonly pickupLabel: string
   readonly pointerLabel: (platform: InAppBrowserPlatform) => string
   readonly stepOnePrefix: (platform: InAppBrowserPlatform) => string
   readonly stepOneSuffix: (platform: InAppBrowserPlatform) => string
@@ -22,6 +24,8 @@ export interface OpenInBrowserCopy {
 
 const en: OpenInBrowserCopy = {
   title: 'Open in your browser',
+  pickupReason: 'Open the pickup page in your browser, then enter the 9-digit code there.',
+  pickupLabel: 'Pickup page',
   reason: app => `${app === 'wechat' ? 'WeChat' : 'QQ'}’s built-in browser can’t save files.`,
   pointerLabel: platform => platform === 'desktop' ? 'Open above' : 'Tap here',
   stepOnePrefix: platform => platform === 'desktop' ? 'Click' : 'Tap',
@@ -33,7 +37,7 @@ const en: OpenInBrowserCopy = {
     if (browser.platform === 'desktop') return 'Open with Default Browser'
     return 'Open in Browser'
   },
-  manualStepOne: 'Copy the share link below',
+  manualStepOne: 'Copy the link below',
   manualStepTwo: 'Paste and open it in your system browser',
   copyLink: 'Copy link',
   copied: 'Link copied',
@@ -46,6 +50,8 @@ const en: OpenInBrowserCopy = {
 
 const zh: OpenInBrowserCopy = {
   title: '在浏览器中打开',
+  pickupReason: '请在系统浏览器打开取件页，再输入九位取件码。',
+  pickupLabel: '取件页地址',
   reason: app => `${app === 'wechat' ? '微信' : 'QQ'}内置浏览器无法直接保存文件`,
   pointerLabel: platform => platform === 'desktop' ? '点右上角打开' : '点这里',
   stepOnePrefix: () => '点击右上角',
@@ -57,7 +63,7 @@ const zh: OpenInBrowserCopy = {
     if (browser.platform === 'desktop') return '使用默认浏览器打开'
     return '在浏览器中打开'
   },
-  manualStepOne: '复制下方分享链接',
+  manualStepOne: '复制下方链接',
   manualStepTwo: '在系统浏览器中粘贴打开',
   copyLink: '复制链接',
   copied: '已复制链接',

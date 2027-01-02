@@ -27,6 +27,7 @@ import {
 } from './save-fallback'
 import { newDownloadTask, openNewOutputSession } from './session-opener'
 import type { ReceiveSessionRunner, SessionRunCallbacks } from './session-runner'
+import type { VisitCopies } from './visit-copies'
 import { ReceiveBlockedError, SaveUnavailableError } from './single-file'
 
 type LaunchOutcome = Extract<
@@ -107,6 +108,7 @@ export interface DownloadLauncherOptions {
   readonly storage: ReceiveStorage
   readonly execution: ExecutionState
   readonly sessions: ReceiveSessionRunner
+  readonly visitCopies?: () => VisitCopies | undefined
   readonly signal: AbortSignal
   readonly opfsEnv?: OPFSEnvironment
   readonly outputTrace?: OutputTraceSource
@@ -392,6 +394,7 @@ export class DownloadLauncher {
       this.#releaseFailedOpen(token, request, { kind: 'other', error: new ReceiveBlockedError(blockedAfterOpen) })
       return
     }
+    if (session.record?.backend === 'opfs') this.#options.visitCopies?.()?.remember(session.record)
     await this.#options.sessions.run({
       transferToken: token,
       joined,

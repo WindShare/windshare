@@ -1,5 +1,5 @@
 import { useEffect, type KeyboardEvent } from 'react'
-import type { PortalCommands } from '../commands'
+import type { ReceiveCommands } from '../../capability/receive-entry'
 import { PortalIcon } from '../PortalIcon'
 import { usePortalCopy } from '../locales/use-portal-copy'
 import { ReceiveForm } from './ReceiveForm'
@@ -15,7 +15,7 @@ function tabNeedsReleaseManifest(tab: PortalTab, hasUnixQuickInstall: boolean): 
 }
 
 export function ShareConsole({ controller, activeTab, onTabChange }: {
-  readonly controller: PortalCommands
+  readonly controller: ReceiveCommands
   readonly activeTab: PortalTab
   readonly onTabChange: (tab: PortalTab) => void
 }) {
@@ -65,7 +65,7 @@ export function ShareConsole({ controller, activeTab, onTabChange }: {
       {/* Keep form and disclosure state mounted without sizing the active tab from hidden content. */}
       {CONSOLE_TABS.map(tab => <div key={tab.id} role="tabpanel" className="portal-tab-panel"
         id={`portal-panel-${tab.id}`} aria-labelledby={`portal-tab-${tab.id}`} hidden={activeTab !== tab.id}>
-        {tab.id === 'receive' && <ReceiveForm controller={controller} />}
+        {tab.id === 'receive' && <ReceiveForm controller={controller} active={activeTab === 'receive'} />}
         {tab.id === 'cli' && <ShareGuide />}
         {tab.id === 'download' && <ClientDownloads active={activeTab === 'download'} />}
       </div>)}

@@ -9,6 +9,7 @@ import { resolvePickup } from './discovery'
 import { PickupLifetime } from './lifetime'
 
 export { pickupIntent } from '../browser-share/pickup-handoff'
+export { PairingCode } from '../../pairing/code'
 
 const PREPARATION_MS = 20_000
 // Match the sender's handshake and pending receipt windows. Neither the

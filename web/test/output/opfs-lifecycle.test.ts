@@ -2,7 +2,8 @@ import { BlobReader, Uint8ArrayWriter, ZipReader, type FileEntry } from '@zip.js
 import { describe, expect, it, vi } from 'vitest'
 import { admitRetainedAction, retainedTaskReadiness } from '../../src/application/receive/admission'
 import type { JoinedBrowserShare } from '../../src/application/browser-share/gateway'
-import { executeRetainedTaskAction, loadRetainedTasks, reopenRetainedTask } from '../../src/application/receive/retained'
+import { discardVisitCopy, executeRetainedTaskAction, loadRetainedTasks, reopenRetainedTask } from '../../src/application/receive/retained'
+import { VisitCopies } from '../../src/application/receive/visit-copies'
 import { DirectoryFailureError } from '../../src/catalog/client'
 import { CatalogPageStoreError } from '../../src/catalog/page-store'
 import { DIRECTORY_FAILURE_CODE_RESOURCE_LIMIT } from '../../src/catalog/records'
@@ -125,6 +126,29 @@ describe('Single-file ZIP settlement', () => {
     } finally {
       await resumed.close()
     }
+  })
+})
+
+describe('visit copy ownership', () => {
+  it('limits visit cleanup to selected new copies, including a final identity check under lock', async () => {
+    const f = fixture(single)
+    const session = await f.open()
+    const record = session.record!
+    const visit = new VisitCopies()
+    visit.remember(record)
+    await session.close()
+    const env = { store: f.store, windowPort: f.windowPort, opfsEnv: f.env }
+    const copy = visit.list()[0]!
+    expect(visit.selected(new Set(['older-task']))).toEqual([])
+    expect(visit.selected(new Set([taskId, 'older-task']))).toEqual([copy])
+    await expect(discardVisitCopy(env, { ...copy, shareInstance: 'other' })).rejects.toMatchObject({ name: 'InvalidStateError' })
+    await expect(discardVisitCopy(env, { ...copy, objectName: 'other.part' })).rejects.toMatchObject({ name: 'InvalidStateError' })
+    vi.spyOn(f.memory, 'getTask').mockResolvedValueOnce(record).mockResolvedValueOnce({ ...record, shareInstance: 'replaced' })
+    await expect(discardVisitCopy(env, copy)).rejects.toMatchObject({ name: 'InvalidStateError' })
+    expect(f.part()).toBeDefined()
+    await discardVisitCopy(env, copy)
+    expect(f.part()).toBeUndefined()
+    expect(await f.store.getTask(taskId)).toBeUndefined()
   })
 })
 

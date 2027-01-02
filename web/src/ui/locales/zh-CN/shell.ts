@@ -1,6 +1,8 @@
 import type { shell as English } from '../en/shell'
 
 export const shell: typeof English = {
+  cleanupFailed: '访问已结束，部分浏览器副本可能仍保留，请在下载记录中检查。',
+  dismiss: '知道了',
   language: '语言',
   home: 'WindShare 首页',
   sharedFiles: '共享文件',

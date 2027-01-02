@@ -29,6 +29,7 @@ import {
   type RetainedAdmissionContext,
 } from './admission'
 import type { ReceiveAction, RetainedTaskSnapshot } from './contracts'
+import type { BrowserCopy } from './visit-copies'
 
 export interface RetainedTaskEnvironment {
   readonly store: ReceiveStore
@@ -289,6 +290,16 @@ async function forgetRetainedTask(env: RetainedTaskEnvironment, taskId: string):
   } finally {
     await lock.release()
   }
+}
+
+export async function discardVisitCopy(env: RetainedTaskEnvironment, copy: BrowserCopy): Promise<void> {
+  const record = await env.store.getTask(copy.taskId)
+  if (!record) return
+  if (record.backend !== 'opfs' || record.target.kind !== 'opfs' || record.taskId !== copy.taskId ||
+      record.shareInstance !== copy.shareInstance || record.target.objectName !== copy.objectName) {
+    throw new DOMException('The browser copy changed', 'InvalidStateError')
+  }
+  await removeRetainedTask(env, record)
 }
 
 async function removeRetainedTask(

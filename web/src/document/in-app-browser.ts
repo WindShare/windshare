@@ -9,6 +9,7 @@ import {
   type CapabilityUrlEnvelopeRejection,
 } from '../ui/capability/location'
 import { isPortalFragment } from '../ui/portal/navigation'
+import { pickupPageUrl } from '../ui/capability/pickup-input'
 
 export type InAppBrowserApp = 'wechat' | 'qq'
 export type InAppBrowserPlatform = 'ios' | 'android' | 'desktop' | 'mobile'
@@ -20,7 +21,8 @@ export interface InAppBrowser {
 
 export interface ExternalBrowserHandoff {
   readonly browser: InAppBrowser
-  readonly shareUrl: string
+  readonly kind: 'share' | 'pickup'
+  readonly url: string
   readonly canUseMenuHandoff: boolean
 }
 
@@ -59,6 +61,7 @@ export function detectInAppBrowser(userAgent: string): InAppBrowser | null {
 export type BareKeyHandoffUrlBuilder = (bareKeyInput: string, pageUrl: string) => Promise<string>
 
 export type ShareHandoffResolutionKind =
+  | 'pickup'
   | 'direct-url'
   | 'canonical-bare-key'
   | 'fallback-bare-key'
@@ -77,7 +80,7 @@ export type BareKeyShareHandoffResult =
   | Readonly<{
       readonly kind: 'resolved'
       readonly shareUrl: string
-      readonly resolution: Exclude<ShareHandoffResolutionKind, 'direct-url'>
+      readonly resolution: Exclude<ShareHandoffResolutionKind, 'direct-url' | 'pickup'>
     }>
   | Readonly<{
       readonly kind: 'invalid'
@@ -209,15 +212,17 @@ export async function resolveBareKeyShareHandoff(
 }
 
 /**
- * Keep the share URL in window.location when same-origin so the host app's native
- * "Open in Browser" menu carries the E2EE fragment into the external browser.
+ * The host's menu opens window.location. A share needs its fragment, whereas
+ * pickup may only hand off the credential-free entry on this deployment.
  */
-export function syncHandoffLocation(windowPort: LocationSyncPort, shareUrl: string): boolean {
-  const target = tryParseUrl(shareUrl)
-  if (target === null || validateCapabilityUrlEnvelope(target, shareUrl) !== null) return false
-  if (windowPort.location.href === target.href) return true
+export function syncHandoffLocation(windowPort: LocationSyncPort, url: string): boolean {
+  const target = tryParseUrl(url)
+  if (target === null) return false
   const current = tryParseUrl(windowPort.location.href)
   if (current === null || target.origin !== current.origin) return false
+  const rejection = validateCapabilityUrlEnvelope(target, url)
+  if (rejection !== null && !(rejection === 'empty-fragment' && url === pickupPageUrl(current.href))) return false
+  if (current.href === target.href) return true
   try {
     windowPort.history.replaceState(windowPort.history.state, '', target.href)
     return windowPort.location.href === target.href

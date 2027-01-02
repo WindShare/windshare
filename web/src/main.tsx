@@ -29,7 +29,7 @@ const owner = new DocumentOwner({
   inAppBrowser,
   supportsPickup: () => window.isSecureContext && window.crypto?.subtle !== undefined &&
     typeof Worker === 'function' && typeof WebAssembly === 'object' && typeof WebSocket === 'function',
-  prepareHandoffUrl: shareUrl => syncHandoffLocation(window, shareUrl),
+  prepareHandoffUrl: url => syncHandoffLocation(window, url),
   load: () => import('./document/receiver-runtime').then(module => () =>
     module.createReceiverRuntime(window, diagnostics, initial.pageUrl)),
   acceptDiagnostics: location => intake.accept(location),
@@ -66,12 +66,12 @@ const owner = new DocumentOwner({
   },
 })
 const stopLocation = inAppBrowser === null
-  ? observeLocation(window, location => owner.openLocation(location))
+  ? observeLocation(window, location => owner.openLocation(location), () => owner.cancelSubmission())
   : observeExternalHandoffLocation(window, location => owner.openLocation(location))
 owner.openLocation(initial)
 window.addEventListener('pagehide', event => {
   if (event.persisted) {
-    owner.cancelPickup()
+    owner.cancelSubmission()
     return
   }
   stopLocation()

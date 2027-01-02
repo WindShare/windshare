@@ -2,7 +2,7 @@
 
 > This page outlines the Web app's shape and validation entry points. Code under [`src/`](src/) and [`docs/browser-downloads.md`](../docs/browser-downloads.md) are the sources of truth for specifics.
 
-React 19 + TypeScript + Vite landing portal and browser receiver. It opens suite-02 capability links, authenticates the share descriptor, browses catalog pages on demand, and previews or downloads file ranges over relay or WebRTC lanes.
+The React receiver opens suite-02 links and keys. On sites with pairing enabled, enter a nine-digit code on the homepage or at `/p`. Access stays in the tab until you reload or choose **End access**. All entry points share the same browsing, preview, and download pipeline.
 
 See [`docs/protocol.md`](../docs/protocol.md), [`docs/browser-downloads.md`](../docs/browser-downloads.md), [`docs/validation.md`](../docs/validation.md), and [`docs/performance.md`](../docs/performance.md).
 

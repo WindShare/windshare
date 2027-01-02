@@ -1,0 +1,18 @@
+.share-recovery-card.pickup-card {
+  max-width: 404px;
+  text-align: center;
+}
+
+.pickup-card .share-recovery-head { align-items: center; }
+.pickup-card .share-recovery-input-row { padding: 6px; }
+.pickup-card .share-recovery-input-row input {
+  min-height: 46px;
+  text-align: center;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: clamp(1.125rem, 5.8vw, 1.625rem);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .18em;
+  text-indent: .18em;
+}
+
+.pickup-card .share-recovery-submit { min-height: 46px; }

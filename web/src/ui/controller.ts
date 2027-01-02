@@ -90,6 +90,7 @@ export class ReceiverController {
       ...(options.outputTrace === undefined ? {} : { outputTrace: options.outputTrace }),
       ...(options.pickerClock === undefined ? {} : { pickerClock: options.pickerClock }),
       currentJoinedShare: () => this.#joined,
+      visitCopies: () => this.#capabilityLifecycle.pickup,
       onActionError: error => this.#publishActionError(error),
     })
     this.#browse = new BrowserNavigationCoordinator({
@@ -212,6 +213,21 @@ export class ReceiverController {
   }
 
   get canRetryJoin(): boolean { return this.#capabilityLifecycle.retryable !== undefined }
+
+  get isPickupVisit(): boolean { return this.#capabilityLifecycle.pickup !== undefined }
+
+  prepareEndAccess() {
+    const visit = this.#capabilityLifecycle.pickup
+    if (!visit || this.#disposed) return null
+    return {
+      busy: this.#receive.shareNavigationBlockedReason() !== null,
+      copies: visit.list().map(({ taskId, fileName }) => ({ taskId, fileName })),
+      cleanup: (ids: ReadonlySet<string>) => {
+        const selected = visit.selected(ids)
+        return () => this.#receive.discardAfterClose(selected)
+      },
+    }
+  }
 
   retryJoin(): void { this.#joins.retry() }
 

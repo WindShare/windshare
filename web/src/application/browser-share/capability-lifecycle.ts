@@ -7,6 +7,7 @@ import {
   type CapabilityRedactor,
 } from '../../security/capability-redactor'
 import { formatDiagnosticValue } from '../../security/diagnostic-formatter'
+import { VisitCopies } from '../receive/visit-copies'
 
 export type DiagnosticFormatter = (
   error: unknown,
@@ -23,18 +24,23 @@ type Authority =
   | { kind: 'invalid'; error: unknown }
   | { kind: 'released' }
 
+type AccessSource =
+  | { kind: 'link'; parsed: Promise<Suite02CapabilityLink> }
+  | { kind: 'pickup'; capability: Suite02CapabilityLink }
+
 /** The fingerprint and every JOIN share a single parse, including its failure. */
 export class ShareAccess {
+  readonly pickup: VisitCopies | undefined
   readonly fingerprint: Promise<string | undefined>
   readonly redactor: CapabilityRedactor
   readonly #parsed: Promise<void>
   #authority: Authority
 
-  private constructor(redactor: CapabilityRedactor, source: Suite02CapabilityLink | Promise<Suite02CapabilityLink>) {
+  private constructor(redactor: CapabilityRedactor, source: AccessSource) {
     this.redactor = redactor
-    if (source instanceof Promise) {
+    if (source.kind === 'link') {
       this.#authority = { kind: 'parsing' }
-      this.#parsed = source.then(capability => {
+      this.#parsed = source.parsed.then(capability => {
         if (this.#authority.kind === 'released') capability.readSecret.fill(0)
         else this.#authority = { kind: 'ready', capability }
       }, (error: unknown) => {
@@ -43,15 +49,16 @@ export class ShareAccess {
       this.fingerprint = this.#parsed.then(() =>
         this.#authority.kind === 'ready' ? capabilityFingerprint(this.#authority.capability) : undefined)
     } else {
-      this.#authority = { kind: 'ready', capability: source }
+      this.pickup = new VisitCopies()
+      this.#authority = { kind: 'ready', capability: source.capability }
       this.#parsed = Promise.resolve()
-      this.fingerprint = capabilityFingerprint(source)
+      this.fingerprint = capabilityFingerprint(source.capability)
     }
   }
 
   static fromInput(input: string, pageUrl: string): ShareAccess {
     const redactor = createCapabilityRedactor(capabilityRedactionValuesFromInput(input, pageUrl))
-    return new ShareAccess(redactor, capabilityFromInput(input, pageUrl))
+    return new ShareAccess(redactor, { kind: 'link', parsed: capabilityFromInput(input, pageUrl) })
   }
 
   /** Takes ownership of a verified delivery without turning it into a navigation. */
@@ -61,7 +68,7 @@ export class ShareAccess {
       return new ShareAccess(createCapabilityRedactor({
         fragment: encodeBase64Url(key),
         separateKey: encodeBase64Url(capability.readSecret),
-      }), capability)
+      }), { kind: 'pickup', capability })
     } finally {
       key.fill(0)
     }
@@ -100,6 +107,12 @@ export class CapabilityLifecycle {
 
   get committedIdentity(): Promise<string | undefined> | undefined {
     return this.#committed?.fingerprint
+  }
+
+  get pickup(): VisitCopies | undefined {
+    // A retryable replacement may coexist with a restored workspace. Only the
+    // committed visit can own downloads until the next JOIN actually succeeds.
+    return (this.#committed ?? this.#candidate?.access)?.pickup
   }
 
   get retryable(): ShareAccess | undefined {

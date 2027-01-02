@@ -1,3 +1,30 @@
+.cleanup-failure {
+  position: fixed;
+  bottom: 20px;
+  inset-inline: 16px;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin: auto;
+  max-width: 500px;
+  padding: 16px;
+  border: 1px solid var(--receiver-rule);
+  border-radius: var(--receiver-radius-control);
+  color: var(--receiver-error);
+  background: var(--receiver-paper);
+  box-shadow: var(--receiver-card-shadow);
+  font-size: .875rem;
+}
+.cleanup-failure button {
+  flex: none;
+  padding: 8px;
+  background: transparent;
+  border: 0;
+  color: var(--receiver-accent);
+  cursor: pointer;
+}
+
 .app-shell {
   min-height: 100vh;
   min-height: 100dvh;

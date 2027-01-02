@@ -67,6 +67,7 @@ import {
 } from './single-file'
 import type { BeforeUnloadEventTarget } from './unload-guard'
 import type { ScreenWakeLockWindowTarget } from './wake-lock-guard'
+import type { BrowserCopy, VisitCopies } from './visit-copies'
 
 export type { RetainedActionCallbacks } from './retained-actions'
 export type { SingleFileDownloadOptions } from './single-file'
@@ -83,6 +84,7 @@ export interface ReceiveRuntimePorts {
 }
 
 export interface ReceiveCoordinatorOptions extends ReceiveRuntimePorts {
+  readonly visitCopies?: () => VisitCopies | undefined
   readonly windowPort: ReceiveWindowPort
   readonly currentJoinedShare: () => JoinedBrowserShare | undefined
   readonly onActionError?: (error: unknown) => void
@@ -157,6 +159,7 @@ export class ReceiveCoordinator {
       dispatchAsyncError: (error, custom) => this.#dispatchAsyncError(error, custom),
     })
     this.#retainedActions = new RetainedTaskActions({
+      ...(options.visitCopies && { visitCopies: options.visitCopies }),
       storage: this.#storage,
       inventory: this.#inventory,
       execution: this.#execution,
@@ -180,6 +183,7 @@ export class ReceiveCoordinator {
       storage: this.#storage,
       execution: this.#execution,
       sessions: this.#sessions,
+      ...(options.visitCopies && { visitCopies: options.visitCopies }),
       signal: this.#lifetimeAbort.signal,
       ...(options.opfsEnv === undefined ? {} : { opfsEnv: options.opfsEnv }),
       ...(options.outputTrace === undefined ? {} : { outputTrace: options.outputTrace }),
@@ -255,6 +259,12 @@ export class ReceiveCoordinator {
 
   shareNavigationBlockedReason(): ReceiveBlockReason | null {
     return this.#execution.shareNavigationBlockedReason()
+  }
+
+  async discardAfterClose(copies: readonly BrowserCopy[]): Promise<void> {
+    if (!this.#disposed) throw new Error('Close the receiver before removing visit copies')
+    await this.#storage.close()
+    await this.#retainedActions.discardCopies(copies, this.#options.databaseName)
   }
 
   activeActionAdmission(action: ReceiveAction): ReceiveAdmission {

@@ -6,7 +6,8 @@ import { concatBytes, encodeBase64Url } from '../../src/crypto/bytes'
 import { CryptoError } from '../../src/crypto/errors'
 import { parseSuite02CapabilityLink, type Suite02CapabilityLink } from '../../src/crypto/suite02-link'
 import { DocumentOwner, type DocumentRuntime } from '../../src/document/owner'
-import { PairingCode } from '../../src/pairing/code'
+import { syncHandoffLocation } from '../../src/document/in-app-browser'
+import type { PairingCode } from '../../src/pairing/code'
 import { deliveryHandoff } from '../../src/pairing/receipt'
 import { ReceiverController } from '../../src/ui/controller'
 import { expectedReceipt, portable, proofB, receiptKey, sealed } from '../protocol/pairing-fixtures'
@@ -44,14 +45,83 @@ async function prepare(owner: DocumentOwner): Promise<PickupIntent> {
 }
 
 describe('browser pickup admission', () => {
+  it('only accepts a standalone code on the portal and pickup page and never forwards it to diagnostics', async () => {
+    const client = await import('../../src/application/pickup/client')
+    const receivePickup = vi.fn(async (intent: PickupIntent, _page: string, code: PairingCode) => {
+      expect(code.digits()).toBe('002003004')
+      intent.cancel()
+      return { kind: 'failed', reason: 'busy', proofSent: false } as const
+    })
+    const { loaded, record, acceptDiagnostics } = documentWith({ loadPickup: async () => ({ ...client, receivePickup }) })
+    const load = vi.fn(async () => () => loaded)
+    for (const url of [pageUrl, 'https://other-portal.invalid/mount/']) {
+      const owner = new DocumentOwner({ pageUrl: url, load, record, acceptDiagnostics })
+      for (const input of ['002-003-00', '0020030045', 'code 002003004', '002,003,004', '００２００３００４']) {
+        expect(['malformed-code', 'invalid']).toContain(owner.submitReceive(input))
+      }
+      if (url === pageUrl) expect(owner.submitReceive(link)).toBe('malformed-code')
+      expect(load).not.toHaveBeenCalled()
+      expect(await owner.submitReceive(' 002 003—004 ')).toBe('pickup-busy')
+      expect(receivePickup).toHaveBeenCalledOnce()
+      expect(receivePickup.mock.calls[0]?.[1]).toBe(url)
+      expect(JSON.stringify(record.mock.calls)).not.toContain('002003004')
+      expect(acceptDiagnostics).not.toHaveBeenCalled()
+      await owner.dispose()
+      receivePickup.mockClear()
+      load.mockClear()
+    }
+  })
+
+  it('hands restricted browsers only the mounted pickup URL before loading any receiver', () => {
+    for (const path of ['/team/', '/team/p', '/team/p/']) {
+      const page = 'https://example.test' + path + '?trace=1#features'
+      const location = { href: page }
+      const replaceState = vi.fn((_state: unknown, _title: string, url: string) => { location.href = url })
+      const port = { location, history: { replaceState } } as unknown as Window
+      const record = vi.fn()
+      const load = vi.fn()
+      const owner = new DocumentOwner({
+        pageUrl: page, load, record, acceptDiagnostics: vi.fn(),
+        inAppBrowser: { app: 'wechat', platform: 'android' },
+        prepareHandoffUrl: url => syncHandoffLocation(port, url),
+      })
+      owner.openLocation({ capabilityInput: null, pageUrl: page })
+      if (path === '/team/') {
+        expect(owner.getSnapshot().view).toBe('portal')
+        expect(owner.submitReceive('000123456')).toBe('accepted')
+      }
+      expect(owner.getSnapshot()).toMatchObject({
+        view: 'open-in-browser', handoff: { kind: 'pickup', url: 'https://example.test/team/p', canUseMenuHandoff: true },
+      })
+      expect(location.href).toBe('https://example.test/team/p')
+      expect(JSON.stringify([replaceState.mock.calls, record.mock.calls])).not.toContain('000123456')
+      expect(load).not.toHaveBeenCalled()
+    }
+  })
+
+  it('revokes the visit before cleanup and stays closed when a selected copy is locked', async () => {
+    const closing = deferred<void>()
+    const { owner, record } = documentWith({ dispose: () => closing.promise })
+    const intent = await prepare(owner)
+    const cleanup = vi.fn(async () => { throw new Error('locked') })
+    const ending = owner.endAccess(cleanup)
+    expect(intent.signal.aborted).toBe(true)
+    expect(owner.getSnapshot()).toMatchObject({ view: 'pickup', runtime: null })
+    expect(cleanup).not.toHaveBeenCalled()
+    closing.resolve()
+    await expect(ending).rejects.toThrow('locked')
+    expect(owner.getSnapshot().runtime).toBeNull()
+    expect(record.mock.calls.at(-1)?.[0].transition).toBe('cleanup-failed')
+  })
+
   it('releases an edited submission while the pickup client is still loading', async () => {
     const loading = deferred<void>()
     const pending = deferred<Awaited<ReturnType<DocumentRuntime['loadPickup']>>>()
     const { owner } = documentWith({ loadPickup: () => { loading.resolve(); return pending.promise } })
-    const result = owner.submitPickup(new PairingCode('000 123 456'))
+    const result = owner.submitReceive('000 123 456')
     await loading.promise
-    owner.cancelPickup()
-    expect(await result).toEqual({ kind: 'cancelled' })
+    owner.cancelSubmission()
+    expect(await result).toBe('ignored')
     const receivePickup = vi.fn()
     pending.resolve({ ...await import('../../src/application/pickup/client'), receivePickup })
     await pending.promise
@@ -60,7 +130,7 @@ describe('browser pickup admission', () => {
   })
 
   it('keeps a busy receiver out of the pairing client and rechecks admission after loading', async () => {
-    const code = new PairingCode('000 123 456')
+    const code = '000 123 456'
     let busy = true
     const receivePickup = vi.fn()
     const loadPickup = vi.fn(async () => {
@@ -68,10 +138,10 @@ describe('browser pickup admission', () => {
       return { ...await import('../../src/application/pickup/client'), receivePickup }
     })
     const { owner } = documentWith({ canAcceptCapability: () => !busy, loadPickup })
-    expect(await owner.submitPickup(code)).toEqual({ kind: 'blocked' })
+    expect(await owner.submitReceive(code)).toBe('pickup-blocked')
     expect(loadPickup).not.toHaveBeenCalled()
     busy = false
-    expect(await owner.submitPickup(code)).toEqual({ kind: 'blocked' })
+    expect(await owner.submitReceive(code)).toBe('pickup-blocked')
     expect(loadPickup).toHaveBeenCalledOnce()
     expect(receivePickup).not.toHaveBeenCalled()
     await owner.dispose()
@@ -86,7 +156,7 @@ describe('browser pickup admission', () => {
     expect(options.load).not.toHaveBeenCalled()
     const normal = new DocumentOwner(options)
     expect(await normal.preparePickup()).toEqual({ kind: 'unavailable' })
-    expect(normal.getSnapshot().view).toBe('portal')
+    expect(normal.getSnapshot().view).toBe('pickup')
     await normal.dispose()
   })
 
@@ -145,7 +215,7 @@ describe('browser pickup admission', () => {
     intent.sendProof(vi.fn())
     const { delivery } = await offer()
     const ending = owner.endAccess()
-    expect(owner.getSnapshot()).toMatchObject({ runtime: null, view: 'portal' })
+    expect(owner.getSnapshot()).toMatchObject({ runtime: null, view: 'pickup' })
     expect(intent.signal.aborted).toBe(true)
     expect(intent.accept(delivery)).toBe(false)
     expect(acceptCapability).not.toHaveBeenCalled()
@@ -177,6 +247,25 @@ describe('browser pickup admission', () => {
 })
 
 describe('independent share authority', () => {
+  it('keeps the committed pickup visit when a failed replacement remains retryable', async () => {
+    const lifecycle = new CapabilityLifecycle()
+    const original = ShareAccess.adopt(await parseSuite02CapabilityLink(link))
+    lifecycle.stage(original)
+    lifecycle.commit(original)
+    const visit = lifecycle.pickup
+    expect(visit).toBeDefined()
+    const candidate = ShareAccess.fromInput(link, pageUrl)
+    lifecycle.stage(candidate)
+    await candidate.fingerprint
+    lifecycle.fail(candidate, 'retry')
+    expect(lifecycle.retryable).toBe(candidate)
+    expect(lifecycle.pickup).toBe(visit)
+    lifecycle.stage(candidate)
+    lifecycle.commit(candidate)
+    expect(lifecycle.pickup).toBeUndefined()
+    lifecycle.clear()
+  })
+
   it('allows WSP5 before JOIN completes, replays only the receipt and retries with an intact key', async () => {
     const { capability, delivery } = await offer()
     const expected = capability.readSecret.slice()

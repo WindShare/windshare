@@ -110,7 +110,7 @@ describe('in-app browser handoff ownership', () => {
       loading: false,
       failed: false,
       runtime: null,
-      handoff: { browser, shareUrl, canUseMenuHandoff: true },
+      handoff: { browser, kind: 'share', url: shareUrl, canUseMenuHandoff: true },
     })
     expect(load).not.toHaveBeenCalled()
     expect(acceptDiagnostics).not.toHaveBeenCalled()
@@ -130,10 +130,10 @@ describe('in-app browser handoff ownership', () => {
     // Cross-origin links submitted from the portal still gate cleanly with copy-only handoff.
     const crossKey = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(14), new Uint8Array(16).fill(15))
     const crossUrl = `https://other.test/s/${crossKey.shareId}#${crossKey.encoded}`
-    expect(owner.submitKey(crossUrl)).toBe('accepted')
+    expect(owner.submitReceive(crossUrl)).toBe('accepted')
     expect(owner.getSnapshot().handoff).toEqual({
       browser,
-      shareUrl: crossUrl,
+      kind: 'share', url: crossUrl,
       canUseMenuHandoff: false,
     })
     expect(countHandoffs(events)).toBe(handoffCountBefore + 1)
@@ -165,12 +165,12 @@ describe('in-app browser handoff ownership', () => {
       record: event => events.push(event),
     })
 
-    expect(await owner.submitKey(`#${key.encoded}`)).toBe('accepted')
+    expect(await owner.submitReceive(`#${key.encoded}`)).toBe('accepted')
     const expectedUrl = `https://receiver.test/${key.shareId}?n=cn1#${key.encoded}`
     expect(owner.getSnapshot()).toMatchObject({
       view: 'open-in-browser',
       runtime: null,
-      handoff: { browser, shareUrl: expectedUrl, canUseMenuHandoff: true },
+      handoff: { browser, kind: 'share', url: expectedUrl, canUseMenuHandoff: true },
     })
     expect(prepareHandoffUrl).toHaveBeenCalledWith(expectedUrl)
     expect(events).toContainEqual(expect.objectContaining({
@@ -188,17 +188,17 @@ describe('in-app browser handoff ownership', () => {
     // truncated share URLs, and malformed bare keys are all rejected synchronously without
     // touching window.location, loading crypto chunks, or entering handoff.
     prepareHandoffUrl.mockClear()
-    expect(owner.submitKey('https://receiver.test/donate')).toBe('invalid')
-    expect(owner.submitKey('https://receiver.test/donate#secret-donate')).toBe('invalid')
-    expect(owner.submitKey('https://receiver.test/')).toBe('invalid')
-    expect(owner.submitKey('https://receiver.test/#features')).toBe('invalid')
-    expect(owner.submitKey(`https://receiver.test\\${key.shareId}#${key.encoded}`)).toBe('invalid')
-    expect(owner.submitKey('https://github.com/WindShare/windshare#readme')).toBe('invalid')
-    expect(owner.submitKey(`https://receiver.test/#${key.encoded}`)).toBe('invalid')
-    expect(owner.submitKey(`https://receiver.test/${key.shareId}#${key.encoded.slice(0, -2)}`)).toBe('invalid')
-    expect(owner.submitKey('#')).toBe('invalid')
-    expect(owner.submitKey('#cli')).toBe('invalid')
-    expect(owner.submitKey('not-a-valid-key')).toBe('invalid')
+    expect(owner.submitReceive('https://receiver.test/donate')).toBe('invalid')
+    expect(owner.submitReceive('https://receiver.test/donate#secret-donate')).toBe('invalid')
+    expect(owner.submitReceive('https://receiver.test/')).toBe('invalid')
+    expect(owner.submitReceive('https://receiver.test/#features')).toBe('invalid')
+    expect(owner.submitReceive(`https://receiver.test\\${key.shareId}#${key.encoded}`)).toBe('invalid')
+    expect(owner.submitReceive('https://github.com/WindShare/windshare#readme')).toBe('invalid')
+    expect(owner.submitReceive(`https://receiver.test/#${key.encoded}`)).toBe('invalid')
+    expect(owner.submitReceive(`https://receiver.test/${key.shareId}#${key.encoded.slice(0, -2)}`)).toBe('invalid')
+    expect(owner.submitReceive('#')).toBe('invalid')
+    expect(owner.submitReceive('#cli')).toBe('invalid')
+    expect(owner.submitReceive('not-a-valid-key')).toBe('invalid')
     expect(prepareHandoffUrl).not.toHaveBeenCalled()
     expect(owner.getSnapshot().view).toBe('portal')
     expect(owner.getSnapshot().handoff).toBeNull()
@@ -241,10 +241,10 @@ describe('in-app browser handoff ownership', () => {
       acceptDiagnostics: vi.fn(),
       record: vi.fn(),
     })
-    expect(await lanOwner.submitKey(key.encoded)).toBe('accepted')
+    expect(await lanOwner.submitReceive(key.encoded)).toBe('accepted')
     expect(lanOwner.getSnapshot()).toMatchObject({
       view: 'open-in-browser',
-      handoff: { browser, shareUrl: `${lanUrl}#${key.encoded}`, canUseMenuHandoff: true },
+      handoff: { browser, kind: 'share', url: `${lanUrl}#${key.encoded}`, canUseMenuHandoff: true },
     })
     expect(lanPrepare).toHaveBeenCalledWith(`${lanUrl}#${key.encoded}`)
     await lanOwner.dispose()
@@ -264,7 +264,7 @@ describe('in-app browser handoff ownership', () => {
       acceptDiagnostics: vi.fn(),
       record: event => retryEvents.push(event),
     })
-    expect(await retryOwner.submitKey(key.encoded)).toBe('failed')
+    expect(await retryOwner.submitReceive(key.encoded)).toBe('failed')
     expect(retryOwner.getSnapshot()).toMatchObject({ view: 'portal', handoff: null })
     expect(retryPrepare).not.toHaveBeenCalled()
     expect(retryEvents).toContainEqual(expect.objectContaining({
@@ -272,10 +272,10 @@ describe('in-app browser handoff ownership', () => {
       handoffFailure: 'share-id-resolution-failed',
     }))
     expect(JSON.stringify(retryEvents)).not.toContain(key.encoded)
-    expect(await retryOwner.submitKey(key.encoded)).toBe('accepted')
+    expect(await retryOwner.submitReceive(key.encoded)).toBe('accepted')
     expect(retryOwner.getSnapshot()).toMatchObject({
       view: 'open-in-browser',
-      handoff: { browser, shareUrl: `https://receiver.test/${key.shareId}#${key.encoded}`, canUseMenuHandoff: true },
+      handoff: { browser, kind: 'share', url: `https://receiver.test/${key.shareId}#${key.encoded}`, canUseMenuHandoff: true },
     })
     expect(retryPrepare).toHaveBeenCalledExactlyOnceWith(`https://receiver.test/${key.shareId}#${key.encoded}`)
     await retryOwner.dispose()
@@ -294,7 +294,7 @@ describe('in-app browser handoff ownership', () => {
       acceptDiagnostics: vi.fn(),
       record: event => insecureEvents.push(event),
     })
-    expect(await insecureOwner.submitKey(key.encoded)).toBe('requires-full-link')
+    expect(await insecureOwner.submitReceive(key.encoded)).toBe('requires-full-link')
     expect(insecureOwner.getSnapshot()).toMatchObject({ view: 'portal', handoff: null })
     expect(insecurePrepare).not.toHaveBeenCalled()
     expect(insecureEvents).toContainEqual(expect.objectContaining({
@@ -316,7 +316,7 @@ describe('in-app browser handoff ownership', () => {
       acceptDiagnostics: vi.fn(),
       record: vi.fn(),
     })
-    const staleSubmission = guarded.submitKey(key.encoded)
+    const staleSubmission = guarded.submitReceive(key.encoded)
     guarded.openLocation({ capabilityInput: null, pageUrl: 'https://receiver.test/' })
     pendingBare.resolve(`https://receiver.test/${key.shareId}#${key.encoded}`)
     expect(await staleSubmission).toBe('ignored')
@@ -333,7 +333,7 @@ describe('in-app browser handoff ownership', () => {
       acceptDiagnostics: vi.fn(),
       record: vi.fn(),
     })
-    const disposedSubmission = disposedOwner.submitKey(key.encoded)
+    const disposedSubmission = disposedOwner.submitReceive(key.encoded)
     await disposedOwner.dispose()
     pendingBeforeDispose.resolve(`https://receiver.test/${key.shareId}#${key.encoded}`)
     expect(await disposedSubmission).toBe('ignored')
@@ -363,8 +363,8 @@ describe('in-app browser handoff ownership', () => {
     stopDirect()
     await directOwner.dispose()
 
-    // Portal startup: cross-origin submitKey survives initial pageshow and bfcache restore,
-    // in-flight bare-key submitKey survives initial pageshow, and hashchange back to '/' still exits handoff.
+    // Portal startup: cross-origin submitReceive survives initial pageshow and bfcache restore,
+    // in-flight bare-key submitReceive survives initial pageshow, and hashchange back to '/' still exits handoff.
     const portalPort = createWindowPort('https://receiver.test/')
     const portalEvents: unknown[] = []
     const pendingBare = deferred<string>()
@@ -385,7 +385,7 @@ describe('in-app browser handoff ownership', () => {
     const bareKey = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(20), new Uint8Array(16).fill(21))
     const bareUrl = `https://receiver.test/${bareKey.shareId}#${bareKey.encoded}`
 
-    portalOwner.submitKey(crossUrl)
+    portalOwner.submitReceive(crossUrl)
     expect(portalPort.location.href).toBe('https://receiver.test/')
     portalPort.dispatchEvent(pageTransition('pageshow', false))
     portalPort.dispatchEvent(pageTransition('pagehide', true))
@@ -394,17 +394,17 @@ describe('in-app browser handoff ownership', () => {
       view: 'open-in-browser',
       handoff: {
         browser,
-        shareUrl: crossUrl,
+        kind: 'share', url: crossUrl,
         canUseMenuHandoff: false,
       },
     })
     expect(countHandoffs(portalEvents)).toBe(1)
 
     // In-flight bare-key derivation must not be cancelled by a late non-persisted pageshow.
-    portalOwner.submitKey(bareKey.encoded)
+    portalOwner.submitReceive(bareKey.encoded)
     portalPort.dispatchEvent(pageTransition('pageshow', false))
     pendingBare.resolve(bareUrl)
-    await vi.waitFor(() => expect(portalOwner.getSnapshot().handoff?.shareUrl).toBe(bareUrl))
+    await vi.waitFor(() => expect(portalOwner.getSnapshot().handoff?.url).toBe(bareUrl))
     expect(portalPort.location.href).toBe(bareUrl)
     expect(countHandoffs(portalEvents)).toBe(2)
 
@@ -419,15 +419,15 @@ describe('in-app browser handoff ownership', () => {
     expect(portalOwner.getSnapshot().view).toBe('portal')
     expect(portalOwner.getSnapshot().handoff).toBeNull()
 
-    // Non-canonical direct links normalize into handoff.shareUrl so location re-inspection stays idempotent.
+    // Non-canonical direct links normalize into handoff.url so location re-inspection stays idempotent.
     const wrappedKey = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(23), new Uint8Array(16).fill(24))
     const normalizedWrappedUrl = `https://receiver.test/s/${wrappedKey.shareId}#${wrappedKey.encoded}`
     const wrappedInput = `HTTPS://RECEIVER.TEST:443/s/${wrappedKey.shareId.slice(0, 8)}\r\n${wrappedKey.shareId.slice(8)}#${wrappedKey.encoded}`
-    expect(portalOwner.submitKey(wrappedInput)).toBe('accepted')
+    expect(portalOwner.submitReceive(wrappedInput)).toBe('accepted')
     expect(portalPort.location.href).toBe(normalizedWrappedUrl)
     expect(portalOwner.getSnapshot().handoff).toEqual({
       browser,
-      shareUrl: normalizedWrappedUrl,
+      kind: 'share', url: normalizedWrappedUrl,
       canUseMenuHandoff: true,
     })
     const handoffCountAfterNormalized = countHandoffs(portalEvents)
@@ -641,15 +641,15 @@ describe('share recovery routing', () => {
     })
 
     expect(owner.getSnapshot().view).toBe('share-recovery')
-    expect(owner.submitKey('not-a-valid-key')).toBe('invalid')
-    expect(owner.submitKey(`${sharePageUrl}#truncated`)).toBe('invalid')
-    expect(owner.submitKey('https://github.com/WindShare/windshare#readme')).toBe('invalid')
+    expect(owner.submitReceive('not-a-valid-key')).toBe('invalid')
+    expect(owner.submitReceive(`${sharePageUrl}#truncated`)).toBe('invalid')
+    expect(owner.submitReceive('https://github.com/WindShare/windshare#readme')).toBe('invalid')
     expect(owner.getSnapshot().view).toBe('share-recovery')
 
-    expect(await owner.submitKey(key.encoded)).toBe('accepted')
+    expect(await owner.submitReceive(key.encoded)).toBe('accepted')
     expect(owner.getSnapshot()).toMatchObject({
       view: 'open-in-browser',
-      handoff: { browser, shareUrl: `${sharePageUrl}#${key.encoded}`, canUseMenuHandoff: true },
+      handoff: { browser, kind: 'share', url: `${sharePageUrl}#${key.encoded}`, canUseMenuHandoff: true },
     })
     expect(load).not.toHaveBeenCalled()
     await owner.dispose()
@@ -700,7 +700,7 @@ describe('share recovery routing', () => {
     truncatedOwner.openLocation({ capabilityInput: truncatedLink, pageUrl: sharePageUrl })
     expect(truncatedOwner.getSnapshot()).toMatchObject({
       view: 'open-in-browser',
-      handoff: { browser, shareUrl: truncatedLink, canUseMenuHandoff: true },
+      handoff: { browser, kind: 'share', url: truncatedLink, canUseMenuHandoff: true },
     })
     expect(load).not.toHaveBeenCalled()
     await truncatedOwner.dispose()
@@ -722,6 +722,7 @@ describe('share recovery routing', () => {
     for (const invalidInput of [
       '',
       '   ',
+      '002 003 004',
       'not-a-valid-key',
       '#cli',
       'https://receiver.test/',
@@ -736,14 +737,14 @@ describe('share recovery routing', () => {
       'https://[bad',
       'ftp://receiver.test/AbCdEfGhIjKlMnOp#' + key.encoded,
     ]) {
-      expect(owner.submitKey(invalidInput), invalidInput).toBe('invalid')
+      expect(owner.submitReceive(invalidInput), invalidInput).toBe('invalid')
     }
     expect(load).not.toHaveBeenCalled()
     expect(acceptDiagnostics).not.toHaveBeenCalled()
     expect(owner.getSnapshot().view).toBe('share-recovery')
 
     const diagnosticLink = `https://receiver.test/AAAAAAAAAAAAAAAA?trace=1#${key.encoded}`
-    expect(owner.submitKey(diagnosticLink)).toBe('accepted')
+    expect(owner.submitReceive(diagnosticLink)).toBe('accepted')
     await vi.waitFor(() => expect(owner.getSnapshot().view).toBe('receiver'))
     expect(load).toHaveBeenCalledTimes(1)
     expect(acceptDiagnostics).toHaveBeenCalledWith({
@@ -755,7 +756,7 @@ describe('share recovery routing', () => {
       pageUrl: sharePageUrl,
     })
 
-    expect(owner.submitKey(`#${key.encoded}`)).toBe('accepted')
+    expect(owner.submitReceive(`#${key.encoded}`)).toBe('accepted')
     expect(loaded.openLocation).toHaveBeenLastCalledWith({
       capabilityInput: `#${key.encoded}`,
       pageUrl: sharePageUrl,
@@ -778,7 +779,7 @@ describe('share recovery routing', () => {
         label: 'portal submission',
         pageUrl: 'https://receiver.test/',
         initialView: 'portal' as const,
-        open: (owner: DocumentOwner) => { expect(owner.submitKey(shareLink)).toBe('accepted') },
+        open: (owner: DocumentOwner) => { expect(owner.submitReceive(shareLink)).toBe('accepted') },
       },
     ] as const
 

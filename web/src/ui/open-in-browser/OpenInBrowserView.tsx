@@ -14,7 +14,7 @@ const COPY_FEEDBACK_MS = 2400
 type CopyStatus = 'idle' | 'copied' | 'failed'
 
 interface CopyFeedback {
-  readonly shareUrl: string
+  readonly url: string
   readonly status: Exclude<CopyStatus, 'idle'>
   readonly attempt: number
 }
@@ -75,16 +75,17 @@ export function OpenInBrowserView({ handoff }: { readonly handoff: ExternalBrows
   const [feedback, setFeedback] = useState<CopyFeedback | null>(null)
   const copyAttemptRef = useRef(0)
   const fallbackInputRef = useRef<HTMLInputElement>(null)
-  const { browser, shareUrl, canUseMenuHandoff } = handoff
+  const { browser, url, kind, canUseMenuHandoff } = handoff
+  const pickup = kind === 'pickup'
 
-  const activeFeedback = feedback?.shareUrl === shareUrl ? feedback : null
+  const activeFeedback = feedback?.url === url ? feedback : null
   const copyStatus: CopyStatus = activeFeedback?.status ?? 'idle'
 
   useEffect(() => () => {
     // Invalidate in-flight copy completions and drop stale feedback when the target URL changes or unmounts.
     copyAttemptRef.current += 1
     setFeedback(null)
-  }, [shareUrl])
+  }, [url])
 
   useEffect(() => {
     if (activeFeedback?.status !== 'copied') return
@@ -100,10 +101,10 @@ export function OpenInBrowserView({ handoff }: { readonly handoff: ExternalBrows
 
   const handleCopy = async () => {
     const attempt = ++copyAttemptRef.current
-    const targetUrl = shareUrl
+    const targetUrl = url
     const ok = await copyShareUrl(targetUrl)
     if (attempt !== copyAttemptRef.current) return
-    setFeedback({ shareUrl: targetUrl, status: ok ? 'copied' : 'failed', attempt })
+    setFeedback({ url: targetUrl, status: ok ? 'copied' : 'failed', attempt })
   }
 
   const stepOnePrefix = t.stepOnePrefix(browser.platform)
@@ -117,7 +118,7 @@ export function OpenInBrowserView({ handoff }: { readonly handoff: ExternalBrows
 
   return <div className="open-browser-page" data-platform={browser.platform}>
     <header className="open-browser-header">
-      <a className="open-browser-brand" href="/" aria-label={shell.home}>
+        <a className="open-browser-brand" href={pickup ? new URL('.', url).href : '/'} aria-label={shell.home}>
         <WindShareMark size={30} />
         <span>WindShare</span>
       </a>
@@ -134,7 +135,7 @@ export function OpenInBrowserView({ handoff }: { readonly handoff: ExternalBrows
             <CompassIcon size={24} />
           </div>
           <h1 id="open-browser-heading">{t.title}</h1>
-          <p className="open-browser-reason">{t.reason(browser.app)}</p>
+          <p className="open-browser-reason">{pickup ? t.pickupReason : t.reason(browser.app)}</p>
         </div>
 
         <ol className="open-browser-steps" aria-label={t.stepsLabel}>
@@ -190,8 +191,8 @@ export function OpenInBrowserView({ handoff }: { readonly handoff: ExternalBrows
               className="open-browser-fallback-input"
               type="text"
               readOnly
-              value={shareUrl}
-              aria-label={t.linkInputLabel}
+              value={url}
+              aria-label={pickup ? t.pickupLabel : t.linkInputLabel}
               onFocus={event => event.currentTarget.select()}
               onClick={event => event.currentTarget.select()}
             />
