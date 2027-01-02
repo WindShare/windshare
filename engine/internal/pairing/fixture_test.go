@@ -127,6 +127,7 @@ const (
 	releaseOp     = 0x05
 	answerOp      = 0x10
 	deliverOp     = 0x11
+	finishOp      = 0x14
 	reservedReply = 0x41
 	liveReply     = 0x42
 	releasedReply = 0x43
