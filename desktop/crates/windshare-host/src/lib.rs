@@ -27,7 +27,7 @@ pub use pickup::{
 };
 mod preview;
 mod receive;
-pub use receive::ReceiveOpenRequest;
+pub use receive::{ReceiveOpenInput, ReceiveOpenRequest};
 mod request;
 pub use request::{ConflictPageRequest, InstallationDecision, RelayAccess};
 mod setup;
@@ -75,13 +75,12 @@ pub use model::{
     Outcome, PendingReceiveStart, PendingReceiveTarget, ProxyProblem, ReceiveBreadcrumb,
     ReceiveBrowseInput, ReceiveCheckpointProgress, ReceiveCleanupScope, ReceiveConnectivity,
     ReceiveContentPath, ReceiveContinuation, ReceiveDownloadInput, ReceiveEntry, ReceiveEntryKind,
-    ReceiveItemFailure, ReceiveOpenInput, ReceivePageError, ReceiveRecoveryIntent,
-    ReceiveReviewTarget, ReceiveSelection, ReceiveSession, ReceiveSessionState, ReceiveTransfer,
-    ReceiveTransferKind, ReceiveTransferState, RecoveryAction, RelayAvailability, RelayStatus,
-    SelectedRoot, Selection, SelectionCollision, SenderTrace, SenderTraceChange,
-    SetupConnectionProblem, Share, ShareIdle, ShareState, SiblingConflictKind, Snapshot,
-    SourceInvalidName, SourceOmission, SourceOmissionCause, SourceOmissionReason, SourceOmissions,
-    StopReason, UnfinishedWork,
+    ReceiveItemFailure, ReceivePageError, ReceiveRecoveryIntent, ReceiveReviewTarget,
+    ReceiveSelection, ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
+    ReceiveTransferState, RecoveryAction, RelayAvailability, RelayStatus, SelectedRoot, Selection,
+    SelectionCollision, SenderTrace, SenderTraceChange, SetupConnectionProblem, Share, ShareIdle,
+    ShareState, SiblingConflictKind, Snapshot, SourceInvalidName, SourceOmission,
+    SourceOmissionCause, SourceOmissionReason, SourceOmissions, StopReason, UnfinishedWork,
 };
 pub use preview::{
     PreviewCancelToken, ReceivePreviewData, ReceivePreviewError, ReceivePreviewImageFormat,

@@ -117,6 +117,7 @@ impl Desktop {
                     self.open_native_receive_link(window, cx);
                 }
             }
+            Action::RetryReceiveSession => self.retry_native_receive(cx),
             Action::PasteLink => {
                 let input = self.link_input.clone();
                 self.paste_into_input(&input, window, cx);

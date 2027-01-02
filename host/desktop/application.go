@@ -2,6 +2,8 @@ package desktop
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"sync"
 	"time"
@@ -153,7 +155,8 @@ type Application struct {
 	receiveSessionSeq        uint64
 	receives                 map[string]*receiveTransferRecord
 	receiveDownloadReceipts  receiveReceipts[receiveDownloadReceipt]
-	discardReceipts          receiveReceipts[discardReceipt]
+	stageReceipts            receiveReceipts[receiveCommandReceipt]
+	discardReceipts          receiveReceipts[receiveCommandReceipt]
 	senderStops              map[catalog.ShareInstance]engine.ReceiveStopEvidence
 	pendingRetainedStops     []engine.ReceiveStopEvidence
 	sourceChangedSingleFiles map[catalog.ShareInstance]struct{}
@@ -176,7 +179,8 @@ func newApplication(sessionID string, deps dependencies) *Application {
 		receiveSessions:          make(map[string]*receiveSessionRecord),
 		receives:                 make(map[string]*receiveTransferRecord),
 		receiveDownloadReceipts:  newReceiveReceipts[receiveDownloadReceipt](maximumOperations),
-		discardReceipts:          newReceiveReceipts[discardReceipt](maximumOperations),
+		stageReceipts:            newReceiveReceipts[receiveCommandReceipt](maximumOperations),
+		discardReceipts:          newReceiveReceipts[receiveCommandReceipt](maximumOperations),
 		senderStops:              make(map[catalog.ShareInstance]engine.ReceiveStopEvidence),
 		sourceChangedSingleFiles: make(map[catalog.ShareInstance]struct{}),
 		retainedDiscards:         make(map[string]struct{}),
@@ -457,6 +461,7 @@ func (a *Application) close() CloseResult {
 func (a *Application) closeReceiveLocked() {
 	for _, rec := range a.receiveSessions {
 		rec.stageActive = false
+		rec.clearAuthority()
 		if rec.stageCancel != nil {
 			rec.stageCancel()
 			rec.stageCancel = nil
@@ -482,4 +487,101 @@ func (a *Application) closeReceiveLocked() {
 			tr.task.Cancel()
 		}
 	}
+}
+
+// Receipts outlive transfer rows, including dismissed and coalesced downloads.
+// Separate FIFOs keep operation IDs and request IDs in their own namespaces.
+// The control client replays outstanding requests in order before new commands,
+// so each window only needs to cover its bounded in-flight batch.
+type receiveReceipts[T any] struct {
+	limit   int
+	order   []string
+	head    int
+	entries map[string]T
+}
+
+func newReceiveReceipts[T any](limit int) receiveReceipts[T] {
+	return receiveReceipts[T]{limit: limit, entries: make(map[string]T)}
+}
+
+func (r *receiveReceipts[T]) lookup(id string) (T, bool) {
+	receipt, ok := r.entries[id]
+	return receipt, ok
+}
+
+func (r *receiveReceipts[T]) record(id string, receipt T) {
+	if r.limit <= 0 {
+		return
+	}
+	if r.entries == nil {
+		r.entries = make(map[string]T)
+	}
+	if _, exists := r.entries[id]; !exists {
+		if len(r.order) < r.limit {
+			r.order = append(r.order, id)
+		} else {
+			delete(r.entries, r.order[r.head])
+			r.order[r.head] = id
+			r.head = (r.head + 1) % r.limit
+		}
+	}
+	r.entries[id] = receipt
+}
+
+type receiveDigest [sha256.Size]byte
+
+// Replaying the command must identify the same row even after it was dismissed.
+type receiveDownloadReceipt struct {
+	digest     receiveDigest
+	transferID string
+}
+
+type receiveCommandReceipt struct {
+	digest    receiveDigest
+	rejection error
+}
+
+func receiveCommandDigest(request Request) (receiveDigest, error) {
+	encoded, err := json.Marshal(struct {
+		Command           string
+		OperationID       string
+		Receive           *ReceiveInput
+		Discard           *DiscardIntent
+		RestartCheckpoint string
+	}{request.Command, request.OperationID, request.Receive, request.Discard, request.RestartCheckpoint})
+	if err != nil {
+		return receiveDigest{}, err
+	}
+	digest := sha256.Sum256(encoded)
+	clear(encoded)
+	return digest, nil
+}
+
+// A lost reply must never reopen a closed share or close a later one.
+// Replay the decision and let execute project the current snapshot.
+func (a *Application) receiveStageCommandLocked(request Request) error {
+	if a.closing {
+		return engine.ErrClosed
+	}
+	digest, err := receiveCommandDigest(request)
+	if err != nil {
+		return errors.New("invalid receive payload")
+	}
+	if previous, seen := a.stageReceipts.lookup(request.ID); seen {
+		if previous.digest != digest {
+			return requestError{code: "request_id_conflict", err: errors.New("request ID already belongs to another receive command")}
+		}
+		a.deps.log("host.receive_stage_replayed", map[string]any{"command": request.Command, "request_id": request.ID, "accepted": previous.rejection == nil})
+		return previous.rejection
+	}
+	switch request.Command {
+	case "receive_open":
+		err = a.receiveOpenLocked(request.Receive)
+	case "receive_retry_session":
+		err = a.retryReceiveSessionLocked(request.Receive)
+	case "receive_close_session":
+		a.detachReceiveStageLocked()
+	}
+	a.stageReceipts.record(request.ID, receiveCommandReceipt{digest: digest, rejection: err})
+	return err
 }

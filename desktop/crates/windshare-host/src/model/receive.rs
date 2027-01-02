@@ -741,13 +741,6 @@ impl ReceiveSelection {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct ReceiveOpenInput {
-    pub url: String,
-    pub separate_key: Option<String>,
-    pub connectivity: ReceiveConnectivity,
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct ReceiveBrowseInput {
     pub session_id: String,

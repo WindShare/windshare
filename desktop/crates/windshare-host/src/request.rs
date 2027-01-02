@@ -107,6 +107,11 @@ pub enum Command {
         #[serde(skip_serializing)]
         pending_id: u64,
     },
+    ReceiveRetrySession {
+        receive: crate::model::ReceiveWireInput,
+        #[serde(skip_serializing)]
+        pending_id: u64,
+    },
     ReceiveBrowse {
         receive: crate::model::ReceiveWireInput,
     },
@@ -356,6 +361,7 @@ impl Command {
                 fields.action = receive.connectivity.map(crate::ReceiveConnectivity::as_str);
                 "receive_open"
             }
+            Self::ReceiveRetrySession { .. } => "receive_retry_session",
             Self::ReceiveBrowse { .. } => "receive_browse",
             Self::ReceiveDismissPageError { .. } => "receive_dismiss_page_error",
             Self::ReceiveCloseSession => "receive_close_session",

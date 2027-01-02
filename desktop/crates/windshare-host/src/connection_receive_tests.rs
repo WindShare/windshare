@@ -704,7 +704,7 @@ fn unscoped_receive_launches_count_as_unfinished_work_until_represented_or_rejec
 }
 
 fn receive_open_input(url: &str) -> ReceiveOpenInput {
-    ReceiveOpenInput {
+    ReceiveOpenInput::Link {
         url: url.into(),
         separate_key: None,
         connectivity: ReceiveConnectivity::Auto,

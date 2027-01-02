@@ -69,7 +69,7 @@ func TestRelayStopKeepsEngineRetainedCheckpointForAnotherLink(t *testing.T) {
 		t.Fatalf("narrow link overrode recovery: discards=%d view=%+v", discards.Load(), view)
 	}
 
-	reopened := &receiveSessionRecord{id: "wider", capability: ab, hasCapability: true, handle: newFakeReceiveSession(nil)}
+	reopened := &receiveSessionRecord{id: "wider", capability: &ab, handle: newFakeReceiveSession(nil)}
 	app.mu.Lock()
 	app.applyReceiveSessionSnapshotLocked(reopened, engine.ReceiveSessionSnapshot{State: engine.ReceiveSessionConnected, ShareInstance: instance})
 	app.mu.Unlock()
@@ -113,7 +113,7 @@ func TestInitialStopEvaluatesOriginalScopeOnRetainedRefresh(t *testing.T) {
 	})
 	t.Cleanup(func() { _ = app.close() })
 	app.discoveryRoot = root
-	rec := &receiveSessionRecord{capability: a, hasCapability: true}
+	rec := &receiveSessionRecord{capability: &a}
 	app.mu.Lock()
 	app.applyReceiveSessionSnapshotLocked(rec, engine.ReceiveSessionSnapshot{State: engine.ReceiveSessionFailed})
 	app.mu.Unlock()
@@ -246,7 +246,7 @@ func TestPausedCheckpointUsesCurrentLinkOnlyForReattachment(t *testing.T) {
 		t.Fatal("only the narrow link should require reopening")
 	}
 	app.mu.Lock()
-	app.receiveStage = &receiveSessionRecord{id: "new", capability: ab, shareInstance: instance, hasCapability: true, state: ReceiveSessionConnected}
+	app.receiveStage = &receiveSessionRecord{id: "new", capability: &ab, shareInstance: instance, state: ReceiveSessionConnected}
 	app.requireReopenedLinkLocked(viaA)
 	app.mu.Unlock()
 	if !viaA.canRetry || viaA.sessionID != "new" || !viaA.originalScope.Covers(original) || viaA.restartReusableBytes != 512 {

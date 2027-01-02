@@ -10,6 +10,7 @@ import (
 
 	"github.com/windshare/windshare/adapters/filesystem"
 	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
@@ -66,7 +67,7 @@ func TestFileConflictRetryTargetsOriginalOperationAcrossRestart(t *testing.T) {
 				})
 				app.receives[tr.id] = tr
 			} else {
-				app.receiveStage = &receiveSessionRecord{id: "session", state: ReceiveSessionConnected, hasCapability: true, shareInstance: share, handle: newFakeReceiveSession(nil), stageActive: true}
+				app.receiveStage = &receiveSessionRecord{id: "session", state: ReceiveSessionConnected, capability: &link.Link{}, shareInstance: share, handle: newFakeReceiveSession(nil), stageActive: true}
 			}
 			app.applyRetainedSnapshotLocked(root, inventory)
 			app.applyRetainedSnapshotLocked(root, inventory)

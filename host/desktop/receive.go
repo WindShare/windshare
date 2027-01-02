@@ -2,9 +2,7 @@ package desktop
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -53,8 +51,7 @@ type receiveSessionRecord struct {
 	id                      string
 	state                   ReceiveSessionState
 	pendingURL              string
-	capability              link.Link
-	hasCapability           bool
+	capability              *link.Link
 	connectivity            engine.ConnectivityPolicy
 	shareInstance           catalog.ShareInstance
 	syntheticRoot           catalog.DirectoryID
@@ -86,7 +83,7 @@ type receiveSessionRecord struct {
 }
 
 func (r *receiveSessionRecord) attachable() bool {
-	if r == nil || r.closed || !r.hasCapability || r.handle == nil {
+	if r == nil || r.closed || r.capability == nil || r.handle == nil {
 		return false
 	}
 	switch r.state {
@@ -102,14 +99,14 @@ func (a *Application) nextReceiveSessionIDLocked() string {
 	return fmt.Sprintf("rs:%d", a.receiveSessionSeq)
 }
 
-func (a *Application) receiveOpenLocked(request Request) error {
-	if a.closing {
-		return engine.ErrClosed
-	}
-	if request.Receive == nil {
+func (a *Application) receiveOpenLocked(input *ReceiveInput) error {
+	if input == nil {
 		return errors.New("receive payload is required")
 	}
-	input := request.Receive
+	connectivity, err := parseConnectivityOrDefault(input.Connectivity)
+	if err != nil {
+		return requestError{code: "invalid_connectivity", err: err}
+	}
 	rawURL := strings.TrimSpace(input.URL)
 	if rawURL == "" && a.receiveStage != nil && a.receiveStage.state == ReceiveSessionNeedsKey {
 		rawURL = a.receiveStage.pendingURL
@@ -117,57 +114,64 @@ func (a *Application) receiveOpenLocked(request Request) error {
 	if rawURL == "" {
 		return requestError{code: "invalid_receive_link", err: errors.New("share link is required")}
 	}
-	connectivity, err := parseConnectivityOrDefault(input.Connectivity)
-	if err != nil {
-		return requestError{code: "invalid_connectivity", err: err}
-	}
 	capability, err := engine.ResolveReceiveLink(engine.ReceiveLinkInput{
-		URL:         rawURL,
-		SeparateKey: strings.TrimSpace(input.SeparateKey),
+		URL: rawURL, SeparateKey: strings.TrimSpace(input.SeparateKey),
 	})
+	if errors.Is(err, engine.ErrReceiveKeyRequired) {
+		rec := a.replaceReceiveStageLocked(ReceiveSessionNeedsKey, connectivity)
+		rec.pendingURL = rawURL
+		return nil
+	}
 	if err != nil {
-		if errors.Is(err, engine.ErrReceiveKeyRequired) {
-			a.detachReceiveStageLocked()
-			id := a.nextReceiveSessionIDLocked()
-			a.receiveStage = &receiveSessionRecord{
-				id:           id,
-				state:        ReceiveSessionNeedsKey,
-				pendingURL:   rawURL,
-				connectivity: connectivity,
-				stageActive:  true,
-			}
-			return nil
-		}
 		return classifyReceiveLinkError(err)
 	}
 	if a.deps.openReceiveSession == nil {
 		return errors.New("receive is unavailable in this host")
 	}
+	rec := a.replaceReceiveStageLocked(ReceiveSessionConnecting, connectivity)
+	a.joinReceiveLocked(rec, capability)
+	return nil
+}
 
-	a.detachReceiveStageLocked()
-	id := a.nextReceiveSessionIDLocked()
-	stageCtx, stageCancel := context.WithCancel(a.lifetime)
-	openCtx, openCancel := context.WithCancel(a.lifetime)
-	rec := &receiveSessionRecord{
-		id:            id,
-		state:         ReceiveSessionConnecting,
-		capability:    capability,
-		hasCapability: true,
-		connectivity:  connectivity,
-		stageActive:   true,
-		stageCtx:      stageCtx,
-		stageCancel:   stageCancel,
-		openCancel:    openCancel,
+func (a *Application) retryReceiveSessionLocked(input *ReceiveInput) error {
+	prev := a.receiveStage
+	if input == nil || prev == nil || prev.id != input.SessionID || prev.state != ReceiveSessionFailed || prev.capability == nil {
+		return requestError{code: "receive_retry_unavailable", err: errors.New("receive session is no longer available for retry")}
 	}
-	a.receiveSessions[id] = rec
-	a.receiveStage = rec
+	// A new attempt gets its own identity. Old observers and downloads can finish
+	// against the previous record without writing into the new browser.
+	capability := prev.capability.Clone()
+	rec := a.replaceReceiveStageLocked(ReceiveSessionConnecting, prev.connectivity)
+	a.deps.log("host.receive_session_retry", map[string]any{"previous_session_id": prev.id, "session_id": rec.id})
+	a.joinReceiveLocked(rec, capability)
+	return nil
+}
 
+func (a *Application) replaceReceiveStageLocked(state ReceiveSessionState, connectivity engine.ConnectivityPolicy) *receiveSessionRecord {
+	a.detachReceiveStageLocked()
+	ctx, cancel := context.WithCancel(a.lifetime)
+	rec := &receiveSessionRecord{
+		id: a.nextReceiveSessionIDLocked(), state: state, connectivity: connectivity,
+		stageActive: true, stageCtx: ctx, stageCancel: cancel,
+	}
+	a.receiveStage = rec
+	return rec
+}
+
+func (a *Application) joinReceiveLocked(rec *receiveSessionRecord, capability link.Link) {
+	rec.state = ReceiveSessionConnecting
+	rec.capability = &capability
+	a.receiveSessions[rec.id] = rec
+	// A transfer may continue using this transport after the browser closes.
+	openCtx, cancel := context.WithCancel(a.lifetime)
+	rec.openCancel = cancel
 	req := engine.ReceiveSessionRequest{
-		Capability:   capability,
-		Connectivity: connectivity,
+		Capability:   capability.Clone(),
+		Connectivity: rec.connectivity,
 		Diagnostics:  a.receiveDiagnosticsSink(),
 	}
 	a.work.Go(func() {
+		defer clear(req.Capability.ReadSecret)
 		handle, openErr := a.deps.openReceiveSession(openCtx, req)
 		a.mu.Lock()
 		if a.closing || rec.closed {
@@ -178,33 +182,28 @@ func (a *Application) receiveOpenLocked(request Request) error {
 			return
 		}
 		if openErr != nil {
+			cancel()
 			rec.state = ReceiveSessionFailed
 			rec.err = engineFailure("receive_session_failed", openErr)
-			a.releaseReceiveSessionIfUnusedLocked(rec)
-			a.snapshotLocked()
-			a.mu.Unlock()
-			return
+		} else {
+			rec.handle = handle
+			a.applyReceiveSessionSnapshotLocked(rec, handle.Snapshot())
+			a.readers.Add(1)
+			go a.observeReceiveSession(rec, handle)
 		}
-		rec.handle = handle
-		a.applyReceiveSessionSnapshotLocked(rec, handle.Snapshot())
-		a.readers.Add(1)
-		go a.observeReceiveSession(rec, handle)
 		a.snapshotLocked()
 		a.mu.Unlock()
 	})
-	return nil
 }
 
 func (a *Application) dispatchReceiveCommandLocked(request Request) (bool, error) {
 	switch request.Command {
-	case "receive_open":
-		return true, a.receiveOpenLocked(request)
+	case "receive_open", "receive_retry_session", "receive_close_session":
+		return true, a.receiveStageCommandLocked(request)
 	case "receive_browse":
 		return true, a.receiveBrowseLocked(request)
 	case "receive_dismiss_page_error":
 		return true, a.receiveDismissPageErrorLocked(request)
-	case "receive_close_session":
-		return true, a.receiveCloseSessionLocked()
 	case "receive_pause":
 		return true, a.receivePauseLocked(request)
 	case "receive_resume":
@@ -236,60 +235,8 @@ const (
 	receiveDiscardForRedownload
 )
 
-// Receipts outlive transfer rows, including dismissed and coalesced downloads.
-// Separate FIFOs keep operation IDs and request IDs in their own namespaces.
-// The control client replays outstanding requests in order before new commands,
-// so each window only needs to cover its bounded in-flight batch.
-type receiveReceipts[T any] struct {
-	limit   int
-	order   []string
-	head    int
-	entries map[string]T
-}
-
-func newReceiveReceipts[T any](limit int) receiveReceipts[T] {
-	return receiveReceipts[T]{limit: limit, entries: make(map[string]T)}
-}
-
-func (r *receiveReceipts[T]) lookup(id string) (T, bool) {
-	receipt, ok := r.entries[id]
-	return receipt, ok
-}
-
-func (r *receiveReceipts[T]) record(id string, receipt T) {
-	if r.limit <= 0 {
-		return
-	}
-	if r.entries == nil {
-		r.entries = make(map[string]T)
-	}
-	if _, exists := r.entries[id]; !exists {
-		if len(r.order) < r.limit {
-			r.order = append(r.order, id)
-		} else {
-			delete(r.entries, r.order[r.head])
-			r.order[r.head] = id
-			r.head = (r.head + 1) % r.limit
-		}
-	}
-	r.entries[id] = receipt
-}
-
-type downloadDigest [sha256.Size]byte
-
-// Replaying the command must identify the same row even after it was dismissed.
-type receiveDownloadReceipt struct {
-	digest     downloadDigest
-	transferID string
-}
-
-type discardReceipt struct {
-	digest    downloadDigest
-	rejection error
-}
-
 func (a *Application) receiveDiscardCommandLocked(request Request) error {
-	digest, err := receiveDownloadDigest(request)
+	digest, err := receiveCommandDigest(request)
 	if err != nil {
 		return errors.New("invalid receive payload")
 	}
@@ -318,24 +265,8 @@ func (a *Application) receiveDiscardCommandLocked(request Request) error {
 		err = a.receiveDiscardLocked(request)
 	}
 	err = a.blockedReceiveLocked(request.OperationID, err)
-	a.discardReceipts.record(request.ID, discardReceipt{digest: digest, rejection: err})
+	a.discardReceipts.record(request.ID, receiveCommandReceipt{digest: digest, rejection: err})
 	return err
-}
-
-func receiveDownloadDigest(request Request) (downloadDigest, error) {
-	encoded, err := json.Marshal(struct {
-		Command           string
-		OperationID       string
-		Receive           *ReceiveInput
-		Discard           *DiscardIntent
-		RestartCheckpoint string
-	}{request.Command, request.OperationID, request.Receive, request.Discard, request.RestartCheckpoint})
-	if err != nil {
-		return downloadDigest{}, err
-	}
-	digest := sha256.Sum256(encoded)
-	clear(encoded)
-	return digest, nil
 }
 
 func (r Request) discardPolicy(id receivecontract.OperationID) (receivecontract.DiscardPolicy, error) {
@@ -363,11 +294,6 @@ func (a *Application) discardPrompt(requestID, command, row string, id receiveco
 		"receive_operation_id": encodeIdentity(id[:]),
 	})
 	return &DiscardPrompt{RequestID: requestID, Command: command}
-}
-
-func (a *Application) receiveCloseSessionLocked() error {
-	a.detachReceiveStageLocked()
-	return nil
 }
 
 func (a *Application) receiveDismissLocked(request Request) error {
@@ -450,6 +376,7 @@ func (a *Application) releaseReceiveSessionIfUnusedLocked(rec *receiveSessionRec
 	}
 	if !rec.closed {
 		rec.closed = true
+		rec.clearAuthority()
 		if rec.browseCancel != nil {
 			rec.browseCancel()
 			rec.browseCancel = nil
@@ -463,65 +390,6 @@ func (a *Application) releaseReceiveSessionIfUnusedLocked(rec *receiveSessionRec
 		}
 	}
 	delete(a.receiveSessions, rec.id)
-}
-
-func (a *Application) applyReceiveSessionSnapshotLocked(rec *receiveSessionRecord, snap engine.ReceiveSessionSnapshot) {
-	if rec.closed {
-		return
-	}
-	if !snap.ShareInstance.IsZero() {
-		rec.shareInstance = snap.ShareInstance
-		a.backfillSessionTransferShareInstanceLocked(rec.id, snap.ShareInstance)
-	}
-	if !snap.SyntheticRoot.IsZero() {
-		rec.syntheticRoot = snap.SyntheticRoot
-		if len(rec.breadcrumbs) == 0 {
-			rec.breadcrumbs = []ReceiveBreadcrumb{{
-				DirectoryID: encodeIdentity(snap.SyntheticRoot[:]),
-				Name:        "",
-			}}
-			rec.currentDirectory = snap.SyntheticRoot
-		}
-	}
-	if snap.ContentPath != "" {
-		rec.contentPath = snap.ContentPath
-	}
-	if rec.activeBrowse != nil {
-		if snap.ScanProgress != nil && snap.ScanProgress.DirectoryID == rec.activeBrowse.target.directoryID {
-			count := snap.ScanProgress.DiscoveredEntries
-			rec.activeBrowse.discoveredEntries = &count
-		} else {
-			rec.activeBrowse.discoveredEntries = nil
-		}
-	}
-
-	switch snap.State {
-	case engine.ReceiveSessionConnecting:
-		rec.state = ReceiveSessionConnecting
-	case engine.ReceiveSessionConnected:
-		a.markReceiveSessionConnectedLocked(rec)
-	case engine.ReceiveSessionReconnecting:
-		rec.state = ReceiveSessionReconnecting
-		rec.err = snapshotFailure("receive_reconnecting", snap.ReconnectCause)
-	case engine.ReceiveSessionStopped:
-		a.markReceiveSessionStoppedLocked(rec, snap.Stop, snap.Error)
-	case engine.ReceiveSessionFailed:
-		rec.state = ReceiveSessionFailed
-		rec.activeBrowse = nil
-		if snap.Error != nil {
-			rec.err = engineFailure("receive_session_failed", snap.Error)
-		} else {
-			rec.err = snapshotFailure("receive_session_failed", snap.Failure)
-		}
-	case engine.ReceiveSessionClosed:
-		rec.activeBrowse = nil
-		if snap.Stop.Source != engine.ReceiveShareStopUnconfirmed {
-			a.markReceiveSessionStoppedLocked(rec, snap.Stop, nil)
-		} else if snap.Error != nil && !isCancellationError(snap.Error) {
-			rec.state = ReceiveSessionFailed
-			rec.err = engineFailure("receive_session_failed", snap.Error)
-		}
-	}
 }
 
 func (a *Application) isShareInstanceStoppedLocked(instance catalog.ShareInstance) bool {
@@ -760,4 +628,12 @@ func decodeFileID(raw string) (catalog.FileID, error) {
 		return catalog.FileID{}, errors.New("invalid file_id hex")
 	}
 	return catalog.FileIDFromBytes(bytes)
+}
+
+func (r *receiveSessionRecord) clearAuthority() {
+	if r.capability != nil {
+		clear(r.capability.ReadSecret)
+		r.capability = nil
+	}
+	r.pendingURL = ""
 }

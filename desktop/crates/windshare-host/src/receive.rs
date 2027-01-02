@@ -1,12 +1,23 @@
 use crate::{
     Command, Controller, Failure, PendingReceiveStart, PendingReceiveTarget, ReceiveBrowseInput,
-    ReceiveDownloadInput, ReceiveOpenInput, ReceiveSelection, TransferLaunch,
+    ReceiveConnectivity, ReceiveDownloadInput, ReceiveSelection, TransferLaunch,
     model::ReceiveWireInput,
 };
 
 #[cfg(test)]
 #[path = "receive_tests.rs"]
 mod tests;
+
+pub enum ReceiveOpenInput {
+    Link {
+        url: String,
+        separate_key: Option<String>,
+        connectivity: ReceiveConnectivity,
+    },
+    Retry {
+        session_id: String,
+    },
+}
 
 /// Local lifecycle of the latest `ReceiveOpen` submission.
 ///
@@ -81,21 +92,34 @@ impl ReceiveOpenRequest {
 
 impl Controller {
     pub fn receive_open(&self, input: ReceiveOpenInput) -> bool {
-        let wire = ReceiveWireInput {
-            url: input.url,
-            separate_key: input.separate_key.unwrap_or_default(),
-            connectivity: Some(input.connectivity),
-            ..Default::default()
-        };
         let mut queued = false;
         self.shared.update(|draft| {
             let pending_id = self.next_sequence();
             // Hold the model lock across enqueue and state installation so a fast
             // loopback reply cannot settle before `ReceiveOpenRequest::Pending` is recorded.
-            let next = match self.enqueue_command(Command::ReceiveOpen {
-                receive: wire,
-                pending_id,
-            }) {
+            let command = match input {
+                ReceiveOpenInput::Link {
+                    url,
+                    separate_key,
+                    connectivity,
+                } => Command::ReceiveOpen {
+                    receive: ReceiveWireInput {
+                        url,
+                        separate_key: separate_key.unwrap_or_default(),
+                        connectivity: Some(connectivity),
+                        ..Default::default()
+                    },
+                    pending_id,
+                },
+                ReceiveOpenInput::Retry { session_id } => Command::ReceiveRetrySession {
+                    receive: ReceiveWireInput {
+                        session_id,
+                        ..Default::default()
+                    },
+                    pending_id,
+                },
+            };
+            let next = match self.enqueue_command(command) {
                 Ok(()) => {
                     queued = true;
                     ReceiveOpenRequest::Pending { id: pending_id }

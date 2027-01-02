@@ -34,7 +34,7 @@ type receiveTransferRecord struct {
 	attempt             uint64
 	startedAttempt      uint64
 	hasRequestDigest    bool
-	requestDigest       downloadDigest
+	requestDigest       receiveDigest
 	sessionID           string
 	shareInstance       catalog.ShareInstance
 	singleFileShare     bool

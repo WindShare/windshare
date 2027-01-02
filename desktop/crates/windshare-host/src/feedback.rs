@@ -368,6 +368,7 @@ impl Command {
             | Self::Create { .. }
             | Self::Repeat { .. }
             | Self::ReceiveOpen { .. }
+            | Self::ReceiveRetrySession { .. }
             | Self::RelayRecovery { .. }
             | Self::RetryRelayRevocations { .. }
             | Self::ReceiveConflictPage { .. }

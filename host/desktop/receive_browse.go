@@ -114,7 +114,7 @@ func (a *Application) rebindRetainedTransferLocked(tr *receiveTransferRecord, re
 		tr.shareInstance != rec.shareInstance || a.isShareInstanceStoppedLocked(rec.shareInstance) {
 		return
 	}
-	tr.capability = rec.capability
+	tr.capability = rec.capability.Clone()
 	tr.sessionID = rec.id
 	tr.continuation = ReceiveContinuationReady
 	tr.canRetry = true
@@ -460,7 +460,7 @@ func (a *Application) projectReceiveStageLocked() *ReceiveSessionView {
 		}
 		view.BrowseLoading = loading
 	}
-	if rec.hasCapability {
+	if rec.capability != nil {
 		view.ShareID = rec.capability.ShareID
 	}
 	if !rec.shareInstance.IsZero() {

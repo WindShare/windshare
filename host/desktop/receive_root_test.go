@@ -10,6 +10,7 @@ import (
 
 	"github.com/windshare/windshare/adapters/filesystem"
 	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
@@ -290,7 +291,7 @@ func TestRestoredReceiveSurvivesDefaultChange(t *testing.T) {
 	submit(Request{ID: "2", Command: "receive_refresh_retained", Receive: &ReceiveInput{Destination: current}})
 	app.mu.Lock()
 	session := &receiveSessionRecord{
-		id: "connected", handle: newFakeReceiveSession(nil), hasCapability: true, stageActive: true,
+		id: "connected", handle: newFakeReceiveSession(nil), capability: &link.Link{}, stageActive: true,
 		shareInstance: share, state: ReceiveSessionConnected,
 	}
 	app.receiveStage = session

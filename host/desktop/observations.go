@@ -149,3 +149,62 @@ func (a *Application) subscribe() (*subscription, func()) {
 		a.mu.Unlock()
 	}
 }
+
+func (a *Application) applyReceiveSessionSnapshotLocked(rec *receiveSessionRecord, snap engine.ReceiveSessionSnapshot) {
+	if rec.closed {
+		return
+	}
+	if !snap.ShareInstance.IsZero() {
+		rec.shareInstance = snap.ShareInstance
+		a.backfillSessionTransferShareInstanceLocked(rec.id, snap.ShareInstance)
+	}
+	if !snap.SyntheticRoot.IsZero() {
+		rec.syntheticRoot = snap.SyntheticRoot
+		if len(rec.breadcrumbs) == 0 {
+			rec.breadcrumbs = []ReceiveBreadcrumb{{
+				DirectoryID: encodeIdentity(snap.SyntheticRoot[:]),
+				Name:        "",
+			}}
+			rec.currentDirectory = snap.SyntheticRoot
+		}
+	}
+	if snap.ContentPath != "" {
+		rec.contentPath = snap.ContentPath
+	}
+	if rec.activeBrowse != nil {
+		if snap.ScanProgress != nil && snap.ScanProgress.DirectoryID == rec.activeBrowse.target.directoryID {
+			count := snap.ScanProgress.DiscoveredEntries
+			rec.activeBrowse.discoveredEntries = &count
+		} else {
+			rec.activeBrowse.discoveredEntries = nil
+		}
+	}
+
+	switch snap.State {
+	case engine.ReceiveSessionConnecting:
+		rec.state = ReceiveSessionConnecting
+	case engine.ReceiveSessionConnected:
+		a.markReceiveSessionConnectedLocked(rec)
+	case engine.ReceiveSessionReconnecting:
+		rec.state = ReceiveSessionReconnecting
+		rec.err = snapshotFailure("receive_reconnecting", snap.ReconnectCause)
+	case engine.ReceiveSessionStopped:
+		a.markReceiveSessionStoppedLocked(rec, snap.Stop, snap.Error)
+	case engine.ReceiveSessionFailed:
+		rec.state = ReceiveSessionFailed
+		rec.activeBrowse = nil
+		if snap.Error != nil {
+			rec.err = engineFailure("receive_session_failed", snap.Error)
+		} else {
+			rec.err = snapshotFailure("receive_session_failed", snap.Failure)
+		}
+	case engine.ReceiveSessionClosed:
+		rec.activeBrowse = nil
+		if snap.Stop.Source != engine.ReceiveShareStopUnconfirmed {
+			a.markReceiveSessionStoppedLocked(rec, snap.Stop, nil)
+		} else if snap.Error != nil && !isCancellationError(snap.Error) {
+			rec.state = ReceiveSessionFailed
+			rec.err = engineFailure("receive_session_failed", snap.Error)
+		}
+	}
+}

@@ -39,7 +39,7 @@ func (a *Application) receiveDownloadLocked(request Request) (string, error) {
 	if request.Receive == nil {
 		return "", errors.New("receive payload is required")
 	}
-	digest, err := receiveDownloadDigest(request)
+	digest, err := receiveCommandDigest(request)
 	if err != nil {
 		return "", errors.New("invalid receive payload")
 	}
@@ -139,7 +139,7 @@ func (a *Application) resolveDownloadSourceLocked(input *ReceiveInput) (*receive
 		return nil, capability, connectivity, nil
 	}
 	rec := a.receiveSessions[input.SessionID]
-	if rec == nil || !rec.hasCapability {
+	if rec == nil || rec.capability == nil {
 		return nil, link.Link{}, 0, errors.New("receive session not found")
 	}
 	if rec.state == ReceiveSessionStopped || a.isShareInstanceStoppedLocked(rec.shareInstance) {
@@ -158,7 +158,7 @@ func (a *Application) resolveDownloadSourceLocked(input *ReceiveInput) (*receive
 	if !ok {
 		connectivity = rec.connectivity
 	}
-	return rec, rec.capability, connectivity, nil
+	return rec, rec.capability.Clone(), connectivity, nil
 }
 
 func buildReceiveSelection(input *ReceiveInput) ([]string, *transfer.SelectionRules, error) {

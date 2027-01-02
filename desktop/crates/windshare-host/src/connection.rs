@@ -346,7 +346,10 @@ fn apply_reply(draft: &mut crate::ModelDraft<'_>, command: Option<Command>, mess
         }
     } else if let Some(error) = message.error {
         apply_command_error(draft, command, error, message.receive_blocker);
-    } else if let Some(Command::ReceiveOpen { pending_id, .. }) = &command {
+    } else if let Some(
+        Command::ReceiveOpen { pending_id, .. } | Command::ReceiveRetrySession { pending_id, .. },
+    ) = &command
+    {
         settle_receive_open_reply(draft, *pending_id);
     } else if let Some(Command::CancelSetup { setup_id }) = &command
         && let crate::SetupRequest::Pending {
@@ -487,7 +490,8 @@ fn apply_command_error(
         Command::CancelSetup { setup_id } => {
             reject_setup_request(draft, setup_id, error, |_| true);
         }
-        Command::ReceiveOpen { pending_id, .. } => {
+        Command::ReceiveOpen { pending_id, .. }
+        | Command::ReceiveRetrySession { pending_id, .. } => {
             settle_receive_open_error(draft, pending_id, error);
         }
         _ => {

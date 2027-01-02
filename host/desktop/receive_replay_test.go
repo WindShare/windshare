@@ -333,10 +333,10 @@ func TestReceiveDownloadReplayIsIdempotentAcrossLifecycleAndRejectsConflicts(t *
 
 func TestReceiveReceiptRingEvictsOldestWithoutBlockingCapacity(t *testing.T) {
 	ring := newReceiveReceipts[receiveDownloadReceipt](3)
-	d1 := receiveDownloadReceipt{digest: downloadDigest{1}, transferID: "owner-1"}
-	d2 := receiveDownloadReceipt{digest: downloadDigest{2}, transferID: "owner-2"}
-	d3 := receiveDownloadReceipt{digest: downloadDigest{3}, transferID: "owner-3"}
-	d4 := receiveDownloadReceipt{digest: downloadDigest{4}, transferID: "owner-4"}
+	d1 := receiveDownloadReceipt{digest: receiveDigest{1}, transferID: "owner-1"}
+	d2 := receiveDownloadReceipt{digest: receiveDigest{2}, transferID: "owner-2"}
+	d3 := receiveDownloadReceipt{digest: receiveDigest{3}, transferID: "owner-3"}
+	d4 := receiveDownloadReceipt{digest: receiveDigest{4}, transferID: "owner-4"}
 
 	ring.record("dl-1", d1)
 	ring.record("dl-2", d2)

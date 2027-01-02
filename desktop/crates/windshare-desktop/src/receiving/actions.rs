@@ -49,7 +49,7 @@ impl Desktop {
         let host = session.host.clone();
         host.update(cx, |store, cx| {
             store.receive_open(
-                ReceiveOpenInput {
+                ReceiveOpenInput::Link {
                     url,
                     separate_key,
                     connectivity,
@@ -58,6 +58,19 @@ impl Desktop {
             );
         });
         self.focus_task(window, cx);
+    }
+
+    pub fn retry_native_receive(&self, cx: &mut Context<Self>) {
+        if let Runtime::Native(session) = &self.runtime
+            && !session.model(cx).receive_open_request.is_pending()
+            && let Some(failed) = &session.model(cx).receive_session
+            && failed.state == ReceiveSessionState::Failed
+        {
+            let session_id = failed.session_id.clone();
+            session.host.clone().update(cx, |store, cx| {
+                store.receive_open(ReceiveOpenInput::Retry { session_id }, cx);
+            });
+        }
     }
 
     pub(crate) fn on_receive_link_entry_exit(&mut self, cx: &mut Context<Self>) {

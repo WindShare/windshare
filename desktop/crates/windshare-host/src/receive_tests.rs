@@ -326,7 +326,7 @@ fn enqueue_failures_and_closed_connection_never_strand_pending_receive_fences() 
 }
 
 fn open_input(url: &str) -> ReceiveOpenInput {
-    ReceiveOpenInput {
+    ReceiveOpenInput::Link {
         url: url.into(),
         separate_key: None,
         connectivity: ReceiveConnectivity::Auto,
@@ -471,4 +471,20 @@ fn oversized_receive_commands_fail_locally_with_semantic_failure_codes() {
         .clone();
     assert_eq!(open_error.code, Failure::CODE_REQUEST_TOO_LARGE);
     assert!(!open_error.message.contains("share"));
+}
+
+#[test]
+fn retry_submits_only_the_failed_session_identity() {
+    let (controller, receiver) = test_controller();
+    assert!(controller.receive_open(ReceiveOpenInput::Retry {
+        session_id: "rs:42".into()
+    }));
+    let request = receiver.try_recv().unwrap();
+    assert_eq!(
+        serde_json::to_value(request).unwrap(),
+        serde_json::json!({
+            "command": "receive_retry_session", "receive": {"session_id": "rs:42"}
+        })
+    );
+    assert!(controller.model().receive_open_request.is_pending());
 }

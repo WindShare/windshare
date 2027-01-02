@@ -510,7 +510,7 @@ func (a *Application) promoteRetainedTransferLocked(
 	tr := a.claimRetainedLocked(ret)
 	tr.sessionID = sessionID
 	tr.singleFileShare = sessionRec.singleFile != nil
-	tr.capability = sessionRec.capability
+	tr.capability = sessionRec.capability.Clone()
 	tr.connectivity = connectivity
 	if tr.displayName == "" {
 		tr.displayName = "Shared files"

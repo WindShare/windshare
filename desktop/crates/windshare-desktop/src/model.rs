@@ -151,6 +151,7 @@ pub enum Action {
     Receive,
     DemoLink,
     OpenPreview,
+    RetryReceiveSession,
     PasteLink,
     PasteKey,
     SavePreview,

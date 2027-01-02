@@ -246,7 +246,9 @@ impl Desktop {
             }
             NativeReceiveStage::Terminal { stopped } => receive_session.map_or_else(
                 || self.native_link_entry(theme, model, false, layout, cx),
-                |session| self.native_session_terminal_view(theme, session, stopped, layout, cx),
+                |session| {
+                    self.native_session_terminal_view(theme, model, session, stopped, layout, cx)
+                },
             ),
             NativeReceiveStage::Explorer => receive_session.map_or_else(
                 || self.native_link_entry(theme, model, false, layout, cx),
@@ -605,6 +607,7 @@ impl Desktop {
     fn native_session_terminal_view(
         &self,
         theme: Theme,
+        model: &Model,
         session: &ReceiveSession,
         stopped: bool,
         layout: FlowLayout,
@@ -619,9 +622,10 @@ impl Desktop {
         let detail = if stopped {
             locale.text(Text::ShareEndedDetail).to_owned()
         } else {
-            session
-                .error
-                .as_ref()
+            model
+                .receive_open_request
+                .error()
+                .or(session.error.as_ref())
                 .map_or_else(String::new, |error| locale.failure_message(error))
         };
 
@@ -670,9 +674,10 @@ impl Desktop {
                                 locale.text(Text::Retry),
                                 Icon::Refresh,
                                 ButtonStyle::Primary,
-                                Action::OpenPreview,
+                                Action::RetryReceiveSession,
                                 cx,
                             )
+                            .disabled(model.receive_open_request.is_pending())
                             .focus_handle(&self.primary_focus),
                         )
                     })
