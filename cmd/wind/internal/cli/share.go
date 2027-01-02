@@ -66,7 +66,7 @@ func (a *App) runShare(ctx context.Context, args []string) int {
 			// must stop the share and join its work before this command returns.
 			current.StopShare()
 		} else {
-			observeIdleTimeout(current, runtime.human)
+			a.observePublishedShare(ctx, current, request.pickup, runtime)
 		}
 	}
 	result, waitErr := current.Wait(context.Background())
@@ -104,24 +104,6 @@ func (a *App) runShare(ctx context.Context, args []string) int {
 	// failures align across exit code, trace, and human summary while
 	// diagnostics remain open.
 	return reportShareResult(runtime, result, publicationErr, closeEngine(), startupDetail)
-}
-
-// Attribution may settle after a different route has already published the link.
-// Subscribe before reading so an immediate correction cannot be lost.
-func observeIdleTimeout(current *engine.ShareTask, renderer *humanoutput.Renderer) {
-	var last time.Duration
-	for {
-		changed := current.Changes()
-		if timeout := current.IdleStatus().Timeout; timeout != last {
-			renderer.RenderIdleTimeout(timeout)
-			last = timeout
-		}
-		select {
-		case <-changed:
-		case <-current.Done():
-			return
-		}
-	}
 }
 
 func (a *App) startupAuthorizationDetail(authorization *engine.ShareAuthorization, failure engine.Failure) string {

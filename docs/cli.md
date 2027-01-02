@@ -5,7 +5,7 @@
 > and [`engine/`](../engine/) is the source of truth for specifics.
 
 `wind` shares local files and directories, downloads capability links, enrolls or imports relay settings,
-and inspects or discards unfinished downloads. Capability links, split keys, and version output
+and inspects or discards unfinished downloads. Capability links, split keys, pickup codes, and version output
 (`wind --version`, `-V`, `version`) are written to stdout; progress, prompts, and diagnostics go to stderr.
 See [installation](installation.md).
 
@@ -19,7 +19,7 @@ See [installation](installation.md).
 ## Share
 
 ```text
-wind share <path...> [--relay <url>]... [--configured-relays-only] [--front-url <url>] [--idle-timeout <duration>] [--block-size <bytes>] [--split-key] [--browser-trace]
+wind share <path...> [--relay <url>]... [--configured-relays-only] [--front-url <url>] [--idle-timeout <duration>] [--block-size <bytes>] [--split-key] [--code | --reusable-code] [--browser-trace]
 wind s <path...> [options]
 ```
 
@@ -28,6 +28,7 @@ wind s <path...> [options]
 - Shared paths include the selected root name. WindShare skips items beyond 256 components or 32 KiB of NFC-normalized UTF-8, or whose original path is too long for the sender. Share the item or its parent directly to shorten the path.
 - Commits the selected roots, registers the descriptor with active relays, prints the capability link once a relay admits sessions, and serves reads on demand. `--idle-timeout` limits consecutive inactivity. Public relays cap the duration. Configured-only shares default to unlimited.
 - Default stdout output is `Link: <link>`. `--split-key` prints `Bare link: <link-without-key>` and `Key: <key>`.
+- On a pickup-enabled frontend, `--code` adds a one-time code for one session. `--reusable-code` allows repeated pickups while sharing. Each pickup grants full link access, even with `--split-key`. If code issuance fails, the link stays available.
 - Automatic sharing combines saved active relays, official nodes and eligible community nodes. `--configured-relays-only` uses saved active relays. Repeat `--relay` to choose the complete set for one share.
 - `--front-url` overrides the saved frontend; otherwise the release's built-in frontend applies. `--browser-trace` enables browser receiver diagnostics.
 

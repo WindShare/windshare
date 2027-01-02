@@ -22,6 +22,7 @@ type shareRequest struct {
 	relayIntent  relayprofile.Intent
 	turnServices []relayconfig.TURNService
 	link         shareLinkPresentation
+	pickup       engine.PairingMode
 	chunkSize    uint32
 	observation  observationOptions
 }
@@ -33,6 +34,8 @@ type shareFlagValues struct {
 	relayURLs      []string
 	blockSize      uint32
 	splitKey       bool
+	code           bool
+	reusableCode   bool
 	frontURL       string
 	configuredOnly bool
 	browserTrace   bool
@@ -83,6 +86,8 @@ func newShareFlagSet() (*command.FlagSet, *shareFlagValues, error) {
 		return nil
 	})
 	flags.BoolVar(&values.splitKey, false, command.Option{Name: "split-key", Usage: "print a bare link and separate key string"})
+	flags.BoolVar(&values.code, false, command.Option{Name: "code", Usage: "issue a temporary code granting one session full link access, even with --split-key"})
+	flags.BoolVar(&values.reusableCode, false, command.Option{Name: "reusable-code", Usage: "allow repeated pickups while sharing, with full link access (exclusive with --code)"})
 	flags.StringVar(&values.frontURL, "", command.Option{
 		Name: "front-url", Placeholder: "url", Usage: "override the saved frontend base URL for this share",
 	})
@@ -119,6 +124,16 @@ func (a *App) parseShareRequest(args []string) (shareRequest, requestParseOutcom
 	if len(paths) == 0 {
 		a.writeCompleteLine("share: at least one path is required")
 		return shareRequest{}, requestParseUsageFailure
+	}
+	var pickup engine.PairingMode
+	switch {
+	case values.code && values.reusableCode:
+		a.writeCompleteLine("share: choose either --code or --reusable-code")
+		return shareRequest{}, requestParseUsageFailure
+	case values.code:
+		pickup = engine.SinglePickup
+	case values.reusableCode:
+		pickup = engine.ReusablePickup
 	}
 	// The process entry point supplies personal configuration. Embedded callers
 	// and tests must not acquire authority from the developer's machine implicitly.
@@ -158,6 +173,7 @@ func (a *App) parseShareRequest(args []string) (shareRequest, requestParseOutcom
 	}
 	return shareRequest{
 		idlePolicy: idlePolicy,
+		pickup:     pickup,
 		paths:      paths, relayIntent: intent, turnServices: saved.TURNServices,
 		link:      shareLinkPresentation{frontURL: frontend, splitKey: values.splitKey, browserTrace: values.browserTrace},
 		chunkSize: values.blockSize, observation: values.observation,

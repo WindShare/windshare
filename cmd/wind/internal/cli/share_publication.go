@@ -4,8 +4,11 @@ import (
 	"errors"
 	"io"
 	"net/url"
+	"time"
 
 	"github.com/windshare/windshare/core/link"
+	"github.com/windshare/windshare/core/pairing"
+	"github.com/windshare/windshare/engine"
 )
 
 var (
@@ -50,6 +53,16 @@ func buildShareCapabilityPayload(capability link.Link, presentation shareLinkPre
 		return []byte("Bare link: " + address + "\nKey: " + key + "\n"), nil
 	}
 	return []byte("Link: " + address + "\n"), nil
+}
+
+func publishPickup(stdout io.Writer, page string, code pairing.Code, status engine.PairingStatus) error {
+	mode := "reusable while sharing (keep this device online and awake)"
+	if status.Mode == engine.SinglePickup {
+		mode = "one-time, expires at " + status.ExpiresAt.Local().Format(time.TimeOnly)
+	}
+	payload := []byte("Pickup page: " + page + "\nPickup code: " + code.Display() + "\nPickup mode: " + mode + "\n")
+	defer clear(payload)
+	return publishShareCapability(stdout, payload)
 }
 
 func publishShareCapability(writer io.Writer, payload []byte) error {

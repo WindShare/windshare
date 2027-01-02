@@ -52,10 +52,11 @@ const (
 func usageText() string {
 	const getOptions = "[--only <path>]... [--redownload] [--key <key-string>] [--connectivity auto|relay-only|p2p-only] [--wait-timeout <duration>] [-v|--verbose] [--trace <file>|--trace-dir <directory>]"
 	return `Usage:
-  ` + command.Name + ` share <path...> [--relay <url>]... [--configured-relays-only] [--idle-timeout <duration>] [--block-size <bytes>] [--split-key] [--front-url <url>] [--browser-trace] [-v|--verbose] [--trace <file>|--trace-dir <directory>]
+  ` + command.Name + ` share <path...> [--relay <url>]... [--configured-relays-only] [--idle-timeout <duration>] [--block-size <bytes>] [--split-key] [--code|--reusable-code] [--front-url <url>] [--browser-trace] [-v|--verbose] [--trace <file>|--trace-dir <directory>]
   ` + command.Name + ` s <path...> [options] (alias for share)
       Commit selected roots, wait for relay registration, print a suite-02 link, and scan descendants on demand.
       --split-key prints a bare link and key string for delivery over separate channels.
+      --code allows one pickup and --reusable-code allows repeated pickups. Both grant full link access.
       Sharing defaults load from the user config directory's windshare/config.json (or ` + relayconfig.ConfigFileEnvironment + `).
       --front-url overrides the saved frontend; otherwise links use ws.ourworld.top.
       --configured-relays-only disables built-in candidates for this share.

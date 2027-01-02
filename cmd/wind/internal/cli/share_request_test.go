@@ -5,8 +5,36 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/internal/diaglog"
 )
+
+func TestSharePickupIsOptionalAndExclusive(t *testing.T) {
+	app := &App{Stderr: io.Discard}
+	t.Cleanup(app.closeTerminalOutput)
+	for _, tc := range []struct {
+		args []string
+		want engine.PairingMode
+	}{
+		{[]string{"folder"}, 0},
+		{[]string{"--code=false", "folder", "--reusable-code=false"}, 0},
+		{[]string{"folder", "--code"}, engine.SinglePickup},
+		{[]string{"--reusable-code", "folder", "--code=false"}, engine.ReusablePickup},
+	} {
+		request, outcome := app.parseShareRequest(tc.args)
+		if outcome != requestParseReady || request.pickup != tc.want {
+			t.Errorf("args %v: outcome %v, pickup %v", tc.args, outcome, request.pickup)
+		}
+	}
+	app.loadShareConfig = func() (relayconfig.Config, error) {
+		t.Fatal("conflicting modes reached configuration I/O")
+		return relayconfig.Config{}, nil
+	}
+	if got := app.Run(t.Context(), []string{"s", "--code", "folder", "--reusable-code"}); got != ExitUsage {
+		t.Fatalf("conflicting pickup requested: exit %d", got)
+	}
+}
 
 func TestShareRequestOwnsVerboseAndTraceOptionsAcrossInterleavedArguments(t *testing.T) {
 	tracePath := filepath.Join(t.TempDir(), "share.ndjson")
