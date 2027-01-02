@@ -93,6 +93,16 @@ func (Live) senderEvent()     {}
 func (Released) senderEvent() {}
 func (Rejected) senderEvent() {}
 
+type ControlReply interface {
+	SenderEvent
+	RequestID() Request
+}
+
+func (e Reserved) RequestID() Request { return e.Request }
+func (e Live) RequestID() Request     { return e.Request }
+func (e Released) RequestID() Request { return e.Request }
+func (e Rejected) RequestID() Request { return e.Request }
+
 func ParseSenderEvent(data []byte) (SenderEvent, error) {
 	if len(data) < headerBytes+requestBytes || len(data) > MaxSenderEvent || data[0] != version {
 		return nil, ErrFrame

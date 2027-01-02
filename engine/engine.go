@@ -22,6 +22,7 @@ import (
 	"github.com/windshare/windshare/core/session/contentflow"
 	"github.com/windshare/windshare/engine/internal/nativeconnectivity"
 	"github.com/windshare/windshare/engine/internal/networkruntime"
+	"github.com/windshare/windshare/engine/internal/pairing"
 	"github.com/windshare/windshare/engine/internal/task"
 	"github.com/windshare/windshare/engine/relaysetup"
 )
@@ -213,6 +214,7 @@ type Engine struct {
 	cache           *contentflow.ProcessCacheBudget
 	receiveCapacity *liveshare.ReceiveCapacity
 	senderControls  relayset.SenderControls
+	pickups         pairing.Pool
 	connectivity    *nativeconnectivity.Capacity
 	tasks           map[task.ID]taskRegistration
 	refreshUsers    int

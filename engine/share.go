@@ -16,6 +16,7 @@ import (
 	"github.com/windshare/windshare/core/liveshare"
 	"github.com/windshare/windshare/engine/internal/nativeconnectivity"
 	"github.com/windshare/windshare/engine/internal/networkruntime"
+	"github.com/windshare/windshare/engine/internal/pairing"
 	"github.com/windshare/windshare/engine/internal/share"
 	"github.com/windshare/windshare/engine/internal/task"
 	"github.com/windshare/windshare/engine/networkconfig"
@@ -59,6 +60,7 @@ type ShareReady struct {
 type ShareTask struct {
 	*Task[ShareResult]
 	controller *share.Controller
+	pickups    *pairing.Pool
 	selection  networkruntime.Selection
 }
 
@@ -155,7 +157,7 @@ func (engine *Engine) StartShare(ctx context.Context, request ShareRequest) (*Sh
 		selection.ReleaseAuthorization()
 		return nil, err
 	}
-	return &ShareTask{Task: current, controller: controller, selection: selection}, nil
+	return &ShareTask{Task: current, controller: controller, selection: selection, pickups: &engine.pickups}, nil
 }
 
 // Ready waits for the first relay registration and local session admission to

@@ -112,7 +112,7 @@ func activatePickup(t *testing.T, c *Controller, binding pairing.Context, mode P
 	if err != nil {
 		t.Fatal(err)
 	}
-	lease, err := prepared.Activate()
+	lease, err := prepared.Activate(time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +179,7 @@ func TestPairingChargesOnlyReleasedChallengesAndNeverOverbooks(t *testing.T) {
 				now = now.Add(handshakeTimeout)
 			case 2:
 				lease.Suspend()
-				lease, err = lease.Resume()
+				lease, err = lease.Resume(time.Hour)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -242,6 +242,32 @@ func TestPairingSharesSchedulerButNotVisits(t *testing.T) {
 	})
 }
 
+func TestPairingLeaseDeadlineFencesWakeAndLateRenewals(t *testing.T) {
+	now := time.Now().Round(0)
+	c, binding := pairingController(t, func() time.Time { return now })
+	offer, original := activatePickup(t, c, binding, ReusablePickup)
+	original.Suspend()
+	const grant = 45 * time.Second
+	resumed, err := original.Resume(grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original.Lost()
+	if err := original.Renew(time.Hour); !errors.Is(err, pairing.ErrInactive) {
+		t.Fatal("stale renewal extended new epoch")
+	}
+	if _, err := c.PairingCode(offer.Generation()); err != nil {
+		t.Fatal("stale loss retired new epoch")
+	}
+	now = now.Add(grant)
+	if err := resumed.Renew(grant); !errors.Is(err, pairing.ErrInactive) {
+		t.Fatal("late reply revived expired lease")
+	}
+	if _, err := c.PairingCode(offer.Generation()); !errors.Is(err, pairing.ErrInactive) || c.PairingStatus().Phase != PairingLost {
+		t.Fatal("wake exposed expired code", err)
+	}
+}
+
 func TestPairingReplacementAndWakeFenceAsyncResults(t *testing.T) {
 	now := time.Now()
 	c, binding := pairingController(t, func() time.Time { return now })
@@ -258,7 +284,7 @@ func TestPairingReplacementAndWakeFenceAsyncResults(t *testing.T) {
 	}
 	offer, first := activatePickup(t, c, binding, SinglePickup)
 	firstCode := first.Code()
-	if _, err := pending.Activate(); !errors.Is(err, pairing.ErrInactive) {
+	if _, err := pending.Activate(time.Hour); !errors.Is(err, pairing.ErrInactive) {
 		t.Fatal("late registration replaced active lease")
 	}
 	stale.Close()
@@ -269,7 +295,7 @@ func TestPairingReplacementAndWakeFenceAsyncResults(t *testing.T) {
 	first.Suspend()
 	replacement, second := activatePickup(t, c, binding, ReusablePickup)
 	offer.Close()
-	if _, err := first.Resume(); !errors.Is(err, pairing.ErrInactive) || first.Code() != (pairing.Code{}) || second.Code() == firstCode {
+	if _, err := first.Resume(time.Hour); !errors.Is(err, pairing.ErrInactive) || first.Code() != (pairing.Code{}) || second.Code() == firstCode {
 		t.Fatal("replacement did not withdraw previous lease")
 	}
 	replacement.Close()
@@ -286,7 +312,7 @@ func TestPairingReplacementAndWakeFenceAsyncResults(t *testing.T) {
 	_, third := activatePickup(t, c, binding, SinglePickup)
 	third.Suspend()
 	now = now.Add(2 * time.Minute)
-	if _, err := third.Resume(); !errors.Is(err, pairing.ErrInactive) || c.PairingStatus().Phase != PairingExpired {
+	if _, err := third.Resume(time.Hour); !errors.Is(err, pairing.ErrInactive) || c.PairingStatus().Phase != PairingExpired {
 		t.Fatal("resume extended the original deadline")
 	}
 	_, fourth := activatePickup(t, c, binding, ReusablePickup)

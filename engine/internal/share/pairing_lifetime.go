@@ -78,6 +78,9 @@ func (s *pairingState) deadline() time.Time {
 		return time.Time{}
 	}
 	next := s.status.ExpiresAt
+	if next.IsZero() || s.leaseUntil.Before(next) {
+		next = s.leaseUntil
+	}
 	for _, p := range s.attempts {
 		if next.IsZero() || p.deadline.Before(next) {
 			next = p.deadline
@@ -92,6 +95,10 @@ func (s *pairingState) advance(now time.Time) {
 	}
 	if until := s.status.ExpiresAt; s.status.Phase == PairingActive && !until.IsZero() && !now.Before(until) {
 		s.retire(PairingExpired)
+		return
+	}
+	if !now.Before(s.leaseUntil) {
+		s.loseLease(now)
 		return
 	}
 	for id, p := range s.attempts {

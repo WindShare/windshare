@@ -40,6 +40,9 @@ func Run(ctx context.Context, request Request, dependencies Dependencies) task.C
 	active := &activeShare{dependencies: d, observations: o, cancelResources: cancelResources}
 	class, operationErr := active.run(ctx, resourceContext, request)
 	shutdown := active.close()
+	// stop has barred new offers. Join any bounded release only after
+	// withdrawing the actual share so a slow pairing service cannot delay it.
+	d.Controller.activity.pairingWorkers.Wait()
 	settlement := settleShareLifecycle(ctx, class, operationErr, shutdown)
 	o.stopped(settlement, shutdown)
 	o.complete()

@@ -122,11 +122,11 @@ func TestSinglePickupCommitsOneSessionAndRecoversOnlyThatDelivery(t *testing.T) 
 		if status := c.PairingStatus(); status.Phase != share.PairingRegistering || !status.ExpiresAt.IsZero() {
 			t.Fatal("local preparation started the pickup window")
 		}
-		lease, err := prepared.Activate()
+		lease, err := prepared.Activate(time.Hour)
 		if err != nil || time.Until(c.PairingStatus().ExpiresAt) != 2*time.Minute {
 			t.Fatal("registration latency shortened the window", err)
 		}
-		if _, err := prepared.Activate(); !errors.Is(err, pairing.ErrInactive) {
+		if _, err := prepared.Activate(time.Hour); !errors.Is(err, pairing.ErrInactive) {
 			t.Fatal("duplicate activation restarted the pickup window")
 		}
 		requests := []pickupRequest{requestPickup(t, lease, binding), requestPickup(t, lease, binding)}
@@ -164,7 +164,7 @@ func TestSinglePickupCommitsOneSessionAndRecoversOnlyThatDelivery(t *testing.T) 
 		if lease.RecoveryProof(a) != nil {
 			t.Fatal("suspended lease released recovery proof")
 		}
-		resumed, err := lease.Resume()
+		resumed, err := lease.Resume(time.Hour)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -218,7 +218,7 @@ func TestReusablePickupDoesNotRenewIdleOrResetFailures(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		lease, err := preparePickup(t, offer, binding).Activate()
+		lease, err := preparePickup(t, offer, binding).Activate(time.Hour)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -270,7 +270,7 @@ func TestSinglePickupUnconfirmedAtOriginalDeadline(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		lease, err := preparePickup(t, offer, binding).Activate()
+		lease, err := preparePickup(t, offer, binding).Activate(time.Hour)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -293,7 +293,7 @@ func TestShareStopFencesPendingAndAuthenticatedPickupsButKeepsReady(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	lease, err := preparePickup(t, offer, binding).Activate()
+	lease, err := preparePickup(t, offer, binding).Activate(time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}

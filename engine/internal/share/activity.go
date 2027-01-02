@@ -37,6 +37,8 @@ type shareActivity struct {
 	stopped     bool
 	wake        chan struct{}
 	pairing     *pairingState
+
+	pairingWorkers sync.WaitGroup
 }
 
 func (a *shareActivity) publish(ctx context.Context, d Dependencies, request Request, frozen []string) <-chan struct{} {

@@ -1,6 +1,7 @@
 package share
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -33,6 +34,7 @@ const (
 	PairingExpired     PairingPhase = "expired"
 	PairingClosed      PairingPhase = "closed"
 	PairingFailed      PairingPhase = "registration_failed"
+	PairingLost        PairingPhase = "lease_lost"
 )
 
 type DeliveryResult string
@@ -77,13 +79,15 @@ type PairingLease struct {
 
 // Owned by shareActivity.mu. Allocated only on an explicit request.
 type pairingState struct {
-	status   PairingStatus
-	epoch    uint64
-	code     pairing.Code
-	sender   pairing.Sender
-	nextID   uint64
-	attempts map[uint64]*pickupAttempt
-	trace    diagnostics.Sink
+	status     PairingStatus
+	stopWorker context.CancelFunc
+	leaseUntil time.Time
+	epoch      uint64
+	code       pairing.Code
+	sender     pairing.Sender
+	nextID     uint64
+	attempts   map[uint64]*pickupAttempt
+	trace      diagnostics.Sink
 }
 
 func (s *pairingState) event(reason string, attempt uint64) {
@@ -108,6 +112,10 @@ func (s *pairingState) live() bool {
 func (s *pairingState) retire(phase PairingPhase) {
 	if s == nil || (!s.live() && s.status.Phase != PairingRegistering) {
 		return
+	}
+	if s.stopWorker != nil {
+		s.stopWorker()
+		s.stopWorker = nil
 	}
 	s.sender.Destroy()
 	s.sender = pairing.Sender{}
@@ -222,12 +230,13 @@ func (o PairingOffer) Prepare(binding pairing.Context) (PairingActivation, error
 
 // Activate accepts the service's live acknowledgement for this registration.
 // Close, replacement and registration failure can all win while it is in flight.
-func (p PairingActivation) Activate() (PairingLease, error) {
+func (p PairingActivation) Activate(ttl time.Duration) (PairingLease, error) {
 	var lease PairingLease
 	err := p.offer.update(func(s *pairingState, now time.Time) error {
-		if s.status.Phase != PairingRegistering {
+		if s.status.Phase != PairingRegistering || ttl <= 0 {
 			return pairing.ErrInactive
 		}
+		s.leaseUntil = now.Add(ttl)
 		s.attempts = make(map[uint64]*pickupAttempt)
 		s.status.Phase = PairingActive
 		if s.status.Mode == SinglePickup {
@@ -287,12 +296,13 @@ func (l PairingLease) Suspend() {
 	})
 }
 
-func (l PairingLease) Resume() (PairingLease, error) {
+func (l PairingLease) Resume(ttl time.Duration) (PairingLease, error) {
 	var resumed PairingLease
-	err := l.offer.update(func(s *pairingState, _ time.Time) error {
-		if !s.live() || !s.status.Suspended || s.epoch != l.epoch {
+	err := l.offer.update(func(s *pairingState, now time.Time) error {
+		if !s.live() || !s.status.Suspended || s.epoch != l.epoch || ttl <= 0 {
 			return pairing.ErrInactive
 		}
+		s.leaseUntil = now.Add(ttl)
 		s.epoch++
 		s.status.Suspended = false
 		resumed = PairingLease{l.offer, s.epoch}

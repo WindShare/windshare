@@ -95,6 +95,18 @@ func (Reconnecting) senderEvent()    {}
 func (RecoveryRequest) senderEvent() {}
 func (Receipt) senderEvent()         {}
 
+type RoutedEvent interface {
+	SenderEvent
+	Routing() Route
+}
+
+func (e Incoming) Routing() Route        { return e.Route }
+func (e Proof) Routing() Route           { return e.Route }
+func (e Departed) Routing() Route        { return e.Route }
+func (e Reconnecting) Routing() Route    { return e.Route }
+func (e RecoveryRequest) Routing() Route { return e.Route }
+func (e Receipt) Routing() Route         { return e.Route }
+
 func parseRouted(kind byte, body []byte) (SenderEvent, error) {
 	if len(body) < routeBytes {
 		return nil, ErrFrame
