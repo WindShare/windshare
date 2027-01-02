@@ -112,7 +112,7 @@ func (s *Sender) advanceWaveLocked(failed string, allowZoneSubstitute bool) func
 	if allowZoneSubstitute {
 		if replacement := s.zoneSubstituteLocked(f, failed); replacement != "" {
 			s.promoteLocked(f, []string{replacement}, []string{failed})
-			return f.notification(FallbackReasonZoneSubstitute, []string{failed}, []string{replacement})
+			return s.queueFallbacksLocked(f.notification(FallbackReasonZoneSubstitute, []string{failed}, []string{replacement}))
 		}
 	}
 	var notifications []func()
@@ -121,19 +121,53 @@ func (s *Sender) advanceWaveLocked(failed string, allowZoneSubstitute bool) func
 		if len(added) == 0 {
 			break
 		}
-		if notify := f.notification(reason, f.active, added); notify != nil {
-			notifications = append(notifications, notify)
-		}
+		notifications = append(notifications, f.notification(reason, f.active, added))
 		s.promoteLocked(f, added, retired)
 		failed = ""
 	}
-	if len(notifications) == 0 {
+	return s.queueFallbacksLocked(notifications...)
+}
+
+// Fallbacks are produced under s.mu but reported outside it. Queue them in
+// that order so a goroutine preempted before reporting its transition cannot
+// be overtaken by one reporting a later transition. The returned function
+// must be called after s.mu is released.
+func (s *Sender) queueFallbacksLocked(notifications ...func()) func() {
+	queued := false
+	for _, notify := range notifications {
+		if notify != nil {
+			s.fallbackQueue = append(s.fallbackQueue, notify)
+			queued = true
+		}
+	}
+	if !queued {
 		return nil
 	}
-	return func() {
-		for _, notify := range notifications {
+	return s.deliverFallbacks
+}
+
+// Only one caller reports at a time, in queue order. Others return at once:
+// the active reporter drains everything queued before it finishes.
+func (s *Sender) deliverFallbacks() {
+	s.mu.Lock()
+	if s.deliveringFallbacks {
+		s.mu.Unlock()
+		return
+	}
+	s.deliveringFallbacks = true
+	for {
+		batch := s.fallbackQueue
+		s.fallbackQueue = nil
+		if len(batch) == 0 {
+			s.deliveringFallbacks = false
+			s.mu.Unlock()
+			return
+		}
+		s.mu.Unlock()
+		for _, notify := range batch {
 			notify()
 		}
+		s.mu.Lock()
 	}
 }
 
